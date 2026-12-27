@@ -1,10 +1,9 @@
 use std::{
     any::Any,
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
-use rustc_hash::FxHashMap;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use turbopath::RelativeUnixPathBuf;
@@ -75,7 +74,7 @@ pub struct PnpmLockfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshots: Option<Snapshots>,
     #[serde(skip)]
-    dependency_index: FxHashMap<String, DepIndexEntry>,
+    dependency_index: HashMap<String, DepIndexEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     time: Option<Map<String, String>>,
     #[serde(skip)]
@@ -707,8 +706,7 @@ impl PnpmLockfile {
     fn build_dependency_index(&mut self) {
         let capacity = self.snapshots.as_ref().map_or(0, |s| s.len())
             + self.packages.as_ref().map_or(0, |p| p.len());
-        let mut index: FxHashMap<String, DepIndexEntry> =
-            FxHashMap::with_capacity_and_hasher(capacity, Default::default());
+        let mut index: HashMap<String, DepIndexEntry> = HashMap::with_capacity(capacity);
         if let Some(snapshots) = &self.snapshots {
             for (key, snapshot) in snapshots {
                 let entry = index.entry(key.clone()).or_default();
@@ -1219,7 +1217,7 @@ impl PnpmLockfile {
             dev_dependencies: None,
             root_dependencies_meta: None,
             snapshots: pruned_snapshots,
-            dependency_index: FxHashMap::default(),
+            dependency_index: HashMap::new(),
             time: None,
             settings: self.settings.clone(),
             pnpmfile_checksum: self.pnpmfile_checksum.clone(),
@@ -1616,8 +1614,7 @@ impl crate::Lockfile for PnpmLockfile {
         // `resolution_ladder`. Group the distinct `(specifier, version)`
         // entries per dependency name so the resolver can prove (per edge)
         // that every importer resolves it identically.
-        let mut importer_entries: rustc_hash::FxHashMap<&str, BTreeSet<(&str, &str)>> =
-            rustc_hash::FxHashMap::default();
+        let mut importer_entries: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
         for importer in self.importers.values() {
             for name in importer.dependencies.all_dependency_names() {
                 if let Some(entry) = importer.dependencies.find_resolution(name) {
@@ -1645,7 +1642,7 @@ impl crate::Lockfile for PnpmLockfile {
 struct PnpmEdgeResolver<'a> {
     lockfile: &'a PnpmLockfile,
     any_workspace: &'a str,
-    importer_entries: rustc_hash::FxHashMap<&'a str, BTreeSet<(&'a str, &'a str)>>,
+    importer_entries: HashMap<&'a str, BTreeSet<(&'a str, &'a str)>>,
 }
 
 impl crate::TransitiveEdgeResolver for PnpmEdgeResolver<'_> {

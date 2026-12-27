@@ -38,7 +38,6 @@ use std::{
 };
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 use crate::{
     Error, IndexedClosures, Lockfile, Package, TransitiveEdgeResolution, TransitiveEdgeResolver,
@@ -85,7 +84,7 @@ pub(crate) fn all_transitive_closures_dp_indexed<L: Lockfile + ?Sized>(
     ignore_missing_packages: bool,
 ) -> Result<Option<IndexedClosures>, Error> {
     // Interned package table. Ids index `packages` and bitset positions.
-    let mut ids: FxHashMap<Package, u32> = FxHashMap::default();
+    let mut ids: HashMap<Package, u32> = HashMap::new();
     let mut packages: Vec<Arc<Package>> = Vec::new();
     let mut intern = |pkg: Package, packages: &mut Vec<Arc<Package>>| -> u32 {
         *ids.entry(pkg).or_insert_with_key(|key| {
@@ -132,7 +131,7 @@ pub(crate) fn all_transitive_closures_dp_indexed<L: Lockfile + ?Sized>(
     let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); packages.len()];
     // `name\0version` -> target, probed through a reused key buffer so a
     // lookup never allocates.
-    let mut edge_memo: FxHashMap<String, Option<u32>> = FxHashMap::default();
+    let mut edge_memo: HashMap<String, Option<u32>> = HashMap::new();
     let mut key_buf = String::new();
     // Nodes already expanded or queued for expansion.
     let mut scheduled = vec![false; packages.len()];
@@ -161,7 +160,7 @@ pub(crate) fn all_transitive_closures_dp_indexed<L: Lockfile + ?Sized>(
         let mut edge_refs: Vec<EdgeRef> = Vec::new();
         let mut pending: Vec<(&str, &str)> = Vec::new();
         {
-            let mut pending_index: FxHashMap<(&str, &str), u32> = FxHashMap::default();
+            let mut pending_index: HashMap<(&str, &str), u32> = HashMap::new();
             for deps in level_deps.iter().flatten() {
                 for (name, version) in deps.as_ref() {
                     key_buf.clear();

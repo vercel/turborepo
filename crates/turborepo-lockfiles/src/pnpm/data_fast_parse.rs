@@ -14,7 +14,10 @@
 //! equal (`==`) lockfiles for any input the fast path accepts; tests
 //! enforce this differentially.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
 use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
 use serde_yaml_ng::{Mapping, Number, Value};
@@ -1278,7 +1281,7 @@ impl TopLevelFields {
             importers: self.importers.ok_or_else(Unsupported::here)?,
             packages: self.packages,
             snapshots: self.snapshots,
-            dependency_index: rustc_hash::FxHashMap::default(),
+            dependency_index: HashMap::default(),
             time: self.time,
             format: super::Format::Suffixed,
         })

@@ -15,7 +15,6 @@ use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
-use rustc_hash::{FxHashMap, FxHashSet};
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
@@ -68,7 +67,7 @@ type SharedLocator = Arc<Locator<'static>>;
 type CatalogMap = Map<String, Map<String, String>>;
 // See the `overrides` field of `BerryLockfile` for why overrides are grouped
 // by the unscoped name of the dependency they target.
-type OverridesByName = FxHashMap<String, Vec<(Resolution, String)>>;
+type OverridesByName = HashMap<String, Vec<(Resolution, String)>>;
 type PackageExtensionMap = Map<String, Map<String, String>>;
 type ManifestParts = (Vec<(Resolution, String)>, CatalogMap, PackageExtensionMap);
 
@@ -298,7 +297,7 @@ impl BerryLockfile {
         > = HashMap::new();
         let mut resolver = DescriptorResolver::default();
         let mut workspace_path_to_locator = HashMap::new();
-        let mut interned_locators: FxHashSet<SharedLocator> = FxHashSet::default();
+        let mut interned_locators: HashSet<SharedLocator> = HashSet::new();
         let mut intern_locator = |locator: Locator<'static>| -> SharedLocator {
             if let Some(existing) = interned_locators.get(&locator) {
                 Arc::clone(existing)
@@ -396,8 +395,8 @@ impl BerryLockfile {
 
     fn populate_extensions(&mut self) -> Result<(), Error> {
         // Only membership matters (the survivors feed the unordered
-        // `extensions` set), so a fast hash is safe here.
-        let mut possible_extensions: FxHashSet<_> = self
+        // `extensions` set).
+        let mut possible_extensions: HashSet<_> = self
             .resolutions
             .keys()
             .filter(|descriptor| matches!(descriptor.protocol(), Some("npm")))
@@ -530,10 +529,10 @@ impl BerryLockfile {
     // descriptors hash a long locator once per allocation rather than once
     // per descriptor, then merges by value so equal locators always collapse.
     fn locator_to_descriptors(&self) -> HashMap<&Locator<'static>, Vec<&Descriptor<'static>>> {
-        let mut by_ptr: FxHashMap<
+        let mut by_ptr: HashMap<
             *const Locator<'static>,
             (&Locator<'static>, Vec<&Descriptor<'static>>),
-        > = FxHashMap::with_capacity_and_hasher(self.locator_package.len(), Default::default());
+        > = HashMap::with_capacity(self.locator_package.len());
 
         for (descriptor, locator) in &self.resolutions {
             by_ptr
