@@ -335,6 +335,7 @@ fn expand_symlinked_output_roots(
 ) -> Result<HashSet<AbsoluteSystemPathBuf>, Error> {
     let mut followed_outputs = HashSet::new();
     let real_repo_root = repo_root.to_realpath()?;
+    let exclusion_matcher = PatternSet::new(inclusions, exclusions).matcher()?;
 
     for inclusion in inclusions {
         let Some((prefix, suffix)) =
@@ -360,7 +361,13 @@ fn expand_symlinked_output_roots(
         {
             let relative_output =
                 AnchoredSystemPathBuf::relative_path_between(&real_prefix, &real_output);
-            followed_outputs.extend([absolute_prefix.resolve(&relative_output)]);
+            let lexical_output = absolute_prefix.resolve(&relative_output);
+            let repo_relative_output =
+                AnchoredSystemPathBuf::relative_path_between(repo_root, &lexical_output);
+            if exclusion_matcher.is_excluded(&repo_relative_output) {
+                continue;
+            }
+            followed_outputs.insert(lexical_output);
         }
     }
 
@@ -1458,6 +1465,16 @@ mod test {
         task_cache_for_outputs_with_mode(repo_root, outputs, OutputLogsMode::None, false)
     }
 
+    fn task_cache_for_outputs_with_exclusions(
+        repo_root: &AbsoluteSystemPathBuf,
+        outputs: Vec<String>,
+        exclusions: Vec<String>,
+    ) -> TaskCache {
+        let mut task_cache = task_cache_for_outputs(repo_root, outputs);
+        task_cache.user_output_globs.exclusions = exclusions;
+        task_cache
+    }
+
     fn task_cache_for_outputs_with_mode(
         repo_root: &AbsoluteSystemPathBuf,
         outputs: Vec<String>,
@@ -2423,6 +2440,78 @@ mod test {
                 .unwrap()
             ),
             "expected output behind intermediate symlink to be cached, got: {cached_files:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn save_outputs_follows_symlinked_output_root_with_wildcard_exclusion() {
+        let temp = tempdir().unwrap();
+        let repo_dir = temp.path().join("repo");
+        let package_dir = repo_dir.join("pkg");
+        std::fs::create_dir_all(package_dir.join("actual-dist")).unwrap();
+        std::fs::write(package_dir.join("actual-dist/output.txt"), b"output").unwrap();
+        std::fs::write(package_dir.join("actual-dist/secrets.json"), b"secret").unwrap();
+        std::os::unix::fs::symlink("actual-dist", package_dir.join("dist")).unwrap();
+
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
+        let mut task_cache = task_cache_for_outputs_with_exclusions(
+            &repo_root,
+            vec!["pkg/dist/**".to_string()],
+            vec!["**/secrets.json".to_string()],
+        );
+
+        task_cache
+            .save_outputs(Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        let included = AnchoredSystemPathBuf::try_from(format!(
+            "pkg{}dist{}output.txt",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        ))
+        .unwrap();
+        let excluded = AnchoredSystemPathBuf::try_from(format!(
+            "pkg{}dist{}secrets.json",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        ))
+        .unwrap();
+        assert!(task_cache.expanded_outputs().contains(&included));
+        assert!(
+            !task_cache.expanded_outputs().contains(&excluded),
+            "wildcard exclusion must filter symlinked output, got: {:?}",
+            task_cache.expanded_outputs()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn save_outputs_follows_symlinked_output_root_with_parent_directory_exclusion() {
+        let temp = tempdir().unwrap();
+        let repo_dir = temp.path().join("repo");
+        let package_dir = repo_dir.join("pkg");
+        std::fs::create_dir_all(package_dir.join("actual-dist")).unwrap();
+        std::fs::write(package_dir.join("actual-dist/output.txt"), b"output").unwrap();
+        std::os::unix::fs::symlink("actual-dist", package_dir.join("dist")).unwrap();
+
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
+        let mut task_cache = task_cache_for_outputs_with_exclusions(
+            &repo_root,
+            vec!["pkg/dist/**".to_string()],
+            vec!["pkg/dist".to_string()],
+        );
+
+        task_cache
+            .save_outputs(Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        assert!(
+            task_cache.expanded_outputs().is_empty(),
+            "parent directory exclusion must filter symlinked output, got: {:?}",
+            task_cache.expanded_outputs()
         );
     }
 
