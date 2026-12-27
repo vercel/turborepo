@@ -36,8 +36,7 @@ use std::{
 
 use globwalk::{Matcher, PatternSet};
 use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
-    RelativeUnixPathBuf,
+    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
 };
 use turborepo_types::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 
@@ -66,7 +65,6 @@ pub struct SymlinkAlias {
 }
 
 pub struct SymlinkIndex {
-    root: AbsoluteSystemPathBuf,
     by_target: HashMap<String, Vec<String>>,
     /// Sorted target paths so changes to an ancestor of a target can be
     /// matched without scanning every symlink.
@@ -95,7 +93,6 @@ impl SymlinkIndex {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
-            root: root.to_owned(),
             by_target: HashMap::new(),
             targets: Vec::new(),
             lexical_targets: HashSet::new(),
@@ -133,6 +130,7 @@ impl SymlinkIndex {
                 visible_links.insert(link_rel);
             }
         }
+        let tracked_paths = git_tracked_paths(root);
         let mut builder = ignore::WalkBuilder::new(root.as_std_path());
         builder
             .hidden(false)
@@ -161,7 +159,10 @@ impl SymlinkIndex {
                 continue;
             };
             index.link_paths.insert(link_rel.clone());
-            if !visible_links.contains(&link_rel) {
+            let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
+            let ignored = under_node_modules
+                || (!visible_links.contains(&link_rel) && !tracked_paths.contains(&link_rel));
+            if ignored {
                 index.ignored_links.insert(link_rel.clone());
             }
             let mut intermediates = Vec::new();
@@ -203,6 +204,12 @@ impl SymlinkIndex {
         }
         index.targets = index.by_target.keys().cloned().collect();
         index.targets.sort();
+        let tracked_links: HashSet<String> = index
+            .link_paths
+            .intersection(&tracked_paths)
+            .cloned()
+            .collect();
+        let _ = index.tracked_links.set(tracked_links);
         index
     }
 
@@ -214,11 +221,11 @@ impl SymlinkIndex {
         if self.ambiguous {
             return (Vec::new(), true);
         }
-        const MAX_STATES: usize = 256;
+        const MAX_STATES: usize = 1024;
         let mut aliases = Vec::new();
         let mut seen_aliases = HashSet::new();
-        let mut queued = HashSet::from([changed.to_owned()]);
-        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new(), false)]);
+        let mut queued = HashSet::from([(changed.to_owned(), false, false)]);
+        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new(), false, false)]);
         if let Some(links) = self.conservative_links.get(changed) {
             for link in links {
                 let alias = SymlinkAlias {
@@ -228,8 +235,8 @@ impl SymlinkIndex {
                 };
                 if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                     aliases.push(alias.clone());
-                    if !alias.ignored && queued.insert(alias.path.clone()) {
-                        queue.push_back((alias.path, Vec::new(), true));
+                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                        queue.push_back((alias.path, Vec::new(), alias.descendants, alias.ignored));
                     }
                 }
             }
@@ -238,7 +245,7 @@ impl SymlinkIndex {
             return (aliases, false);
         }
         let mut states = 0;
-        while let Some((path, used, carry_descendants)) = queue.pop_front() {
+        while let Some((path, used, carry_descendants, carry_ignored)) = queue.pop_front() {
             states += 1;
             if states > MAX_STATES {
                 return (Vec::new(), true);
@@ -258,7 +265,7 @@ impl SymlinkIndex {
                 next_used.sort();
                 let lexical = self.lexical_targets.contains(&key);
                 for link in links {
-                    let ignored = self.ignored_links.contains(link);
+                    let ignored = carry_ignored || self.ignored_links.contains(link);
                     let alias = if rest.is_empty() {
                         SymlinkAlias {
                             path: link.clone(),
@@ -274,8 +281,13 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if !alias.ignored && queued.insert(alias.path.clone()) {
-                            queue.push_back((alias.path, next_used.clone(), alias.descendants));
+                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                            queue.push_back((
+                                alias.path,
+                                next_used.clone(),
+                                alias.descendants,
+                                alias.ignored,
+                            ));
                         }
                     }
                 }
@@ -301,7 +313,7 @@ impl SymlinkIndex {
                 next_used.push(target.clone());
                 next_used.sort();
                 for link in links {
-                    let ignored = self.ignored_links.contains(link);
+                    let ignored = carry_ignored || self.ignored_links.contains(link);
                     let alias = SymlinkAlias {
                         path: link.clone(),
                         descendants: true,
@@ -309,8 +321,8 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), true, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if !alias.ignored && queued.insert(alias.path.clone()) {
-                            queue.push_back((alias.path, next_used.clone(), true));
+                        if queued.insert((alias.path.clone(), true, alias.ignored)) {
+                            queue.push_back((alias.path, next_used.clone(), true, alias.ignored));
                         }
                     }
                 }
@@ -323,40 +335,35 @@ impl SymlinkIndex {
     /// symlink. Matching tracked outputs requires this: the output hasher
     /// ignores a link whose logical path and link ancestors are untracked.
     pub fn alias_is_tracked(&self, alias: &str) -> bool {
+        let Some(tracked) = self.tracked_links.get() else {
+            return false;
+        };
         let mut prefix = String::new();
-        let mut tracked = None;
         for part in alias.split('/') {
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(part);
-            if !self.link_paths.contains(&prefix) {
-                continue;
-            }
-            let tracked = tracked.get_or_insert_with(|| self.tracked_links());
-            if tracked.contains(&prefix) {
+            if self.link_paths.contains(&prefix) && tracked.contains(&prefix) {
                 return true;
             }
         }
         false
     }
+}
 
-    fn tracked_links(&self) -> &HashSet<String> {
-        self.tracked_links.get_or_init(|| {
-            let Ok(cli) = crate::GitCli::new(self.root.as_std_path()) else {
-                return HashSet::new();
-            };
-            let Ok(output) = cli.output_in(self.root.as_std_path(), ["ls-files", "-z"]) else {
-                return HashSet::new();
-            };
-            output
-                .split(|byte| *byte == 0)
-                .filter_map(|path| std::str::from_utf8(path).ok())
-                .filter(|path| self.link_paths.contains(*path))
-                .map(str::to_owned)
-                .collect()
-        })
-    }
+fn git_tracked_paths(root: &AbsoluteSystemPath) -> HashSet<String> {
+    let Ok(cli) = crate::GitCli::new(root.as_std_path()) else {
+        return HashSet::new();
+    };
+    let Ok(output) = cli.output_in(root.as_std_path(), ["ls-files", "-z"]) else {
+        return HashSet::new();
+    };
+    output
+        .split(|byte| *byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect()
 }
 
 const MAX_SYMLINK_HOPS: usize = 64;
@@ -512,6 +519,9 @@ struct ModeGlobs {
     /// Resolved inclusion patterns, kept for deciding whether a symlink
     /// directory's unknown descendants could match this mode.
     inclusion_patterns: Vec<String>,
+    /// Literal inclusions matched with a single stat; walk exclusions do not
+    /// remove them.
+    literal_inclusions: Vec<String>,
     package_files: PackageFiles,
     /// True when any resolved inclusion can reach outside the package
     /// directory (e.g. from `$TURBO_ROOT$` expansion or `../` references).
@@ -699,6 +709,7 @@ impl ModeGlobs {
                     }
                     let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
                     if glob.is_invariant() {
+                        mode.literal_inclusions.push(inclusion.as_str().to_string());
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -744,6 +755,7 @@ impl ModeGlobs {
                         mode.walked.push(cache.compile(raw, &tree)?);
                     }
                     if glob.is_invariant() {
+                        mode.literal_inclusions.push(resolved.to_string());
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -784,7 +796,17 @@ impl ModeGlobs {
             || any_match(&self.walk_exclusions, &format!("{dir}/"))
     }
 
+    fn literal_matches_under(&self, dir: &str) -> bool {
+        let dir_prefix = format!("{dir}/");
+        self.literal_inclusions
+            .iter()
+            .any(|pattern| pattern == dir || pattern.starts_with(&dir_prefix))
+    }
+
     fn may_match_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        if self.literal_matches_under(dir) {
+            return true;
+        }
         if self.excluded_at(dir) {
             return false;
         }
@@ -799,6 +821,9 @@ impl ModeGlobs {
     }
 
     fn patterns_may_match_descendants_of(&self, dir: &str) -> bool {
+        if self.literal_matches_under(dir) {
+            return true;
+        }
         if self.excluded_at(dir) {
             return false;
         }
