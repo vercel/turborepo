@@ -27,7 +27,7 @@ use crate::{
     static_manifest::{package_scope_inventory, static_package_dependencies},
     tasks::{
         CargoPackageDetails, CargoPackageKind, CargoTaskContract, CargoWorkspaceDetails,
-        native_tasks_for_package, package_tasks_with_tests,
+        package_tasks_with_tests,
     },
 };
 
@@ -408,8 +408,12 @@ impl RepositoryContributor for CargoContributor {
                     deliverables: cargo_crate.deliverables,
                     manifest_alters_output_layout: cargo_crate.manifest_alters_output_layout,
                 };
-                let native_tasks =
-                    package_tasks_with_tests(&details, &cargo_crate.name, cargo_crate.test_targets);
+                let native_tasks = package_tasks_with_tests(
+                    &details,
+                    &cargo_crate.name,
+                    cargo_crate.test_targets,
+                    &Default::default(),
+                );
                 let task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     details.clone(),
@@ -445,13 +449,16 @@ impl RepositoryContributor for CargoContributor {
                     &workspace_package_details,
                     &workspace_name,
                     workspace.test_targets,
+                    &workspace.test_filters,
                 );
                 let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.test_sources = workspace.test_sources;
                 task_contract.members = Some(Arc::new(workspace.member_ids));
+                task_contract.excluded_tests = workspace.test_filters.exclude;
                 crate_names.sort();
                 let relationships = crate_names
                     .into_iter()

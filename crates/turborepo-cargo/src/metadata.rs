@@ -71,11 +71,72 @@ impl CargoCrate {
     }
 }
 
+/// Optional workspace test policy. Keep exclusions in the inferred command
+/// so inspection, direct child runs and cache hashes all agree.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TestFilters {
+    pub exclude: Vec<String>,
+    pub skip: Vec<String>,
+}
+
+impl TestFilters {
+    fn from_metadata(metadata: &Metadata) -> Result<Self, Error> {
+        let Some(value) = metadata.metadata.pointer("/turborepo/test") else {
+            return Ok(Self::default());
+        };
+        let mut filters: Self = serde_json::from_value(value.clone())
+            .map_err(|error| Error::TestFilters(error.to_string()))?;
+        let mut excluded = BTreeSet::new();
+        for pattern in &filters.exclude {
+            let glob = glob::Pattern::new(pattern)
+                .map_err(|error| Error::TestFilters(error.to_string()))?;
+            let mut matches = metadata
+                .packages
+                .iter()
+                .filter(|pkg| {
+                    metadata.workspace_members.contains(&pkg.id) && glob.matches(&pkg.name)
+                })
+                .peekable();
+            if matches.peek().is_none() {
+                return Err(Error::TestFilters(format!("no member matches {pattern:?}")));
+            }
+            excluded.extend(matches.map(|pkg| pkg.name.clone()));
+        }
+        if excluded.len() == metadata.workspace_members.len()
+            || filters
+                .skip
+                .iter()
+                .any(|s| s.trim().is_empty() || s.starts_with('-'))
+        {
+            return Err(Error::TestFilters(
+                "expected at least one included member and nonempty test names".into(),
+            ));
+        }
+        let total_filter_entries = filters.exclude.len() + filters.skip.len();
+        let total_filter_bytes: usize = filters
+            .exclude
+            .iter()
+            .chain(filters.skip.iter())
+            .map(String::len)
+            .sum();
+        if total_filter_bytes > 4 * 1024 || total_filter_entries > 128 {
+            return Err(Error::TestFilters(
+                "workspace test filters are too large".into(),
+            ));
+        }
+        filters.exclude = excluded.into_iter().collect();
+        Ok(filters)
+    }
+}
+
 /// The result of Cargo workspace discovery: the member crates plus the
 /// user-declared workspace name.
 #[derive(Debug)]
 pub struct DiscoveredWorkspace {
     pub(super) member_ids: HashMap<String, String>,
+    pub(super) test_filters: TestFilters,
+    pub(super) test_sources: crate::test_inputs::Sources,
     pub(super) test_targets: Vec<TestTarget>,
     /// Whether internal crate relationships were read from Cargo's resolved
     /// package graph rather than from declared manifest paths.
@@ -120,6 +181,8 @@ pub(super) fn discover_crates_with_env(
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
             member_ids: HashMap::new(),
+            test_filters: TestFilters::default(),
+            test_sources: Default::default(),
             test_targets: Vec::new(),
             internal_relationships_resolved: false,
             name: None,
@@ -169,8 +232,16 @@ pub(super) fn workspace_from_metadata(
         .iter()
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
-    let test_targets =
-        test_targets(packages.iter().flat_map(|package| &package.targets)).unwrap_or_default();
+    let test_filters = TestFilters::from_metadata(metadata)?;
+    let test_sources = crate::test_inputs::Sources::from_packages(repo_root, &packages);
+    let test_targets = test_targets(
+        packages
+            .iter()
+            .filter(|package| !test_filters.exclude.contains(&package.name))
+            .flat_map(|package| &package.targets),
+        true,
+    )
+    .unwrap_or_default();
     let (parsed, internal_relationships_resolved) =
         parse_members(repo_root, packages, metadata.resolve.as_ref());
     let crates = connect_crates(parsed);
@@ -190,6 +261,8 @@ pub(super) fn workspace_from_metadata(
 
     Ok(DiscoveredWorkspace {
         member_ids,
+        test_filters,
+        test_sources,
         test_targets,
         internal_relationships_resolved,
         name,
@@ -388,7 +461,7 @@ fn parse_members(
                 manifest_path: manifest_path.clone(),
                 dependencies,
                 deliverables,
-                test_targets: test_targets(&package.targets).unwrap_or_default(),
+                test_targets: test_targets(&package.targets, false).unwrap_or_default(),
                 manifest_alters_output_layout,
             }
         })
@@ -638,6 +711,7 @@ pub(super) struct MetadataDependency {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct MetadataTarget {
+    pub(super) src_path: Option<String>,
     pub(super) name: String,
     pub(super) kind: Vec<String>,
     test: Option<bool>,
@@ -652,6 +726,7 @@ pub(super) enum TestTarget {
     Doc,
     Bin(String),
     Integration(String),
+    BuildExamples,
 }
 
 /// Cargo applies each selector to every selected package. One `--test smoke`
@@ -659,6 +734,7 @@ pub(super) enum TestTarget {
 /// Only split if every selector has the same default across its owners.
 fn test_targets<'a>(
     targets: impl IntoIterator<Item = &'a MetadataTarget>,
+    workspace: bool,
 ) -> Option<Vec<TestTarget>> {
     let mut enabled = BTreeSet::new();
     let mut disabled = BTreeSet::new();
@@ -680,6 +756,14 @@ fn test_targets<'a>(
         };
         match kind.as_str() {
             "custom-build" => (),
+            // Explicit --doc skips cdylib-only targets, but --lib still
+            // runs their unit tests. They must not veto other crates' docs.
+            "cdylib" | "staticlib" if workspace && !target.doctest? => {
+                record(TestTarget::Lib, target.test?);
+            }
+            "example" if workspace && !target.test? => {
+                record(TestTarget::BuildExamples, true);
+            }
             "lib" => {
                 record(TestTarget::Lib, target.test?);
                 record(TestTarget::Doc, target.doctest?);

@@ -58,6 +58,7 @@ pub struct CargoSelection {
 pub fn affected_cargo_packages(
     repo: &Repo<'_>,
     members: &HashMap<String, String>,
+    excluded: &[String],
     base: Option<String>,
     head: Option<String>,
     probe_env: &ProbeEnv,
@@ -74,7 +75,7 @@ pub fn affected_cargo_packages(
     if changed == 0 {
         return Ok(None);
     }
-    let plan = TestPlan::load(repo.root.as_std_path(), members, probe_env)?;
+    let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
     let Ok(doc) = crate::commands::finish_anyhow(run_selection(
         repo,
         ChangeInput::Source(source),
@@ -199,19 +200,26 @@ fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 impl UnitGraph {
-    fn load(root: &Path, manifest: &Path, probe_env: &ProbeEnv) -> anyhow::Result<Self> {
-        let output = probe_env
-            .command("cargo", root)
-            .current_dir(root)
-            .args([
-                "test",
-                "--workspace",
-                "--locked",
-                "--offline",
-                "-Z",
-                "unstable-options",
-                "--unit-graph",
-            ])
+    fn load_excluding(
+        root: &Path,
+        manifest: &Path,
+        probe_env: &ProbeEnv,
+        excluded: &[String],
+    ) -> anyhow::Result<Self> {
+        let mut command = probe_env.command("cargo", root);
+        command.current_dir(root).args([
+            "test",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "-Z",
+            "unstable-options",
+            "--unit-graph",
+        ]);
+        for name in excluded {
+            command.arg("--exclude").arg(name);
+        }
+        let output = command
             .arg("--manifest-path")
             .arg(manifest)
             .output()
@@ -246,15 +254,17 @@ pub(crate) struct TestPlan {
     // The same source can be built in several modes. Keep ordinary and
     // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
+    excluded: Vec<String>,
 }
 
 impl TestPlan {
     fn load(
         root: &Path,
         members: &HashMap<String, String>,
+        excluded: &[String],
         probe_env: &ProbeEnv,
     ) -> anyhow::Result<Self> {
-        let graph = UnitGraph::load(root, &root.join("Cargo.toml"), probe_env)?;
+        let graph = UnitGraph::load_excluding(root, &root.join("Cargo.toml"), probe_env, excluded)?;
         let metadata_output = probe_env
             .command("cargo", root)
             .current_dir(root)
@@ -374,6 +384,7 @@ impl TestPlan {
             roots,
             deps,
             features,
+            excluded: excluded.to_vec(),
         })
     }
 

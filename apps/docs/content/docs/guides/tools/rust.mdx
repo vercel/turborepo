@@ -115,14 +115,36 @@ Configure an inferred target like any other task. This example disables caching 
 
 ### Workspace test targets
 
-`turbo run test` also expands the workspace's inferred `test` task. Each child keeps `--workspace` so Cargo resolves features across all workspace members. For example, if two crates have `tests/smoke.rs`, `acme-rust#test:integration:smoke` runs both targets in one Cargo invocation. The `test:lib` and `test:doc` tasks group library tests and doctests across crates.
+`turbo run test` also expands the workspace's inferred `test` task. Each child keeps `--workspace` so Cargo resolves features across all workspace members. For example, if two crates have `tests/smoke.rs`, `acme-rust#test:integration:smoke` runs both targets in one Cargo invocation. Turborepo groups targets to avoid a separate cold build for every binary on distributed runners:
+
+- With multiple binary names, `test:unit` runs binary and library unit tests together. Otherwise, `test:lib` and `test:bin:<name>` run separately.
+- With multiple integration test names, `test:integration` runs them together. You can still request an individual `test:integration:<name>` or `test:bin:<name>` directly.
+- `test:doc` runs doctests. `test:examples` builds examples with Cargo's test profile without running them.
+
+Turborepo hashes separate Rust source files by test group when it can identify their owners. For example, editing an integration test module doesn't invalidate the unit, doctest, or example groups. A separate `#[cfg(test)] mod checks;` file belongs to the unit group. Inline tests still share a file with production code, so editing them invalidates every group. Manifests, fixtures, and files with unknown owners stay in every group's default inputs.
+
+Each group invokes Cargo independently. Compilation artifacts are not shared across machines.
 
 ```bash title="Terminal"
 turbo run test --dry=json
 turbo run acme-rust#test:integration:smoke
 ```
 
-Turborepo keeps a single command for an affected-test selection, a configured parent `test` task, `--only`, or arguments passed to `test`. It also keeps one command when explicit Cargo selectors could change coverage, for example with build-only examples, required features, or a shared target enabled in one crate but disabled in another.
+Set `tags`, `inputs`, `env`, and `passThroughEnv` on `acme-rust#test` once. Its children inherit those settings even when you run a child directly. Configure a child to override the inherited settings.
+
+Turborepo keeps a single command for an affected-test selection, `--only`, arguments passed to `test`, or parent settings such as `outputs`, `dependsOn`, `cache`, and `command`. It also keeps one command when explicit selectors could change coverage, for example with required features or a shared target enabled in one crate but disabled in another.
+
+### Excluding tests from the workspace suite
+
+To leave certain tests out of the inferred workspace suite without replacing its command, use the optional `[workspace.metadata.turborepo.test]` table. This applies locally and in CI. It does not change direct crate tasks or `cargo test`.
+
+```toml title="Cargo.toml"
+[workspace.metadata.turborepo.test]
+exclude = ["experimental-*"]
+skip = ["requires_network::"]
+```
+
+`exclude` matches workspace package names with globs. Each pattern must match a member, and at least one member must remain. Excluded crates can still compile as dependencies. `skip` passes each substring to the test harness with `--skip`; only use it with compatible harnesses.
 
 ### Affected tests
 
