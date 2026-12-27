@@ -63,6 +63,10 @@ pub struct SymlinkIndex {
     /// logical descendants behind the link, so callers must fall back
     /// conservatively.
     lexical_targets: HashSet<String>,
+    /// Paths along a target's resolution that were intermediate symlinks, plus
+    /// their ancestor directories. Changing one of these entries changes which
+    /// target the link resolves to, so affectedness falls back conservatively.
+    conservative_paths: HashSet<String>,
     link_paths: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
@@ -83,6 +87,7 @@ impl SymlinkIndex {
             by_target: HashMap::new(),
             targets: Vec::new(),
             lexical_targets: HashSet::new(),
+            conservative_paths: HashSet::new(),
             link_paths: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
@@ -128,6 +133,12 @@ impl SymlinkIndex {
                     if target.lexical {
                         index.lexical_targets.insert(target.path.clone());
                     }
+                    for intermediate in &target.intermediates {
+                        let parts: Vec<&str> = intermediate.split('/').collect();
+                        for split in 1..=parts.len() {
+                            index.conservative_paths.insert(parts[..split].join("/"));
+                        }
+                    }
                     index
                         .by_target
                         .entry(target.path)
@@ -152,7 +163,7 @@ impl SymlinkIndex {
     /// conservatively when resolution failed or expansion exceeded its state
     /// budget.
     pub fn expand(&self, changed: &str) -> (Vec<String>, bool) {
-        if self.ambiguous {
+        if self.ambiguous || self.conservative_paths.contains(changed) {
             return (Vec::new(), true);
         }
         if self.by_target.is_empty() {
@@ -769,6 +780,8 @@ struct ResolvedSymlinkTarget {
     /// component, so exact or ancestor changes cannot enumerate the logical
     /// descendants behind the link.
     lexical: bool,
+    /// Intermediate symlinks traversed while resolving the target.
+    intermediates: Vec<String>,
 }
 
 fn resolve_symlink_target(
@@ -780,6 +793,7 @@ fn resolve_symlink_target(
     let link = root.join(link_rel);
     let target = std::fs::read_link(&link).map_err(|_| ())?;
     let mut lexical = false;
+    let mut intermediates = Vec::new();
     let mut resolved: Vec<String> = Vec::new();
     let mut pending: VecDeque<String> = VecDeque::with_capacity(8);
     if target.is_absolute() {
@@ -821,6 +835,9 @@ fn resolve_symlink_target(
                         if hops > max_hops {
                             return Ok(None);
                         }
+                        let mut intermediate = resolved.clone();
+                        intermediate.push(part.clone());
+                        intermediates.push(intermediate.join("/"));
                         let next = std::fs::read_link(&candidate).map_err(|_| ())?;
                         if next.is_absolute() {
                             let Some(relative) = next
@@ -863,6 +880,7 @@ fn resolve_symlink_target(
     Ok(Some(ResolvedSymlinkTarget {
         path: resolved.join("/"),
         lexical,
+        intermediates,
     }))
 }
 

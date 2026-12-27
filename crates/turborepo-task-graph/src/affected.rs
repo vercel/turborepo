@@ -716,6 +716,80 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn retargeted_intermediary_symlink_requests_conservative_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        for target in ["old", "new"] {
+            let dir = root.join_component(target);
+            std::fs::create_dir_all(dir.as_std_path()).unwrap();
+            std::fs::write(
+                dir.join_component("file.txt").as_std_path(),
+                format!("{target} input"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../old", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid/file.txt",
+            root.join_components(&["packages", "app", "linked"])
+                .as_std_path(),
+        )
+        .unwrap();
+        // Retarget the intermediary link without touching the physical files.
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("../new", mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["linked"], false))]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+        assert!(
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "retargeting an intermediary must select tasks conservatively: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleted_intermediary_symlink_requests_conservative_fallback_with_glob_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["real", "lib"]).as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["real", "lib", "index.ts"])
+                .as_std_path(),
+            "input",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../real", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid/lib",
+            root.join_components(&["packages", "app", "vendor"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+        assert!(
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "deleting an intermediary below a directory link must be conservative: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_link_intermediary_requests_conservative_fallback() {
         use std::os::unix::ffi::OsStrExt;
 
