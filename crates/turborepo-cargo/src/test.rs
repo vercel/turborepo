@@ -694,29 +694,53 @@ fn build_state_tracks_compatibility_not_test_selection_or_workspace_edits() {
     let workspace = output_test_workspace(&root);
     let package = output_test_package();
     let plan = |command: &std::process::Command| {
-        build_state::plan(&root, &workspace, &package, "test", command)
+        build_state::plan(&root, &workspace, &package, "test", command, "v1")
     };
     let mut test = std::process::Command::new("cargo");
     test.args(["test", "--package=app", "--locked"]);
-    let key = plan(&test).unwrap().key;
+    let key = plan(&test).unwrap();
+    let (_other, other) = tempdir_root();
+    write(&other, &["Cargo.toml"], "[workspace]");
+    write(&other, &["Cargo.lock"], "version = 4");
+    let relocated = build_state::plan(
+        &other,
+        &output_test_workspace(&other),
+        &package,
+        "test",
+        &test,
+        "v1",
+    )
+    .unwrap();
+    assert_ne!(key.key, relocated.key);
     write(&root, &["src", "lib.rs"], "// changed");
     test.args(["--", "different_test"]);
-    assert_eq!(key, plan(&test).unwrap().key);
+    assert_eq!(key, plan(&test).unwrap());
     test.env("RUSTFLAGS", "-C opt-level=2");
-    assert_ne!(key, plan(&test).unwrap().key);
+    assert_ne!(key, plan(&test).unwrap());
+    test.env("CARGO_NET_OFFLINE", "true");
+    assert!(plan(&test).unwrap().offline);
     let mut build = std::process::Command::new("cargo");
     build.args(["build", "--package=app", "--locked", "--release"]);
-    let release = build_state::plan(&root, &workspace, &package, "build", &build).unwrap();
-    assert!(release.directory.as_std_path().ends_with("target/release"));
+    let release = build_state::plan(&root, &workspace, &package, "build", &build, "v1").unwrap();
+    assert_ne!(key, release);
     write(&root, &["Cargo.lock"], "version = 4\n# changed");
     assert_ne!(
-        release.key,
-        build_state::plan(&root, &workspace, &package, "build", &build)
-            .unwrap()
-            .key
+        release,
+        build_state::plan(&root, &workspace, &package, "build", &build, "v1").unwrap()
     );
     build.arg("--target-dir=other");
-    assert!(build_state::plan(&root, &workspace, &package, "build", &build).is_none());
+    assert!(build_state::plan(&root, &workspace, &package, "build", &build, "v1").is_none());
+    assert_ne!(
+        plan(&test),
+        build_state::plan(&root, &workspace, &package, "test", &test, "v2")
+    );
+    for var in ["RUSTC_WRAPPER", "SCCACHE_DIR", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        let mut custom = std::process::Command::new("cargo");
+        custom
+            .args(["test", "--package=app", "--locked"])
+            .env(var, "user-setting");
+        assert!(plan(&custom).is_none());
+    }
     write(&root, &["target", "debug", "live"], "existing state");
     assert!(plan(&test).is_none());
 }

@@ -1657,79 +1657,64 @@ fn test_command_override_on_cargo_packages() {
     );
 }
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 #[test]
-fn cargo_reuses_dependencies_on_a_miss_but_only_restores_the_binary_on_a_hit() {
+#[ignore = "downloads the pinned sccache release into an isolated store"]
+fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
     let temp = cargo_tempdir();
+    let store = tempfile::tempdir().unwrap();
     let dir = temp.path();
     setup_cargo_pure_workspace(dir);
     configure_build_without_outputs(dir);
-    // An offline registry replacement exercises Cargo's real non-path
-    // fingerprints without relying on the developer's local registry.
-    fs::create_dir_all(dir.join(".cargo")).unwrap();
-    fs::write(
-        dir.join(".cargo/config.toml"),
-        r#"
-[source.crates-io]
-replace-with = "vendored"
-[source.vendored]
-directory = "vendor"
-"#,
-    )
-    .unwrap();
-    let dep = dir.join("vendor/fixture");
-    fs::create_dir_all(dep.join("src")).unwrap();
-    fs::write(
-        dep.join("Cargo.toml"),
-        "[package]\nname='fixture'\nversion='1.0.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(
-        dep.join(".cargo-checksum.json"),
-        r#"{"package":null,"files":{}}"#,
-    )
-    .unwrap();
-    fs::write(dep.join("src/lib.rs"), "pub fn value() -> u8 { 42 }").unwrap();
-    let manifest = dir.join("crates/app/Cargo.toml");
-    let contents = fs::read_to_string(&manifest).unwrap();
-    fs::write(manifest, format!("{contents}\nfixture = '1'\n")).unwrap();
-    assert_command_success(
-        &cargo_command(dir)
-            .args(["generate-lockfile", "--offline"])
-            .output()
-            .unwrap(),
-        "lockfile",
-    );
-    commit_changes(dir);
     let build = || {
         // Let Cargo build the path dependency. A preceding lib-a#build
         // would populate the profile, which we intentionally never replace.
-        let output = run_turbo(dir, &["run", "app#build", "--only", "--cache=local:rw"]);
+        let output = run_turbo_with_env(
+            dir,
+            &["run", "app#build", "--only", "--cache=local:rw", "-vv"],
+            &[
+                ("TURBO_TOOL_STORE", store.path().to_str().unwrap()),
+                ("CARGO_INCREMENTAL", "0"),
+                ("CARGO_NET_OFFLINE", "false"),
+            ],
+        );
         assert_command_success(&output, "app build");
-        String::from_utf8(output.stdout).unwrap()
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
     };
     let cold = build();
-    assert!(cold.contains("Compiling fixture"), "{cold}");
+    assert!(cold.contains("saving compiler cache"), "{cold}");
     fs::remove_dir_all(dir.join("target")).unwrap();
     fs::write(
         dir.join("crates/app/src/main.rs"),
-        "fn main() { println!(\"{}\", fixture::value()); }",
+        r#"fn main() { println!("edited {}", lib_a::greeting()); }"#,
     )
     .unwrap();
     let warm = build();
     assert!(
-        warm.contains("app:build: cache miss") && warm.contains("Compiling app"),
+        warm.contains("app:build: cache miss") && warm.contains("restored compiler cache"),
         "{warm}"
     );
-    assert!(!warm.contains("Compiling fixture"), "{warm}");
+    assert!(warm.contains("sccache cache hits: 1"), "{warm}");
+    assert!(!warm.contains("saving compiler cache"), "{warm}");
     let binary = cargo_binary(dir, &["target", "debug"]);
     let result = std::process::Command::new(&binary).output().unwrap();
-    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "42");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        "edited hello from lib-a"
+    );
     fs::remove_dir_all(dir.join("target")).unwrap();
     let hit = build();
     assert!(hit.contains("app:build: cache hit"), "{hit}");
+    assert!(!hit.contains("restored compiler cache"));
     assert!(binary.is_file());
     assert!(!dir.join("target/debug/deps").exists());
-    assert!(!dir.join("target/debug/build").exists());
 }
 
 /// A pure Cargo workspace with no root package.json builds a task graph, with

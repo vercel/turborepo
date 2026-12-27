@@ -269,13 +269,17 @@ Automatic output caching stores only the exact final `bin`, `cdylib`, and `stati
 
 Library builds default to `cache: false` because their Cargo-internal artifacts are not stable Turborepo outputs. Enabling library build caching requires an explicit `cache: true`; configure `outputs` as needed to describe restorable artifacts. `outputs` alone does not override the uncached default.
 
-#### Reusing dependencies on a cache miss
+#### Reusing compiler results on a cache miss
 
-When you edit a test, Turborepo still runs Cargo on a cache miss. If the profile directory is missing, Turborepo can restore compiled dependency libraries from a previous successful run. Cargo checks the fingerprints and decides what to rebuild. An exact task cache hit skips this step.
+When you edit a test, Turborepo still runs Cargo on a task cache miss. On a fresh worker, Turborepo can restore one archive of [sccache](https://github.com/mozilla/sccache) entries before Cargo starts. sccache decides which compiler results it can reuse. An exact task hit skips both tools.
 
-This works automatically for cacheable, inferred `build` and `test` commands using the host platform and the default `target/` directory. Turborepo leaves existing profile directories alone. It never includes workspace code, test binaries, build scripts, procedural macros, or `incremental/` in this dependency cache. If a library depends on an excluded artifact, Cargo builds it normally.
+The first successful run with no matching archive saves one if sccache produced entries. Later runs use a private copy and leave the archive unchanged. Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
 
-These libraries use the same local and remote cache settings as task outputs. Only share a cache with trusted writers: your build can link code from it.
+Use the same absolute checkout path across CI workers. sccache includes the working directory in its Rust cache keys, so workers at different paths use separate archives.
+
+This applies to inferred, cacheable `build` and `test` commands on x64 and Arm64 macOS and Linux. Turborepo uses the default `target/` directory and skips the compiler cache if the profile already exists or you configured a compiler wrapper. It downloads a pinned sccache release into the user tool store on first use and verifies its checksum. If the tool is unavailable, Cargo runs normally.
+
+Compiler archives use your task cache settings. Only share a cache with trusted writers. Restoring a large archive over a slow connection can take longer than compiling locally.
 
 #### Layouts
 

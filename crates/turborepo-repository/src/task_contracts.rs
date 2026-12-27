@@ -87,18 +87,11 @@ impl<T: PartialEq + Eq + 'static> TaskContractEq for T {
     }
 }
 
-/// Disposable compiler state, separate from the task's declared outputs.
-/// The toolchain identifies compatible builds and limits what may be saved.
-pub struct BuildState {
+/// Compatibility of a compiler cache is independent of the exact task hash.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompilerCachePlan {
     pub key: String,
-    pub directory: turbopath::AbsoluteSystemPathBuf,
-    pub files: fn(&std::path::Path, BuildStateSource) -> std::io::Result<Vec<std::path::PathBuf>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BuildStateSource {
-    BuildDirectory,
-    CacheArchive,
+    pub offline: bool,
 }
 
 /// Ecosystem-owned dynamic task-contract logic attached to a scope.
@@ -107,8 +100,14 @@ pub enum BuildStateSource {
 /// construction and derive per-task hash wiring without core naming any
 /// ecosystem.
 pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
-    /// Called only for an inferred command that must actually run.
-    fn build_state(&self, _task: &str, _command: &std::process::Command) -> Option<BuildState> {
+    /// An optional key for a compatible compiler cache, separate from the
+    /// task result. Only inferred commands that must run are eligible.
+    fn compiler_cache(
+        &self,
+        _task: &str,
+        _command: &std::process::Command,
+        _version: &str,
+    ) -> Option<CompilerCachePlan> {
         None
     }
 

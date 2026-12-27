@@ -428,10 +428,11 @@ impl TaskExecutor {
             None => None,
         };
 
-        // This is still a cache miss. Only the tool can decide what to reuse.
-        self.task_cache
-            .restore_build_state(|| self.cmd.clone().into())
-            .await;
+        let mut cmd = self.cmd.clone();
+        let compiler_cache = self.task_cache.compiler_cache(|| cmd.clone().into()).await;
+        if let Some(cache) = &compiler_cache {
+            cmd.envs(cache.environment());
+        }
 
         // The task is only presented as running once its process is about
         // to exist. Everything before this point — cache restore, waiting
@@ -445,7 +446,6 @@ impl TaskExecutor {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
         // Spawn the process
-        let cmd = self.cmd.clone();
         let mut process =
             match self
                 .manager
@@ -548,7 +548,9 @@ impl TaskExecutor {
         };
         match exit_status {
             ChildExit::Finished(Some(0)) => {
-                self.task_cache.capture_build_state();
+                if let Some(cache) = compiler_cache {
+                    cache.finish(&mut self.task_cache);
+                }
                 Ok(ExecOutcome::Success(SuccessOutcome::Run))
             }
             ChildExit::Finished(Some(code)) => {

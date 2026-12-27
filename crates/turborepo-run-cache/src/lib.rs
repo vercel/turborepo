@@ -9,6 +9,7 @@
 #![allow(clippy::disallowed_macros)]
 
 mod build_state;
+pub use build_state::CompilerCache;
 mod logs;
 
 use std::{
@@ -459,7 +460,7 @@ fn exclusions_for_symlinked_prefix(
 /// - Saving outputs after task execution
 pub struct TaskCache {
     build_contract: Option<Arc<dyn turborepo_repository::task_contracts::TaskContract>>,
-    pending_state: Option<build_state::PendingState>,
+    pending_state: Option<build_state::Seed>,
     expanded_outputs: Vec<AnchoredSystemPathBuf>,
     run_cache: Arc<RunCache>,
     user_output_globs: TaskOutputs,
@@ -2229,47 +2230,30 @@ mod test {
     }
 
     #[tokio::test]
-    async fn build_state_is_isolated_and_never_replaces_a_live_directory() {
-        use turborepo_repository::task_contracts::BuildState;
-
-        use super::build_state::PendingState;
-
+    async fn compiler_seed_is_private_and_never_republished_on_a_hit() {
         let temp = tempdir().unwrap();
         let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let state = || BuildState {
-            key: "state-key".to_owned(),
-            directory: repo.join_components(&["target", "debug"]),
-            files: |_, _| Ok(vec!["library".into()]),
-        };
         let mut task = task_cache_for_outputs(&repo, vec![]);
-        let dir = temp.path().join("target/debug");
-        assert!(!task.install_state(&state()).await.unwrap());
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("library"), "original").unwrap();
-        std::fs::write(dir.join("test-binary"), "excluded").unwrap();
-        task.pending_state = Some(PendingState::Capture(state()));
-        task.capture_build_state();
-        std::fs::write(dir.join("library"), "changed").unwrap();
+        let file = "a".repeat(64);
+        let key = "compiler-key".to_owned();
+        let first = task.load_seed(key.clone()).await.unwrap().unwrap();
+        std::fs::write(first.directory.path().join(&file), b"original").unwrap();
+        task.pending_state = Some(first);
         task.save_build_state().await;
         task.run_cache.cache.wait().await.unwrap();
-        assert!(!task.install_state(&state()).await.unwrap());
-        assert_eq!(std::fs::read(dir.join("library")).unwrap(), b"changed");
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(task.install_state(&state()).await.unwrap());
-        assert_eq!(std::fs::read(dir.join("library")).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        task.pending_state = Some(PendingState::Capture(state()));
-        task.capture_build_state();
-        let Some(PendingState::Ready { stage, .. }) = &task.pending_state else {
-            panic!("missing snapshot")
-        };
-        std::fs::write(stage.path().join("library"), "truncated").unwrap();
+        let next = task.load_seed(key.clone()).await.unwrap().unwrap();
+        let path = next.directory.path().join(&file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::write(&path, b"changed").unwrap();
+        task.pending_state = Some(next);
         task.save_build_state().await;
         task.run_cache.cache.wait().await.unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!task.install_state(&state()).await.unwrap());
-        assert!(!dir.exists());
+        let again = task.load_seed(key).await.unwrap().unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(again.directory.path().join(file)).unwrap(),
+            b"original"
+        );
     }
 
     #[tokio::test]

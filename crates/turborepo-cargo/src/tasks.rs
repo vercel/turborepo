@@ -638,17 +638,19 @@ impl TaskContract for CargoTaskContract {
         }
     }
 
-    fn build_state(
+    fn compiler_cache(
         &self,
         task: &str,
         command: &std::process::Command,
-    ) -> Option<turborepo_repository::task_contracts::BuildState> {
+        version: &str,
+    ) -> Option<turborepo_repository::task_contracts::CompilerCachePlan> {
         crate::build_state::plan(
             &self.repo_root,
             self.workspace.as_ref()?,
             &self.package,
             task,
             command,
+            version,
         )
     }
 

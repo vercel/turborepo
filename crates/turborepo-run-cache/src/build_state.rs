@@ -1,201 +1,223 @@
-//! Best-effort compiler state. Never restore over an existing build tree,
-//! never include this state in task outputs, and never report it as a hit.
-use std::{fs, io, path::Path, process::Command, time::SystemTime};
+//! A compiler cache is an optional input on a task miss, never a task result.
+//! Each task owns a private server. Only a cold, successful run publishes it.
+use std::{
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_blocking::block_in_place;
-use turborepo_repository::task_contracts::{BuildState, BuildStateSource};
+use turborepo_setup::artifact_provision::sccache;
 
 use super::TaskCache;
 
-const SEAL: &str = "state.sha256";
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
-pub(super) enum PendingState {
-    Capture(BuildState),
-    Ready {
-        key: String,
-        stage: tempfile::TempDir,
-        files: Vec<AnchoredSystemPathBuf>,
-    },
+pub(super) struct Seed {
+    pub(super) directory: TempDir,
+    publish: Option<String>,
 }
 
 impl TaskCache {
-    pub async fn restore_build_state(&mut self, command: impl FnOnce() -> Command) {
-        let Some(contract) = self.build_contract.take() else {
-            return;
-        };
-        if self.run_cache.reads_disabled && self.run_cache.writes_disabled {
-            return;
+    pub async fn compiler_cache(
+        &mut self,
+        command: impl FnOnce() -> Command,
+    ) -> Option<CompilerCache> {
+        let contract = self.build_contract.take()?;
+        // A write-only run cannot know whether it would replace an existing seed.
+        if self.run_cache.reads_disabled {
+            return None;
         }
-        let Some(state) = block_in_place(|| contract.build_state(self.task_id.task(), &command()))
+        let cmd = command();
+        let plan = block_in_place(|| {
+            contract.compiler_cache(self.task_id.task(), &cmd, sccache::VERSION)
+        })?;
+        match self.prepare(plan.key, plan.offline).await {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::debug!(%err, "running without compiler cache");
+                None
+            }
+        }
+    }
+
+    async fn prepare(&self, key: String, offline: bool) -> Result<Option<CompilerCache>, Error> {
+        let Some(binary) =
+            sccache::provision(self.run_cache.repo_root.as_std_path(), offline).await?
         else {
-            return;
+            return Ok(None);
         };
-        if !self.run_cache.reads_disabled {
-            match self.install_state(&state).await {
-                Ok(true) => {
-                    tracing::debug!(task=%self.task_id, "restored build state");
-                    return;
-                }
-                Ok(false) => (),
-                Err(e) => tracing::debug!(%e, "ignoring unusable build state"),
-            }
-        }
-        if !self.run_cache.writes_disabled {
-            self.pending_state = Some(PendingState::Capture(state));
-        }
+        let Some(seed) = self.load_seed(key).await? else {
+            return Ok(None);
+        };
+        block_in_place(|| CompilerCache::start(binary, seed)).map(Some)
     }
 
-    pub(super) async fn install_state(
-        &self,
-        state: &BuildState,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let destination = state.directory.as_std_path();
-        let Some(parent) = destination.parent() else {
-            return Ok(false);
-        };
-        fs::create_dir_all(parent)?;
-        let stage = tempfile::tempdir_in(parent)?;
-        let anchor = AbsoluteSystemPathBuf::try_from(stage.path())?;
-        if self
-            .run_cache
-            .cache
-            .fetch(&anchor, &state.key)
-            .await?
-            .is_none()
+    pub(super) async fn load_seed(&self, key: String) -> Result<Option<Seed>, Error> {
+        let directory = private_dir()?;
+        let anchor = AbsoluteSystemPathBuf::try_from(directory.path())?;
+        let restored = self.run_cache.cache.fetch(&anchor, &key).await?.is_some();
+        if restored {
+            if block_in_place(|| entries(directory.path()))?.is_empty() {
+                return Ok(None);
+            }
+            tracing::debug!(task=%self.task_id, "restored compiler cache");
+        } else if self.run_cache.writes_disabled || fs::read_dir(directory.path())?.next().is_some()
         {
-            return Ok(false);
+            // A store may report a miss after a partial extraction. Never pass
+            // those files to the compiler or publish them under a fresh key.
+            return Ok(None);
         }
-        block_in_place(|| {
-            let seal = stage.path().join(SEAL);
-            if !seal.symlink_metadata()?.is_file()
-                || seal.metadata()?.len() != 32
-                || fs::read(&seal)? != digest(stage.path(), state, BuildStateSource::CacheArchive)?
-            {
-                return Ok(false);
-            }
-            fs::remove_file(seal)?;
-            if destination.symlink_metadata().is_ok() {
-                return Ok(false);
-            }
-            fs::rename(stage.path(), destination)?;
-            Ok(true)
-        })
-    }
-
-    /// Capture a consistent view before the next command in this serial group
-    /// runs.
-    pub fn capture_build_state(&mut self) {
-        let Some(PendingState::Capture(state)) = self.pending_state.take() else {
-            return;
-        };
-        match block_in_place(|| snapshot(&state)) {
-            Ok(Some((stage, files))) => {
-                self.pending_state = Some(PendingState::Ready {
-                    key: state.key,
-                    stage,
-                    files,
-                })
-            }
-            Ok(None) => (),
-            Err(e) => tracing::debug!(%e,"skipping build state snapshot"),
-        }
+        Ok(Some(Seed {
+            directory,
+            publish: (!restored).then_some(key),
+        }))
     }
 
     pub async fn save_build_state(&mut self) {
-        let Some(PendingState::Ready { key, stage, files }) = self.pending_state.take() else {
+        let Some(Seed {
+            directory,
+            publish: Some(key),
+        }) = self.pending_state.take()
+        else {
             return;
         };
-        tracing::debug!(task=%self.task_id, files=files.len(), "saving build state");
-        if let Err(e) = self.run_cache.cache.put_snapshot(stage, key, files).await {
-            tracing::debug!(%e, "could not cache build state");
+        let Ok(files) = block_in_place(|| entries(directory.path())) else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        tracing::debug!(task=%self.task_id, count=files.len(), "saving compiler cache");
+        if let Err(err) = self
+            .run_cache
+            .cache
+            .put_snapshot(directory, key, files)
+            .await
+        {
+            tracing::debug!(%err, "could not cache compiler entries");
         }
     }
 }
 
-fn snapshot(
-    state: &BuildState,
-) -> io::Result<Option<(tempfile::TempDir, Vec<AnchoredSystemPathBuf>)>> {
-    let root = state.directory.as_std_path();
-    if !root.symlink_metadata()?.is_dir()
-        || !root
-            .parent()
-            .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+/// Keep server configuration and the socket outside the archive. Never use
+/// the caller's daemon, cache credentials, or global sccache configuration.
+pub struct CompilerCache {
+    binary: PathBuf,
+    control: TempDir,
+    seed: Option<Seed>,
+}
+
+impl CompilerCache {
+    fn start(binary: PathBuf, seed: Seed) -> Result<Self, Error> {
+        let control = private_dir()?;
+        fs::write(control.path().join("config"), b"")?;
+        let server = Self {
+            binary,
+            control,
+            seed: Some(seed),
+        };
+        if !server.control("--start-server")? {
+            return Err(io::Error::other("sccache failed to start").into());
+        }
+        Ok(server)
+    }
+
+    pub fn environment(&self) -> Vec<(&'static str, OsString)> {
+        let mut vars = vec![
+            ("RUSTC_WRAPPER", self.binary.clone().into_os_string()),
+            (
+                "SCCACHE_CONF",
+                self.control.path().join("config").into_os_string(),
+            ),
+            (
+                "SCCACHE_SERVER_UDS",
+                self.control.path().join("socket").into_os_string(),
+            ),
+            ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1".into()),
+            ("SCCACHE_IDLE_TIMEOUT", "60".into()),
+        ];
+        if let Some(seed) = &self.seed {
+            vars.push(("SCCACHE_DIR", seed.directory.path().as_os_str().to_owned()));
+        }
+        vars
+    }
+
+    fn control(&self, action: &str) -> io::Result<bool> {
+        let out = Command::new(&self.binary)
+            .env_clear()
+            .envs(self.environment())
+            .current_dir(self.control.path())
+            .arg(action)
+            .output()?;
+        if action == "--stop-server" {
+            let report = String::from_utf8_lossy(&out.stdout);
+            if let Some(hits) = report
+                .lines()
+                .find_map(|line| line.strip_prefix("Cache hits "))
+            {
+                tracing::debug!("sccache cache hits: {}", hits.trim());
+            }
+        }
+        Ok(out.status.success())
+    }
+
+    pub fn finish(mut self, task: &mut TaskCache) {
+        let stopped = block_in_place(|| self.control("--stop-server")).unwrap_or(false);
+        let seed = self.seed.take();
+        if stopped {
+            task.pending_state = seed;
+        }
+    }
+}
+
+impl Drop for CompilerCache {
+    fn drop(&mut self) {
+        if self.seed.is_some() {
+            let _ = self.control("--stop-server");
+        }
+    }
+}
+
+fn private_dir() -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("turbo-sc-");
+    #[cfg(unix)]
     {
-        return Ok(None);
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let paths = (state.files)(root, BuildStateSource::BuildDirectory)?;
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let stage = tempfile::tempdir()?;
-    let mut files = Vec::with_capacity(paths.len() + 1);
-    for path in paths {
-        let relative = AnchoredSystemPathBuf::from_system_path(&path).map_err(io::Error::other)?;
-        let dest = stage.path().join(&path);
-        fs::create_dir_all(dest.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        fs::copy(root.join(path), dest)?;
-        files.push(relative);
-    }
-    fs::write(
-        stage.path().join(SEAL),
-        digest(stage.path(), state, BuildStateSource::BuildDirectory)?,
-    )?;
-    files.push(AnchoredSystemPathBuf::from_system_path(Path::new(SEAL)).map_err(io::Error::other)?);
-    Ok(Some((stage, files)))
+    builder.tempdir()
 }
 
-// Check the entire snapshot before publishing it. An interrupted restore must
-// not leave Cargo with a valid fingerprint and a truncated library. Restore
-// with a single timestamp so archive order never makes a dependency newer
-// than its dependent. Workspace sources are deliberately not in this set.
-fn digest(root: &Path, state: &BuildState, source: BuildStateSource) -> io::Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    hash.update(state.key.as_bytes());
-    let mut allowed = (state.files)(root, BuildStateSource::CacheArchive)?
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-    if allowed.is_empty() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if !entry.file_type()?.is_file() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            if dir == root && entry.file_name() == SEAL {
-                continue;
-            }
-            let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-            if !allowed.remove(relative) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let name = relative.as_os_str().as_encoded_bytes();
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name);
-            // Windows requires a writable handle to set the modification time.
-            let mut file = fs::File::options()
-                .read(true)
-                .write(cfg!(windows) && source == BuildStateSource::CacheArchive)
-                .open(path)?;
-            hash.update(file.metadata()?.len().to_le_bytes());
-            io::copy(&mut file, &mut hash)?;
-            if source == BuildStateSource::CacheArchive {
-                file.set_modified(SystemTime::UNIX_EPOCH)?;
-            }
+// Only transport regular files keyed by sccache. Do not follow symlinks or
+// publish transient files from the daemon.
+fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+        let entry = entry?;
+        if entry.depth() > 5 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .ok_or(io::Error::from(io::ErrorKind::InvalidData))?;
+        if !entry.file_type().is_file()
+            || name.len() != 64
+            || !name.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        files.push(AnchoredSystemPathBuf::from_system_path(
+            entry.path().strip_prefix(root)?,
+        )?);
     }
-    if !allowed.is_empty() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(hash.finalize().into())
+    Ok(files)
 }
