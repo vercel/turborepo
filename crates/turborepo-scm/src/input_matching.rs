@@ -31,12 +31,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     path::{Component, Path},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use globwalk::{Matcher, PatternSet};
 use turbopath::{
-    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    RelativeUnixPathBuf,
 };
 use turborepo_types::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 
@@ -52,20 +53,24 @@ type CompiledGlob = Arc<Matcher>;
 /// path it reached through the link. This index maps changed target paths back
 /// to those logical paths so affected matching checks both spellings.
 pub struct SymlinkIndex {
+    root: AbsoluteSystemPathBuf,
     by_target: HashMap<String, Vec<String>>,
-    ambiguous: bool,
+    link_paths: HashSet<String>,
+    tracked_links: OnceLock<HashSet<String>>,
 }
 
 impl SymlinkIndex {
-    /// Scans `root` for symlinks. Unreadable or unresolvable links make the
-    /// index conservative: callers should then select every task rather than
-    /// risk dropping one whose inputs depend on the link.
+    /// Scans `root` for symlinks. Links the hasher cannot follow, such as
+    /// cycles or targets outside the repository, are skipped rather than
+    /// making unrelated tasks look affected.
     pub fn new(root: &AbsoluteSystemPath) -> Self {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
+            root: root.to_owned(),
             by_target: HashMap::new(),
-            ambiguous: false,
+            link_paths: HashSet::new(),
+            tracked_links: OnceLock::new(),
         };
         let mut builder = ignore::WalkBuilder::new(root.as_std_path());
         builder
@@ -92,18 +97,16 @@ impl SymlinkIndex {
                 continue;
             };
             let Some(link_rel) = unix_relative(relative) else {
-                index.ambiguous = true;
                 continue;
             };
-            match resolve_symlink_target(
+            if let Ok(Some(target)) = resolve_symlink_target(
                 root.as_std_path(),
                 &canonical_root,
                 &link_rel,
                 MAX_SYMLINK_HOPS,
             ) {
-                Ok(Some(target)) => index.by_target.entry(target).or_default().push(link_rel),
-                Ok(None) => {}
-                Err(()) => index.ambiguous = true,
+                index.link_paths.insert(link_rel.clone());
+                index.by_target.entry(target).or_default().push(link_rel);
             }
         }
         for links in index.by_target.values_mut() {
@@ -115,11 +118,8 @@ impl SymlinkIndex {
 
     /// Logical paths a change to `changed` can appear under through
     /// repository-contained symlinks, plus a flag asking callers to select
-    /// conservatively when resolution could not be completed.
+    /// conservatively when expansion exceeded its state budget.
     pub fn expand(&self, changed: &str) -> (Vec<String>, bool) {
-        if self.ambiguous {
-            return (Vec::new(), true);
-        }
         if self.by_target.is_empty() {
             return (Vec::new(), false);
         }
@@ -160,6 +160,45 @@ impl SymlinkIndex {
             }
         }
         (aliases, false)
+    }
+
+    /// Whether an alias logical path reaches its target through a tracked
+    /// symlink. Matching tracked outputs requires this: the output hasher
+    /// ignores a link whose logical path and link ancestors are untracked.
+    pub fn alias_is_tracked(&self, alias: &str) -> bool {
+        let mut prefix = String::new();
+        let mut tracked = None;
+        for part in alias.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if !self.link_paths.contains(&prefix) {
+                continue;
+            }
+            let tracked = tracked.get_or_insert_with(|| self.tracked_links());
+            if tracked.contains(&prefix) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tracked_links(&self) -> &HashSet<String> {
+        self.tracked_links.get_or_init(|| {
+            let Ok(cli) = crate::GitCli::new(self.root.as_std_path()) else {
+                return HashSet::new();
+            };
+            let Ok(output) = cli.output_in(self.root.as_std_path(), ["ls-files", "-z"]) else {
+                return HashSet::new();
+            };
+            output
+                .split(|byte| *byte == 0)
+                .filter_map(|path| std::str::from_utf8(path).ok())
+                .filter(|path| self.link_paths.contains(*path))
+                .map(str::to_owned)
+                .collect()
+        })
     }
 }
 
@@ -221,8 +260,18 @@ impl CompiledEffectiveInputs {
         package_prefix: &str,
         tracked_change: bool,
     ) -> bool {
+        self.matches_declared(file, package, package_prefix)
+            || (tracked_change && self.matches_tracked_output(file))
+    }
+
+    /// Whether `file` matches the task's declared inputs.
+    pub fn matches_declared(&self, file: &str, package: &str, package_prefix: &str) -> bool {
         file_matches_compiled_inputs(file, package, package_prefix, &self.declared)
-            || (tracked_change && self.tracked_outputs.walk_matches(file))
+    }
+
+    /// Whether `file` matches the task's independently tracked outputs.
+    pub fn matches_tracked_output(&self, file: &str) -> bool {
+        self.tracked_outputs.walk_matches(file)
     }
 }
 
@@ -691,7 +740,7 @@ fn resolve_symlink_target(
                     Ok(metadata) if metadata.file_type().is_symlink() => {
                         hops += 1;
                         if hops > max_hops {
-                            return Err(());
+                            return Ok(None);
                         }
                         let next = std::fs::read_link(&candidate).map_err(|_| ())?;
                         if next.is_absolute() {
@@ -712,7 +761,7 @@ fn resolve_symlink_target(
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         resolved.push(part);
                     }
-                    Err(_) => return Err(()),
+                    Err(_) => return Ok(None),
                 }
             }
         }

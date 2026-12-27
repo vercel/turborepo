@@ -28,6 +28,8 @@ pub enum AffectednessError {
         glob: String,
         error: String,
     },
+    #[error("symlink alias expansion required a conservative all-task fallback")]
+    ConservativeSymlinkFallback,
 }
 
 /// Fallback inputs when a task has no definition in the engine.
@@ -79,19 +81,19 @@ pub fn match_tasks_against_changed_files(
         .map(|f| (f.to_unix().to_string(), changed_files.tracked.contains(f)))
         .collect();
 
-    let mut force_all = false;
-    let expanded_changed: Vec<_> = if changed_unix.is_empty() {
-        Vec::new()
+    let (expanded_changed, symlinks) = if changed_unix.is_empty() {
+        (Vec::new(), None)
     } else {
         let symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
-        changed_unix
-            .iter()
-            .map(|(file, tracked)| {
-                let (aliases, ambiguous) = symlinks.expand(file);
-                force_all |= ambiguous;
-                (file.as_str(), *tracked, aliases)
-            })
-            .collect()
+        let mut expanded = Vec::with_capacity(changed_unix.len());
+        for (file, tracked) in &changed_unix {
+            let (aliases, overflow) = symlinks.expand(file);
+            if overflow {
+                return Err(AffectednessError::ConservativeSymlinkFallback);
+            }
+            expanded.push((file.as_str(), *tracked, aliases));
+        }
+        (expanded, Some(symlinks))
     };
 
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
@@ -140,18 +142,19 @@ pub fn match_tasks_against_changed_files(
         };
 
         for (file_unix, tracked_change, aliases) in &expanded_changed {
-            let matches = force_all
+            let matches = compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change)
                 || aliases.iter().any(|alias| {
-                    compiled.matches(alias, &pkg_str, &pkg_prefix_slash, *tracked_change)
-                })
-                || compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change);
+                    compiled.matches_declared(alias, &pkg_str, &pkg_prefix_slash)
+                        || (*tracked_change
+                            && compiled.matches_tracked_output(alias)
+                            && symlinks
+                                .as_ref()
+                                .is_some_and(|index| index.alias_is_tracked(alias)))
+                });
             if matches {
                 matched.insert(task_id.clone(), (*file_unix).to_owned());
                 break;
             }
-        }
-        if force_all && !expanded_changed.is_empty() && !matched.contains_key(task_id) {
-            matched.insert(task_id.clone(), expanded_changed[0].0.to_owned());
         }
     }
 
@@ -408,6 +411,159 @@ mod tests {
             result.contains_key(&default),
             "deleted default file link target: {result:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cyclic_symlink_elsewhere_leaves_unrelated_tasks_unaffected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let fixture_dir = root.join_components(&["tests", "fixtures"]);
+        std::fs::create_dir_all(fixture_dir.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("loop", fixture_dir.join_component("loop").as_std_path())
+            .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a", "lib-b"]).await;
+
+        let a_build = TaskId::new("lib-a", "build");
+        let b_build = TaskId::new("lib-b", "build");
+        let engine = make_engine(&[
+            (a_build.clone(), def_with_inputs(&["src/**"], false)),
+            (b_build.clone(), def_with_inputs(&["src/**"], false)),
+        ]);
+
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/lib-b/src/index.ts"]),
+        )
+        .unwrap();
+        assert!(
+            !result.contains_key(&a_build),
+            "cyclic link must not force unrelated task: {result:?}"
+        );
+        assert!(
+            result.contains_key(&b_build),
+            "changed package task still matches: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_aliases_require_a_tracked_link() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "b", "shared"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join_components(&["packages", "b", "shared", "file.txt"])
+                .as_std_path(),
+            "target",
+        )
+        .unwrap();
+        let untracked_pkg = root.join_components(&["packages", "a"]);
+        let tracked_pkg = root.join_components(&["packages", "c"]);
+        std::fs::create_dir_all(untracked_pkg.as_std_path()).unwrap();
+        std::fs::create_dir_all(tracked_pkg.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../b/shared",
+            untracked_pkg.join_component("dist").as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../b/shared",
+            tracked_pkg.join_component("dist").as_std_path(),
+        )
+        .unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["a", "b", "c"]).await;
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "packages/b/shared/file.txt", "packages/c/dist"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+            "--quiet",
+        ]);
+
+        let untracked = TaskId::new("a", "build");
+        let tracked = TaskId::new("c", "build");
+        let def = TaskDefinition {
+            inputs: TaskInputs {
+                globs: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            outputs: TaskOutputs {
+                inclusions: vec!["dist/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = make_engine(&[(untracked.clone(), def.clone()), (tracked.clone(), def)]);
+
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/b/shared/file.txt"]),
+        )
+        .unwrap();
+        assert!(
+            !result.contains_key(&untracked),
+            "untracked output link must not match: {result:?}"
+        );
+        assert!(
+            result.contains_key(&tracked),
+            "tracked output link must still match: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excessive_symlink_aliases_request_conservative_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let shared = root.join_component("shared");
+        std::fs::create_dir_all(shared.as_std_path()).unwrap();
+        std::fs::write(shared.join_component("file.txt").as_std_path(), "target").unwrap();
+        let links = root.join_component("links");
+        std::fs::create_dir_all(links.as_std_path()).unwrap();
+        for index in 0..260 {
+            std::os::unix::fs::symlink(
+                "../shared",
+                links.join_component(&format!("link-{index}")).as_std_path(),
+            )
+            .unwrap();
+        }
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let task = TaskId::new("lib-a", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["../../shared"], false))]);
+
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/file.txt"]));
+        assert!(matches!(
+            result,
+            Err(AffectednessError::ConservativeSymlinkFallback)
+        ));
     }
 
     #[tokio::test]
