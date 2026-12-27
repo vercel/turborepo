@@ -61,10 +61,14 @@ pub(super) struct GoModModuleRef {
 struct GoListImports {
     #[serde(default, rename = "ImportPath")]
     import_path: String,
+    #[serde(default, rename = "Name")]
+    name: String,
     #[serde(default, rename = "Module")]
     module: Option<GoModModule>,
     #[serde(default, rename = "DepOnly")]
     dep_only: bool,
+    #[serde(default, rename = "ForTest")]
+    for_test: Option<String>,
     #[serde(default, rename = "Imports")]
     imports: Vec<String>,
     #[serde(default, rename = "TestImports")]
@@ -562,6 +566,12 @@ pub(super) fn module_imports(
         // that import path, so only errors on matched packages are incomplete.
         if package.error.is_some() {
             return None;
+        }
+        let synthetic_test = package.for_test.is_some()
+            || package.import_path.contains(" [")
+            || (package.name == "main" && package.import_path.ends_with(".test"));
+        if synthetic_test {
+            continue;
         }
         if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {
             providers.insert(package.import_path, module.path.clone());
@@ -1178,7 +1188,7 @@ pub(super) fn discover_workspace_with_env(
             }
         }
     }
-    let mut synthetic_remaining = 4096usize;
+    let mut synthetic_remaining = 65536usize;
     let mut module_order = (0..modules.len()).collect::<Vec<_>>();
     module_order.sort_by(|&left, &right| {
         modules[left]
