@@ -189,7 +189,6 @@ pub fn analyze(fs: &Fsx, makefile: &Path) -> Analysis {
 pub fn resolve(db: Db) -> Analysis {
     let mut targets: BTreeMap<String, Target> = BTreeMap::new();
     for r in db.rules.iter().filter(|r| !r.pattern) {
-        let shared_recipe = Arc::new(r.recipe.clone());
         for t in &r.targets {
             if parse::is_special_target(t) || t.is_empty() {
                 continue;
@@ -214,7 +213,7 @@ pub fn resolve(db: Db) -> Analysis {
             }
             if !r.recipe.is_empty() {
                 let rec = Recipe {
-                    lines: Arc::clone(&shared_recipe),
+                    lines: Arc::clone(&r.recipe),
                     stem: r.stem.clone().unwrap_or_else(|| explicit_stem(&db, t)),
                     first: r.prereqs.first().cloned(),
                 };
@@ -368,7 +367,7 @@ impl Analysis {
                 targets: r.targets.clone(),
                 prereqs: r.prereqs.clone(),
                 order_only: r.order_only.clone(),
-                recipe: Arc::new(r.recipe.clone()),
+                recipe: Arc::clone(&r.recipe),
                 issues: r.issues.clone(),
             };
             if out.iter().any(|e: &PatternRule| same_pattern(e, &rule)) {
@@ -1302,6 +1301,18 @@ mod tests {
         assert_eq!(p1, p2);
         assert_eq!(a.recipe_lines(&a.targets["a"]).0, ["echo shared-recipe"]);
         assert_eq!(a.recipe_lines(&a.targets["c"]).0, ["echo shared-recipe"]);
+    }
+
+    #[test]
+    fn static_pattern_recipe_is_shared() {
+        let a = an("a.o b.o c.o: %.o: %.c\n\techo shared-recipe\n");
+        let p0 = Arc::as_ptr(&a.targets["a.o"].recipes[0].lines);
+        let p1 = Arc::as_ptr(&a.targets["b.o"].recipes[0].lines);
+        let p2 = Arc::as_ptr(&a.targets["c.o"].recipes[0].lines);
+        assert_eq!(p0, p1);
+        assert_eq!(p1, p2);
+        assert_eq!(a.recipe_lines(&a.targets["a.o"]).0, ["echo shared-recipe"]);
+        assert_eq!(a.recipe_lines(&a.targets["c.o"]).0, ["echo shared-recipe"]);
     }
 
     #[test]
