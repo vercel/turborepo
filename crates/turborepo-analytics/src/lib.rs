@@ -198,11 +198,19 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             let failure_session = session.clone();
             let failure_failed = recovery_failed;
             // Recovery is not part of the best-effort HTTP upload: a batch
-            // timeout or worker shutdown must not drop a token refresh that
-            // already rotated the refresh token.
-            let recovery = tokio::spawn(async move {
-                recover_session
-                    .recover_with_guard(
+            // timeout, worker shutdown, or runtime shutdown must not drop a
+            // token refresh that already rotated the refresh token. Run it on
+            // its own runtime in an OS thread, then deliver its result.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let result: Result<
+                    Option<Credential>,
+                    turborepo_api_client::CredentialRecoveryError,
+                > = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(recover_session.recover_with_guard(
                         &rejected_token,
                         move || {
                             let token = allow_session.token();
@@ -217,10 +225,12 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
                         },
-                    )
-                    .await
+                    )),
+                    Err(error) => Err(Box::new(error)),
+                };
+                let _ = tx.send(result);
             });
-            match recovery.await {
+            match rx.await {
                 Ok(Ok(Some(_))) => {
                     let auth = session.auth();
                     match tokio::time::timeout(
