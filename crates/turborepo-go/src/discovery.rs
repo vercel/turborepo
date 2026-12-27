@@ -1268,7 +1268,7 @@ pub(super) fn discover_workspace_with_env(
                     if seen.insert(name.clone()) {
                         relationships.push(Relationship::internal_input(
                             name,
-                            DependencyKind::Production,
+                            DependencyKind::Development,
                         ));
                     }
                 }
