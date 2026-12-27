@@ -146,8 +146,11 @@ fn run_observed(
     run_reporting(
         args,
         setup_args,
-        None,
-        git,
+        SetupServices {
+            git,
+            transports: None,
+            host_config: None,
+        },
         report,
         console,
         session,
@@ -196,8 +199,11 @@ fn run_with_policy(
     run_reporting(
         args,
         setup_args,
-        transports,
-        git,
+        SetupServices {
+            git,
+            transports,
+            host_config: None,
+        },
         &mut telemetry::Report::default(),
         &console,
         &session,
@@ -226,12 +232,14 @@ fn run_with_host_tools(
 ) -> Result<(i32, String), Error> {
     let (console, captured) = output::Console::capture(output::Mode::Plain);
     let session = SetupSession::new();
-    let completed = run_reporting_with_host(
+    let completed = run_reporting(
         args,
         setup_args,
-        transports,
-        Some(host_config),
-        git,
+        SetupServices {
+            git,
+            transports,
+            host_config: Some(host_config),
+        },
         &mut telemetry::Report::default(),
         &console,
         &session,
@@ -242,33 +250,26 @@ fn run_with_host_tools(
     Ok((code, stdout))
 }
 
+struct SetupServices {
+    git: Arc<dyn Git>,
+    transports: Option<provision::Transports>,
+    host_config: Option<HostToolConfig>,
+}
+
 fn run_reporting(
     args: &Args,
     setup_args: &SetupArgs,
-    transports: Option<provision::Transports>,
-    git: Arc<dyn Git>,
+    services: SetupServices,
     report: &mut telemetry::Report,
     console: &output::Console,
     session: &SetupSession,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<output::Completed, Error> {
-    run_reporting_with_host(
-        args, setup_args, transports, None, git, report, console, session, preflight,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_reporting_with_host(
-    args: &Args,
-    setup_args: &SetupArgs,
-    transports: Option<provision::Transports>,
-    host_config: Option<HostToolConfig>,
-    git: Arc<dyn Git>,
-    report: &mut telemetry::Report,
-    console: &output::Console,
-    session: &SetupSession,
-    preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
-) -> Result<output::Completed, Error> {
+    let SetupServices {
+        git,
+        transports,
+        host_config,
+    } = services;
     // Discovery reads files/Git metadata: no language-tool probes, environment
     // config pipeline, graph, package manager detection, or local CLI handoff.
     let discovery = discovery(args, git)?;
@@ -479,10 +480,7 @@ fn run_reporting_with_host(
     report.tools_installed = tools.installed();
     report.tools_reused = tools.reused();
     console.tools(&tools).map_err(|source| {
-        crate::commands::setup::Error::Io(turbopath::IoError::new(
-            "run_reporting_with_host",
-            source,
-        ))
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run_reporting", source))
     })?;
     // Until turbo.lock is committed, every run repeats what the run that wrote
     // it said. --no-lock ignores turbo.lock, so it never asks for a commit.
@@ -499,19 +497,13 @@ fn run_reporting_with_host(
         Ok(deps) => deps,
         Err(error) => {
             console.lock_reminder(lock.as_ref()).map_err(|source| {
-                crate::commands::setup::Error::Io(turbopath::IoError::new(
-                    "run_reporting_with_host",
-                    source,
-                ))
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run_reporting", source))
             })?;
             return Err(error.into());
         }
     };
     console.skips(&deps).map_err(|source| {
-        crate::commands::setup::Error::Io(turbopath::IoError::new(
-            "run_reporting_with_host",
-            source,
-        ))
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run_reporting", source))
     })?;
     Ok(output::Completed::Provisioned { deps, lock })
 }
@@ -694,8 +686,11 @@ pub fn setup_for_tests(
     run_reporting(
         &args,
         setup_args,
-        Some(transports),
-        Arc::new(GitCli),
+        SetupServices {
+            git: Arc::new(GitCli),
+            transports: Some(transports),
+            host_config: None,
+        },
         &mut telemetry::Report::default(),
         &console,
         &session,

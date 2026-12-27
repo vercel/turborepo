@@ -839,8 +839,11 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
             run_reporting(
                 args,
                 setup_args,
-                Some(transports),
-                f.git.clone(),
+                SetupServices {
+                    git: f.git.clone(),
+                    transports: Some(transports),
+                    host_config: None,
+                },
                 &mut report,
                 &output::Console::capture(output::Mode::Plain).0,
                 &session,
