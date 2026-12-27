@@ -1228,6 +1228,10 @@ fn has_any_prefix(prefixes: &HashSet<String>, path: &str) -> bool {
     }
 }
 
+pub fn unescape_literal_path(pattern: &str) -> String {
+    unescape_literal(pattern)
+}
+
 fn unescape_literal(pattern: &str) -> String {
     let mut unescaped = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();

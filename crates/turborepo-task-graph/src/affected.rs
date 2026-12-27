@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use turborepo_scm::input_matching::{CompiledEffectiveInputs, GlobCache, SymlinkIndex};
+use turborepo_scm::input_matching::{
+    CompiledEffectiveInputs, GlobCache, SymlinkIndex, unescape_literal_path,
+};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
@@ -136,14 +138,16 @@ pub fn match_tasks_against_changed_files(
             idx
         };
         if has_explicit_inputs {
+            const GLOB_CHARS: [char; 8] = ['*', '?', '[', '{', '<', '>', '(', ')'];
             for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
-                if pattern.contains(['*', '?', '[', '{']) {
-                    scan_ignored_roots.push(scan_root_for_pattern(
-                        pkg_dep_graph.repo_root().as_std_path(),
-                        pattern,
-                    ));
+                if pattern.contains(GLOB_CHARS) {
+                    if let Some(root) =
+                        scan_root_for_pattern(pkg_dep_graph.repo_root().as_std_path(), pattern)
+                    {
+                        scan_ignored_roots.push(root);
+                    }
                 } else {
-                    scan_ignored_literals.push(pattern.to_string());
+                    scan_ignored_literals.push(unescape_literal_path(pattern));
                 }
             }
         }
@@ -261,8 +265,9 @@ pub fn match_tasks_against_changed_files(
     Ok(matched)
 }
 
-fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> String {
-    let cut = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
+fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> Option<String> {
+    const GLOB_CHARS: [char; 8] = ['*', '?', '[', '{', '<', '>', '(', ')'];
+    let cut = pattern.find(GLOB_CHARS).unwrap_or(pattern.len());
     let prefix = &pattern[..cut];
     let ends_component = cut == pattern.len() || prefix.ends_with('/');
     let mut parts: Vec<&str> = prefix
@@ -273,20 +278,20 @@ fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> String {
         parts.pop();
     }
     if parts.contains(&"..") {
-        return String::new();
+        return None;
     }
     let mut current = root.to_path_buf();
     for (index, part) in parts.iter().enumerate() {
         current.push(part);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return parts[..index].join("/");
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Some(parts[..index].join("/"));
             }
-            Ok(_) => {}
-            Err(_) => return parts[..index].join("/"),
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) | Err(_) => return None,
         }
     }
-    parts.join("/")
+    Some(parts.join("/"))
 }
 
 #[cfg(test)]
