@@ -25,7 +25,7 @@
 //! secondary workspace — fail the inventory the same way they fail native
 //! discovery, because even the scope list would be untrustworthy.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_repository::toolchain::{
@@ -226,16 +226,16 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
     for (keyword, tokens) in
         scan_directives(text).map_err(|reason| Error::MalformedGoWork { reason })?
     {
-        if !GO_WORK_DIRECTIVES.contains(&keyword.as_str()) {
+        if !GO_WORK_DIRECTIVES.contains(&keyword.as_ref()) {
             // The go command rejects the same file, but this diagnostic comes
             // from the inventory parser: it names the file and the offending
             // directive without pretending any command ran.
             return Err(Error::UnknownGoWorkDirective {
                 path: work_path.to_string(),
-                directive: keyword,
+                directive: keyword.to_string(),
             });
         }
-        match keyword.as_str() {
+        match keyword.as_ref() {
             "use" => {
                 if tokens.len() != 1 {
                     return Err(Error::MalformedGoWork {
@@ -257,7 +257,7 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
                         });
                     }
                 };
-                let field = if keyword == "go" {
+                let field = if keyword.as_ref() == "go" {
                     &mut go
                 } else {
                     &mut toolchain
@@ -294,7 +294,7 @@ fn parse_go_mod_text(text: &str) -> Result<ParsedGoMod, String> {
         // declares, and their semantics are version- and
         // toolchain-sensitive, so the inventory skips them: native
         // discovery keeps every validation that depends on them.
-        if keyword == "module" {
+        if keyword.as_ref() == "module" {
             if tokens.len() != 1 {
                 return Err(format!("`module` expects one path, found {}", tokens.len()));
             }
@@ -318,11 +318,15 @@ pub fn manifest_module_path(contents: &str) -> Option<String> {
         .and_then(|parsed| parsed.module_path)
 }
 
+/// One flattened `go.mod`/`go.work` directive: its keyword and entry tokens.
+type Directive = (Rc<str>, Vec<String>);
+
 /// Flatten a `go.work`/`go.mod` file into `(keyword, entry tokens)` pairs,
-/// unwrapping single and parenthesized block forms.
-fn scan_directives(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+/// unwrapping single and parenthesized block forms. The block keyword is one
+/// shared string, so a long verb is not copied again for every row.
+fn scan_directives(text: &str) -> Result<Vec<Directive>, String> {
     let mut directives = Vec::new();
-    let mut block: Option<String> = None;
+    let mut block: Option<Rc<str>> = None;
 
     for line in logical_lines(text)? {
         let tokens = tokenize(&line)?;
@@ -339,11 +343,11 @@ fn scan_directives(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
                     return Err(format!("unexpected tokens after `)` in `{}`", line.trim()));
                 }
                 if close > 0 {
-                    directives.push((keyword.clone(), tokens[..close].to_vec()));
+                    directives.push((Rc::clone(keyword), tokens[..close].to_vec()));
                 }
                 block = None;
             } else {
-                directives.push((keyword.clone(), tokens));
+                directives.push((Rc::clone(keyword), tokens));
             }
             continue;
         }
@@ -358,7 +362,7 @@ fn scan_directives(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
             if entry.is_empty() {
                 return Err(format!("`{keyword}` is missing its operands"));
             }
-            directives.push((keyword, entry));
+            directives.push((Rc::from(keyword.as_str()), entry));
             continue;
         };
 
@@ -366,7 +370,7 @@ fn scan_directives(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
             return Err(format!("unexpected tokens before `(` in `{}`", line.trim()));
         }
 
-        let keyword = tokens[0].clone();
+        let keyword = Rc::from(tokens[0].as_str());
         let inner = &tokens[open + 1..];
         if inner.iter().any(|token| token == "(") {
             return Err(format!("nested `(` in `{}`", line.trim()));
@@ -377,11 +381,11 @@ fn scan_directives(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
                 return Err(format!("unexpected tokens after `)` in `{}`", line.trim()));
             }
             if close > 0 {
-                directives.push((keyword, inner[..close].to_vec()));
+                directives.push((Rc::clone(&keyword), inner[..close].to_vec()));
             }
         } else {
             if !inner.is_empty() {
-                directives.push((keyword.clone(), inner.to_vec()));
+                directives.push((Rc::clone(&keyword), inner.to_vec()));
             }
             block = Some(keyword);
         }
@@ -1047,14 +1051,35 @@ mod tests {
             tokenize(r#""\xc3\xa9 \303\251""#).unwrap(),
             vec!["é é".to_string()]
         );
+        let directives = scan_directives("use ( ./one\n./two\n)\n").unwrap();
         assert_eq!(
-            scan_directives("use ( ./one\n./two\n)\n").unwrap(),
+            directives
+                .iter()
+                .map(|(keyword, tokens)| (keyword.to_string(), tokens.clone()))
+                .collect::<Vec<_>>(),
             vec![
                 ("use".to_string(), vec!["./one".to_string()]),
                 ("use".to_string(), vec!["./two".to_string()]),
             ]
         );
         assert!(scan_directives("use ( ./one ) ./two\n").is_err());
+    }
+
+    #[test]
+    fn block_rows_share_the_directive_keyword() {
+        let keyword = "k".repeat(4096);
+        let mut manifest = format!("{keyword} (\n");
+        for _ in 0..64 {
+            manifest.push_str("a\n");
+        }
+        manifest.push_str(")\n");
+        let directives = scan_directives(&manifest).unwrap();
+        assert_eq!(directives.len(), 64);
+        assert!(
+            directives
+                .windows(2)
+                .all(|pair| std::rc::Rc::ptr_eq(&pair[0].0, &pair[1].0))
+        );
     }
 
     #[test]
