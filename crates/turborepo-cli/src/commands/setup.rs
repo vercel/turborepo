@@ -268,6 +268,22 @@ pub(crate) fn run_with_telemetry(
     result
 }
 
+/// `turbo setup` before runtime and telemetry start.
+pub(crate) struct Setup<'a> {
+    pub args: &'a Args,
+    pub setup_args: &'a SetupArgs,
+    pub color_config: ColorConfig,
+}
+
+impl crate::cli::PreRuntimeCommand for Setup<'_> {
+    type Context = ();
+    type Error = Error;
+
+    fn run(self, (): ()) -> Result<i32, Error> {
+        run_with_telemetry(self.args, self.setup_args, self.color_config)
+    }
+}
+
 /// Production setup without telemetry, so tests never initialize it.
 #[cfg(test)]
 pub(crate) fn run(args: &Args, setup_args: &SetupArgs, git: Arc<dyn Git>) -> Result<i32, Error> {
