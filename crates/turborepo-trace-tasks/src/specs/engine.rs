@@ -968,19 +968,15 @@ impl Run<'_> {
                 }
             }
             "output" => {
-                let path = if r.raw {
-                    let mut p = if Path::new(&it.text).is_absolute() {
-                        PathBuf::from(&it.text)
-                    } else {
-                        self.path_of(it)
-                    };
-                    if let Some(j) = &r.join {
-                        p = p.join(j);
-                    }
-                    p
+                let mut output_path = if Path::new(&it.text).is_absolute() {
+                    PathBuf::from(&it.text)
                 } else {
                     self.path_of(it)
                 };
+                if let Some(j) = &r.join {
+                    output_path = output_path.join(j);
+                }
+                let path = output_path;
                 let glob = r.glob.as_deref().map(|g| render(g, it));
                 if let Some(reason) = read_outputs {
                     out.membership(path, glob.as_deref().unwrap_or("**"), reason);
