@@ -29,6 +29,7 @@ impl std::fmt::Display for Show<'_> {
 }
 
 use serde::Serialize;
+use turborepo_trace_core::LangTraits;
 
 use crate::{
     change::{AffectedReport, Cause, EntryResult},
@@ -639,7 +640,10 @@ pub fn write_uncertainty_notes<G: GraphView>(
                 detail
             )?,
             // A Python record rests on an assumption about the environment: say it.
-            (None, crate::change::Disposition::Probed) if g.lang(n.node) == Some("python") => {
+            (None, crate::change::Disposition::Probed)
+                if g.lang(n.node)
+                    .is_some_and(|l| LangTraits::of(l).assumed_environment) =>
+            {
                 writeln!(
                     w,
                     "  covered {at} {} (by the paths its resolution probed, the places a module \
@@ -720,9 +724,11 @@ pub fn write_names_assumption<G: GraphView>(
     // Go code with such a read: its strings that climb are taken from the working
     // directory (`crate::names`, "Strings that climb from the working directory").
     if opts.named_climbs_from_cwd
-        && notes
-            .iter()
-            .any(|n| named(n) && g.lang(n.node) == Some("go"))
+        && notes.iter().any(|n| {
+            named(n)
+                && g.lang(n.node)
+                    .is_some_and(|l| LangTraits::of(l).climbs_from_cwd)
+        })
     {
         writeln!(
             w,
