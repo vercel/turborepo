@@ -487,9 +487,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             }
         }
         let dependencies = match (&task_def.command, &native_execution) {
-            (None, NativeTaskExecution::Command(command)) if !self.tasks_only => {
-                command.prerequisites()
-            }
+            (None, NativeTaskExecution::Command(command)) => command.prerequisites(),
             _ => expansion.unwrap_or_default(),
         };
         if !dependencies.is_empty() {

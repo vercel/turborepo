@@ -186,6 +186,24 @@ fn aggregate_engine_for_task(
     pass_through_args: Vec<String>,
     task: &str,
 ) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
+    aggregate_engine_for_tasks(
+        repo_root,
+        root_config,
+        aggregate_config,
+        pass_through_args,
+        vec![task.to_string()],
+        false,
+    )
+}
+
+fn aggregate_engine_for_tasks(
+    repo_root: &AbsoluteSystemPathBuf,
+    root_config: serde_json::Value,
+    aggregate_config: Option<serde_json::Value>,
+    pass_through_args: Vec<String>,
+    tasks: Vec<String>,
+    tasks_only: bool,
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     let package_graph = mock_aggregate_package_graph(repo_root);
     let flags = FutureFlags {
         experimental_task_command: true,
@@ -205,9 +223,15 @@ fn aggregate_engine_for_task(
         &TestTurboJsonLoader::new(configs),
         false,
     )
-    .with_tasks(Some(Spanned::new(TaskName::from(task).into_owned())))
+    .with_tasks(
+        tasks
+            .iter()
+            .map(|task| Spanned::new(TaskName::from(task.as_str()).into_owned()))
+            .collect::<Vec<_>>(),
+    )
     .with_workspaces(vec![PackageName::from("cargo-workspace")])
-    .with_task_io_context(pass_through_args, vec![task.to_string()], HashMap::new())
+    .with_task_io_context(pass_through_args, tasks, HashMap::new())
+    .with_tasks_only(tasks_only)
     .with_future_flags(flags)
     .build()
 }
@@ -265,6 +289,40 @@ fn replacing_a_native_command_drops_only_its_inferred_prerequisites() {
         deps! {
             "cargo-workspace#unit" => ["cargo-workspace#lint"],
             "cargo-workspace#lint" => ["___ROOT___"]
+        }
+    );
+}
+
+#[test]
+fn tasks_only_preserves_selected_inferred_prerequisites() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let tasks_only_engine = |tasks: &[&str]| {
+        aggregate_engine_for_tasks(
+            &root,
+            json!({ "tasks": {} }),
+            None,
+            vec![],
+            tasks.iter().map(|task| (*task).to_owned()).collect(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let both = tasks_only_engine(&["unit", "compile"]);
+    assert_eq!(
+        all_dependencies(&both),
+        deps! {
+            "cargo-workspace#unit" => ["cargo-workspace#compile"],
+            "cargo-workspace#compile" => ["___ROOT___"]
+        }
+    );
+
+    let unit_only = tasks_only_engine(&["unit"]);
+    assert_eq!(
+        all_dependencies(&unit_only),
+        deps! {
+            "cargo-workspace#unit" => ["___ROOT___"]
         }
     );
 }
