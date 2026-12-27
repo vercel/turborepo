@@ -163,18 +163,8 @@ impl SymlinkIndex {
             index.link_paths.insert(link_rel.clone());
             let tracked = tracked_paths.contains(&link_rel);
             let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
-            let ignored = if under_node_modules {
-                // Git default inputs still hash committed file symlinks under
-                // node_modules, but directory links there are not traversed.
-                !(tracked
-                    && std::fs::metadata(root.as_std_path().join(&link_rel))
-                        .is_ok_and(|metadata| metadata.is_file()))
-            } else {
-                !visible_links.contains(&link_rel) && !tracked
-            };
-            if ignored {
-                index.ignored_links.insert(link_rel.clone());
-            }
+            let base_ignored =
+                !under_node_modules && !visible_links.contains(&link_rel) && !tracked;
             let mut intermediates = Vec::new();
             let resolved = resolve_symlink_target(
                 root.as_std_path(),
@@ -195,6 +185,21 @@ impl SymlinkIndex {
             }
             match resolved {
                 Ok(Some((target, lexical))) => {
+                    let ignored = if under_node_modules {
+                        // Git default inputs hash committed file symlinks under
+                        // node_modules, but directory links there are skipped.
+                        // Check only the contained target, never the link path;
+                        // a missing target stays visible for its consumers.
+                        !(tracked
+                            && (lexical
+                                || std::fs::symlink_metadata(root.as_std_path().join(&target))
+                                    .is_ok_and(|metadata| metadata.is_file())))
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
                     if lexical {
                         index.lexical_targets.insert(target.clone());
                     }
@@ -203,8 +208,27 @@ impl SymlinkIndex {
                     }
                     index.by_target.entry(target).or_default().push(link_rel);
                 }
-                Ok(None) => {}
-                Err(()) => index.ambiguous = true,
+                Ok(None) => {
+                    let ignored = if under_node_modules {
+                        !tracked
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
+                }
+                Err(()) => {
+                    let ignored = if under_node_modules {
+                        !tracked
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
+                    index.ambiguous = true;
+                }
             }
         }
         for links in index.by_target.values_mut() {
