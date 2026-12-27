@@ -252,7 +252,10 @@ impl Sources {
                         link.edge.kind,
                         RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir | RefKind::Mod
                     ) && link.edge.uncertainty.as_ref().is_some_and(|uncertainty| {
-                        uncertainty.kind == UncertaintyKind::PatternTooBroad
+                        matches!(
+                            uncertainty.kind,
+                            UncertaintyKind::PatternTooBroad | UncertaintyKind::CwdDependent
+                        )
                     }) {
                         return None;
                     }
