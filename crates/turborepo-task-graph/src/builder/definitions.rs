@@ -457,7 +457,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             command_override
         };
 
-        let dependencies = match (&task_def.command, &native_execution) {
+        let expansion = match (&task_def.command, &native_execution) {
             (None, NativeTaskExecution::Aggregate(dependencies)) => Some(dependencies.as_ref()),
             (None, NativeTaskExecution::Command(command)) => {
                 if let Some(members) = fallback_members.as_deref() {
@@ -470,7 +470,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             }
             _ => None,
         };
-        if let Some(dependencies) = dependencies {
+        if let Some(dependencies) = expansion {
             if defines_task {
                 task_def.command = Some(TaskCommandOverride::Aggregate);
             }
@@ -485,7 +485,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     alternatives,
                 });
             }
-
+        }
+        let dependencies = match (&task_def.command, &native_execution) {
+            (None, NativeTaskExecution::Command(command)) => command.prerequisites(),
+            _ => expansion.unwrap_or_default(),
+        };
+        if !dependencies.is_empty() {
             let mut seen: HashSet<TaskId<'static>> = task_def
                 .task_dependencies
                 .iter()

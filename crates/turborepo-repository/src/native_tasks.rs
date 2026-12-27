@@ -115,6 +115,9 @@ pub struct NativeCommandTemplate {
     pub program: NativeCommandProgram,
     pub arguments: NativeCommandArguments,
     pub serial_group: Option<String>,
+    /// Same-scope prerequisites of this command. Unlike an expansion, these
+    /// do not replace the command when the graph follows the edges.
+    prerequisites: Box<[String]>,
     /// Same-scope commands that together implement this command when the
     /// caller has not customized its execution.
     expansion: Box<[String]>,
@@ -129,6 +132,10 @@ pub struct NativeCommandTemplate {
 }
 
 impl NativeCommandTemplate {
+    pub fn prerequisites(&self) -> &[String] {
+        &self.prerequisites
+    }
+
     /// A single variant is still addressable, but needs no aggregate node.
     pub fn expansion(&self) -> Option<&[String]> {
         (!self.expansion.is_empty()).then_some(&self.expansion)
@@ -291,6 +298,7 @@ impl NativeTask {
                 program,
                 arguments,
                 serial_group,
+                prerequisites: Box::default(),
                 expansion: Box::default(),
                 batch_members: Box::default(),
                 batch_parent: None,
@@ -309,6 +317,13 @@ impl NativeTask {
         let mut child = self.clone().with_added_arguments(args);
         child.name = name;
         child
+    }
+
+    /// Require these same-scope tasks when this native command executes.
+    pub fn set_prerequisites(&mut self, tasks: impl IntoIterator<Item = String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.prerequisites = tasks.into_iter().collect();
+        }
     }
 
     /// Record the named variants whose commands this batch combines.
@@ -529,51 +544,58 @@ impl NativeTaskKnowledge {
                 .map(|task| (task.name.clone(), task.participates()))
                 .collect();
             for task in &mut tasks {
-                let dependencies = match &mut task.execution {
-                    NativeTaskExecution::Aggregate(dependencies) => dependencies,
-                    NativeTaskExecution::Command(command) if !command.expansion.is_empty() => {
-                        &mut command.expansion
+                let normalize = |dependencies: &mut Box<[String]>| -> Result<(), NativeTaskError> {
+                    if dependencies.is_empty() {
+                        return Ok(());
                     }
-                    _ => continue,
+                    let mut seen = HashSet::new();
+                    let mut normalized = Vec::with_capacity(dependencies.len());
+                    for dependency in dependencies.iter() {
+                        if dependency.contains('#') {
+                            return Err(NativeTaskError::QualifiedAggregateChild {
+                                scope: observation.scope.clone(),
+                                task: task.name.clone(),
+                                dependency: dependency.clone(),
+                            });
+                        }
+                        if dependency == &task.name {
+                            return Err(NativeTaskError::SelfAggregateChild {
+                                scope: observation.scope.clone(),
+                                task: task.name.clone(),
+                            });
+                        }
+                        match participating.get(dependency) {
+                            None => {
+                                return Err(NativeTaskError::UnknownAggregateChild {
+                                    scope: observation.scope.clone(),
+                                    task: task.name.clone(),
+                                    dependency: dependency.clone(),
+                                });
+                            }
+                            Some(false) => {
+                                return Err(NativeTaskError::NonParticipatingAggregateChild {
+                                    scope: observation.scope.clone(),
+                                    task: task.name.clone(),
+                                    dependency: dependency.clone(),
+                                });
+                            }
+                            Some(true) => {}
+                        }
+                        if seen.insert(dependency.clone()) {
+                            normalized.push(dependency.clone());
+                        }
+                    }
+                    *dependencies = normalized.into_boxed_slice();
+                    Ok(())
                 };
-                let mut seen = HashSet::new();
-                let mut normalized = Vec::with_capacity(dependencies.len());
-                for dependency in dependencies.iter() {
-                    if dependency.contains('#') {
-                        return Err(NativeTaskError::QualifiedAggregateChild {
-                            scope: observation.scope,
-                            task: task.name.clone(),
-                            dependency: dependency.clone(),
-                        });
+                match &mut task.execution {
+                    NativeTaskExecution::Aggregate(children) => normalize(children)?,
+                    NativeTaskExecution::Command(command) => {
+                        normalize(&mut command.expansion)?;
+                        normalize(&mut command.prerequisites)?;
                     }
-                    if dependency == &task.name {
-                        return Err(NativeTaskError::SelfAggregateChild {
-                            scope: observation.scope,
-                            task: task.name.clone(),
-                        });
-                    }
-                    match participating.get(dependency) {
-                        None => {
-                            return Err(NativeTaskError::UnknownAggregateChild {
-                                scope: observation.scope,
-                                task: task.name.clone(),
-                                dependency: dependency.clone(),
-                            });
-                        }
-                        Some(false) => {
-                            return Err(NativeTaskError::NonParticipatingAggregateChild {
-                                scope: observation.scope,
-                                task: task.name.clone(),
-                                dependency: dependency.clone(),
-                            });
-                        }
-                        Some(true) => {}
-                    }
-                    if seen.insert(dependency.clone()) {
-                        normalized.push(dependency.clone());
-                    }
+                    NativeTaskExecution::None => {}
                 }
-                *dependencies = normalized.into_boxed_slice();
             }
 
             let state = if tasks.is_empty() {
@@ -599,21 +621,21 @@ pub enum NativeTaskError {
     UnknownScope { identity: String },
     #[error("scope {scope} contributed duplicate native task {task}")]
     DuplicateTask { scope: String, task: String },
-    #[error("aggregate native task {scope}#{task} has qualified child {dependency}")]
+    #[error("native task {scope}#{task} has qualified dependency {dependency}")]
     QualifiedAggregateChild {
         scope: String,
         task: String,
         dependency: String,
     },
-    #[error("aggregate native task {scope}#{task} cannot depend on itself")]
+    #[error("native task {scope}#{task} cannot depend on itself")]
     SelfAggregateChild { scope: String, task: String },
-    #[error("aggregate native task {scope}#{task} has unknown child {dependency}")]
+    #[error("native task {scope}#{task} has unknown dependency {dependency}")]
     UnknownAggregateChild {
         scope: String,
         task: String,
         dependency: String,
     },
-    #[error("aggregate native task {scope}#{task} has non-participating child {dependency}")]
+    #[error("native task {scope}#{task} has non-participating dependency {dependency}")]
     NonParticipatingAggregateChild {
         scope: String,
         task: String,
@@ -644,6 +666,7 @@ pub fn observation_from_scripts(
                         suffix: Vec::new(),
                     },
                     serial_group: None,
+                    prerequisites: Box::default(),
                     expansion: Box::default(),
                     batch_members: Box::default(),
                     batch_parent: None,
@@ -893,6 +916,22 @@ mod tests {
             scope: "web".into(),
             tasks,
             task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
+        }
+    }
+
+    #[test]
+    fn command_prerequisites_must_be_participating_siblings() {
+        for invalid in ["test", "missing", "other#compile", "placeholder"] {
+            let mut test = test_command("test");
+            test.set_prerequisites([invalid.to_owned()]);
+            let observed = test_observation(vec![
+                test,
+                NativeTask::contract_task("placeholder", NativeTaskContract::default()),
+            ]);
+            assert!(
+                NativeTaskKnowledge::build(&repository(), vec![observed]).is_err(),
+                "{invalid}"
+            );
         }
     }
 
