@@ -41,7 +41,8 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    Error, IndexedClosures, Lockfile, Package, TransitiveEdgeResolution, TransitiveEdgeResolver,
+    DependencyTraversal, Error, IndexedClosures, Lockfile, Package, TransitiveEdgeResolution,
+    TransitiveEdgeResolver, dependencies_for_traversal,
 };
 
 /// Upper bound for one chunk's closure bitsets. 64MiB of transient memory
@@ -83,6 +84,7 @@ pub(crate) fn all_transitive_closures_dp_indexed<L: Lockfile + ?Sized>(
     resolver: &dyn TransitiveEdgeResolver,
     workspaces: &HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
 ) -> Result<Option<IndexedClosures>, Error> {
     // Interned package table. Ids index `packages` and bitset positions.
     let mut ids: FxHashMap<Package, u32> = FxHashMap::default();
@@ -153,7 +155,7 @@ pub(crate) fn all_transitive_closures_dp_indexed<L: Lockfile + ?Sized>(
     }
     while !frontier.is_empty() {
         let level_deps = par_map(&frontier, parallel, |&id| {
-            lockfile.all_dependencies(&packages[id as usize].key)
+            dependencies_for_traversal(lockfile, &packages[id as usize].key, traversal)
         })
         .into_iter()
         .collect::<Result<Vec<_>, Error>>()?;
@@ -488,6 +490,7 @@ mod tests {
             resolver,
             workspaces,
             ignore_missing_packages,
+            DependencyTraversal::Installed,
         )?
         .map(IndexedClosures::into_sorted))
     }

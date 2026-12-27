@@ -463,6 +463,117 @@ snapshots:
         );
     }
 
+    /// A hoisted optional peer installed for one workspace can still be loaded
+    /// at runtime by another workspace whose dependency declares it as an
+    /// optional peer. Changing that peer must invalidate the consuming
+    /// workspace, not only the one that installed it directly.
+    #[tokio::test]
+    async fn npm_hoisted_optional_peer_change_invalidates_consuming_workspace() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let lockfile = |encoding: &str| {
+            serde_json::json!({
+                "name": "root",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {"name": "root", "workspaces": ["packages/*"]},
+                    "packages/consumer": {
+                        "name": "consumer",
+                        "dependencies": {"node-fetch": "2.7.0"}
+                    },
+                    "packages/provider": {
+                        "name": "provider",
+                        "dependencies": {"encoding": encoding}
+                    },
+                    "packages/unrelated": {
+                        "name": "unrelated",
+                        "dependencies": {"bar": "1.0.0"}
+                    },
+                    "node_modules/node-fetch": {
+                        "version": "2.7.0",
+                        "peerDependencies": {"encoding": "^0.1.0"},
+                        "peerDependenciesMeta": {"encoding": {"optional": true}}
+                    },
+                    "node_modules/encoding": {"version": encoding},
+                    "node_modules/bar": {"version": "1.0.0"}
+                }
+            })
+            .to_string()
+        };
+        let lockfile_path = root.join_component("package-lock.json");
+        lockfile_path
+            .create_with_contents(lockfile("0.1.13"))
+            .unwrap();
+        let previous_contents = fs::read(lockfile_path.as_std_path()).unwrap();
+        lockfile_path
+            .create_with_contents(lockfile("0.1.14"))
+            .unwrap();
+
+        let manifest = |name: &str, dependencies: serde_json::Value| {
+            PackageJson::from_value(serde_json::json!({
+                "name": name,
+                "version": "0.0.0",
+                "dependencies": dependencies,
+            }))
+            .unwrap()
+        };
+        let graph = turborepo_javascript::graph_builder(
+            &root,
+            PackageJson::load(&root.join_component("package.json")).unwrap(),
+        )
+        .with_package_manager(JsPackageManager::npm())
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
+        .with_package_jsons(Some(HashMap::from([
+            (
+                root.join_components(&["packages", "consumer", "package.json"]),
+                manifest("consumer", serde_json::json!({"node-fetch": "2.7.0"})),
+            ),
+            (
+                root.join_components(&["packages", "provider", "package.json"]),
+                manifest("provider", serde_json::json!({"encoding": "^0.1.0"})),
+            ),
+            (
+                root.join_components(&["packages", "unrelated", "package.json"]),
+                manifest("unrelated", serde_json::json!({"bar": "1.0.0"})),
+            ),
+        ])))
+        .build()
+        .await
+        .unwrap();
+
+        let path = AnchoredSystemPathBuf::try_from("package-lock.json").unwrap();
+        let unchanged = graph
+            .changed_packages_from_lockfile_contents(
+                &path,
+                &fs::read(lockfile_path.as_std_path()).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            unchanged.is_empty(),
+            "an unchanged lockfile selects nothing: {unchanged:?}"
+        );
+
+        let changed = graph
+            .changed_packages_from_lockfile_contents(&path, &previous_contents)
+            .unwrap();
+        let mut names = changed
+            .iter()
+            .map(|change| change.package.name.as_str().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            ["consumer", "provider"],
+            "the hoisted optional peer change must select its consuming app"
+        );
+    }
+
     fn pnpm_v9_lockfile(patch: Option<(&str, &str)>) -> String {
         let suffix = |name: &str| match patch {
             Some((patched, hash)) if patched == name => format!("(patch_hash={hash})"),

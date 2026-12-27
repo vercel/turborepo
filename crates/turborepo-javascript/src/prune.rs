@@ -14,9 +14,7 @@ use turbopath::{
 use turborepo_lockfiles::Lockfile;
 pub use turborepo_repository::package_graph::PRUNE_DOMAIN;
 use turborepo_repository::{
-    external_resolution::{
-        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-    },
+    external_resolution::{ExternalResolutionData, ExternalResolutionDomain},
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
     package_manager::{JsPackageManager, npmrc::NpmRc},
@@ -27,6 +25,8 @@ use turborepo_repository::{
     relationships::{DependencyKind, RelationshipTarget, internal_task_dependencies},
     repo_files::RepoFiles,
 };
+
+use crate::resolution::external_dependencies;
 
 /// A JavaScript patch path that escapes, or resolves outside, the repository.
 #[derive(Debug, thiserror::Error)]
@@ -290,7 +290,7 @@ pub(crate) struct JavaScriptPruneKnowledge {
     packages: Vec<JavaScriptPrunePackage>,
     by_identity: HashMap<String, usize>,
     by_directory: HashMap<String, String>,
-    resolution_identities: HashMap<String, Arc<[ExternalPackageIdentity]>>,
+    resolved_external_dependencies: Option<HashMap<String, BTreeMap<String, String>>>,
     required_external_peers: HashMap<String, BTreeMap<String, String>>,
     workspace_dependencies: HashMap<String, HashSet<String>>,
 }
@@ -361,16 +361,14 @@ impl JavaScriptPruneKnowledge {
             packages.push(package);
         }
 
-        let mut resolution_identities = HashMap::new();
-        if let Some(ExternalResolutionData::Resolved {
-            packages: resolved, ..
-        }) = resolution_domain.map(ExternalResolutionDomain::data)
-        {
-            for package in resolved {
-                resolution_identities
-                    .insert(package.package().to_string(), package.shared_identities());
-            }
-        }
+        let resolved_external_dependencies = resolution_domain
+            .map(ExternalResolutionDomain::data)
+            .and_then(|data| match data {
+                ExternalResolutionData::Resolved { .. } => {
+                    Some(external_dependencies(knowledge, relationships))
+                }
+                _ => None,
+            });
 
         let mut required_external_peers = HashMap::new();
         for package in &packages {
@@ -452,7 +450,7 @@ impl JavaScriptPruneKnowledge {
             packages,
             by_identity,
             by_directory,
-            resolution_identities,
+            resolved_external_dependencies,
             required_external_peers,
             workspace_dependencies,
         }
@@ -464,10 +462,20 @@ impl JavaScriptPruneKnowledge {
         lockfile: &dyn Lockfile,
     ) -> Result<Vec<String>, PruneError> {
         let mut keys = HashSet::new();
-        for identity in kept_packages {
-            if let Some(identities) = self.resolution_identities.get(identity) {
-                keys.extend(identities.iter().map(|identity| identity.key().to_string()));
-            }
+        if let Some(dependencies) = &self.resolved_external_dependencies {
+            let workspaces = kept_packages
+                .iter()
+                .filter_map(|identity| {
+                    let index = self.by_identity.get(identity)?;
+                    let directory = self.packages[*index].directory.clone();
+                    let dependencies = dependencies.get(&directory)?.clone();
+                    Some((directory, dependencies))
+                })
+                .collect::<HashMap<_, _>>();
+            let closures = turborepo_lockfiles::required_all_transitive_closures_indexed(
+                lockfile, workspaces, false,
+            )?;
+            keys.extend(closures.packages.iter().map(|package| package.key.clone()));
         }
 
         for identity in kept_packages {
@@ -483,7 +491,7 @@ impl JavaScriptPruneKnowledge {
                 continue;
             };
             keys.extend(
-                turborepo_lockfiles::transitive_closure(
+                turborepo_lockfiles::required_transitive_closure(
                     lockfile,
                     &package.directory,
                     peers.clone(),

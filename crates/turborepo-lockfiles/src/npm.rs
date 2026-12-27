@@ -209,18 +209,19 @@ impl Lockfile for NpmLockfile {
         key: &str,
     ) -> Result<Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>, Error>
     {
-        let Some(pkg) = self.packages.get(key) else {
-            return Ok(None);
-        };
+        self.dependencies_from(key, self.packages.get(key).map(|pkg| pkg.dep_keys()))
+    }
 
-        let mut deps = std::collections::BTreeMap::new();
-        let mut buf = String::new();
-        for name in pkg.dep_keys() {
-            if let Some((resolved_key, version)) = self.find_dep_in_lockfile(key, name, &mut buf)? {
-                deps.insert(resolved_key, version);
-            }
-        }
-        Ok(Some(std::borrow::Cow::Owned(deps)))
+    #[tracing::instrument(skip(self))]
+    fn required_dependencies(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>, Error>
+    {
+        self.dependencies_from(
+            key,
+            self.packages.get(key).map(|pkg| pkg.required_dep_keys()),
+        )
     }
 
     fn transitive_edge_resolver(&self) -> Option<Box<dyn crate::TransitiveEdgeResolver + '_>> {
@@ -585,7 +586,7 @@ impl NpmLockfile {
         let Some(pkg) = original.get(original_key) else {
             return;
         };
-        let dep_names: Vec<String> = pkg.dep_keys().cloned().collect();
+        let dep_names: Vec<String> = pkg.required_dep_keys().cloned().collect();
 
         for dep in dep_names {
             // The version this dependency resolved to in the original tree.
@@ -696,7 +697,7 @@ impl NpmLockfile {
         };
 
         packages.iter().any(|(consumer_key, pkg)| {
-            pkg.dep_keys().any(|dep| {
+            pkg.required_dep_keys().any(|dep| {
                 dep == dep_name
                     && Self::resolve_in_map(packages, consumer_key, dep)
                         .is_some_and(|(resolved_key, _)| resolved_key == dep_key)
@@ -732,6 +733,26 @@ impl NpmLockfile {
             curr = parent;
         }
         None
+    }
+
+    fn dependencies_from<'a>(
+        &self,
+        key: &str,
+        names: Option<impl Iterator<Item = &'a String>>,
+    ) -> Result<Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>, Error>
+    {
+        let Some(names) = names else {
+            return Ok(None);
+        };
+
+        let mut deps = std::collections::BTreeMap::new();
+        let mut buf = String::new();
+        for name in names {
+            if let Some((resolved_key, version)) = self.find_dep_in_lockfile(key, name, &mut buf)? {
+                deps.insert(resolved_key, version);
+            }
+        }
+        Ok(Some(std::borrow::Cow::Owned(deps)))
     }
 
     /// Resolve a dependency name by walking up the node_modules hierarchy,
@@ -814,10 +835,19 @@ impl NpmPackage {
             .keys()
             .chain(self.dev_dependencies.keys())
             .chain(self.optional_dependencies.keys())
-            // npm does not install optional peers. A hoisted package that is
-            // only reachable through such a peer should not survive pruning
-            // (nor should its patch). Other dependency kinds above still keep
-            // the package if it is also explicitly depended on.
+            .chain(self.peer_dependencies.keys())
+    }
+
+    /// Dependencies that must be installed for this package. npm does not
+    /// install optional peers, so a hoisted package reachable only through
+    /// such a peer should not survive pruning (nor should its patch). Other
+    /// dependency kinds above still keep the package if it is also explicitly
+    /// depended on.
+    pub(crate) fn required_dep_keys(&self) -> impl Iterator<Item = &String> {
+        self.dependencies
+            .keys()
+            .chain(self.dev_dependencies.keys())
+            .chain(self.optional_dependencies.keys())
             .chain(self.peer_dependencies.keys().filter(|name| {
                 self.peer_dependencies_meta
                     .as_ref()
@@ -1019,16 +1049,41 @@ mod test {
             }
         });
         let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
-        let deps = lockfile
+        let installed = lockfile
             .all_dependencies("node_modules/node-fetch")
             .unwrap()
             .unwrap();
-        assert_eq!(deps.contains_key("node_modules/encoding"), retained);
+        assert!(installed.contains_key("node_modules/encoding"));
+        let required = lockfile
+            .required_dependencies("node_modules/node-fetch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(required.contains_key("node_modules/encoding"), retained);
         assert_eq!(
             serde_json::to_value(&lockfile).unwrap()["packages"]["node_modules/node-fetch"]
                 ["peerDependenciesMeta"],
             meta
         );
+    }
+
+    #[test]
+    fn optional_peer_absent_from_lockfile_is_not_an_installed_dependency() {
+        let json = serde_json::json!({
+            "lockfileVersion": 4,
+            "packages": {
+                "node_modules/node-fetch": {
+                    "version": "2.7.0",
+                    "peerDependencies": {"encoding": "^0.1.0"},
+                    "peerDependenciesMeta": {"encoding": {"optional": true}}
+                }
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let installed = lockfile
+            .all_dependencies("node_modules/node-fetch")
+            .unwrap()
+            .unwrap();
+        assert!(!installed.contains_key("node_modules/encoding"));
     }
 
     #[test_case::test_case("dependencies")]
@@ -1067,16 +1122,12 @@ mod test {
         });
         let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
         let dependencies = lockfile.packages[workspace].dependencies.clone();
-        let closures = crate::all_transitive_closures(
-            &lockfile,
-            HashMap::from([(workspace.to_string(), dependencies)]),
-            false,
-        )
-        .unwrap();
-        let packages = closures[workspace]
-            .iter()
-            .map(|package| package.key.clone())
-            .collect::<Vec<_>>();
+        let packages =
+            crate::required_transitive_closure(&lockfile, workspace, dependencies, false)
+                .unwrap()
+                .into_iter()
+                .map(|package| package.key)
+                .collect::<Vec<_>>();
         let pruned = lockfile
             .subgraph(&[workspace.to_string()], &packages)
             .unwrap();

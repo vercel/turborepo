@@ -191,11 +191,26 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     ) -> Result<Option<Package>, Error>;
 
     /// Given a lockfile key return all (prod/dev/optional) direct dependencies
-    /// of that package.
+    /// of that package, including peers whose target is present in the
+    /// lockfile even when the peer is optional.
     fn all_dependencies(
         &self,
         key: &str,
     ) -> Result<Option<Cow<'_, BTreeMap<String, String>>>, Error>;
+
+    /// Given a lockfile key return the direct dependencies that must be
+    /// installed for it, omitting edges the package manager does not install.
+    ///
+    /// npm does not install optional peers. Pruning uses this graph so a
+    /// hoisted optional peer that is only reachable through such an edge is
+    /// not retained. Installed-package analysis uses
+    /// [`Lockfile::all_dependencies`] instead.
+    fn required_dependencies(
+        &self,
+        key: &str,
+    ) -> Result<Option<Cow<'_, BTreeMap<String, String>>>, Error> {
+        self.all_dependencies(key)
+    }
 
     /// Given a list of workspace packages and external packages that are
     /// dependencies of the workspace packages, produce a lockfile that only
@@ -353,6 +368,27 @@ pub trait TransitiveEdgeResolver: Sync {
     }
 }
 
+/// Which dependency edges a closure walk follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DependencyTraversal {
+    /// Every edge to a package present in the lockfile, including optional
+    /// peers installed by another workspace.
+    Installed,
+    /// Only edges the package manager must install for the closure's packages.
+    Required,
+}
+
+fn dependencies_for_traversal<'a, L: Lockfile + ?Sized>(
+    lockfile: &'a L,
+    key: &str,
+    traversal: DependencyTraversal,
+) -> Result<Option<Cow<'a, BTreeMap<String, String>>>, Error> {
+    match traversal {
+        DependencyTraversal::Installed => lockfile.all_dependencies(key),
+        DependencyTraversal::Required => lockfile.required_dependencies(key),
+    }
+}
+
 /// Takes a lockfile, and a map of workspace directory paths -> (package name,
 /// version) and calculates the transitive closures for all of them
 pub(crate) fn all_transitive_closures<L: Lockfile + ?Sized>(
@@ -384,10 +420,26 @@ pub fn all_transitive_closures_sorted<L: Lockfile + ?Sized>(
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
 ) -> Result<SortedClosures, Error> {
-    if let Some(closures) = shared_dp_closures(lockfile, &workspaces, ignore_missing_packages)? {
+    all_transitive_closures_sorted_with(
+        lockfile,
+        workspaces,
+        ignore_missing_packages,
+        DependencyTraversal::Installed,
+    )
+}
+
+fn all_transitive_closures_sorted_with<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
+) -> Result<SortedClosures, Error> {
+    if let Some(closures) =
+        shared_dp_closures(lockfile, &workspaces, ignore_missing_packages, traversal)?
+    {
         return Ok(closures.into_sorted());
     }
-    legacy_sorted_closures(lockfile, workspaces, ignore_missing_packages)
+    legacy_sorted_closures(lockfile, workspaces, ignore_missing_packages, traversal)
 }
 
 /// Per-workspace transitive closures in index form: one package table sorted
@@ -468,13 +520,45 @@ pub fn all_transitive_closures_indexed<L: Lockfile + ?Sized>(
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
 ) -> Result<IndexedClosures, Error> {
-    if let Some(closures) = shared_dp_closures(lockfile, &workspaces, ignore_missing_packages)? {
+    all_transitive_closures_indexed_with(
+        lockfile,
+        workspaces,
+        ignore_missing_packages,
+        DependencyTraversal::Installed,
+    )
+}
+
+/// Like [`all_transitive_closures_indexed`], but follows only the dependencies
+/// pruning must install. npm optional peers are omitted.
+pub fn required_all_transitive_closures_indexed<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+) -> Result<IndexedClosures, Error> {
+    all_transitive_closures_indexed_with(
+        lockfile,
+        workspaces,
+        ignore_missing_packages,
+        DependencyTraversal::Required,
+    )
+}
+
+fn all_transitive_closures_indexed_with<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
+) -> Result<IndexedClosures, Error> {
+    if let Some(closures) =
+        shared_dp_closures(lockfile, &workspaces, ignore_missing_packages, traversal)?
+    {
         return Ok(closures);
     }
     Ok(IndexedClosures::from_sorted(legacy_sorted_closures(
         lockfile,
         workspaces,
         ignore_missing_packages,
+        traversal,
     )?))
 }
 
@@ -486,6 +570,7 @@ fn shared_dp_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: &HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
 ) -> Result<Option<IndexedClosures>, Error> {
     if workspaces.len() <= 1 {
         return Ok(None);
@@ -498,6 +583,7 @@ fn shared_dp_closures<L: Lockfile + ?Sized>(
         resolver.as_ref(),
         workspaces,
         ignore_missing_packages,
+        traversal,
     )
 }
 
@@ -505,6 +591,7 @@ fn legacy_sorted_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
 ) -> Result<SortedClosures, Error> {
     let resolve_cache: ResolveCache = DashMap::default();
     let deps_cache: DepsCache = DashMap::default();
@@ -517,6 +604,7 @@ fn legacy_sorted_closures<L: Lockfile + ?Sized>(
                 &workspace,
                 unresolved_deps,
                 ignore_missing_packages,
+                traversal,
                 &resolve_cache,
                 &deps_cache,
                 &interner,
@@ -535,6 +623,40 @@ pub fn transitive_closure<L: Lockfile + ?Sized>(
     unresolved_deps: BTreeMap<String, String>,
     ignore_missing_packages: bool,
 ) -> Result<HashSet<Package>, Error> {
+    transitive_closure_with(
+        lockfile,
+        workspace_path,
+        unresolved_deps,
+        ignore_missing_packages,
+        DependencyTraversal::Installed,
+    )
+}
+
+/// Like [`transitive_closure`], but follows only the dependencies pruning must
+/// install. npm optional peers are omitted.
+#[tracing::instrument(skip_all)]
+pub fn required_transitive_closure<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspace_path: &str,
+    unresolved_deps: BTreeMap<String, String>,
+    ignore_missing_packages: bool,
+) -> Result<HashSet<Package>, Error> {
+    transitive_closure_with(
+        lockfile,
+        workspace_path,
+        unresolved_deps,
+        ignore_missing_packages,
+        DependencyTraversal::Required,
+    )
+}
+
+fn transitive_closure_with<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspace_path: &str,
+    unresolved_deps: BTreeMap<String, String>,
+    ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
+) -> Result<HashSet<Package>, Error> {
     let resolve_cache: ResolveCache = DashMap::default();
     let deps_cache: DepsCache = DashMap::default();
     let interner = PackageInterner::default();
@@ -543,17 +665,23 @@ pub fn transitive_closure<L: Lockfile + ?Sized>(
         workspace_path,
         unresolved_deps,
         ignore_missing_packages,
+        traversal,
         &resolve_cache,
         &deps_cache,
         &interner,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the closure walk threads shared caches and the traversal mode"
+)]
 fn transitive_closure_cached<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspace_path: &str,
     unresolved_deps: BTreeMap<String, String>,
     ignore_missing_packages: bool,
+    traversal: DependencyTraversal,
     resolve_cache: &ResolveCache,
     deps_cache: &DepsCache,
     interner: &PackageInterner,
@@ -561,6 +689,7 @@ fn transitive_closure_cached<L: Lockfile + ?Sized>(
     let mut ctx = ClosureContext {
         lockfile,
         workspace_path,
+        traversal,
         resolve_cache,
         deps_cache,
         interner,
@@ -581,6 +710,7 @@ fn transitive_closure_cached<L: Lockfile + ?Sized>(
 struct ClosureContext<'a, L: Lockfile + ?Sized> {
     lockfile: &'a L,
     workspace_path: &'a str,
+    traversal: DependencyTraversal,
     resolve_cache: &'a ResolveCache,
     deps_cache: &'a DepsCache,
     interner: &'a PackageInterner,
@@ -699,10 +829,9 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
                     let all_deps = if let Some(cached) = self.deps_cache.get(&id) {
                         cached.clone()
                     } else {
-                        let deps = self
-                            .lockfile
-                            .all_dependencies(&pkg.key)?
-                            .map(|cow| Arc::new(cow.into_owned()));
+                        let deps =
+                            dependencies_for_traversal(self.lockfile, &pkg.key, self.traversal)?
+                                .map(|cow| Arc::new(cow.into_owned()));
                         self.deps_cache.insert(id, deps.clone());
                         deps
                     };
