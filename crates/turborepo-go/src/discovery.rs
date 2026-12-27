@@ -61,6 +61,8 @@ pub(super) struct GoModModuleRef {
 struct GoListImports {
     #[serde(default, rename = "ImportPath")]
     import_path: String,
+    #[serde(default, rename = "Name")]
+    name: String,
     #[serde(default, rename = "Module")]
     module: Option<GoModModule>,
     #[serde(default, rename = "DepOnly")]
@@ -531,7 +533,7 @@ pub(super) fn module_imports(
     probe_env: &ProbeEnv,
 ) -> Option<ModuleImports> {
     const COMMAND: &str = "go list -e -mod=readonly -deps -test \
-                           -json=ImportPath,Module,DepOnly,ForTest,Imports,TestImports,\
+                           -json=ImportPath,Name,Module,DepOnly,ForTest,Imports,TestImports,\
                            XTestImports,Error ./...";
 
     let output = run_go(
@@ -542,7 +544,7 @@ pub(super) fn module_imports(
             "-mod=readonly",
             "-deps",
             "-test",
-            "-json=ImportPath,Module,DepOnly,ForTest,Imports,TestImports,XTestImports,Error",
+            "-json=ImportPath,Name,Module,DepOnly,ForTest,Imports,TestImports,XTestImports,Error",
             "./...",
         ],
         COMMAND,
@@ -569,7 +571,11 @@ pub(super) fn module_imports(
         if synthetic_test {
             continue;
         }
-        if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {
+        let synthetic_test_binary =
+            package.name == "main" && package.import_path.ends_with(".test");
+        if !synthetic_test_binary
+            && let (Some(module), false) = (&package.module, package.import_path.is_empty())
+        {
             providers.insert(package.import_path, module.path.clone());
         }
         if !package.dep_only {
