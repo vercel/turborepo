@@ -164,7 +164,7 @@ fn mock_aggregate_package_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGra
         .unwrap();
     runtime
         .block_on(
-            PackageGraph::builder_optional(repo_root, None)
+            turborepo_javascript::graph_builder_optional(repo_root, None)
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
@@ -259,7 +259,7 @@ fn stub_io_package_graph(
         .build()
         .unwrap();
     rt.block_on(
-        PackageGraph::builder(repo_root, PackageJson::default())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(HashMap::new()))
@@ -279,7 +279,7 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
         .unwrap();
     let package_graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&repo_root, None)
+            turborepo_javascript::graph_builder_optional(&repo_root, None)
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
@@ -328,7 +328,7 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
 
     let graph_with_root = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(HashMap::new()))
@@ -356,7 +356,7 @@ fn memberless_pure_cargo_preserves_root_task_namespace() {
         .unwrap();
     let package_graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&repo_root, None)
+            turborepo_javascript::graph_builder_optional(&repo_root, None)
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .build(),
@@ -431,7 +431,7 @@ fn mock_package_graph(
         .unwrap();
 
     rt.block_on(
-        PackageGraph::builder(repo_root, PackageJson::default())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(jsons))

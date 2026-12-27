@@ -948,7 +948,7 @@ mod test {
                 .build()
                 .unwrap();
             rt.block_on(
-                PackageGraph::builder(turbo_root, Default::default())
+                turborepo_javascript::graph_builder(turbo_root, Default::default())
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1614,7 +1614,7 @@ mod test {
                 .build()
                 .unwrap();
             rt.block_on(
-                PackageGraph::builder(turbo_root, Default::default())
+                turborepo_javascript::graph_builder(turbo_root, Default::default())
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1655,7 +1655,7 @@ mod test {
             .build()
             .unwrap()
             .block_on(
-                PackageGraph::builder_optional(turbo_root, root_package_json)
+                turborepo_javascript::graph_builder_optional(turbo_root, root_package_json)
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1924,7 +1924,7 @@ mod test {
             .then(|| Relationship::internal("rust-pkg", DependencyKind::Production))
             .into_iter()
             .collect();
-        let mut builder = PackageGraph::builder(&root, PackageJson::default())
+        let mut builder = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::pnpm6()))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {

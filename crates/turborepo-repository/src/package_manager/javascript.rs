@@ -91,7 +91,7 @@ impl LockfileFormat {
     }
 
     #[tracing::instrument(skip(self, root_package_json, repo_files, globs))]
-    pub(crate) fn read_lockfile_with_globs(
+    pub fn read_lockfile_with_globs(
         self,
         root_path: &AbsoluteSystemPath,
         root_package_json: &PackageJson,
@@ -672,7 +672,7 @@ impl JsPackageManager {
     }
 
     #[tracing::instrument(skip(self, root_package_json, repo_files, globs))]
-    pub(crate) fn read_lockfile_with_globs(
+    pub fn read_lockfile_with_globs(
         &self,
         root_path: &AbsoluteSystemPath,
         root_package_json: &PackageJson,

@@ -242,6 +242,7 @@ pub(super) fn package_tasks_with_tests(
             .filter(|t| matches!(t, TestTarget::Integration(_)))
             .count()
             > 1;
+    let parent_name = test.name().to_string();
     for target in targets {
         let is_integration = matches!(target, TestTarget::Integration(_));
         let (name, args, batch) = match target {
@@ -266,7 +267,7 @@ pub(super) fn package_tasks_with_tests(
                 continue;
             }
         };
-        let variant = test
+        let mut variant = test
             .command_variant(name.clone(), &args)
             .with_harness_arguments(&skips);
         if let Some(batch) = batch {
@@ -276,6 +277,7 @@ pub(super) fn package_tasks_with_tests(
             } else {
                 unit_members.push(name);
             }
+            variant.set_expansion_parent(parent_name.clone());
             individual.push(variant);
         } else {
             children.push(variant);

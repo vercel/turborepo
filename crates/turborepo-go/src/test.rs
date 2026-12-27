@@ -1,11 +1,8 @@
 use std::{fs, time::Instant};
 
 use turborepo_repository::{
-    discovery::DiscoveryResponse,
-    package_graph::{PackageGraph, PackageName},
-    package_json::PackageJson,
-    package_manager::JsPackageManager,
-    test_support::StaticPackageDiscovery,
+    discovery::DiscoveryResponse, package_graph::PackageName, package_json::PackageJson,
+    package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
 };
 
 use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
@@ -3106,7 +3103,7 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
 
     // A pure Go repository has no root `package.json` at all, so the graph
     // is built without a JavaScript root scope.
-    let graph = PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(std::sync::Arc::new(contributor))
         .build()
@@ -3215,7 +3212,7 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
             PackageJson::from_value(serde_json::json!({ "name": "@repo/lib" })).unwrap(),
         ),
     ]);
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {
@@ -3279,7 +3276,7 @@ async fn contribution_reports_go_identity_collisions_with_both_manifests() {
         prune: None,
     };
 
-    let error = PackageGraph::builder_optional(&root, None)
+    let error = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(std::sync::Arc::new(contributor))
         .build()
@@ -3329,7 +3326,7 @@ async fn go_module_and_javascript_package_can_share_a_name() {
         PackageJson::from_value(serde_json::json!({ "name": "js-pkg" })).unwrap(),
     )]);
 
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {
