@@ -815,6 +815,30 @@ pub(super) fn internal_target_for_import<'a>(
     best.map(|(_, target, _)| target)
 }
 
+/// Whether `from` already reaches `to` through task-ordering edges.
+fn ordering_reaches(adjacency: &HashMap<String, HashSet<String>>, from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut pending = vec![from];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        let Some(dependencies) = adjacency.get(node) else {
+            continue;
+        };
+        for dependency in dependencies {
+            if dependency == to {
+                return true;
+            }
+            pending.push(dependency.as_str());
+        }
+    }
+    false
+}
+
 pub(super) fn relationships_from_mod_graph(
     graph: &str,
     module_paths: &HashSet<String>,
@@ -1106,10 +1130,36 @@ pub(super) fn discover_workspace_with_env(
     let graph = go_mod_graph(repo_root, probe_env)?;
     let mut relationship_map =
         relationships_from_mod_graph(&graph, &member_paths, &replacement_targets)?;
-    for (module, imports) in modules.iter_mut().zip(module_import_sets) {
-        let mut relationships = relationship_map
+    for module in &mut modules {
+        module.relationships = relationship_map
             .remove(&module.module_path)
             .unwrap_or_default();
+    }
+    let mut ordering_adjacency: HashMap<String, HashSet<String>> = HashMap::new();
+    for module in &modules {
+        let source = module.package_name();
+        for relationship in &module.relationships {
+            if relationship.orders_tasks()
+                && let RelationshipTarget::Internal(target) = relationship.target()
+            {
+                ordering_adjacency
+                    .entry(source.to_string())
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+    }
+    let mut module_order = (0..modules.len()).collect::<Vec<_>>();
+    module_order.sort_by(|&left, &right| {
+        modules[left]
+            .package_name()
+            .cmp(modules[right].package_name())
+    });
+    for index in module_order {
+        let module = &mut modules[index];
+        let imports = module_import_sets[index].take();
+        let source = module.package_name().to_string();
+        let mut relationships = std::mem::take(&mut module.relationships);
         let mut seen = relationships
             .iter()
             .filter_map(|relationship| match relationship.target() {
@@ -1132,7 +1182,19 @@ pub(super) fn discover_workspace_with_env(
                         continue;
                     }
                     let name = package_name(target).to_string();
-                    if seen.insert(name.clone()) {
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    if ordering_reaches(&ordering_adjacency, &name, &source) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
+                    } else {
+                        ordering_adjacency
+                            .entry(source.clone())
+                            .or_default()
+                            .insert(name.clone());
                         relationships
                             .push(Relationship::internal(name, DependencyKind::Production));
                     }

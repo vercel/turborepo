@@ -643,6 +643,141 @@ fn models_internal_relationships_from_workspace_imports_without_require_edges() 
 }
 
 #[test]
+fn workspace_test_imports_do_not_close_task_ordering_cycles() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/a",
+                "example.com/a",
+                "module example.com/a\n\ngo 1.22\n",
+            ),
+            ("packages/b", "example.com/b", ""),
+        ],
+    );
+    join_relative_path(&root, "apps/a")
+        .unwrap()
+        .join_component("a.go")
+        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
+        .unwrap();
+    let b_dir = join_relative_path(&root, "packages/b").unwrap();
+    b_dir
+        .join_component("b.go")
+        .create_with_contents("package b\n")
+        .unwrap();
+    b_dir
+        .join_component("b_test.go")
+        .create_with_contents("package b_test\n\nimport _ \"example.com/a\"\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let a = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/a")
+        .expect("a module");
+    let b = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/b")
+        .expect("b module");
+    assert_eq!(a.relationships.len(), 1);
+    assert_eq!(
+        a.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
+    );
+    assert!(a.relationships[0].orders_tasks());
+    assert_eq!(b.relationships.len(), 1);
+    assert_eq!(
+        b.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
+    );
+    assert!(!b.relationships[0].orders_tasks());
+    let a_ordering =
+        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
+    assert_eq!(a_ordering.len(), 1);
+    assert_eq!(a_ordering[0].0, "b");
+    assert!(
+        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_production_import_cycles_do_not_add_ordering_cycles() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/a",
+                "example.com/a",
+                "module example.com/a\n\ngo 1.22\n",
+            ),
+            ("packages/b", "example.com/b", ""),
+        ],
+    );
+    let a_dir = join_relative_path(&root, "apps/a").unwrap();
+    a_dir
+        .join_component("a.go")
+        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
+        .unwrap();
+    a_dir.join_component("sub").create_dir_all().unwrap();
+    a_dir
+        .join_components(&["sub", "sub.go"])
+        .create_with_contents("package sub\n")
+        .unwrap();
+    join_relative_path(&root, "packages/b")
+        .unwrap()
+        .join_component("b.go")
+        .create_with_contents("package b\n\nimport _ \"example.com/a/sub\"\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let a = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/a")
+        .expect("a module");
+    let b = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/b")
+        .expect("b module");
+    assert_eq!(a.relationships.len(), 1);
+    assert_eq!(
+        a.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
+    );
+    assert!(a.relationships[0].orders_tasks());
+    assert_eq!(b.relationships.len(), 1);
+    assert_eq!(
+        b.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
+    );
+    assert!(!b.relationships[0].orders_tasks());
+    let a_ordering =
+        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
+    assert_eq!(a_ordering.len(), 1);
+    assert_eq!(a_ordering[0].0, "b");
+    assert!(
+        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
+            .is_empty()
+    );
+}
+
+#[test]
 fn incomplete_import_metadata_falls_back_to_all_workspace_members() {
     if !turborepo_testkit::require_tool("go") {
         return;
@@ -745,6 +880,40 @@ fn import_targets_match_module_prefixes_on_segment_boundaries() {
     assert_eq!(
         internal_target_for_import("example.com/lib/plugin", &modules, &replacements, &external),
         None
+    );
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/lib/plugin/sub",
+            &modules,
+            &replacements,
+            &external
+        ),
+        None
+    );
+    assert_eq!(
+        internal_target_for_import("example.com/lib/other", &modules, &replacements, &external),
+        Some("example.com/lib")
+    );
+    let alias_external = HashSet::from(["example.com/alias".to_string()]);
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/alias/sub",
+            &modules,
+            &replacements,
+            &alias_external
+        ),
+        Some("example.com/lib")
+    );
+    let nested_members = HashSet::from(["example.com/lib/plugin".to_string()]);
+    let parent_external = HashSet::from(["example.com/lib".to_string()]);
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/lib/plugin/sub",
+            &nested_members,
+            &HashMap::new(),
+            &parent_external
+        ),
+        Some("example.com/lib/plugin")
     );
 }
 
