@@ -17,7 +17,7 @@ bstr = "1.4.0"
 gix-attributes = { workspace = true, default-features = false }
 gix-index = { workspace = true, default-features = false }
 gix-object = { workspace = true, default-features = false }
-globwalk = { path = "../globwalk" }
+globwalk = { workspace = true }
 hex = { workspace = true }
 ignore = { workspace = true }
 
@@ -32,7 +32,7 @@ tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-ci = { workspace = true }
-turborepo-log = { path = "../turborepo-log" }
+turborepo-log = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-types = { workspace = true }
 which = { workspace = true }
@@ -41,4 +41,4 @@ which = { workspace = true }
 gix-index = { workspace = true, default-features = false }
 tempfile = { workspace = true }
 test-case = { workspace = true }
-turborepo-hash = { path = "../turborepo-hash" }
+turborepo-hash = { workspace = true }

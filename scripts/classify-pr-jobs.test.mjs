@@ -25,8 +25,8 @@ const NAPI_PREFIXES = computeNapiCratePrefixes(REPO_ROOT);
 
 test("computeNapiCratePrefixes includes direct and transitive turborepo-napi workspace crates", () => {
   for (const expected of [
-    "packages/turbo-repository/rust/",
-    "crates/turborepo-paths/",
+    "crates/turborepo-napi/",
+    "crates/turbopath/",
     "crates/turborepo-lockfiles/",
     "crates/turborepo-repository/",
     "crates/turborepo-scm/",
@@ -153,7 +153,7 @@ test("skips the test matrices only for known documentation paths", () => {
     "crates/turbo/README.md",
     "turborepo-tests/integration/fixtures/test.json",
     "packages/turbo-types/src/json/frameworks.json",
-    "packages/turbo-repository/rust/src/lib.rs",
+    "crates/turborepo-napi/src/lib.rs",
     "scripts/partition-rust-tests.mjs",
     "apps/docs/package.json",
     "unknown"
@@ -198,7 +198,7 @@ test("CLI classifies both sides of renames and runs everything without a base", 
     return result.stdout.trim();
   };
   git("init", "-q");
-  const napi = path.join(cwd, "packages/turbo-repository/rust");
+  const napi = path.join(cwd, "crates/turborepo-napi");
   mkdirSync(napi, { recursive: true });
   writeFileSync(
     path.join(napi, "Cargo.toml"),
@@ -235,7 +235,7 @@ test("a shallow PR merge uses its first parent even when the event base is missi
   git("init", "-q", "-b", "main");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.com");
-  const napi = path.join(source, "packages/turbo-repository/rust");
+  const napi = path.join(source, "crates/turborepo-napi");
   mkdirSync(napi, { recursive: true });
   writeFileSync(
     path.join(napi, "Cargo.toml"),

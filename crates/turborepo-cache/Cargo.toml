@@ -52,8 +52,7 @@ tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-auth = { workspace = true }
-turborepo-log = { path = "../turborepo-log" }
+turborepo-log = { workspace = true }
 turborepo-secret = { workspace = true }
 turborepo-vercel-api = { workspace = true }
 zstd = { workspace = true, features = ["zstdmt"] }

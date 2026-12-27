@@ -208,7 +208,7 @@ fn emit_graphviz_warning() -> Result<(), io::Error> {
 impl TaskPlan {
     /// The run's pre-execution hash inputs, computed on first use.
     ///
-    /// Execution hands them to the visitor; a query hashes tasks from them.
+    /// Execution hands them to the scheduler; a query hashes tasks from them.
     /// Both need the same expensive inputs, so they are computed once per run
     /// instead of per consumer.
     pub(crate) async fn hash_inputs(&self) -> Result<&RunHashInputs, TaskHashError> {
@@ -229,7 +229,7 @@ impl TaskPlan {
                 // package-count policy decides whether one is worth building.
                 let hashing_scm = match repo_index {
                     Some(index) => self.scm().clone().with_repo_index(index),
-                    None => turborepo_rayon_compat::block_in_place(|| {
+                    None => turborepo_blocking::block_in_place(|| {
                         self.scm()
                             .build_repo_index(self.pkg_dep_graph().len())
                             .map(Arc::new)
@@ -261,7 +261,7 @@ impl TaskPlan {
                 let mut external_deps_hashes = None;
 
                 let _hash_scope_span = tracing::info_span!("hash_scope").entered();
-                turborepo_rayon_compat::block_in_place(|| {
+                turborepo_blocking::block_in_place(|| {
                     rayon::scope(|s| {
                         s.spawn(|_| {
                             let _span = tracing::info_span!("calculate_file_hashes_task").entered();

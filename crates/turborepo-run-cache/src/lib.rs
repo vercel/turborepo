@@ -1206,7 +1206,7 @@ mod test {
 
     fn run_cache(repo_root: &AbsoluteSystemPathBuf) -> Arc<RunCache> {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         Arc::new(RunCache::new(
             cache,
             repo_root,
@@ -1475,7 +1475,7 @@ mod test {
         scm_state: LazyGitState,
     ) -> TaskCache {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let ui = ColorConfig::new(true);
         let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));

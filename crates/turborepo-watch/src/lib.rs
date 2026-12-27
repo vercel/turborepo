@@ -918,9 +918,10 @@ impl WatchClient {
     /// If `changed_packages` is `Some(set)`, only tasks in those packages run.
     /// If `All`, we rebuild the entire Run struct and re-run everything.
     ///
-    /// Persistent tasks are handled as fire-and-forget by the visitor in watch
-    /// mode: they run as background processes tracked by the ProcessManager
-    /// while the run itself completes after non-persistent tasks finish.
+    /// Persistent tasks are handled as fire-and-forget by the scheduler in
+    /// watch mode: they run as background processes tracked by the
+    /// ProcessManager while the run itself completes after non-persistent
+    /// tasks finish.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"

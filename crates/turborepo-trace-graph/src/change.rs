@@ -1,6 +1,7 @@
 //! The change model and `affected` report types.
 
 use serde::Serialize;
+use turborepo_trace_core::LangTraits;
 
 use crate::{
     view::{NodeId, PackageId},
@@ -518,6 +519,10 @@ impl AffectedOptions {
     ///
     /// With [`strict`](AffectedOptions::strict), probed and ignored records are
     /// open.
+    ///
+    /// The languages the rows name are the traits of
+    /// [`turborepo_trace_core::LangTraits`]: a language is only ever asked by
+    /// the question it answers.
     pub fn disposition(&self, u: &crate::view::Uncertainty<'_>, lang: Option<&str>) -> Disposition {
         if u.is_covered() {
             return Disposition::Scoped;
@@ -533,10 +538,11 @@ impl AffectedOptions {
             return Disposition::Open;
         }
         let read = u.effect == Effect::Read;
+        let traits = lang.map(LangTraits::of).unwrap_or_default();
         match u.kind {
-            UncertaintyKind::UnresolvedSpecifier if lang == Some("js") => Disposition::Probed,
+            UncertaintyKind::UnresolvedSpecifier if traits.probes_unresolved => Disposition::Probed,
             UncertaintyKind::UnresolvedSpecifier
-                if lang == Some("python") && self.python_declared =>
+                if traits.declares_unresolved && self.python_declared =>
             {
                 Disposition::Probed
             }
@@ -544,7 +550,7 @@ impl AffectedOptions {
             // recorded the probe. A diagnostic of a command (no reference, no probe) stays
             // open.
             UncertaintyKind::UnresolvedSpecifier
-                if lang == Some("shell") && u.effect != Effect::None && u.origin != Origin::Cwd =>
+                if traits.script_probes && u.effect != Effect::None && u.origin != Origin::Cwd =>
             {
                 Disposition::Probed
             }
@@ -564,7 +570,7 @@ impl AffectedOptions {
             UncertaintyKind::GeneratedFile => Disposition::Ignored,
             // The JS environment registry removes the reads it could resolve.
             // The remaining paths can point inside the repository.
-            UncertaintyKind::EnvDependent if read && lang == Some("js") => Disposition::Open,
+            UncertaintyKind::EnvDependent if read && traits.open_env_reads => Disposition::Open,
             UncertaintyKind::EnvDependent if read => Disposition::Ignored,
             UncertaintyKind::ComputedSpecifier
                 if read && matches!(u.origin, Origin::Env | Origin::Argv) =>
@@ -577,13 +583,13 @@ impl AffectedOptions {
             UncertaintyKind::ComputedSpecifier
             | UncertaintyKind::CwdDependent
             | UncertaintyKind::PatternTooBroad
-                if read && self.named && matches!(lang, Some("js" | "go" | "rust")) =>
+                if read && self.named && traits.named_reads =>
             {
                 Disposition::Named
             }
             // A module load whose target is not known: the module system resolves it from
             // the loading file's package, so the declared packages bound it.
-            _ if u.effect == Effect::Load && self.loads_declared && lang == Some("js") => {
+            _ if u.effect == Effect::Load && self.loads_declared && traits.declared_loads => {
                 Disposition::Declared
             }
             _ => Disposition::Open,

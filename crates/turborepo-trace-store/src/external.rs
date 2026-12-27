@@ -24,7 +24,7 @@
 
 use std::path::PathBuf;
 
-use turborepo_trace_core::{Edge, RefFlags, RefKind, Target};
+use turborepo_trace_core::{Edge, LangTraits, RefFlags, RefKind, Target};
 
 use crate::{
     build::TargetCx,
@@ -52,12 +52,10 @@ pub(crate) fn read_flags<'p>(
     kind: RefKind,
     mut targets: impl Iterator<Item = &'p std::path::Path>,
 ) -> RefFlags {
-    let exts: &[&str] = match lang {
-        Some("python") => &["py", "pyi", "pyw"],
-        Some("go") => &["go"],
-        Some("rust") => &["rs"],
-        _ => return RefFlags::empty(),
-    };
+    let exts: &[&str] = lang.map_or(&[], |l| LangTraits::of(l).source_extensions);
+    if exts.is_empty() {
+        return RefFlags::empty();
+    }
     let data = match kind {
         RefKind::FsRead | RefKind::FsReadDir | RefKind::Asset => true,
         RefKind::Embed => !targets.any(|p| {

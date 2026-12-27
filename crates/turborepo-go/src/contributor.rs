@@ -76,7 +76,7 @@ impl GoContributor {
     pub(super) async fn discover_package_scopes_inner(
         &self,
     ) -> Result<DiscoveredPackageScopes, toolchain::Error> {
-        turborepo_rayon_compat::block_in_place(|| {
+        turborepo_blocking::block_in_place(|| {
             scope_inventory::discover_package_scopes(&self.repo_root)
         })
         .map_err(|error| toolchain::Error::Failed(Box::new(error)))
@@ -222,16 +222,16 @@ impl RepositoryContributor for GoContributor {
 
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
-            let workspace = turborepo_rayon_compat::block_in_place(|| {
+            let workspace = turborepo_blocking::block_in_place(|| {
                 discover_workspace_with_env(&self.repo_root, &self.probe_env)
             })
             .map_err(contribution_failure)?;
-            let environment = turborepo_rayon_compat::block_in_place(|| {
+            let environment = turborepo_blocking::block_in_place(|| {
                 go_environment(&self.repo_root, &self.probe_env)
             })
             .map_err(contribution_failure)?;
             contributed_packages(&self.repo_root, workspace, &environment, || {
-                turborepo_rayon_compat::block_in_place(|| {
+                turborepo_blocking::block_in_place(|| {
                     go_toolchain_identity(&self.repo_root, &environment, &self.probe_env)
                 })
             })
