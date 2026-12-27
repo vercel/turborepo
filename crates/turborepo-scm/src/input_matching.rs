@@ -667,6 +667,30 @@ impl CompiledEffectiveInputs {
 
     /// Remaining explicit input or tracked output suffixes below `link`, for
     /// propagating relevance through chains of ignored symlinks.
+    /// Resolved explicit input patterns, used to decide whether symlink
+    /// discovery must descend into ignored directories.
+    pub fn explicit_probe_patterns(&self) -> Vec<&str> {
+        let mut patterns = Vec::new();
+        patterns.extend(
+            self.declared
+                .startup
+                .inclusion_patterns
+                .iter()
+                .map(String::as_str),
+        );
+        patterns.extend(
+            self.declared
+                .jit
+                .inclusion_patterns
+                .iter()
+                .map(String::as_str),
+        );
+        if let Some(overrides) = self.declared.authored_overrides.as_ref() {
+            patterns.extend(overrides.inclusion_patterns.iter().map(String::as_str));
+        }
+        patterns
+    }
+
     pub fn explicit_link_suffixes(&self, link: &str) -> Vec<String> {
         let mut suffixes = Vec::new();
         self.declared

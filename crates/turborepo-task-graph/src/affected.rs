@@ -112,7 +112,6 @@ pub fn match_tasks_against_changed_files(
         let has_explicit_inputs = !inputs.declared.globs.is_empty()
             || !inputs.declared.derived_globs.is_empty()
             || !inputs.declared.jit_globs.is_empty();
-        scan_ignored_links |= has_explicit_inputs;
         let has_patterns = has_explicit_inputs || !inputs.tracked_outputs.inclusions.is_empty();
 
         let cache_key = (pkg_str.clone(), inputs);
@@ -135,6 +134,19 @@ pub fn match_tasks_against_changed_files(
             compiled_cache.insert(cache_key, idx);
             idx
         };
+        if has_explicit_inputs
+            && compiled_inputs[compiled_idx]
+                .explicit_probe_patterns()
+                .iter()
+                .any(|pattern| {
+                    pattern.split('/').any(|part| {
+                        part == "node_modules"
+                            || (part.starts_with('.') && part != "." && part != "..")
+                    })
+                })
+        {
+            scan_ignored_links = true;
+        }
         tasks.push((
             task_id.clone(),
             pkg_str,
