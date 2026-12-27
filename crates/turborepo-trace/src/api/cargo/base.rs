@@ -62,7 +62,13 @@ impl TestPlan {
     fn feature_changes(&self, root: &Path, git: &GitBase) -> Option<BTreeSet<String>> {
         let tmp = base_manifests(root, git)?;
         let dir = tmp.path().canonicalize().ok()?;
-        let old = UnitGraph::load(root, &dir.join("Cargo.toml"), &self.probe_env).ok()?;
+        let old = UnitGraph::load_excluding(
+            root,
+            &dir.join("Cargo.toml"),
+            &self.probe_env,
+            &self.excluded,
+        )
+        .ok()?;
         let before = old.by_root(&dir)?;
         let after = self.graph.by_root(&self.cargo_root)?;
         Some(

@@ -119,7 +119,7 @@ impl TestFilters {
             .chain(filters.skip.iter())
             .map(String::len)
             .sum();
-        if total_filter_bytes > 64 * 1024 {
+        if total_filter_bytes > 4 * 1024 {
             return Err(Error::TestFilters(
                 "workspace test filters are too large".into(),
             ));
