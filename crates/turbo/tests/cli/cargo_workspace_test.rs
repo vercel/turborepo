@@ -224,7 +224,10 @@ name = "rust-workspace"
         dir.join("turbo.json"),
         r#"{
   "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": { "experimentalCargoWorkspaces": true },
+  "futureFlags": {
+    "experimentalCargoWorkspaces": true,
+    "affectedUsingTaskInputs": false
+  },
   "tasks": { "build": {} }
 }"#,
     )
@@ -576,6 +579,37 @@ fn test_cargo_packages_in_task_graph() {
     let expected_output = format!("../../target/debug/{output_name}");
     assert_eq!(cargo_outputs, [expected_output.as_str()]);
     assert!(cargo_outputs.iter().all(|output| !output.contains('*')));
+}
+
+#[test]
+fn test_affected_selects_root_cargo_package_after_source_edit() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_root_package(dir);
+
+    fs::write(
+        dir.join("src/main.rs"),
+        "fn main() { println!(\"changed\"); }\n",
+    )
+    .unwrap();
+
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--affected", "--dry=json"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    assert_command_success(&output, "root package affected dry run");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let task_ids: Vec<_> = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|task| task["taskId"].as_str())
+        .collect();
+    assert!(
+        task_ids.contains(&"root-app#build"),
+        "a source-only edit to a root Cargo package must select its tasks: {task_ids:?}"
+    );
 }
 
 #[test]

@@ -59,10 +59,14 @@ impl DefaultPackageChangeMapper {
                 continue;
             }
             let package_path = context.directory();
-            // A package whose directory is the repo root would vacuously
-            // match every file. Only the Root package may claim root-level
-            // files, via the fallback.
-            if package_path.components().next().is_none() {
+            // The root JavaScript package is the synthetic root namespace `//`,
+            // not a separate workspace. A discovered `package.json` scope at
+            // the repository root duplicates it, so only native root packages
+            // are indexed there. The ancestor walk is deepest-first, so a root
+            // owner claims only files no nested package claims.
+            if package_path.components().next().is_none()
+                && context.task_contract().is_package_json_scope()
+            {
                 continue;
             }
             package_dirs
@@ -216,6 +220,26 @@ impl PackageChangeMapper for GlobalDepsPackageChangeMapper {
                     file: path.to_owned(),
                 },
             )]),
+            // A file owned at the repository root is also claimed by the root
+            // Turbo namespace, alongside any root native package owners.
+            PackageMapping::Packages(mut packages) => {
+                let root_level = packages
+                    .first()
+                    .is_some_and(|(package, _)| package.path.components().next().is_none());
+                let has_root_namespace = packages
+                    .iter()
+                    .any(|(package, _)| package.name == PackageName::Root);
+                if root_level && !has_root_namespace {
+                    packages.push((
+                        WorkspacePackage::root(),
+                        PackageInclusionReason::FileChanged {
+                            file: path.to_owned(),
+                        },
+                    ));
+                    packages.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
+                }
+                PackageMapping::Packages(packages)
+            }
             result => result,
         }
     }

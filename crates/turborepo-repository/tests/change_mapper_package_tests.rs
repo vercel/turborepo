@@ -70,12 +70,11 @@ mod tests {
         Ok(())
     }
 
-    /// A package whose directory is the repository root must never claim
-    /// files during change mapping: the component-zip membership check is
-    /// vacuously true for a zero-component package path, so such a package
-    /// would nondeterministically steal every changed file from the real
-    /// packages (package iteration order picks the winner). Only the Root
-    /// package may claim root-level files, via the fallback.
+    /// A root-directory `package.json` scope must not claim files during
+    /// change mapping: the root JavaScript package is the synthetic `//`
+    /// namespace, and a separate package.json scope at the repository root
+    /// would steal root-level files from the root fallback. Native root
+    /// packages are distinct and own root-level files.
     #[tokio::test]
     async fn root_directory_package_does_not_claim_files() -> Result<(), anyhow::Error> {
         let repo_root = tempdir()?;
@@ -136,6 +135,137 @@ mod tests {
         assert!(
             packages.keys().all(|p| p.name.as_ref() != "rooted-pkg"),
             "root-level files must not map to a root-directory package, got {packages:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_native_package_owns_root_files() -> Result<(), anyhow::Error> {
+        use std::sync::Arc;
+
+        use turborepo_repository::toolchain::{
+            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+            ToolchainId, WorkspaceRoot,
+        };
+
+        struct RootNativeContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+        impl RepositoryContributor for RootNativeContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::RUST
+            }
+            fn discover_packages(
+                &self,
+            ) -> Result<DiscoveredPackages, turborepo_repository::toolchain::Error> {
+                Ok(DiscoveredPackages::new(
+                    vec![
+                        DiscoveredPackage::package(
+                            Some("root-app".to_string()),
+                            self.root.join_component("Cargo.toml"),
+                        ),
+                        DiscoveredPackage::package(
+                            Some("lib-a".to_string()),
+                            self.root
+                                .join_components(&["crates", "lib-a", "Cargo.toml"]),
+                        ),
+                    ],
+                    vec![WorkspaceRoot::new("cargo", self.root.clone())],
+                ))
+            }
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<DiscoveredPackageScopes, turborepo_repository::toolchain::Error>
+            {
+                let output = self.discover_packages()?;
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ))
+            }
+        }
+
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let write = |rel: &[&str], contents: &str| -> Result<(), anyhow::Error> {
+            let path = root.join_components(rel);
+            path.ensure_dir()?;
+            path.create_with_contents(contents)?;
+            Ok(())
+        };
+        write(&["Cargo.toml"], "[package]\nname = \"root-app\"\n")?;
+        write(&["src", "lib.rs"], "")?;
+        write(
+            &["crates", "lib-a", "Cargo.toml"],
+            "[package]\nname = \"lib-a\"\n",
+        )?;
+        write(&["crates", "lib-a", "src", "lib.rs"], "")?;
+
+        let graph = turborepo_javascript::graph_builder_optional(root, None)
+            .with_package_jsons(Some(std::collections::HashMap::new()))
+            .with_contributor(Arc::new(RootNativeContributor {
+                root: root.to_owned(),
+            }))
+            .build()
+            .await?;
+
+        let root_source =
+            AnchoredSystemPathBuf::try_from(["src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR))?;
+        let PackageMapping::Packages(mapped) =
+            DefaultPackageChangeMapper::new(&graph).detect_package(&root_source)
+        else {
+            panic!("expected the root native package to own its source");
+        };
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|(package, _)| package.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["root-app"])
+        );
+        assert_eq!(mapped[0].0.path, AnchoredSystemPathBuf::default());
+
+        let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
+        let mapper = ChangeMapper::new(&graph, vec![], detector);
+        let PackageChanges::Some(packages) =
+            mapper.changed_packages([root_source.clone()].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected scoped package changes");
+        };
+        assert_eq!(
+            packages
+                .keys()
+                .map(|package| package.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["//", "root-app"])
+        );
+        assert_eq!(
+            packages
+                .iter()
+                .find(|(package, _)| package.name.as_str() == "root-app")
+                .map(|(package, reason)| (package.path.clone(), reason.clone())),
+            Some((
+                AnchoredSystemPathBuf::default(),
+                PackageInclusionReason::FileChanged { file: root_source }
+            ))
+        );
+
+        let nested_source = AnchoredSystemPathBuf::try_from(
+            ["crates", "lib-a", "src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR),
+        )?;
+        let PackageChanges::Some(nested) =
+            mapper.changed_packages([nested_source].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected scoped package changes");
+        };
+        assert_eq!(
+            nested
+                .keys()
+                .map(|package| package.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["lib-a"]),
+            "a deeper package must still own its files"
         );
 
         Ok(())
