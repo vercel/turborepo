@@ -914,8 +914,7 @@ impl Run<'_> {
             "config" => add_code_config(&path, out),
             "go_package" => {
                 let path = self.path_of(it);
-                let is_file =
-                    it.text.ends_with(".go") && !(r.check_dir && self.cx.fs.is_dir(&path));
+                let is_file = it.text.ends_with(".go") && !self.cx.fs.is_dir(&path);
                 let dir = if is_file { dir_of(&path) } else { path.clone() };
                 let mut exclude = Vec::new();
                 if let Some(suffix) = &r.generated {
@@ -980,7 +979,7 @@ impl Run<'_> {
                     }
                     p
                 } else {
-                    path
+                    self.path_of(it)
                 };
                 let glob = r.glob.as_deref().map(|g| render(g, it));
                 if let Some(reason) = read_outputs {

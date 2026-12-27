@@ -340,6 +340,7 @@ impl JsFile {
             .copied()
             .filter(|&c| c != u32::MAX)
             .map(|c| c as usize)
+            .filter(|&c| c > i)
     }
 
     /// 1-based line of token `i`.
