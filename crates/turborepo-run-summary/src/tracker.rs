@@ -311,7 +311,7 @@ impl RunTracker {
     #[expect(clippy::too_many_arguments)]
     #[tracing::instrument(
         skip_all,
-        fields(exit_code, global_env_mode = ?global_env_mode)
+        fields(exit_code = exit_code, global_env_mode = ?global_env_mode)
     )]
     pub async fn to_summary<'a, E, H>(
         self,
