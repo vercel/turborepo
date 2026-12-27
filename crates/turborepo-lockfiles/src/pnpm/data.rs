@@ -1611,15 +1611,12 @@ impl crate::Lockfile for PnpmLockfile {
         // `resolution_ladder`. Group the distinct `(specifier, version)`
         // entries per dependency name so the resolver can prove (per edge)
         // that every importer resolves it identically.
-        let mut importer_entries: rustc_hash::FxHashMap<&str, Vec<(&str, &str)>> =
+        let mut importer_entries: rustc_hash::FxHashMap<&str, BTreeSet<(&str, &str)>> =
             rustc_hash::FxHashMap::default();
         for importer in self.importers.values() {
             for name in importer.dependencies.all_dependency_names() {
                 if let Some(entry) = importer.dependencies.find_resolution(name) {
-                    let entries = importer_entries.entry(name).or_default();
-                    if !entries.contains(&entry) {
-                        entries.push(entry);
-                    }
+                    importer_entries.entry(name).or_default().insert(entry);
                 }
             }
         }
@@ -1643,7 +1640,7 @@ impl crate::Lockfile for PnpmLockfile {
 struct PnpmEdgeResolver<'a> {
     lockfile: &'a PnpmLockfile,
     any_workspace: &'a str,
-    importer_entries: rustc_hash::FxHashMap<&'a str, Vec<(&'a str, &'a str)>>,
+    importer_entries: rustc_hash::FxHashMap<&'a str, BTreeSet<(&'a str, &'a str)>>,
 }
 
 impl crate::TransitiveEdgeResolver for PnpmEdgeResolver<'_> {
@@ -4770,6 +4767,41 @@ snapshots:
         // Regular closure packages are still pruned normally.
         assert!(packages.contains_key("is-odd@3.0.1"));
         assert!(packages.contains_key("is-number@6.0.0"));
+    }
+
+    #[test]
+    fn test_many_unused_importers_with_distinct_entries_resolve_linearly() {
+        // Importers are contributor-controlled. Deduplicating every dependency's
+        // importer entries by scanning the entries already recorded makes resolver
+        // construction quadratic in the number of distinct (specifier, version)
+        // pairs. This many unused importers with distinct versions took 15s before
+        // the entries were indexed and 0.3s after.
+        const COUNT: usize = 50_000;
+        let mut yaml = String::from(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  apps/web: {}\n  apps/docs: {}\n",
+        );
+        for index in 0..COUNT {
+            yaml.push_str(&format!(
+                "  unused-{index}:\n    dependencies:\n      shared:\n        specifier: \
+                 ^{index}.0.0\n        version: {index}.0.0\n"
+            ));
+        }
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let workspaces = HashMap::from([
+            ("apps/web".to_string(), Map::new()),
+            ("apps/docs".to_string(), Map::new()),
+        ]);
+
+        let started = std::time::Instant::now();
+        let closures = crate::all_transitive_closures_sorted(&lockfile, workspaces, false).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(closures.len(), 2);
+        assert!(closures.values().all(Vec::is_empty));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "resolving {COUNT} unused importers took {elapsed:?}"
+        );
     }
 
     #[test]
