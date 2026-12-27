@@ -162,12 +162,33 @@ pub fn match_tasks_against_changed_files(
         result
     };
 
+    let suffix_cache: std::cell::RefCell<HashMap<String, Vec<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+    let link_suffixes = |path: &str| -> Vec<String> {
+        if let Some(suffixes) = suffix_cache.borrow().get(path) {
+            return suffixes.clone();
+        }
+        let mut suffixes = Vec::new();
+        for (_, _, _, compiled_idx, has_patterns) in &tasks {
+            if !*has_patterns {
+                continue;
+            }
+            suffixes.extend(compiled_inputs[*compiled_idx].explicit_link_suffixes(path));
+        }
+        suffixes.sort();
+        suffixes.dedup();
+        suffix_cache
+            .borrow_mut()
+            .insert(path.to_owned(), suffixes.clone());
+        suffixes
+    };
+
     let (expanded_changed, symlinks) = if changed_unix.is_empty() {
         (Vec::new(), None)
     } else {
         let scan_ignored = tasks.iter().any(|(_, _, _, _, has_patterns)| *has_patterns);
         let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), scan_ignored);
-        symlinks.mark_relevant_links(&is_relevant);
+        symlinks.mark_relevant_links(&is_relevant, &link_suffixes);
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {
             let (aliases, overflow) = symlinks.expand(file, &is_relevant);
@@ -1273,6 +1294,75 @@ mod tests {
         assert!(
             result.contains_key(&task),
             "explicit node_modules link must match its target: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_input_through_three_ignored_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        for pkg in ["app", "ui", "lib", "core"] {
+            std::fs::create_dir_all(root.join_components(&["packages", pkg]).as_std_path())
+                .unwrap();
+        }
+        std::fs::write(
+            root.join_components(&["packages", "core", "index.ts"])
+                .as_std_path(),
+            "export {}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "app", "node_modules"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../ui",
+            root.join_components(&["packages", "app", "node_modules", "ui"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "ui", "node_modules"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../lib",
+            root.join_components(&["packages", "ui", "node_modules", "lib"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "lib", "node_modules"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../core",
+            root.join_components(&["packages", "lib", "node_modules", "core"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app", "ui", "lib", "core"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(
+            task.clone(),
+            def_with_inputs(
+                &["node_modules/ui/node_modules/lib/node_modules/core/index.ts"],
+                false,
+            ),
+        )]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/core/index.ts"]),
+        )
+        .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "explicit multi-hop ignored input must select app: {result:?}"
         );
     }
 

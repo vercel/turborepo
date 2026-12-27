@@ -66,6 +66,11 @@ pub struct SymlinkAlias {
 
 pub struct SymlinkIndex {
     by_target: HashMap<String, Vec<String>>,
+    /// Each logical link path mapped to the target it resolves to.
+    link_targets: HashMap<String, String>,
+    /// Sorted logical link paths so links under a relevant target can be
+    /// found without scanning every symlink.
+    sorted_links: Vec<String>,
     /// Sorted target paths so changes to an ancestor of a target can be
     /// matched without scanning every symlink.
     targets: Vec<String>,
@@ -95,6 +100,8 @@ impl SymlinkIndex {
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
             by_target: HashMap::new(),
+            link_targets: HashMap::new(),
+            sorted_links: Vec::new(),
             targets: Vec::new(),
             lexical_targets: HashSet::new(),
             conservative_links: HashMap::new(),
@@ -227,6 +234,7 @@ impl SymlinkIndex {
                     if !ignored {
                         index.visible_targets.insert(target.clone());
                     }
+                    index.link_targets.insert(link_rel.clone(), target.clone());
                     index.by_target.entry(target).or_default().push(link_rel);
                 }
                 Ok(None) => {
@@ -277,6 +285,8 @@ impl SymlinkIndex {
         index.visible_targets = relevant;
         index.targets = index.by_target.keys().cloned().collect();
         index.targets.sort();
+        index.sorted_links = index.link_targets.keys().cloned().collect();
+        index.sorted_links.sort();
         let tracked_links: HashSet<String> = index
             .link_paths
             .intersection(&tracked_paths)
@@ -288,16 +298,68 @@ impl SymlinkIndex {
 
     /// Treat links whose logical paths can match explicit task inputs or
     /// tracked outputs as relevant origins, and close that relevance backward
-    /// through link targets. This lets ignored links be expanded only when a
-    /// declared input can actually match below them.
-    pub fn mark_relevant_links(&mut self, is_relevant: &dyn Fn(&str) -> bool) {
+    /// through link targets using the remaining input suffix. This lets
+    /// ignored links be expanded only along paths a declared input actually
+    /// needs, including chains of ignored links.
+    pub fn mark_relevant_links(
+        &mut self,
+        is_relevant: &dyn Fn(&str) -> bool,
+        link_suffixes: &dyn Fn(&str) -> Vec<String>,
+    ) {
         let mut relevant = std::mem::take(&mut self.visible_targets);
+        let mut pending: VecDeque<(String, String)> = VecDeque::with_capacity(8);
         for (target, links) in &self.by_target {
-            if relevant.contains(target) {
+            let mut target_relevant = relevant.contains(target);
+            for link in links {
+                if !is_relevant(link) {
+                    continue;
+                }
+                target_relevant = true;
+                let suffixes = link_suffixes(link);
+                if suffixes.is_empty() {
+                    pending.push_back((target.clone(), "**".to_owned()));
+                } else {
+                    for suffix in suffixes {
+                        pending.push_back((target.clone(), suffix));
+                    }
+                }
+            }
+            if target_relevant {
+                relevant.insert(target.clone());
+            }
+        }
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut states = 0usize;
+        while let Some((target, suffix)) = pending.pop_front() {
+            if !visited.insert((target.clone(), suffix.clone())) {
                 continue;
             }
-            if links.iter().any(|link| is_relevant(link)) {
-                relevant.insert(target.clone());
+            states += 1;
+            if states > 8192 {
+                self.ambiguous = true;
+                self.visible_targets = relevant;
+                return;
+            }
+            let prefix = format!("{target}/");
+            let start = self
+                .sorted_links
+                .partition_point(|link| link.as_str() < prefix.as_str());
+            for link in &self.sorted_links[start..] {
+                if !link.starts_with(&prefix) {
+                    break;
+                }
+                let relative = &link[prefix.len()..];
+                let next_suffixes = pattern_suffixes_after_prefix(&suffix, relative);
+                if next_suffixes.is_empty() {
+                    continue;
+                }
+                let Some(next_target) = self.link_targets.get(link) else {
+                    continue;
+                };
+                relevant.insert(next_target.clone());
+                for next_suffix in next_suffixes {
+                    pending.push_back((next_target.clone(), next_suffix));
+                }
             }
         }
         self.visible_targets = relevant;
@@ -557,6 +619,24 @@ impl CompiledEffectiveInputs {
                 .authored_overrides
                 .as_ref()
                 .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
+    }
+
+    /// Remaining explicit input or tracked output suffixes below `link`, for
+    /// propagating relevance through chains of ignored symlinks.
+    pub fn explicit_link_suffixes(&self, link: &str) -> Vec<String> {
+        let mut suffixes = Vec::new();
+        self.declared
+            .startup
+            .collect_link_suffixes(link, &mut suffixes);
+        self.declared.jit.collect_link_suffixes(link, &mut suffixes);
+        if let Some(overrides) = self.declared.authored_overrides.as_ref() {
+            overrides.collect_link_suffixes(link, &mut suffixes);
+        }
+        self.tracked_outputs
+            .collect_link_suffixes(link, &mut suffixes);
+        suffixes.sort();
+        suffixes.dedup();
+        suffixes
     }
 
     /// Whether explicit declared input patterns could match some path below
@@ -945,6 +1025,15 @@ impl ModeGlobs {
             .iter()
             .any(|pattern| pattern_may_match_under(pattern, dir))
     }
+
+    fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        if self.excluded_at(link) {
+            return;
+        }
+        for pattern in &self.inclusion_patterns {
+            out.extend(pattern_suffixes_after_prefix(pattern, link));
+        }
+    }
 }
 
 fn component_matches(pattern: &str, text: &str) -> bool {
@@ -1009,6 +1098,83 @@ fn unescape_literal(pattern: &str) -> String {
         }
     }
     unescaped
+}
+
+/// The remaining pattern suffix after matching `prefix` against `pattern`.
+/// Returns an empty list when `pattern` cannot match any path starting with
+/// `prefix`; `"**"` means every descendant of the matched path is relevant.
+fn pattern_suffixes_after_prefix(pattern: &str, prefix: &str) -> Vec<String> {
+    let normalized = globwalk::fix_glob_pattern(pattern);
+    let pattern = normalized.as_ref();
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    if pattern == prefix {
+        return vec!["**".to_owned()];
+    }
+    if let Some(rest) = pattern
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        && !pattern.contains('{')
+        && !pattern.contains('[')
+        && !pattern.contains('\\')
+    {
+        return vec![rest.to_owned()];
+    }
+    if pattern.contains('{') || pattern.contains('[') || pattern.contains('\\') {
+        return if pattern_may_match_under(pattern, prefix) {
+            vec!["**".to_owned()]
+        } else {
+            Vec::new()
+        };
+    }
+    let pattern_parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let prefix_parts: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+    let add_globstar_closure = |states: &mut HashSet<usize>| {
+        loop {
+            let before = states.len();
+            for index in states.clone() {
+                if index < pattern_parts.len() && pattern_parts[index] == "**" {
+                    states.insert(index + 1);
+                }
+            }
+            if states.len() == before {
+                break;
+            }
+        }
+    };
+    let mut states = HashSet::from([0]);
+    add_globstar_closure(&mut states);
+    for prefix_part in &prefix_parts {
+        let mut next = HashSet::new();
+        for &index in &states {
+            if index == pattern_parts.len() {
+                continue;
+            }
+            let part = pattern_parts[index];
+            if part == "**" {
+                next.insert(index);
+            } else if component_matches(part, prefix_part) {
+                next.insert(index + 1);
+            }
+        }
+        add_globstar_closure(&mut next);
+        if next.is_empty() {
+            return Vec::new();
+        }
+        states = next;
+    }
+    let mut suffixes = Vec::new();
+    for &index in &states {
+        if index == pattern_parts.len() {
+            suffixes.push("**".to_owned());
+        } else {
+            suffixes.push(pattern_parts[index..].join("/"));
+        }
+    }
+    suffixes.sort();
+    suffixes.dedup();
+    suffixes
 }
 
 /// Whether a resolved inclusion glob could match some path below `dir`.
@@ -1144,6 +1310,12 @@ fn add_walk_exclusions(
 }
 
 impl ExactGlobs {
+    fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        for pattern in &self.inclusion_patterns {
+            out.extend(pattern_suffixes_after_prefix(pattern, link));
+        }
+    }
+
     fn from_spec(spec: &InputSpec, cache: &mut GlobCache) -> Result<Self, InvalidTaskInputGlob> {
         let InputSpecKind::Exact {
             inclusions,
