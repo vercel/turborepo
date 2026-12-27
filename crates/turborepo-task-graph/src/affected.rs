@@ -568,6 +568,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn broken_link_elsewhere_leaves_unrelated_tasks_unaffected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
+            .unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-b"]).as_std_path())
+            .unwrap();
+        std::fs::create_dir_all(root.join_components(&["tests", "fixtures"]).as_std_path())
+            .unwrap();
+        std::fs::write(root.join_component("README.md").as_std_path(), "readme").unwrap();
+        std::os::unix::fs::symlink(
+            "../../README.md/child",
+            root.join_components(&["tests", "fixtures", "broken"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a", "lib-b"]).await;
+
+        let a_build = TaskId::new("lib-a", "build");
+        let b_build = TaskId::new("lib-b", "build");
+        let engine = make_engine(&[
+            (a_build.clone(), def_with_inputs(&["src/**"], false)),
+            (b_build.clone(), TaskDefinition::default()),
+        ]);
+
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/lib-b/src/index.ts"]),
+        )
+        .unwrap();
+        assert!(result.contains_key(&b_build), "{result:?}");
+        assert!(
+            !result.contains_key(&a_build),
+            "a definitively broken link must not select every task: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_link_intermediary_requests_conservative_fallback() {
         use std::os::unix::ffi::OsStrExt;
 

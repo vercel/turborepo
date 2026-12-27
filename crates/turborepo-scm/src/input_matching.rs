@@ -777,6 +777,12 @@ fn resolve_symlink_target(
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         resolved.push(part);
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        // The target path is definitively broken: an
+                        // intermediate component is not a directory, so no
+                        // input can live behind this link.
+                        return Ok(None);
+                    }
                     Err(_) => return Err(()),
                 }
             }
