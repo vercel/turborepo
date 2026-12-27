@@ -57,7 +57,7 @@ impl Local {
         let acceptor = match certificate {
             Some(pem) => {
                 let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
+                    rustls::crypto::ring::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .map_err(io::Error::other)?

@@ -19,9 +19,9 @@ hyper = { version = "1.0", default-features = false, features = [
   "server",
 ] }
 hyper-rustls = { workspace = true, features = [
-  "aws-lc-rs",
   "http1",
   "native-tokio",
+  "ring",
 ] }
 hyper-util = { workspace = true, features = [
   "client-legacy",

@@ -13,8 +13,8 @@ concept = "How an outbound HTTP client is built, from the TLS provider and certi
 # roots when it cannot be read. Without this feature clients carry no TLS
 # configuration of their own, and reqwest uses the backend it was built with.
 rustls-tls = [
-  "reqwest/rustls-tls-native-roots-no-provider",
-  "reqwest/rustls-tls-webpki-roots-no-provider",
+  "reqwest/rustls-tls-native-roots",
+  "reqwest/rustls-tls-webpki-roots",
 ]
 # Loopback TLS fixtures for the tests of crates that build a client here.
 # Consumers enable this from dev-dependencies only.
@@ -24,13 +24,15 @@ test-support = []
 workspace = true
 
 [dev-dependencies]
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 
 [dependencies]
 reqwest = { workspace = true }
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+rustls = { workspace = true, features = ["ring", "std"] }
+# P-521 ECDSA verification, which `ring` does not implement.
+p521 = { version = "0.13.3", default-features = false, features = ["ecdsa"] }
 # Reads the PEM roots named by SSL_CERT_FILE and SSL_CERT_DIR.
 rustls-pemfile = "2.1.2"
+sha2 = { workspace = true }
 tracing = { workspace = true }

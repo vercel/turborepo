@@ -24,7 +24,7 @@ fn installation_races_and_preserves_existing_provider() -> Result<(), Box<dyn st
     };
     assert!(CryptoProvider::get_default().is_none());
     if mode == "already-installed" {
-        rustls::crypto::aws_lc_rs::default_provider()
+        rustls::crypto::ring::default_provider()
             .install_default()
             .map_err(|_| "fixture install")?;
     }
@@ -53,12 +53,12 @@ fn installation_races_and_preserves_existing_provider() -> Result<(), Box<dyn st
     if let Some(before) = before {
         assert!(Arc::ptr_eq(&before, provider));
     } else {
-        let aws_lc_rs = rustls::crypto::aws_lc_rs::default_provider();
+        let ring = rustls::crypto::ring::default_provider();
         assert_eq!(
             provider.signature_verification_algorithms.all.len(),
-            aws_lc_rs.signature_verification_algorithms.all.len()
+            ring.signature_verification_algorithms.all.len() + 3
         );
-        assert_eq!(provider.cipher_suites, aws_lc_rs.cipher_suites);
+        assert_eq!(provider.cipher_suites, ring.cipher_suites);
     }
     Ok(())
 }

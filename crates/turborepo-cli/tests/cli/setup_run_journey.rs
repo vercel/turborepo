@@ -209,7 +209,7 @@ impl Upstream {
         let address = origin.origin().trim_start_matches("http://").to_owned();
         let tls = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
+                rustls::crypto::ring::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

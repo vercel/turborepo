@@ -53,7 +53,7 @@ which = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 libghostty-vt = { workspace = true }
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+rustls = { workspace = true, features = ["ring", "std"] }
 tar = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]

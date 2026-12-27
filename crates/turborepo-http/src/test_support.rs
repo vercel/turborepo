@@ -1,9 +1,9 @@
 //! Loopback TLS fixtures for the tests of crates that build a client here.
 //!
 //! A caller's test proves the client it asks for trusts a chain whose issuer is
-//! P-521. The trust anchor arrives through `SSL_CERT_FILE`, which is
-//! process-wide, so the requesting half runs in a child process of the calling
-//! test binary.
+//! P-521, which a bare `ring` provider cannot verify. The trust anchor arrives
+//! through `SSL_CERT_FILE`, which is process-wide, so the requesting half runs
+//! in a child process of the calling test binary.
 
 use std::{
     io::{self, Read, Write},
@@ -44,7 +44,7 @@ impl Loopback {
         // signing. Only the chain's signature does, and that is the client's
         // provider to get right.
         let config = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(io::Error::other)?
                 .with_no_client_auth()
