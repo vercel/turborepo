@@ -297,6 +297,27 @@ impl AbsoluteSystemPath {
     }
 
     #[cfg(target_os = "macos")]
+    fn fchmodat_no_follow(
+        dirfd: libc::c_int,
+        path: &std::ffi::CStr,
+        permissions: Permissions,
+    ) -> Result<(), io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = libc::mode_t::try_from(permissions.mode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file mode"))?;
+        // SAFETY: `dirfd` is `AT_FDCWD` or an open directory descriptor,
+        // `path` is NUL-terminated, and the flags are constants.
+        let result =
+            unsafe { libc::fchmodat(dirfd, path.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
         use std::{
             ffi::CString,
@@ -315,14 +336,18 @@ impl AbsoluteSystemPath {
             // SAFETY: `fd` is a freshly opened descriptor owned by this File.
             Ok(unsafe { File::from_raw_fd(fd) })
         };
-        let dir = match open_dir(libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                open_dir(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?
-            }
+        match open_dir(libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+            Ok(dir) => return dir.set_permissions(permissions),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error),
-        };
-        dir.set_permissions(permissions)
+        }
+        match open_dir(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+            Ok(dir) => dir.set_permissions(permissions),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Self::fchmodat_no_follow(libc::AT_FDCWD, &path, permissions)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -411,20 +436,50 @@ impl AbsoluteSystemPath {
                 Err(error) => return Err(error),
             };
         #[cfg(target_os = "macos")]
-        let (fd, _fallback) = (
-            match Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags) {
-                Ok(fd) => fd,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    Self::open_chain_from_dir(
-                        root_dir.as_raw_fd(),
-                        relative.as_path(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                    )?
+        let fd = match Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                match Self::open_chain_from_dir(
+                    root_dir.as_raw_fd(),
+                    relative.as_path(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                ) {
+                    Ok(fd) => fd,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        let relative_path = relative.as_path();
+                        let Some(file_name) = relative_path.file_name() else {
+                            return self.set_dir_permissions(permissions);
+                        };
+                        let parent_relative =
+                            relative_path.parent().unwrap_or_else(|| Path::new(""));
+                        let parent_fd = if parent_relative.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Self::open_chain_from_dir(
+                                root_dir.as_raw_fd(),
+                                parent_relative,
+                                libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                            )?
+                        };
+                        let parent_fd = parent_fd
+                            .as_ref()
+                            .map_or(root_dir.as_raw_fd(), |fd| fd.as_raw_fd());
+                        let Some(file_name) = file_name.to_str() else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "path is not valid UTF-8",
+                            ));
+                        };
+                        let name = std::ffi::CString::new(file_name).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
+                        })?;
+                        return Self::fchmodat_no_follow(parent_fd, &name, permissions);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            },
-            false,
-        );
+            }
+            Err(error) => return Err(error),
+        };
 
         match fd {
             #[cfg(target_os = "linux")]
@@ -1119,6 +1174,35 @@ mod tests {
                 fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
                 0o755
             );
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_repairs_directories_without_read_or_search() -> Result<()>
+        {
+            for mode in [0o000, 0o200] {
+                let test_dir = tempfile::TempDir::with_prefix("mkdir-all-inaccessible")?;
+                let root = AbsoluteSystemPathBuf::new(test_dir.path().to_str().unwrap())?;
+                let standalone = test_dir.path().join("standalone");
+                let rooted = test_dir.path().join("rooted");
+                fs::create_dir(&standalone)?;
+                fs::create_dir(&rooted)?;
+                fs::set_permissions(&standalone, Permissions::from_mode(mode))?;
+                fs::set_permissions(&rooted, Permissions::from_mode(mode))?;
+
+                AbsoluteSystemPathBuf::new(standalone.to_str().unwrap())?
+                    .create_dir_all_with_permissions(Permissions::from_mode(0o755))?;
+                AbsoluteSystemPathBuf::new(rooted.to_str().unwrap())?
+                    .create_dir_all_with_permissions_under(&root, Permissions::from_mode(0o755))?;
+                assert_eq!(
+                    fs::metadata(&standalone)?.permissions().mode() & PERMISSION_MASK,
+                    0o755
+                );
+                assert_eq!(
+                    fs::metadata(&rooted)?.permissions().mode() & PERMISSION_MASK,
+                    0o755
+                );
+            }
             Ok(())
         }
 
