@@ -371,10 +371,13 @@ mod tests {
         app_json
             .create_with_contents(r#"{"name":"app","scripts":{"build":"echo build"}}"#)
             .unwrap();
-        let graph = PackageGraph::builder(&repo_root, PackageJson::from_value(root_json).unwrap())
-            .build()
-            .await
-            .unwrap();
+        let graph = turborepo_javascript::graph_builder(
+            &repo_root,
+            PackageJson::from_value(root_json).unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
         (tempdir, graph)
     }
 
@@ -415,7 +418,7 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -864,7 +867,7 @@ mod tests {
     async fn injected_go_dry_run_and_run_summary_share_planned_task_facts() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(PlannedGoContributor { root: root.clone() }))
             .build()
@@ -1104,7 +1107,7 @@ mod tests {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder_optional(
+        let graph = turborepo_javascript::graph_builder_optional(
             &root,
             Some(
                 PackageJson::from_value(json!({
@@ -1345,7 +1348,7 @@ mod tests {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_path.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }

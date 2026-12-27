@@ -161,7 +161,7 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
-        PackageGraph::builder(repo_root, PackageJson::default())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()

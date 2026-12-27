@@ -12,8 +12,8 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf,
 };
 use turborepo_lockfiles::Lockfile;
-
-use crate::{
+pub use turborepo_repository::package_graph::PRUNE_DOMAIN;
+use turborepo_repository::{
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
     },
@@ -27,9 +27,6 @@ use crate::{
     relationships::{DependencyKind, RelationshipTarget, internal_task_dependencies},
     repo_files::RepoFiles,
 };
-
-/// Native prune domain for JavaScript workspaces.
-pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("javascript");
 
 /// A JavaScript patch path that escapes, or resolves outside, the repository.
 #[derive(Debug, thiserror::Error)]
@@ -61,9 +58,9 @@ enum PruneError {
     #[error("JSON error while pruning: {0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    PackageJson(#[from] crate::package_json::Error),
+    PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
-    PackageManager(#[from] crate::package_manager::Error),
+    PackageManager(#[from] turborepo_repository::package_manager::Error),
     #[error(transparent)]
     Lockfile(#[from] turborepo_lockfiles::Error),
     #[error(transparent)]
@@ -156,15 +153,13 @@ fn collect_patch_paths(
 
         if package_manager.is_pnpm_family() {
             patches.extend(
-                crate::package_manager::pnpm::patch_paths_for_keys_in_contents(
+                turborepo_repository::package_manager::pnpm::patch_paths_for_keys_in_contents(
                     pnpm_workspace_config,
                     &patch_keys,
                 )
-                .map_err(|source| {
-                    crate::package_graph::javascript_prune::PruneError::Io {
-                        operation: "collect_patch_paths",
-                        source,
-                    }
+                .map_err(|source| PruneError::Io {
+                    operation: "collect_patch_paths",
+                    source,
                 })?,
             );
         }
@@ -424,8 +419,9 @@ impl JavaScriptPruneKnowledge {
                 .shared_workspace_lockfile
                 == Some(false);
         let pnpm_workspace_config = if package_manager.is_pnpm_family() {
-            let path = repo_root
-                .join_component(crate::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH);
+            let path = repo_root.join_component(
+                turborepo_repository::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH,
+            );
             match path.try_exists() {
                 Ok(true) => path
                     .read_to_string()
@@ -738,17 +734,18 @@ impl PruneDomain for JavaScriptPruneKnowledge {
 
         let mut rendered_workspace_config = None;
         if let Some(contents) = pnpm_workspace_config.as_deref() {
-            let path = crate::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH;
-            let contents = crate::package_manager::pnpm::prune_workspace_patches_contents(
-                contents,
-                &pruned_patches,
-            )
-            .map_err(|error| {
-                failed(PruneError::Io {
-                    operation: "prune_workspace_patches",
-                    source: error,
-                })
-            })?;
+            let path = turborepo_repository::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH;
+            let contents =
+                turborepo_repository::package_manager::pnpm::prune_workspace_patches_contents(
+                    contents,
+                    &pruned_patches,
+                )
+                .map_err(|error| {
+                    failed(PruneError::Io {
+                        operation: "prune_workspace_patches",
+                        source: error,
+                    })
+                })?;
             plan.files
                 .push(PruneFile::text(path, contents, PruneFileTarget::AllLayers));
             rendered_workspace_config = Some(path.to_string());
@@ -773,12 +770,12 @@ impl PruneDomain for JavaScriptPruneKnowledge {
 mod tests {
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
-
-    use super::*;
-    use crate::{
+    use turborepo_repository::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
+
+    use super::*;
 
     fn graph_with_manifests(
         root: &AbsoluteSystemPathBuf,
@@ -792,7 +789,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(
-                PackageGraph::builder(root, PackageJson::from_value(root_manifest).unwrap())
+                crate::graph_builder(root, PackageJson::from_value(root_manifest).unwrap())
                     .with_package_discovery(StaticPackageDiscovery::empty(package_manager))
                     .with_package_jsons(Some(manifests))
                     .build(),

@@ -1162,7 +1162,7 @@ mod test {
         app_json
             .create_with_contents(serde_json::to_string(&json!({ "name": "app" })).unwrap())
             .unwrap();
-        PackageGraph::builder(repo_root, PackageJson::from_value(root_json).unwrap())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::from_value(root_json).unwrap())
             .build()
             .await
             .unwrap()
@@ -1197,7 +1197,7 @@ mod test {
                 "version = 4\n\n[[package]]\nname = \"cargo-app\"\nversion = \"0.1.0\"\n",
             )
             .unwrap();
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await

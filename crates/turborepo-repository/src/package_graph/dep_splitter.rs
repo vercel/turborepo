@@ -19,12 +19,12 @@ use crate::{
 /// Non-package.json scopes are excluded: JS `workspace:`/`file:` path
 /// specifiers can never target them, and a Cargo aggregate at the repo root
 /// would otherwise collide with the Root package's path.
-pub(crate) struct WorkspacePathIndex<'a>(HashMap<&'a AnchoredSystemPath, PackageName>);
+pub struct WorkspacePathIndex<'a>(HashMap<&'a AnchoredSystemPath, PackageName>);
 
 impl<'a> WorkspacePathIndex<'a> {
     /// Builds the production index from authoritative package definitions
     /// rather than contributor identity.
-    pub(crate) fn from_knowledge(knowledge: &'a RepositoryKnowledge) -> Self {
+    pub fn from_knowledge(knowledge: &'a RepositoryKnowledge) -> Self {
         Self::from_directories(
             knowledge
                 .package_json_packages()
@@ -34,13 +34,13 @@ impl<'a> WorkspacePathIndex<'a> {
 
     /// Builds the index from explicit package directories, for callers that
     /// resolve manifests without constructing repository knowledge.
-    pub(crate) fn from_directories(
+    pub fn from_directories(
         directories: impl IntoIterator<Item = (&'a AnchoredSystemPath, PackageName)>,
     ) -> Self {
         Self(directories.into_iter().collect())
     }
 
-    pub(crate) fn get(&self, path: &AnchoredSystemPath) -> Option<&PackageName> {
+    pub fn get(&self, path: &AnchoredSystemPath) -> Option<&PackageName> {
         self.0.get(path)
     }
 }
@@ -50,7 +50,7 @@ impl<'a> WorkspacePathIndex<'a> {
 ///
 /// The root sentinel is excluded: its `//` key is an internal encoding detail,
 /// not a name that a dependency specifier can target.
-pub(crate) struct WorkspaceNameIndex<'a>(HashMap<&'a str, (PackageName, Option<&'a PackageJson>)>);
+pub struct WorkspaceNameIndex<'a>(HashMap<&'a str, (PackageName, Option<&'a PackageJson>)>);
 
 impl<'a> WorkspaceNameIndex<'a> {
     /// Native package names must not capture npm dependencies with the same
@@ -58,7 +58,7 @@ impl<'a> WorkspaceNameIndex<'a> {
     /// in JavaScript dependency resolution, and the scope's membership comes
     /// from repository knowledge. A scope whose manifest is not on hand has no
     /// declared version, which is not the same thing as not being a workspace.
-    pub(crate) fn from_knowledge(
+    pub fn from_knowledge(
         knowledge: &'a RepositoryKnowledge,
         manifests: &'a HashMap<PackageName, PackageJson>,
     ) -> Self {
@@ -76,7 +76,7 @@ impl<'a> WorkspaceNameIndex<'a> {
     }
 
     /// For callers whose manifests are already restricted to package.json.
-    pub(crate) fn from_workspaces(workspaces: &'a HashMap<PackageName, PackageJson>) -> Self {
+    pub fn from_workspaces(workspaces: &'a HashMap<PackageName, PackageJson>) -> Self {
         Self::from_entries(workspaces.iter())
     }
 
@@ -94,7 +94,7 @@ impl<'a> WorkspaceNameIndex<'a> {
     }
 }
 
-pub(crate) struct DependencySplitter<'a> {
+pub struct DependencySplitter<'a> {
     repo_root: &'a AbsoluteSystemPath,
     workspace_dir: &'a AbsoluteSystemPath,
     workspaces: &'a HashMap<PackageName, PackageJson>,
@@ -105,7 +105,7 @@ pub(crate) struct DependencySplitter<'a> {
 }
 
 impl<'a> DependencySplitter<'a> {
-    pub(crate) fn new(
+    pub fn new(
         repo_root: &'a AbsoluteSystemPath,
         workspace_dir: &'a AbsoluteSystemPath,
         workspaces: &'a HashMap<PackageName, PackageJson>,
@@ -125,7 +125,7 @@ impl<'a> DependencySplitter<'a> {
         }
     }
 
-    pub(crate) fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
+    pub fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
         // Resolve catalog: specifiers to their actual version strings
         let resolved;
         let version = if version.starts_with("catalog:") {
@@ -209,7 +209,7 @@ impl<'a> DependencySplitter<'a> {
 /// into an internal relationship or an unresolved external one. The JavaScript
 /// contributor calls it for every manifest it discovers, and the package graph
 /// builder calls it for the root manifest it owns.
-pub(crate) struct ManifestRelationshipClassifier<'a> {
+pub struct ManifestRelationshipClassifier<'a> {
     repo_root: &'a AbsoluteSystemPath,
     workspaces: &'a HashMap<PackageName, PackageJson>,
     path_index: &'a WorkspacePathIndex<'a>,
@@ -219,7 +219,7 @@ pub(crate) struct ManifestRelationshipClassifier<'a> {
 }
 
 impl<'a> ManifestRelationshipClassifier<'a> {
-    pub(crate) fn new(
+    pub fn new(
         repo_root: &'a AbsoluteSystemPath,
         workspaces: &'a HashMap<PackageName, PackageJson>,
         path_index: &'a WorkspacePathIndex<'a>,
@@ -241,7 +241,7 @@ impl<'a> ManifestRelationshipClassifier<'a> {
         clippy::expect_used,
         reason = "package.json paths have a parent directory"
     )]
-    pub(crate) fn classify<'b, I>(
+    pub fn classify<'b, I>(
         &self,
         manifest_path: &AnchoredSystemPath,
         dependencies: I,
@@ -290,7 +290,7 @@ const PARALLEL_CLASSIFICATION_MIN_MANIFESTS: usize = 32;
 /// repository root is the root package, so it never enters the indexes under
 /// its own name: a dependency that shares the root package's name stays
 /// external. The result aligns with `manifests`.
-pub(crate) fn classify_manifests(
+pub fn classify_manifests(
     repo_root: &AbsoluteSystemPath,
     manifests: &[(&AnchoredSystemPath, &PackageJson)],
     root_package_json: Option<&PackageJson>,

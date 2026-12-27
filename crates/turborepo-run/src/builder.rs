@@ -1924,7 +1924,7 @@ mod origins_match_tests {
             .build()
             .unwrap();
         rt.block_on(
-            PackageGraph::builder(root, Default::default())
+            turborepo_javascript::graph_builder(root, Default::default())
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .build(),
@@ -2164,7 +2164,7 @@ mod origins_match_tests {
         );
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
-        PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
+        turborepo_javascript::graph_builder_optional(repo_root, Some(PackageJson::default()))
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,

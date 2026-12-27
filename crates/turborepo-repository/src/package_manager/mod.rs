@@ -428,7 +428,7 @@ impl JsPackageManager {
 
     /// Compiles the configured workspace globs for this package manager,
     /// including its default exclusions.
-    pub(crate) fn workspace_globs_from_configured(
+    pub fn workspace_globs_from_configured(
         &self,
         configured: Result<Option<Vec<String>>, Error>,
     ) -> Result<WorkspaceGlobs, Error> {
@@ -515,7 +515,7 @@ impl JsPackageManager {
     /// according to `fallback`. This is the one policy owner for declaration
     /// fallback; `JavaScriptWorkspace::resolve` and the legacy detection
     /// helpers both call it.
-    pub(crate) fn resolve_package_manager<'a>(
+    pub fn resolve_package_manager<'a>(
         repo_root: &AbsoluteSystemPath,
         package_json: &'a PackageJson,
         fallback: PackageManagerFallback,
@@ -1329,7 +1329,7 @@ impl JsPackageManager {
 
     /// Whether pnpm links workspace packages, using the settings a resolution
     /// already read from `pnpm-workspace.yaml`.
-    pub(crate) fn link_workspace_packages_resolved(
+    pub fn link_workspace_packages_resolved(
         &self,
         repo_root: &AbsoluteSystemPath,
         pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
@@ -1393,7 +1393,7 @@ impl JsPackageManager {
     }
 
     /// Catalog definitions from the settings a resolution already read.
-    pub(crate) fn read_catalogs_resolved(
+    pub fn read_catalogs_resolved(
         &self,
         repo_root: &AbsoluteSystemPath,
         pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
