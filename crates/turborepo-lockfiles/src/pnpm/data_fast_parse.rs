@@ -1914,6 +1914,21 @@ snapshots:
     }
 
     #[test]
+    fn test_scanner_empty_scalars_fall_back() {
+        // Blank block-sequence items and empty explicit keys/values present a
+        // zero-length scalar to the scanner; it must decline instead of
+        // indexing byte zero, so the fallback tiers handle the input.
+        for yaml in [
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsomeFutureRootField:\n  - \n",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsomeFutureRootField:\n  ? \n  : value\n",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsomeFutureRootField:\n  ? key\n  : \n",
+        ] {
+            assert!(parse_with_scanner(yaml).is_none());
+            assert_fast_matches_serde(yaml);
+        }
+    }
+
+    #[test]
     fn test_scanner_quoting_differential() {
         assert_scanner_matches_serde(
             "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@scope/pkg':\n        specifier: '>=1.0.0'\n        version: 1.0.0\npackages:\n  '@scope/pkg@1.0.0':\n    resolution: {integrity: sha512-a, tarball: 'https://example.com/x, y.tgz'}\n    weird: 'it''s quoted'\n    dquote: \"plain dq\"\n",
