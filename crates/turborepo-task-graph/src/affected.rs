@@ -708,8 +708,7 @@ mod tests {
         }
         let pkg_graph =
             make_pkg_graph(root, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
-        std::fs::create_dir_all(&root.join_components(&["packages", "core"]).as_std_path())
-            .unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "core"]).as_std_path()).unwrap();
         std::fs::write(
             root.join_components(&["packages", "core", "index.ts"])
                 .as_std_path(),
