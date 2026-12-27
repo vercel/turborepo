@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -8,6 +8,7 @@ use turborepo_repository::{
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
         TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        VariantInputExclusions,
     },
     toolchain::{self, ToolchainId},
 };
@@ -626,7 +627,7 @@ impl TaskContract for CargoTaskContract {
     fn variant_input_exclusions(
         &self,
         package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> VariantInputExclusions {
         self.test_sources
             .exclusions(self.repo_root.as_std_path(), package.native_tasks())
     }

@@ -868,6 +868,41 @@ impl RepositoryQuery {
                 .root_turbo_json()
                 .future_flags
                 .filter_using_tasks;
+        // A native aggregate is an alternative to running its children, not
+        // another job. When selecting a group by tag, keep just its affected
+        // children. Otherwise package fallback or dependency expansion would
+        // schedule every sibling again. Explicit requests and prerequisites
+        // of other jobs still expand the full aggregate.
+        let mut omit = HashSet::new();
+        if tasks.as_ref().is_none_or(Vec::is_empty)
+            && let Some(predicate) = &task_filter
+        {
+            for id in reasons.keys() {
+                if !matches!(
+                    self.run
+                        .task_definition(id)
+                        .and_then(|def| def.command.as_ref()),
+                    Some(turborepo_types::TaskCommandOverride::Aggregate)
+                ) {
+                    continue;
+                }
+                let children = self.run.task_dependencies(id);
+                if children.iter().any(|child| reasons.contains_key(child))
+                    && children.iter().any(|child| !reasons.contains_key(child))
+                    && children.iter().all(|child| {
+                        task::RepositoryTask::new(child, &self.run)
+                            .is_ok_and(|task| predicate.check(&task))
+                    })
+                {
+                    omit.insert(id.clone());
+                    omit.extend(
+                        children
+                            .into_iter()
+                            .filter(|child| !reasons.contains_key(child)),
+                    );
+                }
+            }
+        }
         if !task_level_affected {
             let affected_packages: HashSet<_> = self
                 .run
@@ -887,6 +922,7 @@ impl RepositoryQuery {
 
         let selected: HashSet<_> = reasons
             .keys()
+            .filter(|task_id| !omit.contains(*task_id))
             .filter(|task_id| {
                 tasks.as_ref().is_none_or(|names| {
                     names.is_empty()

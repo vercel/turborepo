@@ -2077,7 +2077,77 @@ fn workspace_test_inputs_follow_harnesses() {
                 path,
             );
         }
+        if owner == "integration" {
+            let query = run_turbo(
+                dir,
+                &[
+                    "query",
+                    r#"query { affectedTasks(base: "HEAD", taskFilter: {has: {field: TAG, value: "ci"}}) { withDependencies { items { fullName } } } }"#,
+                ],
+            );
+            assert_command_success(&query, "query affected test groups");
+            let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+            assert_eq!(
+                result["data"]["affectedTasks"]["withDependencies"]["items"],
+                serde_json::json!([{"fullName":"acme#test:integration"}]),
+                "{result}"
+            );
+        }
         fs::write(file, original).unwrap();
+    }
+}
+
+#[test]
+fn workspace_test_inputs_preserve_explicit_and_build_script_reads() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    for file in ["smoke", "data"] {
+        fs::write(app.join(format!("tests/{file}.rs")), "#[test] fn case() {}").unwrap();
+    }
+    fs::write(
+        app.join("build.rs"),
+        r#"fn main() { println!("cargo:rerun-if-changed=tests/data.rs"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true, "experimentalTaskCommand": true},
+        "tasks": {
+            "acme#test:lib": {"inputs":["$TURBO_DEFAULT$", "crates/app/tests/smoke.rs"]},
+            "acme#test:bin:app": {"command":["cargo", "test", "--workspace"]}
+        }
+    }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    let graph = cargo_test_graph(
+        dir,
+        &[
+            "run",
+            "acme#test:lib",
+            "acme#test:doc",
+            "acme#test:bin:app",
+            "--dry=json",
+        ],
+    );
+    assert_eq!(graph.len(), 3);
+    for task in graph {
+        let inputs = &task["inputs"];
+        assert!(
+            inputs["crates/app/tests/data.rs"].is_string(),
+            "{}",
+            task["taskId"]
+        );
+        assert_eq!(
+            inputs["crates/app/tests/smoke.rs"].is_string(),
+            task["taskId"] != "acme#test:doc",
+            "{}",
+            task["taskId"]
+        );
     }
 }
 

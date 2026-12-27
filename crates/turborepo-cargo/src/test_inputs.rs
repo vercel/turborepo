@@ -5,7 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_repository::native_tasks::ScopeNativeTasks;
+use turborepo_repository::{
+    native_tasks::ScopeNativeTasks, task_contracts::VariantInputExclusions,
+};
 use turborepo_trace_core::{AnalyzeInput, Externals, RefFlags, RefKind, Tracer};
 use turborepo_trace_lang_rust::{RustLanguage, build_script_inputs};
 
@@ -57,7 +59,12 @@ impl Sources {
                 let Some(path) = target.src_path.as_deref().and_then(metadata_path) else {
                     return Self::default();
                 };
-                if !root.contains(&path) {
+                if !root.contains(&path)
+                    || path
+                        .as_std_path()
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                {
                     return Self::default();
                 }
                 let path = path.as_std_path().to_owned();
@@ -80,7 +87,7 @@ impl Sources {
         &self,
         root: &Path,
         tasks: &ScopeNativeTasks,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> VariantInputExclusions {
         if self.roots.is_empty() {
             return BTreeMap::new();
         }
@@ -98,7 +105,8 @@ impl Sources {
         let Some(files) = self.owners(root, &tracer) else {
             return BTreeMap::new();
         };
-        let mut result = BTreeMap::new();
+        let mut result = VariantInputExclusions::new();
+        let mut groups = BTreeMap::<Owner, std::sync::Arc<[String]>>::new();
         for task in tasks.tasks() {
             if !task.command().is_some_and(|c| c.expansion_parent.is_some()) {
                 continue;
@@ -106,17 +114,28 @@ impl Sources {
             let Some(owner) = Owner::for_task(task.name()) else {
                 continue;
             };
-            let excluded = files
-                .iter()
-                .filter(|(_, owners)| !owners.contains(&owner))
-                .map(|(file, _)| format!("!{file}"))
-                .collect();
-            result.insert(task.name().to_owned(), excluded);
+            let excluded = groups.entry(owner).or_insert_with(|| {
+                files
+                    .iter()
+                    .filter(|(_, owners)| !owners.contains(&owner))
+                    .map(|(file, _)| format!("!{file}"))
+                    .collect()
+            });
+            result.insert(task.name().to_owned(), excluded.clone());
         }
         result
     }
 
     fn owners(&self, root: &Path, tracer: &Tracer) -> Option<BTreeMap<String, BTreeSet<Owner>>> {
+        // The analyzer confines resolved edges, but initial target paths
+        // come from manifests and could themselves point through symlinks.
+        let canonical_root = dunce::canonicalize(root).ok()?;
+        for (path, _) in &self.roots {
+            let expected = canonical_root.join(path.strip_prefix(root).ok()?);
+            if dunce::canonicalize(path).ok()? != expected {
+                return None;
+            }
+        }
         let mut protected = Vec::new();
         for (dir, script) in &self.scripts {
             let inputs =
@@ -166,7 +185,10 @@ impl Sources {
                         {
                             continue;
                         }
-                        if link.edge.kind == RefKind::Mod && link.links.is_empty() {
+                        if link.edge.kind == RefKind::Mod
+                            && link.links.is_empty()
+                            && link.edge.uncertainty.is_none()
+                        {
                             next.push((
                                 path.to_path_buf(),
                                 link.edge.flags.contains(RefFlags::TEST),

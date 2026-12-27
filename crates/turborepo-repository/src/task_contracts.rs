@@ -13,6 +13,9 @@ use std::{any::Any, borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
 pub use crate::native_tasks::TaskEntrypoint;
 use crate::toolchain::{TaskDefaults, ToolchainId};
 
+/// Variants in the same batch share one list of excluded file globs.
+pub type VariantInputExclusions = BTreeMap<String, Arc<[String]>>;
+
 /// Groups scopes whose preferred entrypoints compete with one another.
 /// Deliberately independent from ecosystem provenance.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,7 +117,7 @@ pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
     fn variant_input_exclusions(
         &self,
         _package: &crate::package_graph::PackageTaskContext<'_>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> VariantInputExclusions {
         BTreeMap::new()
     }
 
@@ -388,7 +391,7 @@ impl ScopeTaskContract {
     pub fn variant_input_exclusions(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> VariantInputExclusions {
         self.dynamic
             .as_deref()
             .map(|contract| contract.variant_input_exclusions(package))
