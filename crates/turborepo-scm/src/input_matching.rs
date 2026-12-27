@@ -152,8 +152,10 @@ impl SymlinkIndex {
             .collect();
         let mut candidate_links = HashSet::new();
         let mut walk_roots = Vec::new();
+        let mut seen_roots = HashSet::new();
         if scan_ignored {
             walk_roots.push(root.as_std_path().to_path_buf());
+            seen_roots.insert(String::new());
         } else {
             let mut targets = HashSet::new();
             for link in visible_links.iter().chain(tracked_symlinks.iter()) {
@@ -168,13 +170,15 @@ impl SymlinkIndex {
                 }
             }
             for target in targets {
-                let target_path = root.as_std_path().join(&target);
-                if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
-                    walk_roots.push(target_path);
+                if seen_roots.insert(target.clone()) {
+                    let target_path = root.as_std_path().join(&target);
+                    if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                        walk_roots.push(target_path);
+                    }
                 }
             }
         }
-        for walk_root in walk_roots {
+        while let Some(walk_root) = walk_roots.pop() {
             let mut builder = ignore::WalkBuilder::new(&walk_root);
             builder
                 .hidden(false)
@@ -202,7 +206,22 @@ impl SymlinkIndex {
                     index.ambiguous = true;
                     continue;
                 };
-                candidate_links.insert(link_rel);
+                candidate_links.insert(link_rel.clone());
+                if !scan_ignored
+                    && let Ok(Some((target, _))) = resolve_symlink_target(
+                        root.as_std_path(),
+                        &canonical_root,
+                        &link_rel,
+                        MAX_SYMLINK_HOPS,
+                        &mut Vec::new(),
+                    )
+                    && seen_roots.insert(target.clone())
+                {
+                    let target_path = root.as_std_path().join(&target);
+                    if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                        walk_roots.push(target_path);
+                    }
+                }
             }
         }
         candidate_links.extend(visible_links.iter().cloned());
