@@ -165,7 +165,8 @@ pub fn match_tasks_against_changed_files(
     let (expanded_changed, symlinks) = if changed_unix.is_empty() {
         (Vec::new(), None)
     } else {
-        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
+        let scan_ignored = tasks.iter().any(|(_, _, _, _, has_patterns)| *has_patterns);
+        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), scan_ignored);
         symlinks.mark_relevant_links(&is_relevant);
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {
@@ -692,6 +693,77 @@ mod tests {
             result.contains_key(&task),
             "visible outer alias must expose default input: {result:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shallow_explicit_input_does_not_expand_deep_ignored_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut names = vec!["core".to_string()];
+        for layer in 1..=7 {
+            for index in 0..6 {
+                names.push(format!("l{layer}-{index}"));
+            }
+        }
+        let pkg_graph =
+            make_pkg_graph(root, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        std::fs::create_dir_all(&root.join_components(&["packages", "core"]).as_std_path())
+            .unwrap();
+        std::fs::write(
+            root.join_components(&["packages", "core", "index.ts"])
+                .as_std_path(),
+            "export {}",
+        )
+        .unwrap();
+        for layer in 1..=7 {
+            for index in 0..6 {
+                let name = format!("l{layer}-{index}");
+                let node_modules =
+                    root.join_components(&["packages", &name, "node_modules", "@repo"]);
+                std::fs::create_dir_all(node_modules.as_std_path()).unwrap();
+                for dep in 0..6 {
+                    let target = if layer == 1 {
+                        "core".to_string()
+                    } else {
+                        format!("l{}-{dep}", layer - 1)
+                    };
+                    let link_name = if layer == 1 {
+                        dep.to_string()
+                    } else {
+                        format!("l{}-{dep}", layer - 1)
+                    };
+                    let target_path = format!("../../../{target}");
+                    std::os::unix::fs::symlink(
+                        target_path,
+                        node_modules.join_component(&link_name).as_std_path(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let tasks: Vec<(TaskId<'static>, TaskDefinition)> = names
+            .iter()
+            .map(|name| {
+                let id: TaskId<'static> =
+                    TaskId::new(Box::leak(name.clone().into_boxed_str()), "build");
+                let def = if name == "l7-0" {
+                    def_with_inputs(&["node_modules/@repo/l6-0/index.ts"], false)
+                } else {
+                    TaskDefinition::default()
+                };
+                (id, def)
+            })
+            .collect();
+        let engine = make_engine(&tasks);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/core/index.ts"]),
+        )
+        .unwrap();
+        assert!(result.contains_key(&TaskId::new("core", "build")));
+        assert!(!result.contains_key(&TaskId::new("l7-0", "build")));
     }
 
     #[cfg(unix)]

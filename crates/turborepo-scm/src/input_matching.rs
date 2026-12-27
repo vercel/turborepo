@@ -90,7 +90,7 @@ impl SymlinkIndex {
     /// cycles or targets outside the repository, are skipped rather than
     /// making unrelated tasks look affected. Unrepresentable or unreadable
     /// links mark the index ambiguous so callers fall back conservatively.
-    pub fn new(root: &AbsoluteSystemPath) -> Self {
+    pub fn new(root: &AbsoluteSystemPath, scan_ignored: bool) -> Self {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
@@ -133,33 +133,57 @@ impl SymlinkIndex {
             }
         }
         let tracked_paths = git_tracked_paths(root);
-        let mut builder = ignore::WalkBuilder::new(root.as_std_path());
-        builder
-            .hidden(false)
-            .ignore(false)
-            .git_ignore(false)
-            .git_exclude(false)
-            .git_global(false)
-            .parents(false)
-            .require_git(false)
-            .follow_links(false);
-        builder.filter_entry(|entry| entry.file_name() != OsStr::new(".git"));
-        for entry in builder.build() {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
-                continue;
+        let visible_enters_ignored = visible_links.iter().any(|link| {
+            std::fs::read_link(root.as_std_path().join(link)).is_ok_and(|target| {
+                target
+                    .components()
+                    .any(|component| component.as_os_str() == OsStr::new("node_modules"))
+            })
+        });
+        let mut candidate_links = HashSet::new();
+        if scan_ignored || visible_enters_ignored {
+            let mut builder = ignore::WalkBuilder::new(root.as_std_path());
+            builder
+                .hidden(false)
+                .ignore(false)
+                .git_ignore(false)
+                .git_exclude(false)
+                .git_global(false)
+                .parents(false)
+                .require_git(false)
+                .follow_links(false);
+            builder.filter_entry(|entry| entry.file_name() != OsStr::new(".git"));
+            for entry in builder.build() {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let Ok(relative) = entry.path().strip_prefix(root.as_std_path()) else {
+                    continue;
+                };
+                let Some(link_rel) = unix_relative(relative) else {
+                    // A non-UTF-8 link path cannot be spelled as a logical change
+                    // path; stay conservative rather than drop aliases through it.
+                    index.ambiguous = true;
+                    continue;
+                };
+                candidate_links.insert(link_rel);
             }
-            let Ok(relative) = entry.path().strip_prefix(root.as_std_path()) else {
-                continue;
-            };
-            let Some(link_rel) = unix_relative(relative) else {
-                // A non-UTF-8 link path cannot be spelled as a logical change
-                // path; stay conservative rather than drop aliases through it.
-                index.ambiguous = true;
-                continue;
-            };
+        }
+        candidate_links.extend(visible_links.iter().cloned());
+        for tracked_path in &tracked_paths {
+            if !candidate_links.contains(tracked_path)
+                && std::fs::symlink_metadata(root.as_std_path().join(tracked_path))
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                candidate_links.insert(tracked_path.clone());
+            }
+        }
+        let mut candidates: Vec<String> = candidate_links.into_iter().collect();
+        candidates.sort();
+        for link_rel in candidates {
             index.link_paths.insert(link_rel.clone());
             let tracked = tracked_paths.contains(&link_rel);
             let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
@@ -274,19 +298,6 @@ impl SymlinkIndex {
             }
             if links.iter().any(|link| is_relevant(link)) {
                 relevant.insert(target.clone());
-            }
-        }
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for (target, links) in &self.by_target {
-                if relevant.contains(target) {
-                    continue;
-                }
-                if links.iter().any(|link| has_any_prefix(&relevant, link)) {
-                    relevant.insert(target.clone());
-                    grew = true;
-                }
             }
         }
         self.visible_targets = relevant;
