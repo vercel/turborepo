@@ -27,7 +27,12 @@
 //!
 //! Startup, JIT, and authored override inputs are then combined as a union.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsStr,
+    path::{Component, Path},
+    sync::Arc,
+};
 
 use globwalk::{Matcher, PatternSet};
 use turbopath::{
@@ -38,6 +43,127 @@ use turborepo_types::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 use crate::input_selection::{InputGlobError, InputSpec, InputSpecKind, ResolvedInput};
 
 type CompiledGlob = Arc<Matcher>;
+
+/// Repository-contained symlinks, keyed by the target each one resolves to.
+///
+/// Task input hashing follows symlinks whose targets stay inside the
+/// repository and outside Git metadata. SCM reports a target edit under the
+/// target's path, while the hasher keys the changed bytes under the logical
+/// path it reached through the link. This index maps changed target paths back
+/// to those logical paths so affected matching checks both spellings.
+pub struct SymlinkIndex {
+    by_target: HashMap<String, Vec<String>>,
+    ambiguous: bool,
+}
+
+impl SymlinkIndex {
+    /// Scans `root` for symlinks. Unreadable or unresolvable links make the
+    /// index conservative: callers should then select every task rather than
+    /// risk dropping one whose inputs depend on the link.
+    pub fn new(root: &AbsoluteSystemPath) -> Self {
+        let canonical_root = std::fs::canonicalize(root.as_std_path())
+            .unwrap_or_else(|_| root.as_std_path().to_path_buf());
+        let mut index = Self {
+            by_target: HashMap::new(),
+            ambiguous: false,
+        };
+        let mut builder = ignore::WalkBuilder::new(root.as_std_path());
+        builder
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .parents(false)
+            .require_git(false)
+            .follow_links(false);
+        builder.filter_entry(|entry| {
+            let name = entry.file_name();
+            name != OsStr::new(".git") && name != OsStr::new("node_modules")
+        });
+        for entry in builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            let Ok(relative) = entry.path().strip_prefix(root.as_std_path()) else {
+                continue;
+            };
+            let Some(link_rel) = unix_relative(relative) else {
+                index.ambiguous = true;
+                continue;
+            };
+            match resolve_symlink_target(
+                root.as_std_path(),
+                &canonical_root,
+                &link_rel,
+                MAX_SYMLINK_HOPS,
+            ) {
+                Ok(Some(target)) => index.by_target.entry(target).or_default().push(link_rel),
+                Ok(None) => {}
+                Err(()) => index.ambiguous = true,
+            }
+        }
+        for links in index.by_target.values_mut() {
+            links.sort();
+            links.dedup();
+        }
+        index
+    }
+
+    /// Logical paths a change to `changed` can appear under through
+    /// repository-contained symlinks, plus a flag asking callers to select
+    /// conservatively when resolution could not be completed.
+    pub fn expand(&self, changed: &str) -> (Vec<String>, bool) {
+        if self.ambiguous {
+            return (Vec::new(), true);
+        }
+        if self.by_target.is_empty() {
+            return (Vec::new(), false);
+        }
+        const MAX_STATES: usize = 256;
+        let mut aliases = Vec::new();
+        let mut seen = HashSet::from([changed.to_owned()]);
+        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new())]);
+        let mut states = 0;
+        while let Some((path, used)) = queue.pop_front() {
+            states += 1;
+            if states > MAX_STATES {
+                return (Vec::new(), true);
+            }
+            let parts: Vec<&str> = path.split('/').collect();
+            for split in 0..=parts.len() {
+                let key = parts[..split].join("/");
+                if used.iter().any(|encountered| encountered == &key) {
+                    continue;
+                }
+                let Some(links) = self.by_target.get(&key) else {
+                    continue;
+                };
+                let rest = &parts[split..];
+                let mut next_used = used.clone();
+                next_used.push(key);
+                next_used.sort();
+                for link in links {
+                    let alias = if rest.is_empty() {
+                        link.clone()
+                    } else {
+                        format!("{link}/{}", rest.join("/"))
+                    };
+                    if seen.insert(alias.clone()) {
+                        aliases.push(alias.clone());
+                        queue.push_back((alias, next_used.clone()));
+                    }
+                }
+            }
+        }
+        (aliases, false)
+    }
+}
+
+const MAX_SYMLINK_HOPS: usize = 64;
 
 /// Shares compiled globs between tasks.
 ///
@@ -489,6 +615,115 @@ pub fn file_matches_compiled_inputs(
 
 fn any_match(globs: &[CompiledGlob], file_path: &str) -> bool {
     globs.iter().any(|glob| glob.is_match(file_path))
+}
+
+fn unix_relative(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn prepend_components(pending: &mut VecDeque<String>, path: &Path) -> Result<(), ()> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => components.push("..".to_owned()),
+            Component::Normal(part) => components.push(part.to_str().ok_or(())?.to_owned()),
+            Component::RootDir | Component::Prefix(_) => return Err(()),
+        }
+    }
+    for component in components.into_iter().rev() {
+        pending.push_front(component);
+    }
+    Ok(())
+}
+
+fn resolve_symlink_target(
+    root: &Path,
+    canonical_root: &Path,
+    link_rel: &str,
+    max_hops: usize,
+) -> Result<Option<String>, ()> {
+    let link = root.join(link_rel);
+    let target = std::fs::read_link(&link).map_err(|_| ())?;
+    let mut resolved: Vec<String> = Vec::new();
+    let mut pending: VecDeque<String> = VecDeque::with_capacity(8);
+    if target.is_absolute() {
+        let Some(relative) = target
+            .strip_prefix(canonical_root)
+            .ok()
+            .or_else(|| target.strip_prefix(root).ok())
+        else {
+            return Ok(None);
+        };
+        prepend_components(&mut pending, relative)?;
+    } else {
+        let parent = link_rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        for part in parent.split('/').filter(|part| !part.is_empty()) {
+            resolved.push(part.to_owned());
+        }
+        prepend_components(&mut pending, &target)?;
+    }
+
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => {
+                if resolved.pop().is_none() {
+                    return Ok(None);
+                }
+            }
+            _ => {
+                let candidate = resolved
+                    .iter()
+                    .fold(canonical_root.to_path_buf(), |path, segment| {
+                        path.join(segment)
+                    })
+                    .join(&part);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > max_hops {
+                            return Err(());
+                        }
+                        let next = std::fs::read_link(&candidate).map_err(|_| ())?;
+                        if next.is_absolute() {
+                            let Some(relative) = next
+                                .strip_prefix(canonical_root)
+                                .ok()
+                                .or_else(|| next.strip_prefix(root).ok())
+                            else {
+                                return Ok(None);
+                            };
+                            resolved.clear();
+                            prepend_components(&mut pending, relative)?;
+                        } else {
+                            prepend_components(&mut pending, &next)?;
+                        }
+                    }
+                    Ok(_) => resolved.push(part),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        resolved.push(part);
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+    }
+    if resolved
+        .iter()
+        .any(|part| turbopath::is_git_metadata_component(part))
+    {
+        return Ok(None);
+    }
+    Ok(Some(resolved.join("/")))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use turborepo_scm::input_matching::{CompiledEffectiveInputs, GlobCache};
+use turborepo_scm::input_matching::{CompiledEffectiveInputs, GlobCache, SymlinkIndex};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
@@ -79,6 +79,21 @@ pub fn match_tasks_against_changed_files(
         .map(|f| (f.to_unix().to_string(), changed_files.tracked.contains(f)))
         .collect();
 
+    let mut force_all = false;
+    let expanded_changed: Vec<_> = if changed_unix.is_empty() {
+        Vec::new()
+    } else {
+        let symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
+        changed_unix
+            .iter()
+            .map(|(file, tracked)| {
+                let (aliases, ambiguous) = symlinks.expand(file);
+                force_all |= ambiguous;
+                (file.as_str(), *tracked, aliases)
+            })
+            .collect()
+    };
+
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
     let mut glob_cache = GlobCache::default();
 
@@ -124,11 +139,19 @@ pub fn match_tasks_against_changed_files(
             format!("{pkg_str}/")
         };
 
-        for (file_unix, tracked_change) in &changed_unix {
-            if compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change) {
-                matched.insert(task_id.clone(), file_unix.clone());
+        for (file_unix, tracked_change, aliases) in &expanded_changed {
+            let matches = force_all
+                || aliases.iter().any(|alias| {
+                    compiled.matches(alias, &pkg_str, &pkg_prefix_slash, *tracked_change)
+                })
+                || compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change);
+            if matches {
+                matched.insert(task_id.clone(), (*file_unix).to_owned());
                 break;
             }
+        }
+        if force_all && !expanded_changed.is_empty() && !matched.contains_key(task_id) {
+            matched.insert(task_id.clone(), expanded_changed[0].0.to_owned());
         }
     }
 
@@ -281,6 +304,112 @@ mod tests {
     /// The key scenario: a task in package B has $TURBO_ROOT$ inputs
     /// but package B itself has no source file changes. The function
     /// must still detect it because it iterates ALL engine tasks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_target_changes_match_logical_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
+            .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_component("other").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["shared", "input.txt"]).as_std_path(),
+            "input",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join_components(&["other", "single.txt"]).as_std_path(),
+            "single",
+        )
+        .unwrap();
+        let package = root.join_components(&["packages", "lib-a"]);
+        std::os::unix::fs::symlink(
+            "../../shared",
+            package.join_component("linked").as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../other/single.txt",
+            package.join_component("single.txt").as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+
+        let linked = TaskId::new("lib-a", "linked");
+        let single = TaskId::new("lib-a", "single");
+        let excluded = TaskId::new("lib-a", "excluded");
+        let default = TaskId::new("lib-a", "default");
+        let engine = make_engine(&[
+            (linked.clone(), def_with_inputs(&["linked"], false)),
+            (single.clone(), def_with_inputs(&["single.txt"], false)),
+            (
+                excluded.clone(),
+                def_with_inputs(&["linked", "!linked/input.txt"], false),
+            ),
+            (default.clone(), TaskDefinition::default()),
+        ]);
+
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&linked),
+            "directory link target: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&single),
+            "unrelated file link target: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&excluded),
+            "excluded logical path: {result:?}"
+        );
+        assert!(
+            result.contains_key(&default),
+            "default inputs follow the package link: {result:?}"
+        );
+
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
+                .unwrap();
+        assert!(result.contains_key(&single), "file link target: {result:?}");
+        assert!(
+            result.contains_key(&default),
+            "default file link: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&linked),
+            "unrelated directory link target: {result:?}"
+        );
+
+        std::fs::remove_file(root.join_components(&["shared", "input.txt"]).as_std_path()).unwrap();
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&linked),
+            "deleted directory link target: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&excluded),
+            "deleted excluded logical path: {result:?}"
+        );
+
+        std::fs::remove_file(root.join_components(&["other", "single.txt"]).as_std_path()).unwrap();
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&single),
+            "deleted file link target: {result:?}"
+        );
+        assert!(
+            result.contains_key(&default),
+            "deleted default file link target: {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn turbo_root_input_in_non_affected_package() {
         let tmp = tempfile::tempdir().unwrap();
