@@ -164,10 +164,10 @@ impl SymlinkIndex {
         }
         for literal in literal_paths {
             let full = root.as_std_path().join(literal);
-            if std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_dir()) {
-                if seen_roots.insert(literal.clone()) {
-                    walk_roots.push(full);
-                }
+            if std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_dir())
+                && seen_roots.insert(literal.clone())
+            {
+                walk_roots.push(full);
             }
             let mut current = root.as_std_path().to_path_buf();
             let mut relative = String::new();
