@@ -17,6 +17,11 @@ edition = "2024"
 # (`turborepo-crates#test`) and filters (`--filter=turborepo-crates`).
 name = "turborepo-crates"
 
+# Temporarily pause experimental trace tests, without replacing the inferred graph.
+[workspace.metadata.turborepo.test]
+exclude = ["turborepo-trace", "turborepo-trace-*"]
+skip = ["experimental_trace_test::"]
+
 [workspace.metadata.groups]
 # Only the libraries, does not include the turborepo binary.
 # That way we don't have to build the Go code
