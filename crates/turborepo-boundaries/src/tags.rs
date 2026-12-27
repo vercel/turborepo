@@ -92,14 +92,9 @@ where
         && let Some(name) = matching_name(deny_list)
     {
         let (span, text) = package_name_source
-            .map(|name| name.span_and_text("package.json"))
-            .map(|(span, text)| (span, crate::into_shared_source(text)))
+            .map(|name| name.span_and_shared_text("package.json"))
             .unwrap_or_else(|| (None, NamedSource::new("package.json", Arc::from(""))));
-        let deny_list_spanned = deny_list.to(());
-        let (deny_list_span, deny_list_text) = {
-            let (span, text) = deny_list_spanned.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (deny_list_span, deny_list_text) = deny_list.to(()).span_and_shared_text("turbo.json");
 
         return Ok(Some(BoundariesDiagnostic::DeniedTag {
             source_package_name: package_name.clone(),
@@ -124,15 +119,9 @@ where
         if let Some(deny_list) = deny_list
             && deny_list.contains(tag.as_inner())
         {
-            let (span, text) = {
-                let (span, text) = tag.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
-            let deny_list_spanned = deny_list.to(());
-            let (deny_list_span, deny_list_text) = {
-                let (span, text) = deny_list_spanned.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
+            let (span, text) = tag.span_and_shared_text("turbo.json");
+            let (deny_list_span, deny_list_text) =
+                deny_list.to(()).span_and_shared_text("turbo.json");
 
             return Ok(Some(BoundariesDiagnostic::DeniedTag {
                 source_package_name: package_name.clone(),
@@ -149,10 +138,7 @@ where
     }
 
     if !has_tag_in_allowlist {
-        let (span, text) = {
-            let (span, text) = tags_span.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (span, text) = tags_span.span_and_shared_text("turbo.json");
         let help = span.is_none().then(|| {
             format!("`{relation_package_name}` doesn't any tags defined in its `turbo.json` file")
         });
@@ -160,10 +146,8 @@ where
         let allow_list_spanned = allow_list
             .map(|allow_list| allow_list.to(()))
             .unwrap_or_default();
-        let (allow_list_span, allow_list_text) = {
-            let (span, text) = allow_list_spanned.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (allow_list_span, allow_list_text) =
+            allow_list_spanned.span_and_shared_text("turbo.json");
 
         return Ok(Some(BoundariesDiagnostic::NoTagInAllowlist {
             source_package_name: package_name.clone(),
@@ -247,13 +231,9 @@ fn check_if_package_name_is_tag(
 ) -> Option<BoundariesDiagnostic> {
     let (tag, rule) = package_names(graph, pkg.as_package_name())
         .find_map(|name| tags_rules.get_key_value(name))?;
-    let (tag_span, tag_text) = {
-        let (span, text) = rule.span.span_and_text("turbo.json");
-        (span, crate::into_shared_source(text))
-    };
+    let (tag_span, tag_text) = rule.span.span_and_shared_text("turbo.json");
     let (package_span, package_text) = package_name_source
-        .map(|name| name.span_and_text("package.json"))
-        .map(|(span, text)| (span, crate::into_shared_source(text)))
+        .map(|name| name.span_and_shared_text("package.json"))
         .unwrap_or_else(|| (None, NamedSource::new("package.json", Arc::from(""))));
     Some(BoundariesDiagnostic::TagSharesPackageName {
         tag: tag.clone(),
@@ -397,10 +377,7 @@ where
 
     if let Some(boundaries) = package_boundaries {
         if let Some(tags) = &boundaries.tags {
-            let (span, text) = {
-                let (span, text) = tags.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
+            let (span, text) = tags.span_and_shared_text("turbo.json");
             diagnostics.push(BoundariesDiagnostic::PackageBoundariesHasTags { span, text });
         }
         let dependencies = boundaries
@@ -1076,5 +1053,129 @@ mod tests {
             crate::BoundariesDiagnostic::NoTagInAllowlist { package_name, .. }
                 if package_name == &PackageName::Root
         ));
+    }
+
+    #[test]
+    fn tag_diagnostics_share_configuration_source_buffer() {
+        let mut graph = MockGraph::new();
+        graph.add_package("pkg-a");
+        graph.add_package("pkg-b");
+        graph.add_dep("pkg-a", "pkg-b");
+
+        let dependency_source: Arc<str> = Arc::from(r#"{"tags":["lib"]}"#);
+        let root_source: Arc<str> =
+            Arc::from(r#"{"boundaries":{"tags":{"tag1":{"dependencies":{"allow":["allowed"]}}}}}"#);
+
+        let dependency_tags = Spanned::new(vec![
+            Spanned::new("lib".to_string())
+                .with_range(10..13)
+                .with_text(Arc::clone(&dependency_source)),
+        ])
+        .with_range(1..14)
+        .with_text(Arc::clone(&dependency_source))
+        .with_path("packages/pkg-b/turbo.json".into());
+
+        let mut turbo_json = MockTurboJson::new();
+        turbo_json.set_tags("pkg-a", vec!["tag1", "tag2"]);
+        turbo_json
+            .tags
+            .insert(PackageName::Other("pkg-b".into()), dependency_tags);
+
+        let allow = Spanned::new(HashSet::from(["allowed".to_string()]))
+            .with_range(50..60)
+            .with_text(Arc::clone(&root_source));
+        let tag_rules: ProcessedRulesMap = [
+            (
+                "tag1".into(),
+                ProcessedRule {
+                    span: Spanned::new(()).with_text(Arc::clone(&root_source)),
+                    dependencies: Some(ProcessedPermissions {
+                        allow: Some(allow.clone()),
+                        deny: None,
+                    }),
+                    dependents: None,
+                },
+            ),
+            (
+                "tag2".into(),
+                ProcessedRule {
+                    span: Spanned::new(()).with_text(Arc::clone(&root_source)),
+                    dependencies: Some(ProcessedPermissions {
+                        allow: Some(allow),
+                        deny: None,
+                    }),
+                    dependents: None,
+                },
+            ),
+        ]
+        .into();
+
+        let repo_root = make_repo_root();
+        let filtered = HashSet::new();
+        let ctx = BoundariesContext {
+            repo_root: &repo_root,
+            pkg_dep_graph: &graph,
+            turbo_json_provider: &turbo_json,
+            root_boundaries_config: None,
+            filtered_pkgs: &filtered,
+        };
+        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
+        let tags = turbo_json.package_tags(&PackageName::Other("pkg-a".into()));
+
+        let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
+        assert_eq!(diagnostics.len(), 2);
+
+        let mut relation_texts = Vec::new();
+        let mut allowlist_texts = Vec::new();
+        for diagnostic in &diagnostics {
+            let BoundariesDiagnostic::NoTagInAllowlist {
+                text, secondary, ..
+            } = diagnostic
+            else {
+                panic!("expected allowlist diagnostic, got {diagnostic:?}");
+            };
+            let SecondaryDiagnostic::Allowlist {
+                text: allow_text, ..
+            } = &secondary[0]
+            else {
+                panic!("expected allowlist provenance");
+            };
+            relation_texts.push(text.inner());
+            allowlist_texts.push(allow_text.inner());
+        }
+
+        assert!(Arc::ptr_eq(&dependency_source, relation_texts[0]));
+        assert!(Arc::ptr_eq(relation_texts[0], relation_texts[1]));
+        assert!(Arc::ptr_eq(&root_source, allowlist_texts[0]));
+        assert!(Arc::ptr_eq(allowlist_texts[0], allowlist_texts[1]));
+
+        let deny = Spanned::new(HashSet::from(["lib".to_string()]))
+            .with_range(50..53)
+            .with_text(Arc::clone(&root_source));
+        let denied = validate_relation(
+            &ctx,
+            &PackageName::Other("pkg-a".into()),
+            None,
+            &PackageName::Other("pkg-b".into()),
+            turbo_json.package_tags(&PackageName::Other("pkg-b".into())),
+            None,
+            Some(&deny),
+        )
+        .unwrap()
+        .unwrap();
+        let BoundariesDiagnostic::DeniedTag {
+            text, secondary, ..
+        } = denied
+        else {
+            panic!("expected denied-tag diagnostic");
+        };
+        let SecondaryDiagnostic::Denylist {
+            text: deny_text, ..
+        } = &secondary[0]
+        else {
+            panic!("expected denylist provenance");
+        };
+        assert!(Arc::ptr_eq(&dependency_source, text.inner()));
+        assert!(Arc::ptr_eq(&root_source, deny_text.inner()));
     }
 }
