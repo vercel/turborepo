@@ -6,7 +6,10 @@
 //! Requires the user to be logged in to Vercel.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -69,6 +72,7 @@ pub fn start_analytics(
         session_id: Uuid::new_v4(),
         requests: Mutex::new(None),
         recovery_failed: Arc::new(Mutex::new(None)),
+        recovery_in_flight: Arc::new(AtomicBool::new(false)),
     };
     let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
@@ -157,6 +161,9 @@ struct AnalyticsBatchSender<C> {
     /// The rejected token whose recovery already failed, so later batches do
     /// not repeat OAuth introspection/refresh until the session token changes.
     recovery_failed: Arc<Mutex<Option<Credential>>>,
+    /// One native recovery worker at a time, however many batches reject in
+    /// parallel while recovery is slow.
+    recovery_in_flight: Arc<AtomicBool>,
 }
 
 impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEvent>
@@ -173,6 +180,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let recovery_failed = self.recovery_failed.clone();
+        let recovery_in_flight = self.recovery_in_flight.clone();
         guard.get_or_insert_with(JoinSet::new).spawn(async move {
             let auth = session.auth();
             let first = tokio::time::timeout(
@@ -191,8 +199,12 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                 }
                 Ok(Err(err)) => err,
             };
+            if recovery_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let rejected_token = auth.token.clone();
             let recover_session = session.clone();
+            let recovery_in_flight_worker = recovery_in_flight;
             let allow_session = session.clone();
             let allow_failed = recovery_failed.clone();
             let failure_session = session.clone();
@@ -228,6 +240,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                     )),
                     Err(error) => Err(Box::new(error)),
                 };
+                recovery_in_flight_worker.store(false, Ordering::Release);
                 let _ = tx.send(result);
             });
             match rx.await {
