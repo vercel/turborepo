@@ -187,32 +187,86 @@ impl AbsoluteSystemPath {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, io::FromRawFd},
+        };
+
+        // O_EXEC opens a directory for search without requiring read access,
+        // and O_NOFOLLOW refuses to follow a symlink at the target path.
+        let path = CString::new(self.0.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
+        })?;
+        // SAFETY: `path` is a valid NUL-terminated path and flags are
+        // constants; `open` returns a descriptor or -1.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened descriptor owned by this File.
+        let dir = unsafe { File::from_raw_fd(fd) };
+        dir.set_permissions(permissions)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        };
 
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&self.0)
         {
-            Ok(dir) => dir.set_permissions(permissions),
-            // A directory the owner can write and search but not read (for
-            // example mode 0300) cannot be opened read-only. Verify the path is
-            // still a real directory and repair its mode path-based, which an
-            // owner can do without directory read access.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                let metadata = fs::symlink_metadata(&self.0)?;
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing to use symlink as directory: {self}"),
-                    ));
-                }
-                fs::set_permissions(&self.0, permissions)
-            }
-            Err(error) => Err(error),
+            Ok(dir) => return dir.set_permissions(permissions),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error),
         }
+
+        // An unreadable directory (for example mode 0300) cannot be opened
+        // read-only. Pin its inode with O_PATH + O_DIRECTORY + O_NOFOLLOW, then
+        // chmod through the pinned descriptor so a concurrent path swap cannot
+        // redirect the operation.
+        let path = CString::new(self.0.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
+        })?;
+        // SAFETY: `path` is a valid NUL-terminated path and flags are
+        // constants; `open` returns a descriptor or -1.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = fs::set_permissions(format!("/proc/self/fd/{fd}"), permissions);
+        // SAFETY: `fd` is an open descriptor and is not used afterwards.
+        unsafe {
+            libc::close(fd);
+        }
+        result
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.0)?;
+        dir.set_permissions(permissions)
     }
 
     #[cfg(not(unix))]
