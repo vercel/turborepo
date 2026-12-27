@@ -78,9 +78,9 @@ pub fn user_store(
 ) -> Result<UserStore, turborepo_tool_install::Error> {
     match fixture {
         Some(path) => UserStore::at(path, root),
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         None => Err(turborepo_tool_install::Error::NoStore),
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(test))]
         None => UserStore::locate(root),
     }
 }
@@ -94,9 +94,9 @@ pub fn existing_user_store(
 ) -> Result<Option<UserStore>, turborepo_tool_install::Error> {
     match fixture {
         Some(path) => UserStore::existing(path, root),
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         None => Err(turborepo_tool_install::Error::NoStore),
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(test))]
         None => UserStore::existing(&UserStore::default_root()?, root),
     }
 }

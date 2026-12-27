@@ -13,7 +13,8 @@ use turborepo_setup::{
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
-pub(crate) use turborepo_setup_engine::{authorization, trust};
+pub(crate) use turborepo_setup_engine::authorization;
+pub(crate) mod trust;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
 
