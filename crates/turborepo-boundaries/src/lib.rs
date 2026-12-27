@@ -610,6 +610,12 @@ fn line_number(newline_offsets: &[usize], offset: usize) -> usize {
     newline_offsets.partition_point(|&newline| newline < offset)
 }
 
+/// The number of newlines in `source_text[start..end]`.
+fn newlines_in(newline_offsets: &[usize], start: usize, end: usize) -> usize {
+    newline_offsets.partition_point(|&newline| newline < end)
+        - newline_offsets.partition_point(|&newline| newline < start)
+}
+
 /// The offset of the first character of the line that holds `offset`.
 fn line_start(contents: &str, offset: usize) -> usize {
     contents.as_bytes()[..offset.min(contents.len())]
@@ -618,55 +624,77 @@ fn line_start(contents: &str, offset: usize) -> usize {
         .map_or(0, |newline| newline + 1)
 }
 
-impl BoundariesChecker {
-    /// Returns the underlying reason if an import has been marked as ignored.
-    ///
-    /// Searches for the nearest comment that ends before the import span and
-    /// checks if it contains `@boundaries-ignore`.
-    pub(crate) fn get_ignored_comment(
-        comments: &[Comment],
-        source_text: &str,
-        import_span: Span,
-    ) -> Option<String> {
-        // Walk backwards through comments that end before the import. We check
-        // multiple because there may be stacked comments before an import:
-        //   // @boundaries-ignore reason
-        //   // @ts-ignore
-        //   import { foo } from "bar";
-        //
-        // Comments are collected in source order, so a binary search finds
-        // where the comments preceding the import end without evaluating the
-        // span predicate for every comment in the file on every import.
-        let leading = comments.partition_point(|c| c.span.end <= import_span.start);
+/// The `@boundaries-ignore` reason reachable from each comment in a file.
+///
+/// A comment inherits an earlier comment's reason when the gap between them
+/// has no blank line, matching stacked comments above an import. Precomputing
+/// this once per file means each import only checks its nearest comment
+/// instead of walking the chain again.
+pub(crate) struct IgnoredComments<'a> {
+    comments: &'a [Comment],
+    reasons: Vec<Option<&'a str>>,
+    newline_offsets: &'a [usize],
+}
 
-        // To detect blank lines we check the gap between each comment and the
-        // *next* item in the chain (initially the import, then the previous
-        // comment we visited). A blank line means more than one newline in
-        // that gap, so counting stops as soon as two are found.
-        let mut next_start = import_span.start;
-
-        for comment in comments[..leading].iter().rev() {
-            let between = &source_text[comment.span.end as usize..next_start as usize];
-            if between
-                .char_indices()
-                .filter(|&(_, c)| c == '\n')
-                .nth(1)
-                .is_some()
+impl<'a> IgnoredComments<'a> {
+    pub(crate) fn new(
+        comments: &'a [Comment],
+        source_text: &'a str,
+        newline_offsets: &'a [usize],
+    ) -> Self {
+        // Comments are collected in source order, so each comment's reason
+        // only depends on the previous one.
+        let mut reasons: Vec<Option<&'a str>> = Vec::with_capacity(comments.len());
+        for (index, comment) in comments.iter().enumerate() {
+            let content = &source_text
+                [comment.content_span.start as usize..comment.content_span.end as usize];
+            let reason = content.trim().strip_prefix("@boundaries-ignore");
+            let reachable = if reason.is_some() {
+                reason
+            } else if index > 0
+                && newlines_in(
+                    newline_offsets,
+                    comments[index - 1].span.end as usize,
+                    comment.span.start as usize,
+                ) < 2
             {
-                break;
-            }
-
-            let content_span = comment.content_span;
-            let text = &source_text[content_span.start as usize..content_span.end as usize];
-            if let Some(reason) = text.trim().strip_prefix("@boundaries-ignore") {
-                return Some(reason.to_string());
-            }
-
-            next_start = comment.span.start;
+                reasons[index - 1]
+            } else {
+                None
+            };
+            reasons.push(reachable);
         }
-        None
+        Self {
+            comments,
+            reasons,
+            newline_offsets,
+        }
     }
 
+    /// Returns the underlying reason if an import has been marked as ignored.
+    ///
+    /// Looks at the nearest comment that ends before the import span, then the
+    /// reason it inherits from stacked comments when no blank line separates
+    /// them.
+    pub(crate) fn reason(&self, import_span: Span) -> Option<&'a str> {
+        let leading = self
+            .comments
+            .partition_point(|comment| comment.span.end <= import_span.start);
+        let nearest = leading.checked_sub(1)?;
+        let comment = &self.comments[nearest];
+        if newlines_in(
+            self.newline_offsets,
+            comment.span.end as usize,
+            import_span.start as usize,
+        ) >= 2
+        {
+            return None;
+        }
+        self.reasons[nearest]
+    }
+}
+
+impl BoundariesChecker {
     /// Returns `true` if the import specifier looks like it could be an npm
     /// package name (e.g. `react`, `@scope/pkg`, `lodash/fp`).
     ///
@@ -1104,14 +1132,14 @@ impl BoundariesChecker {
         let mut diagnostics = Vec::new();
         let mut warnings = Vec::new();
         let newline_offsets = newline_offsets(&file_content);
+        let ignored_comments = IgnoredComments::new(&comments, &file_content, &newline_offsets);
 
         for import in &file_imports {
             let Some(specifier) = import.specifier.as_literal() else {
                 continue;
             };
             imports::check_import(
-                &comments,
-                &file_content,
+                &ignored_comments,
                 &newline_offsets,
                 &mut diagnostics,
                 &mut warnings,
@@ -1164,15 +1192,9 @@ mod tests {
             "'./helper.js'",
             "a diagnostic labels the specifier, whether it arrived by import or by require"
         );
-        assert_eq!(
-            BoundariesChecker::get_ignored_comment(
-                &imports.comments,
-                source,
-                import.statement_span
-            )
-            .as_deref(),
-            Some(" example")
-        );
+        let newline_offsets = newline_offsets(source);
+        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
+        assert_eq!(ignored.reason(import.statement_span), Some(" example"));
     }
 
     #[test]
@@ -1181,12 +1203,10 @@ mod tests {
                       require('undeclared');\n";
         let imports = extract_at(source);
         assert_eq!(imports.imports.len(), 1);
-        let reason = BoundariesChecker::get_ignored_comment(
-            &imports.comments,
-            source,
-            imports.imports[0].statement_span,
-        );
-        assert_eq!(reason.as_deref(), Some(" implicit dependency"));
+        let newline_offsets = newline_offsets(source);
+        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
+        let reason = ignored.reason(imports.imports[0].statement_span);
+        assert_eq!(reason, Some(" implicit dependency"));
     }
 
     #[test]
@@ -1375,12 +1395,10 @@ mod tests {
                       from \"bar\";\n";
         let imports = extract_at(source);
         assert_eq!(imports.imports.len(), 1);
-        let reason = BoundariesChecker::get_ignored_comment(
-            &imports.comments,
-            source,
-            imports.imports[0].statement_span,
-        );
-        assert_eq!(reason.as_deref(), Some(" implicit dependency"));
+        let newline_offsets = newline_offsets(source);
+        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
+        let reason = ignored.reason(imports.imports[0].statement_span);
+        assert_eq!(reason, Some(" implicit dependency"));
     }
 
     #[test]
@@ -1389,11 +1407,9 @@ mod tests {
             "// @boundaries-ignore separated by a blank line\n\nimport { foo } from \"bar\";\n";
         let imports = extract_at(source);
         assert_eq!(imports.imports.len(), 1);
-        let reason = BoundariesChecker::get_ignored_comment(
-            &imports.comments,
-            source,
-            imports.imports[0].statement_span,
-        );
+        let newline_offsets = newline_offsets(source);
+        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
+        let reason = ignored.reason(imports.imports[0].statement_span);
         assert_eq!(reason, None);
     }
 
@@ -1410,12 +1426,10 @@ mod tests {
         let imports = extract_at(&source);
         assert_eq!(imports.imports.len(), 1);
         assert_eq!(imports.comments.len(), 51);
-        let reason = BoundariesChecker::get_ignored_comment(
-            &imports.comments,
-            &source,
-            imports.imports[0].statement_span,
-        );
-        assert_eq!(reason.as_deref(), Some(" nearest comment"));
+        let newline_offsets = newline_offsets(&source);
+        let ignored = IgnoredComments::new(&imports.comments, &source, &newline_offsets);
+        let reason = ignored.reason(imports.imports[0].statement_span);
+        assert_eq!(reason, Some(" nearest comment"));
     }
 
     #[test]
@@ -1424,12 +1438,24 @@ mod tests {
                       from \"bar\";\n";
         let imports = extract_at(source);
         assert_eq!(imports.imports.len(), 1);
-        let reason = BoundariesChecker::get_ignored_comment(
-            &imports.comments,
-            source,
-            imports.imports[0].statement_span,
-        );
+        let newline_offsets = newline_offsets(source);
+        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
+        let reason = ignored.reason(imports.imports[0].statement_span);
         assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn header_comment_does_not_quadratically_rescan_same_line_imports() {
+        let count = 10_000;
+        let body: String = (0..count).map(|i| format!("import 'pkg{i}'; ")).collect();
+        let source = format!("// header comment\n{body}");
+        let imports = extract_at(&source);
+        assert_eq!(imports.imports.len(), count);
+        let newline_offsets = newline_offsets(&source);
+        let ignored = IgnoredComments::new(&imports.comments, &source, &newline_offsets);
+        for import in &imports.imports {
+            assert_eq!(ignored.reason(import.statement_span), None);
+        }
     }
 
     #[test]
