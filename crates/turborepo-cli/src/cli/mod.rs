@@ -46,7 +46,7 @@ pub(crate) use args::{
     NonEmptyPath, OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
-pub(crate) use command::{CliCommand, dispatch};
+pub(crate) use command::{CliCommand, PreRuntimeCommand, dispatch, dispatch_pre_runtime};
 pub(crate) use configuration::resolve_configuration_from_args_and_root;
 
 fn exit_with_heap_profile(code: i32) -> ! {
@@ -482,24 +482,42 @@ pub(crate) fn run(
     // clients, or worker runtimes. Help already exited during parsing. Its
     // standard telemetry starts only after the outcome is final.
     if let Some(result) = dispatch_setup(&cli_args, |args, setup_args| {
-        setup::run_with_telemetry(args, setup_args, color_config)
+        dispatch_pre_runtime(
+            setup::Setup {
+                args,
+                setup_args,
+                color_config,
+            },
+            || Ok(()),
+        )
     }) {
         return result.map_err(Into::into);
     }
     // Runs at every prompt: no telemetry, update checks, agent guidance,
     // repository-local handoff, or worker runtimes.
     if let Some(Command::Hook { shell, export }) = &cli_args.command {
-        return Ok(hook::run(*shell, *export));
+        return dispatch_pre_runtime(
+            hook::Hook {
+                shell: *shell,
+                export: *export,
+            },
+            || Ok(()),
+        );
     }
 
     // Exec leaves stdout, stderr, and the repository to the program: no
     // version banner, telemetry, agent guidance, or worker runtimes.
     if let Some(Command::Exec { print_env, command }) = &cli_args.command {
-        let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
-        if let Some(format) = print_env {
-            return exec::print_env(&repo_root, &cli_args, *format, color_config, env);
-        }
-        return exec::run(&repo_root, &cli_args, command, color_config, env);
+        return dispatch_pre_runtime(
+            exec::Exec {
+                print_env: *print_env,
+                command,
+                args: &cli_args,
+                color_config,
+                env,
+            },
+            || repo_root(repo_state.as_ref(), &cli_args),
+        );
     }
 
     // `turbo trace` is experimental: without TURBO_EXPERIMENTAL_TRACE,

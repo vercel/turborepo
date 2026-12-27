@@ -61,6 +61,40 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+/// `turbo exec` before the version banner, telemetry, and runtime start.
+pub(crate) struct Exec<'a> {
+    pub print_env: Option<PrintEnv>,
+    pub command: &'a [OsString],
+    pub args: &'a Args,
+    pub color_config: ColorConfig,
+    pub env: &'a Env,
+}
+
+impl crate::cli::PreRuntimeCommand for Exec<'_> {
+    type Context = AbsoluteSystemPathBuf;
+    type Error = cli::Error;
+
+    fn run(self, repo_root: AbsoluteSystemPathBuf) -> Result<i32, cli::Error> {
+        if let Some(format) = self.print_env {
+            crate::commands::exec::print_env(
+                &repo_root,
+                self.args,
+                format,
+                self.color_config,
+                self.env,
+            )
+        } else {
+            crate::commands::exec::run(
+                &repo_root,
+                self.args,
+                self.command,
+                self.color_config,
+                self.env,
+            )
+        }
+    }
+}
+
 pub(crate) fn run(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
