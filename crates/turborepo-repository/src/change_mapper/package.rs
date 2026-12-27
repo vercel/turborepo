@@ -49,10 +49,17 @@ pub struct DefaultPackageChangeMapper {
     /// than scanning every package. Co-located owners are sorted by name for
     /// deterministic iteration, not to choose one owner over another.
     package_dirs: std::collections::HashMap<AnchoredSystemPathBuf, Vec<PackageName>>,
+    /// The root JavaScript manifest, when the repository has a root JavaScript
+    /// scope. It belongs to the synthetic `//` namespace, which this mapper
+    /// does not index, so a co-located native root package must not claim it.
+    root_javascript_manifest: Option<AnchoredSystemPathBuf>,
 }
 
 impl DefaultPackageChangeMapper {
     pub fn new(pkg_dep_graph: &PackageGraph) -> Self {
+        let root_javascript_manifest = pkg_dep_graph
+            .package_definition_path(&PackageName::Root)
+            .map(AnchoredSystemPath::to_owned);
         let mut package_dirs = std::collections::HashMap::new();
         for context in pkg_dep_graph.package_task_contexts() {
             if context.kind() != PackageTaskContextKind::Package {
@@ -78,7 +85,10 @@ impl DefaultPackageChangeMapper {
             names.sort();
         }
 
-        Self { package_dirs }
+        Self {
+            package_dirs,
+            root_javascript_manifest,
+        }
     }
 }
 
@@ -90,6 +100,15 @@ impl PackageChangeMapper for DefaultPackageChangeMapper {
         // *is* a package directory. All owners at the first matching directory
         // are affected; shallower packages must not claim the same change.
         for ancestor in file.ancestors() {
+            // A root-directory native package shares the repository root with
+            // the synthetic root JavaScript namespace. The root manifest must
+            // keep the conservative fallback instead of being attributed to
+            // that native package alone.
+            if ancestor.components().next().is_none()
+                && self.root_javascript_manifest.as_deref() == Some(file)
+            {
+                continue;
+            }
             if let Some(names) = self.package_dirs.get(ancestor) {
                 return PackageMapping::Packages(
                     names

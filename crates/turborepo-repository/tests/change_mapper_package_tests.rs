@@ -32,6 +32,59 @@ mod tests {
     static GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
         ExternalResolutionDomainId::from_static("go");
 
+    /// A Cargo contributor with a root package at the repository root and one
+    /// nested library package.
+    struct RootNativeContributor {
+        root: AbsoluteSystemPathBuf,
+    }
+
+    impl turborepo_repository::toolchain::RepositoryContributor for RootNativeContributor {
+        fn id(&self) -> turborepo_repository::toolchain::ToolchainId {
+            turborepo_repository::toolchain::ToolchainId::RUST
+        }
+
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            use turborepo_repository::toolchain::{
+                DiscoveredPackage, DiscoveredPackages, WorkspaceRoot,
+            };
+
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(
+                        Some("root-app".to_string()),
+                        self.root.join_component("Cargo.toml"),
+                    ),
+                    DiscoveredPackage::package(
+                        Some("lib-a".to_string()),
+                        self.root
+                            .join_components(&["crates", "lib-a", "Cargo.toml"]),
+                    ),
+                ],
+                vec![WorkspaceRoot::new("cargo", self.root.clone())],
+            ))
+        }
+
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
+        }
+    }
+
     #[tokio::test]
     async fn nested_package_owns_its_files() -> Result<(), anyhow::Error> {
         let repo_root = tempdir()?;
@@ -144,48 +197,6 @@ mod tests {
     async fn root_native_package_owns_root_files() -> Result<(), anyhow::Error> {
         use std::sync::Arc;
 
-        use turborepo_repository::toolchain::{
-            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-            ToolchainId, WorkspaceRoot,
-        };
-
-        struct RootNativeContributor {
-            root: AbsoluteSystemPathBuf,
-        }
-        impl RepositoryContributor for RootNativeContributor {
-            fn id(&self) -> ToolchainId {
-                ToolchainId::RUST
-            }
-            fn discover_packages(
-                &self,
-            ) -> Result<DiscoveredPackages, turborepo_repository::toolchain::Error> {
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(
-                            Some("root-app".to_string()),
-                            self.root.join_component("Cargo.toml"),
-                        ),
-                        DiscoveredPackage::package(
-                            Some("lib-a".to_string()),
-                            self.root
-                                .join_components(&["crates", "lib-a", "Cargo.toml"]),
-                        ),
-                    ],
-                    vec![WorkspaceRoot::new("cargo", self.root.clone())],
-                ))
-            }
-            fn discover_package_scopes(
-                &self,
-            ) -> Result<DiscoveredPackageScopes, turborepo_repository::toolchain::Error>
-            {
-                let output = self.discover_packages()?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    output.packages(),
-                    output.workspace_roots(),
-                ))
-            }
-        }
-
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let write = |rel: &[&str], contents: &str| -> Result<(), anyhow::Error> {
@@ -266,6 +277,94 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             std::collections::BTreeSet::from(["lib-a"]),
             "a deeper package must still own its files"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_package_json_stays_conservative_with_root_native_package()
+    -> Result<(), anyhow::Error> {
+        use std::sync::Arc;
+
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let write = |rel: &[&str], contents: &str| -> Result<(), anyhow::Error> {
+            let path = root.join_components(rel);
+            path.ensure_dir()?;
+            path.create_with_contents(contents)?;
+            Ok(())
+        };
+        write(
+            &["package.json"],
+            r#"{"name": "rooted-pkg", "workspaces": ["packages/*"]}"#,
+        )?;
+        write(&["packages", "web", "package.json"], r#"{"name": "web"}"#)?;
+        write(&["Cargo.toml"], "[package]\nname = \"root-app\"\n")?;
+        write(&["src", "lib.rs"], "")?;
+        write(
+            &["crates", "lib-a", "Cargo.toml"],
+            "[package]\nname = \"lib-a\"\n",
+        )?;
+        write(&["crates", "lib-a", "src", "lib.rs"], "")?;
+
+        let root_manifest_path = root.join_component("package.json");
+        let web_manifest = root.join_components(&["packages", "web", "package.json"]);
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+                JsPackageManager::npm(),
+                [root_manifest_path, web_manifest],
+            )?)
+            .with_contributor(Arc::new(RootNativeContributor {
+                root: root.to_owned(),
+            }))
+            .build()
+            .await?;
+
+        let root_manifest = AnchoredSystemPathBuf::try_from("package.json")?;
+        // The repository API's default mapper keeps the conservative fallback
+        // for the root JavaScript manifest even with a co-located root Cargo
+        // package.
+        let mapping = DefaultPackageChangeMapper::new(&graph).detect_package(&root_manifest);
+        assert!(
+            matches!(
+                mapping,
+                PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
+                    if file == &root_manifest
+            ),
+            "root package.json must stay conservatively mapped"
+        );
+
+        // Global deps handling still attributes it to the root namespace only.
+        let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
+        let mapper = ChangeMapper::new(&graph, vec![], detector);
+        let PackageChanges::Some(packages) =
+            mapper.changed_packages([root_manifest].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected scoped package changes");
+        };
+        assert_eq!(
+            packages
+                .keys()
+                .map(|package| package.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["//"])
+        );
+
+        // Native root source still selects the root native package.
+        let root_source =
+            AnchoredSystemPathBuf::try_from(["src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR))?;
+        let PackageMapping::Packages(mapped) =
+            DefaultPackageChangeMapper::new(&graph).detect_package(&root_source)
+        else {
+            panic!("expected the root native package to own its source");
+        };
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|(package, _)| package.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["root-app"])
         );
 
         Ok(())
