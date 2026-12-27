@@ -61,8 +61,6 @@ pub(super) struct GoModModuleRef {
 struct GoListImports {
     #[serde(default, rename = "ImportPath")]
     import_path: String,
-    #[serde(default, rename = "Name")]
-    name: String,
     #[serde(default, rename = "Module")]
     module: Option<GoModModule>,
     #[serde(default, rename = "DepOnly")]
@@ -533,7 +531,7 @@ pub(super) fn module_imports(
     probe_env: &ProbeEnv,
 ) -> Option<ModuleImports> {
     const COMMAND: &str = "go list -e -mod=readonly -deps -test \
-                           -json=ImportPath,Name,Module,DepOnly,ForTest,Imports,TestImports,\
+                           -json=ImportPath,Module,DepOnly,ForTest,Imports,TestImports,\
                            XTestImports,Error ./...";
 
     let output = run_go(
@@ -544,7 +542,7 @@ pub(super) fn module_imports(
             "-mod=readonly",
             "-deps",
             "-test",
-            "-json=ImportPath,Name,Module,DepOnly,ForTest,Imports,TestImports,XTestImports,Error",
+            "-json=ImportPath,Module,DepOnly,ForTest,Imports,TestImports,XTestImports,Error",
             "./...",
         ],
         COMMAND,
@@ -567,9 +565,7 @@ pub(super) fn module_imports(
         if package.error.is_some() {
             return None;
         }
-        let synthetic_test = package.for_test.is_some()
-            || package.import_path.contains(" [")
-            || (package.name == "main" && package.import_path.ends_with(".test"));
+        let synthetic_test = package.for_test.is_some() || package.import_path.contains(" [");
         if synthetic_test {
             continue;
         }
@@ -1285,7 +1281,9 @@ pub(super) fn discover_workspace_with_env(
                     let name = package_name(other).to_string();
                     if seen.insert(name.clone()) {
                         if synthetic_remaining == 0 {
-                            break;
+                            return Err(Error::IncompleteModuleImports {
+                                path: module.manifest_path.to_string(),
+                            });
                         }
                         synthetic_remaining -= 1;
                         relationships.push(Relationship::internal_input(
