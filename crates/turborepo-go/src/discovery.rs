@@ -571,11 +571,18 @@ pub(super) fn module_imports(
         if synthetic_test {
             continue;
         }
-        let synthetic_test_binary =
-            package.name == "main" && package.import_path.ends_with(".test");
-        if !synthetic_test_binary
-            && let (Some(module), false) = (&package.module, package.import_path.is_empty())
-        {
+        let synthetic_test_binary = package.name == "main"
+            && package
+                .import_path
+                .strip_suffix(".test")
+                .is_some_and(|base| {
+                    let variant = format!("{base} [{}]", package.import_path);
+                    package.imports.iter().any(|import| import == &variant)
+                });
+        if synthetic_test_binary {
+            continue;
+        }
+        if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {
             providers.insert(package.import_path, module.path.clone());
         }
         if !package.dep_only {
