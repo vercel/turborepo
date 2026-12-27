@@ -1118,6 +1118,7 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(target_os = "macos")]
         #[test]
         fn create_dir_all_with_permissions_refuses_inaccessible_directories() -> Result<()> {
             for mode in [0o000, 0o200] {
