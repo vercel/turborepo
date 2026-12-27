@@ -85,6 +85,7 @@ pub fn match_tasks_against_changed_files(
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), usize> = HashMap::new();
     let mut glob_cache = GlobCache::default();
     let mut tasks: Vec<(TaskId<'static>, String, String, usize, bool)> = Vec::new();
+    let mut scan_ignored_links = false;
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
@@ -108,10 +109,11 @@ pub fn match_tasks_against_changed_files(
                 declared: &DEFAULT_TASK_INPUTS,
                 tracked_outputs: &DEFAULT_TASK_OUTPUTS,
             });
-        let has_patterns = !inputs.declared.globs.is_empty()
+        let has_explicit_inputs = !inputs.declared.globs.is_empty()
             || !inputs.declared.derived_globs.is_empty()
-            || !inputs.declared.jit_globs.is_empty()
-            || !inputs.tracked_outputs.inclusions.is_empty();
+            || !inputs.declared.jit_globs.is_empty();
+        scan_ignored_links |= has_explicit_inputs;
+        let has_patterns = has_explicit_inputs || !inputs.tracked_outputs.inclusions.is_empty();
 
         let cache_key = (pkg_str.clone(), inputs);
         let compiled_idx = if let Some(&idx) = compiled_cache.get(&cache_key) {
@@ -186,8 +188,7 @@ pub fn match_tasks_against_changed_files(
     let (expanded_changed, symlinks) = if changed_unix.is_empty() {
         (Vec::new(), None)
     } else {
-        let scan_ignored = tasks.iter().any(|(_, _, _, _, has_patterns)| *has_patterns);
-        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), scan_ignored);
+        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), scan_ignored_links);
         symlinks.mark_relevant_links(&is_relevant, &link_suffixes);
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {
