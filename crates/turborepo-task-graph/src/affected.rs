@@ -636,6 +636,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn deleted_intermediary_symlink_still_matches_consumer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
+            .unwrap();
+        std::fs::create_dir_all(root.join_components(&["real"]).as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["real", "file.txt"]).as_std_path(),
+            "physical input",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../real",
+            root.join_components(&["shared", "mid"]).as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid/file.txt",
+            root.join_components(&["packages", "lib-a", "linked"])
+                .as_std_path(),
+        )
+        .unwrap();
+        // Replacing `shared` with a regular file deletes the intermediary
+        // symlink `shared/mid` without touching the physical input.
+        std::fs::remove_file(root.join_components(&["shared", "mid"]).as_std_path()).unwrap();
+        std::fs::remove_dir(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::write(root.join_component("shared").as_std_path(), "regular file").unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let task = TaskId::new("lib-a", "build");
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
+        for changed_path in ["shared", "shared/mid"] {
+            let result =
+                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]))
+                    .unwrap();
+            assert!(
+                result.contains_key(&task),
+                "changing {changed_path:?} must still select the consumer: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_link_intermediary_requests_conservative_fallback() {
         use std::os::unix::ffi::OsStrExt;
 

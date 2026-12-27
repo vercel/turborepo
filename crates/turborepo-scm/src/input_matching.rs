@@ -55,6 +55,9 @@ type CompiledGlob = Arc<Matcher>;
 pub struct SymlinkIndex {
     root: AbsoluteSystemPathBuf,
     by_target: HashMap<String, Vec<String>>,
+    /// Sorted target paths so changes to an ancestor of a target can be
+    /// matched without scanning every symlink.
+    targets: Vec<String>,
     link_paths: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
@@ -73,6 +76,7 @@ impl SymlinkIndex {
         let mut index = Self {
             root: root.to_owned(),
             by_target: HashMap::new(),
+            targets: Vec::new(),
             link_paths: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
@@ -125,6 +129,8 @@ impl SymlinkIndex {
             links.sort();
             links.dedup();
         }
+        index.targets = index.by_target.keys().cloned().collect();
+        index.targets.sort();
         index
     }
 
@@ -171,6 +177,35 @@ impl SymlinkIndex {
                     if seen.insert(alias.clone()) {
                         aliases.push(alias.clone());
                         queue.push_back((alias, next_used.clone()));
+                    }
+                }
+            }
+            // A change to an ancestor of a link target (for example, deleting
+            // an intermediary symlink the target traversed) still breaks every
+            // path reached through that link.
+            let descendant_prefix = format!("{path}/");
+            let start = self
+                .targets
+                .partition_point(|target| target.as_str() < descendant_prefix.as_str());
+            for target in &self.targets[start..] {
+                let Some(suffix) = target.strip_prefix(&descendant_prefix) else {
+                    break;
+                };
+                let Some(links) = self.by_target.get(target) else {
+                    continue;
+                };
+                if used.iter().any(|encountered| encountered == target) {
+                    continue;
+                }
+                let mut next_used = used.clone();
+                next_used.push(target.clone());
+                next_used.sort();
+                for link in links {
+                    for alias in [link.clone(), format!("{link}/{suffix}")] {
+                        if seen.insert(alias.clone()) {
+                            aliases.push(alias.clone());
+                            queue.push_back((alias, next_used.clone()));
+                        }
                     }
                 }
             }
