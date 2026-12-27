@@ -187,16 +187,6 @@ pub struct BoundariesContext<'a, G: PackageGraphProvider, T: TurboJsonProvider> 
     pub filtered_pkgs: &'a HashSet<PackageName>,
 }
 
-/// Converts an owned `String`-backed source (produced by
-/// `Spanned::span_and_text` for configuration files) into the shared
-/// `Arc<str>`-backed representation used by all diagnostics, so retaining N
-/// diagnostics never retains N copies of the text.
-pub(crate) fn into_shared_source(source: NamedSource<String>) -> NamedSource<Arc<str>> {
-    let name = source.name().to_string();
-    let text: Arc<str> = source.inner().as_str().into();
-    NamedSource::new(name, text)
-}
-
 #[derive(Clone, Debug, Error, Diagnostic)]
 pub enum SecondaryDiagnostic {
     #[error("package `{package} is defined here")]
