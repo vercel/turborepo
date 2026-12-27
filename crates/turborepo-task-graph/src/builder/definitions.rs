@@ -37,6 +37,7 @@ fn can_distribute(config: &TaskConfig) -> bool {
 /// still carry.
 fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
     config.persistent = None;
+    config.interruptible = None;
     config.interactive = None;
     config
 }
