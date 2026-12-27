@@ -318,22 +318,7 @@ impl AbsoluteSystemPath {
         let dir = match open_dir(libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                match open_dir(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
-                    Ok(dir) => dir,
-                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                        // A directory with neither search nor read permission can
-                        // only be repaired by its owner through the path.
-                        let metadata = fs::symlink_metadata(&self.0)?;
-                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("refusing to use symlink as directory: {self}"),
-                            ));
-                        }
-                        return fs::set_permissions(&self.0, permissions);
-                    }
-                    Err(error) => return Err(error),
-                }
+                open_dir(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?
             }
             Err(error) => return Err(error),
         };
@@ -416,17 +401,11 @@ impl AbsoluteSystemPath {
             match Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags) {
                 Ok(fd) => fd,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    match Self::open_chain_from_dir(
+                    Self::open_chain_from_dir(
                         root_dir.as_raw_fd(),
                         relative.as_path(),
                         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                    ) {
-                        Ok(fd) => fd,
-                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                            return self.set_dir_permissions(permissions);
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    )?
                 }
                 Err(error) => return Err(error),
             },
