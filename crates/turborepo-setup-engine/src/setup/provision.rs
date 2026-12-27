@@ -695,6 +695,7 @@ pub fn run(
     catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     lock_status: &dyn Fn(Option<&str>),
+    _session: &turborepo_setup::SetupSession,
 ) -> Result<ToolReport, Error> {
     let (force, offline) = (request.force, request.offline);
     let mut lock_written = None;

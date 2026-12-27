@@ -138,7 +138,7 @@ pub(super) fn run(
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
-    _setup: &SetupSession,
+    setup: &SetupSession,
 ) -> Result<ToolReport, SetupError> {
     if let Some(rows) = inspect(
         discovery,
@@ -189,5 +189,6 @@ pub(super) fn run(
         &super::catalog::Resolver,
         preflight,
         &|_| {},
+        setup,
     )
 }

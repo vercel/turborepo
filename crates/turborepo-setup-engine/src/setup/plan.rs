@@ -37,6 +37,7 @@ pub fn report(
     catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
+    session: &turborepo_setup::SetupSession,
 ) -> Result<String, Error> {
     report_with_host(
         discovery,
@@ -48,6 +49,7 @@ pub fn report(
         catalog,
         preflight,
         status,
+        session,
     )
 }
 
@@ -62,6 +64,7 @@ pub fn report_with_host(
     catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
+    _session: &turborepo_setup::SetupSession,
 ) -> Result<String, Error> {
     let proposed = request.update_lock
         || match sources.previous_lock() {

@@ -74,25 +74,26 @@ pub(crate) fn run_with_telemetry(
         color: color_config,
     });
     let mut report = telemetry::Report::default();
-    let result = run_observed(args, setup_args, Arc::new(GitCli), &mut report, &console).and_then(
-        |completed| {
-            console
-                .final_line(&completed, started.elapsed())
-                .map_err(|source| {
-                    crate::commands::setup::Error::Io(turbopath::IoError::new(
-                        "run_with_telemetry",
-                        source,
-                    ))
-                })
-        },
-    );
-    telemetry::record(
-        &SetupSession::new(),
-        &report,
-        &result,
-        started.elapsed(),
-        color_config,
-    );
+    let session = SetupSession::new();
+    let result = run_observed(
+        args,
+        setup_args,
+        Arc::new(GitCli),
+        &mut report,
+        &console,
+        &session,
+    )
+    .and_then(|completed| {
+        console
+            .final_line(&completed, started.elapsed())
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "run_with_telemetry",
+                    source,
+                ))
+            })
+    });
+    telemetry::record(&session, &report, &result, started.elapsed(), color_config);
     result
 }
 
@@ -116,12 +117,14 @@ impl crate::cli::PreRuntimeCommand for Setup<'_> {
 #[cfg(test)]
 pub(crate) fn run(args: &Args, setup_args: &SetupArgs, git: Arc<dyn Git>) -> Result<i32, Error> {
     let (console, _) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     run_observed(
         args,
         setup_args,
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
     )
     .map(|completed| completed.exit_code())
 }
@@ -132,6 +135,7 @@ fn run_observed(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
 ) -> Result<output::Completed, Error> {
     #[cfg(windows)]
     exit_on_relayed_ctrl_c()?;
@@ -139,9 +143,16 @@ fn run_observed(
         Some(cwd) => turbopath::AbsoluteSystemPathBuf::from_cwd(cwd)?,
         None => turbopath::AbsoluteSystemPathBuf::cwd()?,
     };
-    run_reporting(args, setup_args, None, git, report, console, || {
-        Ok(ToolDownloadPolicy::inspect(invocation.as_std_path())?)
-    })
+    run_reporting(
+        args,
+        setup_args,
+        None,
+        git,
+        report,
+        console,
+        session,
+        || Ok(ToolDownloadPolicy::inspect(invocation.as_std_path())?),
+    )
 }
 
 /// Setup runs before turbo's signal handler and has no graceful phase, so a
@@ -181,6 +192,7 @@ fn run_with_policy(
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<i32, Error> {
     let (console, _) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     run_reporting(
         args,
         setup_args,
@@ -188,6 +200,7 @@ fn run_with_policy(
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
         preflight,
     )
     .map(|completed| completed.exit_code())
@@ -212,6 +225,7 @@ fn run_with_host_tools(
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<(i32, String), Error> {
     let (console, captured) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     let completed = run_reporting_with_host(
         args,
         setup_args,
@@ -220,6 +234,7 @@ fn run_with_host_tools(
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
         preflight,
     )?;
     let code = completed.exit_code();
@@ -234,10 +249,11 @@ fn run_reporting(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<output::Completed, Error> {
     run_reporting_with_host(
-        args, setup_args, transports, None, git, report, console, preflight,
+        args, setup_args, transports, None, git, report, console, session, preflight,
     )
 }
 
@@ -250,6 +266,7 @@ fn run_reporting_with_host(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<output::Completed, Error> {
     // Discovery reads files/Git metadata: no language-tool probes, environment
@@ -398,6 +415,7 @@ fn run_reporting_with_host(
             &catalog::Resolver,
             preflight,
             &status,
+            session,
         )?;
         drop(spinner);
         turborepo_stdio::stdoutln!("{report}");
@@ -431,7 +449,7 @@ fn run_reporting_with_host(
             &host_config,
             transports,
             preflight,
-            &SetupSession::new(),
+            session,
         )
     } else if request.lock == LockMode::NoLock {
         no_lock::run(
@@ -452,6 +470,7 @@ fn run_reporting_with_host(
             &catalog::Resolver,
             preflight,
             &lock_status,
+            session,
         )
     }?;
     let root = discovery.snapshot_root()?.as_std_path();
@@ -671,6 +690,7 @@ pub fn setup_for_tests(
         mode: output::Mode::current(turborepo_ci::is_ci(), setup_args.verbose),
         color: ColorConfig::new(true),
     });
+    let session = SetupSession::new();
     run_reporting(
         &args,
         setup_args,
@@ -678,6 +698,7 @@ pub fn setup_for_tests(
         Arc::new(GitCli),
         &mut telemetry::Report::default(),
         &console,
+        &session,
         || Ok(policy()?),
     )
     .map(|completed| completed.exit_code())
