@@ -176,6 +176,17 @@ impl Sources {
                     if matches!(link.edge.kind, RefKind::Manifest | RefKind::Package) {
                         continue;
                     }
+                    // An unresolved embed or read could consume any source in
+                    // the crate. Keep the default globs instead of narrowing
+                    // inputs under a guess.
+                    if link.succ.is_empty()
+                        && matches!(
+                            link.edge.kind,
+                            RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
+                        )
+                    {
+                        return None;
+                    }
                     // Cargo already supplied all crate roots. Only a module
                     // edge proves ownership. An embed or a runtime read can
                     // make a seemingly private source a shared fixture.
