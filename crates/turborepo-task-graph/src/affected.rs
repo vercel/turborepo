@@ -573,7 +573,7 @@ mod tests {
         std::fs::write(shared.join_component("file.txt").as_std_path(), "target").unwrap();
         let links = root.join_component("links");
         std::fs::create_dir_all(links.as_std_path()).unwrap();
-        for index in 0..1100 {
+        for index in 0..8300 {
             std::os::unix::fs::symlink(
                 "../shared",
                 links.join_component(&format!("link-{index}")).as_std_path(),

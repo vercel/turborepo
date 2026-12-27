@@ -78,7 +78,6 @@ pub struct SymlinkIndex {
     conservative_links: HashMap<String, Vec<String>>,
     link_paths: HashSet<String>,
     ignored_links: HashSet<String>,
-    visible_targets: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
     /// select tasks conservatively rather than silently drop an alias.
@@ -100,7 +99,6 @@ impl SymlinkIndex {
             conservative_links: HashMap::new(),
             link_paths: HashSet::new(),
             ignored_links: HashSet::new(),
-            visible_targets: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
         };
@@ -188,9 +186,6 @@ impl SymlinkIndex {
                     if lexical {
                         index.lexical_targets.insert(target.clone());
                     }
-                    if !ignored {
-                        index.visible_targets.insert(target.clone());
-                    }
                     index.by_target.entry(target).or_default().push(link_rel);
                 }
                 Ok(None) => {}
@@ -224,7 +219,7 @@ impl SymlinkIndex {
         if self.ambiguous {
             return (Vec::new(), true);
         }
-        const MAX_STATES: usize = 1024;
+        const MAX_STATES: usize = 8192;
         let mut aliases = Vec::new();
         let mut seen_aliases = HashSet::new();
         let mut queued = HashSet::from([(changed.to_owned(), false, false)]);
@@ -239,9 +234,7 @@ impl SymlinkIndex {
                 };
                 if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                     aliases.push(alias.clone());
-                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
-                        && (!alias.ignored || self.has_visible_replacement(&alias.path))
-                    {
+                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                         queue.push_back((alias.path, Vec::new(), alias.descendants, alias.ignored));
                     }
                 }
@@ -284,9 +277,7 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
-                            && (!alias.ignored || self.has_visible_replacement(&alias.path))
-                        {
+                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                             queue.push_back((
                                 alias.path,
                                 next_used.clone(),
@@ -326,9 +317,7 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), true, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert((alias.path.clone(), true, alias.ignored))
-                            && (!alias.ignored || self.has_visible_replacement(&alias.path))
-                        {
+                        if queued.insert((alias.path.clone(), true, alias.ignored)) {
                             queue.push_back((alias.path, next_used.clone(), true, alias.ignored));
                         }
                     }
@@ -341,11 +330,6 @@ impl SymlinkIndex {
     fn alias_ignored(&self, path: &str, link: &str, carry_ignored: bool) -> bool {
         self.ignored_links.contains(link)
             || (carry_ignored && path.split('/').any(|part| part == "node_modules"))
-    }
-
-    fn has_visible_replacement(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('/').collect();
-        (1..=parts.len()).any(|split| self.visible_targets.contains(&parts[..split].join("/")))
     }
 
     /// Whether an alias logical path reaches its target through a tracked
