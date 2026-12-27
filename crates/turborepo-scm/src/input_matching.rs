@@ -140,15 +140,17 @@ impl SymlinkIndex {
             }
         }
         let tracked_paths = git_tracked_paths(root);
-        let visible_enters_ignored = visible_links.iter().any(|link| {
-            std::fs::read_link(root.as_std_path().join(link)).is_ok_and(|target| {
-                target
-                    .components()
-                    .any(|component| component.as_os_str() == OsStr::new("node_modules"))
+        let tracked_symlinks: Vec<String> = tracked_paths
+            .iter()
+            .filter(|tracked_path| {
+                std::fs::symlink_metadata(root.as_std_path().join(tracked_path))
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
             })
-        });
+            .cloned()
+            .collect();
+        let full_scan = scan_ignored || !visible_links.is_empty() || !tracked_symlinks.is_empty();
         let mut candidate_links = HashSet::new();
-        if scan_ignored || visible_enters_ignored {
+        if full_scan {
             let mut builder = ignore::WalkBuilder::new(root.as_std_path());
             builder
                 .hidden(false)
@@ -180,14 +182,7 @@ impl SymlinkIndex {
             }
         }
         candidate_links.extend(visible_links.iter().cloned());
-        for tracked_path in &tracked_paths {
-            if !candidate_links.contains(tracked_path)
-                && std::fs::symlink_metadata(root.as_std_path().join(tracked_path))
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                candidate_links.insert(tracked_path.clone());
-            }
-        }
+        candidate_links.extend(tracked_symlinks);
         let mut candidates: Vec<String> = candidate_links.into_iter().collect();
         candidates.sort();
         for link_rel in candidates {
@@ -736,6 +731,7 @@ struct ExactGlobs {
     inclusions: Vec<CompiledGlob>,
     exclusions: Vec<CompiledGlob>,
     inclusion_patterns: Vec<String>,
+    literal_inclusions: Vec<String>,
     reaches_outside_package: bool,
 }
 
@@ -1027,6 +1023,9 @@ impl ModeGlobs {
     }
 
     fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        for literal in &self.literal_inclusions {
+            out.extend(pattern_suffixes_after_prefix(literal, link));
+        }
         if self.excluded_at(link) {
             return;
         }
@@ -1311,6 +1310,9 @@ fn add_walk_exclusions(
 
 impl ExactGlobs {
     fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        for literal in &self.literal_inclusions {
+            out.extend(pattern_suffixes_after_prefix(literal, link));
+        }
         for pattern in &self.inclusion_patterns {
             out.extend(pattern_suffixes_after_prefix(pattern, link));
         }
@@ -1334,6 +1336,11 @@ impl ExactGlobs {
             exact
                 .inclusion_patterns
                 .push(inclusion.as_str().to_string());
+            if inclusion.is_literal() {
+                exact
+                    .literal_inclusions
+                    .push(unescape_literal(inclusion.as_str()));
+            }
             exact.inclusions.push(glob);
             if inclusion.is_literal()
                 && let Some(tree) = globwalk::exact_input_tree(inclusion.as_str())
