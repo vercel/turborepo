@@ -113,13 +113,14 @@ impl TestFilters {
                 "expected at least one included member and nonempty test names".into(),
             ));
         }
+        let total_filter_entries = filters.exclude.len() + filters.skip.len();
         let total_filter_bytes: usize = filters
             .exclude
             .iter()
             .chain(filters.skip.iter())
             .map(String::len)
             .sum();
-        if total_filter_bytes > 4 * 1024 {
+        if total_filter_bytes > 4 * 1024 || total_filter_entries > 128 {
             return Err(Error::TestFilters(
                 "workspace test filters are too large".into(),
             ));

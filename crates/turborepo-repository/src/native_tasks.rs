@@ -337,15 +337,21 @@ impl NativeTask {
     /// Register both directions so a direct invocation can resolve its
     /// parent's settings without scanning every task in the scope.
     pub fn set_expansion(&mut self, children: &mut [Self]) {
+        let batch_single = children.len() == 1
+            && matches!(
+                &children[0].execution,
+                NativeTaskExecution::Command(command) if !command.batch_members().is_empty()
+            );
+        if children.len() < 2 && !batch_single {
+            return;
+        }
         let parent = self.name.clone();
         for child in children.iter_mut() {
             if let NativeTaskExecution::Command(variant) = &mut child.execution {
                 variant.expansion_parent = Some(parent.clone());
             }
         }
-        if !children.is_empty()
-            && let NativeTaskExecution::Command(command) = &mut self.execution
-        {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
             command.expansion = children.iter().map(|child| child.name.clone()).collect();
         }
     }
