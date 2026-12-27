@@ -571,14 +571,14 @@ pub(super) fn module_imports(
         if synthetic_test {
             continue;
         }
-        let synthetic_test_binary = package.name == "main"
-            && package
-                .import_path
-                .strip_suffix(".test")
-                .is_some_and(|base| {
-                    let variant = format!("{base} [{}]", package.import_path);
-                    package.imports.iter().any(|import| import == &variant)
-                });
+        let synthetic_test_binary =
+            package.name == "main" && package.import_path.ends_with(".test") && {
+                let suffix = format!(" [{}]", package.import_path);
+                package
+                    .imports
+                    .iter()
+                    .any(|import| import.ends_with(&suffix))
+            };
         if synthetic_test_binary {
             continue;
         }
