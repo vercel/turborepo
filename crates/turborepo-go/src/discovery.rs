@@ -1178,6 +1178,7 @@ pub(super) fn discover_workspace_with_env(
             }
         }
     }
+    let mut synthetic_remaining = 4096usize;
     let mut module_order = (0..modules.len()).collect::<Vec<_>>();
     module_order.sort_by(|&left, &right| {
         modules[left]
@@ -1263,20 +1264,26 @@ pub(super) fn discover_workspace_with_env(
                 }
             }
             ImportsProbe::Incomplete => {
-                // Conservative closure for small workspaces; for large ones,
-                // avoid synthesizing a quadratic relationship set.
-                if member_paths.len() <= 64 {
-                    for other in &member_paths {
-                        if other == &module.module_path {
-                            continue;
+                // Without a complete import list, treat every other member as
+                // a source dependency for hashing and affectedness. Input-only
+                // relationships avoid inventing task ordering cycles, and the
+                // fixed budget keeps total memory independent of workspace size.
+                for other in &member_paths {
+                    if other == &module.module_path {
+                        continue;
+                    }
+                    let name = package_name(other).to_string();
+                    if seen.insert(name.clone()) {
+                        if synthetic_remaining == 0 {
+                            return Err(Error::IncompleteModuleImports {
+                                path: module.manifest_path.to_string(),
+                            });
                         }
-                        let name = package_name(other).to_string();
-                        if seen.insert(name.clone()) {
-                            relationships.push(Relationship::internal_input(
-                                name,
-                                DependencyKind::Production,
-                            ));
-                        }
+                        synthetic_remaining -= 1;
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
                     }
                 }
             }

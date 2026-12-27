@@ -2731,8 +2731,12 @@ fn generated_dependency_placeholder_does_not_fail_large_workspace_discovery() {
         .find(|module| module.module_path == "example.com/api")
         .expect("api module");
     assert!(
-        api.relationships.is_empty(),
-        "direct imports of missing generated packages must not force unrelated relationships"
+        !api.relationships.is_empty()
+            && api
+                .relationships
+                .iter()
+                .all(|relationship| !relationship.orders_tasks()),
+        "incomplete generated-package probes must add only input-only fallback relationships"
     );
 }
 
