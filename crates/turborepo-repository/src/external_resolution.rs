@@ -529,6 +529,12 @@ impl PackageResolution {
         &self.package
     }
 
+    /// Repository-relative files whose contents feed this package's
+    /// resolution fingerprint.
+    pub fn file_inputs(&self) -> Option<&ExternalFileHashes> {
+        self.file_inputs.as_deref()
+    }
+
     pub fn identities(&self) -> &[ExternalPackageIdentity] {
         &self.identities
     }

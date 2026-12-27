@@ -126,6 +126,30 @@ pub fn merge_changed_packages<T: Hash + Eq>(
     }
 }
 
+/// Adds packages whose external resolution fingerprints read `file` as an
+/// input, keeping package-ownership matches and avoiding duplicate names.
+fn external_packages(
+    file: &AnchoredSystemPath,
+    external: &[WorkspacePackage],
+    mut packages: Vec<(WorkspacePackage, PackageInclusionReason)>,
+) -> Vec<(WorkspacePackage, PackageInclusionReason)> {
+    for package in external {
+        if packages
+            .iter()
+            .any(|(existing, _)| existing.name == package.name)
+        {
+            continue;
+        }
+        packages.push((
+            package.clone(),
+            PackageInclusionReason::FileChanged {
+                file: file.to_owned(),
+            },
+        ));
+    }
+    packages
+}
+
 /// Merges lockfile-derived changes into the packages changed by files.
 ///
 /// Each package carries a single reason, but a package can be invalidated for
@@ -176,6 +200,7 @@ pub struct ChangeMapper<'a, PD> {
 
     ignore_patterns: Vec<String>,
     package_detector: PD,
+    external_file_inputs: HashMap<AnchoredSystemPathBuf, Vec<WorkspacePackage>>,
     managed_setup: bool,
 }
 
@@ -189,6 +214,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             pkg_graph,
             ignore_patterns,
             package_detector,
+            external_file_inputs: pkg_graph.external_file_input_packages(),
             managed_setup: false,
         }
     }
@@ -349,7 +375,17 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         let mut root_dependency_changed = None;
         let mut changed_packages = HashMap::new();
         for file in files {
-            match self.package_detector.detect_package(file) {
+            let mapping = self.package_detector.detect_package(file);
+            let mapping = match (mapping, self.external_file_inputs.get(file)) {
+                // A global file (for example a patch listed in
+                // globalDependencies) still invalidates every package.
+                (PackageMapping::All(reason), _) => PackageMapping::All(reason),
+                (PackageMapping::Packages(packages), Some(external)) => {
+                    PackageMapping::Packages(external_packages(file, external, packages))
+                }
+                (mapping, _) => mapping,
+            };
+            match mapping {
                 PackageMapping::Packages(packages) => {
                     for (pkg, reason) in packages {
                         if root_internal_deps.contains(&pkg) {

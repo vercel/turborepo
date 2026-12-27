@@ -842,6 +842,50 @@ impl PackageGraph {
         &self.relationship_knowledge
     }
 
+    /// Repository-relative external file inputs (such as Bun patch files)
+    /// mapped to the packages whose resolution fingerprints depend on them.
+    pub fn external_file_input_packages(
+        &self,
+    ) -> HashMap<AnchoredSystemPathBuf, Vec<WorkspacePackage>> {
+        let Some(generation) = self.resolution_generation() else {
+            return HashMap::new();
+        };
+        let mut owners: HashMap<AnchoredSystemPathBuf, Vec<WorkspacePackage>> = HashMap::new();
+        for domain in generation.domains() {
+            let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
+                continue;
+            };
+            for resolution in packages {
+                let Some(file_inputs) = resolution.file_inputs() else {
+                    continue;
+                };
+                let name = PackageName::from(resolution.package().to_string());
+                let workspace = if name == PackageName::Root {
+                    WorkspacePackage::root()
+                } else {
+                    let Some(context) = self.package_task_context(&name) else {
+                        continue;
+                    };
+                    WorkspacePackage {
+                        name,
+                        path: context.directory().to_owned(),
+                    }
+                };
+                for path in file_inputs.keys() {
+                    owners
+                        .entry(path.to_anchored_system_path_buf())
+                        .or_default()
+                        .push(workspace.clone());
+                }
+            }
+        }
+        for packages in owners.values_mut() {
+            packages.sort_by(|left, right| left.name.cmp(&right.name));
+            packages.dedup();
+        }
+        owners
+    }
+
     /// Turns compared package resolutions into graph packages: core resolves
     /// each package identity to its directory, so a comparison needs no other
     /// graph knowledge.
