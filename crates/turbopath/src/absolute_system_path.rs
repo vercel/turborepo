@@ -151,11 +151,19 @@ impl AbsoluteSystemPath {
         fs::create_dir_all(&self.0)
     }
 
+    /// Creates a directory and sets its permissions. Refuses to follow a
+    /// symlink at the destination path.
     pub fn create_dir_all_with_permissions(
         &self,
         permissions: Permissions,
     ) -> Result<(), io::Error> {
-        let (create, change_perms) = match fs::metadata(&self.0) {
+        let (create, change_perms) = match fs::symlink_metadata(&self.0) {
+            Ok(info) if info.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlink as directory: {self}"),
+                ));
+            }
             Ok(info) if info.is_dir() && info.permissions() == permissions => {
                 // Directory already exists with correct permissions
                 (false, false)
@@ -173,10 +181,26 @@ impl AbsoluteSystemPath {
             self.create_dir_all()?;
         }
         if change_perms {
-            fs::set_permissions(&self.0, permissions)?;
+            self.set_dir_permissions(permissions)?;
         }
 
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.0)?;
+        dir.set_permissions(permissions)
+    }
+
+    #[cfg(not(unix))]
+    fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
+        fs::set_permissions(&self.0, permissions)
     }
 
     /// Creates or truncates a file, then write the
@@ -766,6 +790,28 @@ mod tests {
                 expected.mode()
             );
 
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_rejects_symlink() -> Result<()> {
+            let test_dir = tempfile::TempDir::with_prefix("mkdir-all-symlink")?;
+            let target = test_dir.path().join("target");
+            fs::create_dir(&target)?;
+            fs::set_permissions(&target, Permissions::from_mode(0o700))?;
+            let link = test_dir.path().join("link");
+            std::os::unix::fs::symlink(&target, &link)?;
+
+            let path = AbsoluteSystemPathBuf::new(link.to_str().unwrap())?;
+            let error = path
+                .create_dir_all_with_permissions(Permissions::from_mode(0o755))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
+                0o700
+            );
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
             Ok(())
         }
 
