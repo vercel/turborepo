@@ -1325,9 +1325,7 @@ mod tests {
     use tower_lsp::lsp_types::{Diagnostic, NumberOrString};
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
-        package_graph::{PackageGraph, PackageName},
-        package_json::PackageJson,
-        package_manager::JsPackageManager,
+        package_graph::PackageName, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::{
@@ -1384,7 +1382,7 @@ mod tests {
             }
             retain_unique_named(&mut package_jsons);
 
-            let graph = PackageGraph::builder(&self.root, root_package_json)
+            let graph = turborepo_javascript::graph_builder(&self.root, root_package_json)
                 .with_package_manager(JsPackageManager::npm())
                 .with_package_jsons(Some(package_jsons))
                 .build()
@@ -1545,7 +1543,7 @@ mod tests {
             "scripts": { "stale-task": "old command" }
         }))
         .expect("package json");
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &repository.root,
             PackageJson::from_value(json!({})).expect("root package json"),
         )
@@ -1832,7 +1830,7 @@ mod tests {
     #[tokio::test]
     async fn pure_cargo_graph_does_not_invent_javascript_packages() {
         let repository = TestRepository::new();
-        let graph = PackageGraph::builder_optional(&repository.root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&repository.root, None)
             .build()
             .await
             .expect("pure Cargo graph");

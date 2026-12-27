@@ -4,7 +4,7 @@ use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
-    package_graph::{PackageGraph, PackageName},
+    package_graph::PackageName,
     package_json::PackageJson,
     package_manager::JsPackageManager,
     toolchain::{
@@ -97,7 +97,7 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         package_manager: JsPackageManager::npm(),
         workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
     };
-    let mut builder = PackageGraph::builder(&root, PackageJson::default())
+    let mut builder = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(move || {
             let discovery = discovery.clone();
             async move { Ok(discovery) }

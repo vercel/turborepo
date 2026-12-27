@@ -38,6 +38,7 @@ use turborepo_run_summary::{
     TaskState,
 };
 use turborepo_scm::OidHash;
+use turborepo_setup_engine::ManagedError;
 use turborepo_spanned::TURBO_SITE;
 use turborepo_task_graph::{TaskError, TaskNode};
 use turborepo_task_hash::{
@@ -167,7 +168,7 @@ fn recursive_root_script(
 #[derive(Debug, thiserror::Error, Diagnostic)]
 pub enum Error {
     #[error("managed setup validation failed: {0}")]
-    ManagedTools(String),
+    ManagedTools(ManagedError),
     #[error("Cannot find package {package_name} for task {task_id}.")]
     MissingPackage {
         package_name: PackageName,
@@ -1055,7 +1056,7 @@ mod recursive_script_tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
-        package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
+        package_graph::{PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::JsPackageManager,
     };
@@ -1092,7 +1093,7 @@ mod recursive_script_tests {
             scripts: BTreeMap::from([("something".into(), Spanned::new("turbo run build".into()))]),
             ..Default::default()
         };
-        let graph = PackageGraph::builder(&root, root_manifest)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "util", "package.json"]),
@@ -1208,14 +1209,17 @@ mod compiled_output_globs_tests {
 mod scheduler_tests {
     use std::{
         collections::{BTreeMap, HashMap},
-        sync::Arc,
+        sync::{Arc, Mutex},
     };
 
     use chrono::Local;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_env::EnvironmentVariableMap;
-    use turborepo_log::{Logger, RunEventSender};
+    use turborepo_log::{
+        CacheOutcome, LogEvent, LogSink, Logger, OutputChannel, OutputLogs, RunEvent,
+        RunEventSender, TaskEvent, TaskOutcome, TaskResult,
+    };
     use turborepo_process::ProcessManager;
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName},
@@ -1235,7 +1239,7 @@ mod scheduler_tests {
     use turborepo_telemetry::events::generic::GenericEventBuilder;
     use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
     use turborepo_types::{
-        ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts,
+        ContinueMode, EnvMode, OutputLogsMode, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts,
         TaskCommandOverride, TaskDefinition, UIMode,
     };
 
@@ -1345,7 +1349,7 @@ mod scheduler_tests {
                 .unwrap();
         }
         let root_package = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        PackageGraph::builder(repo_root, root_package)
+        turborepo_javascript::graph_builder(repo_root, root_package)
             .build()
             .await
             .unwrap()
@@ -1356,16 +1360,33 @@ mod scheduler_tests {
         edges: &[(usize, usize)],
         connected: &[usize],
     ) -> TaskGraph {
+        build_graph_with_definitions(
+            tasks
+                .into_iter()
+                .map(|(task_id, command)| {
+                    (
+                        task_id,
+                        TaskDefinition {
+                            command: Some(command),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            edges,
+            connected,
+        )
+    }
+
+    fn build_graph_with_definitions(
+        tasks: Vec<(TaskId<'static>, TaskDefinition)>,
+        edges: &[(usize, usize)],
+        connected: &[usize],
+    ) -> TaskGraph {
         let mut graph = RawTaskGraph::<Building, TaskDefinition>::new();
-        for (task_id, command) in &tasks {
+        for (task_id, definition) in &tasks {
             graph.get_index(task_id);
-            graph.add_definition(
-                task_id.clone(),
-                TaskDefinition {
-                    command: Some(command.clone()),
-                    ..Default::default()
-                },
-            );
+            graph.add_definition(task_id.clone(), definition.clone());
         }
         for &(dependent, dependency) in edges {
             let dependent_index = graph.get_index(&tasks[dependent].0);
@@ -1419,6 +1440,27 @@ mod scheduler_tests {
         continue_on_error: ContinueMode,
         concurrency: u32,
     ) -> (Vec<TaskError>, Vec<TaskId<'static>>) {
+        run_fake_scheduler_with(
+            repo_root,
+            engine,
+            continue_on_error,
+            concurrency,
+            RunEventSender::new(Arc::new(Logger::new(vec![]))),
+            ProcessManager::new(false, false),
+            Arc::new(NoTaskAccess),
+        )
+        .await
+    }
+
+    async fn run_fake_scheduler_with(
+        repo_root: &AbsoluteSystemPathBuf,
+        engine: Arc<TaskGraph>,
+        continue_on_error: ContinueMode,
+        concurrency: u32,
+        run_events: RunEventSender,
+        manager: ProcessManager,
+        task_hook: Arc<dyn TaskHook>,
+    ) -> (Vec<TaskError>, Vec<TaskId<'static>>) {
         let package_graph = fake_workspace(repo_root).await;
         let definitions = engine
             .task_ids()
@@ -1457,7 +1499,8 @@ mod scheduler_tests {
             cache_max_age: None,
             cache_max_size: None,
         };
-        let async_cache = AsyncCache::new(&cache_opts, &repo_root, None, None).unwrap();
+        let async_cache =
+            AsyncCache::new(&cache_opts, repo_root, None, Some(run_events.clone())).unwrap();
         let git_state = LazyGitState::new();
         git_state.resolve(None);
         let run_cache = Arc::new(RunCache::new(
@@ -1469,7 +1512,7 @@ mod scheduler_tests {
             ColorConfig::new(false),
             false,
             git_state,
-            RunEventSender::new(Arc::new(Logger::new(vec![]))),
+            run_events.clone(),
         ));
 
         let workspace = Workspace {
@@ -1509,7 +1552,6 @@ mod scheduler_tests {
         let global_env_patterns: [String; 0] = [];
         let no_args: [String; 0] = [];
 
-        let task_hook: Arc<dyn TaskHook> = Arc::new(NoTaskAccess);
         let run_tracker = RunTracker::new(
             Local::now(),
             "turbo run build".to_string(),
@@ -1529,7 +1571,6 @@ mod scheduler_tests {
             is_github_actions: false,
             ui_mode: UIMode::Stream,
         };
-        let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));
         let mut scheduler = Scheduler::new(
             &workspace,
             run_cache,
@@ -1547,7 +1588,7 @@ mod scheduler_tests {
             package_inputs_hashes,
             &env_at_execution_start,
             &global_hashes,
-            ProcessManager::new(false, false),
+            manager,
             task_env,
             &global_env_patterns,
             TaskRunner::new(false, false),
@@ -1563,6 +1604,7 @@ mod scheduler_tests {
             .schedule(engine.clone(), &telemetry)
             .await
             .unwrap();
+        scheduler.run_cache.async_cache().wait().await.unwrap();
         let tracker = scheduler.hash_plan.hasher().task_hash_tracker();
         let missing_hashes = task_ids
             .into_iter()
@@ -1642,5 +1684,419 @@ mod scheduler_tests {
             marker_lines(&marker),
             ["app#build", "base#build", "lib#build"]
         );
+    }
+    #[derive(Default)]
+    struct ContractObserver {
+        task_events: Mutex<Vec<TaskEvent>>,
+        run_events: Mutex<Vec<RunEvent>>,
+        output_chunks: Mutex<Vec<(String, OutputChannel, Vec<u8>)>>,
+    }
+
+    impl LogSink for ContractObserver {
+        fn emit(&self, _event: &LogEvent) {}
+
+        fn task_output(&self, task: &str, channel: OutputChannel, bytes: &[u8]) {
+            self.output_chunks
+                .lock()
+                .unwrap()
+                .push((task.to_owned(), channel, bytes.to_vec()));
+        }
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.task_events.lock().unwrap().push(event.clone());
+        }
+
+        fn run_event(&self, event: &RunEvent) {
+            self.run_events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    impl ContractObserver {
+        fn detached() -> RunEventSender {
+            RunEventSender::new(Arc::new(Logger::new(vec![])))
+        }
+
+        fn started_count(&self, task: &str) -> usize {
+            self.task_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, TaskEvent::Started { task: t, .. } if t == task))
+                .count()
+        }
+
+        fn cache_statuses(&self, task: &str) -> Vec<(String, CacheOutcome, OutputLogs)> {
+            self.task_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    TaskEvent::CacheStatus {
+                        task: t,
+                        status,
+                        result,
+                        output_logs,
+                    } if t == task => Some((status.clone(), *result, *output_logs)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn finished_results(&self, task: &str) -> Vec<TaskResult> {
+            self.task_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    TaskEvent::Finished { task: t, result } if t == task => Some(*result),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn run_started_count(&self, task: &str) -> usize {
+            self.run_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, RunEvent::TaskStarted { task: t } if t == task))
+                .count()
+        }
+
+        fn run_finished_outcomes(&self, task: &str) -> Vec<TaskOutcome> {
+            self.run_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    RunEvent::TaskFinished { task: t, outcome } if t == task => {
+                        Some(outcome.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn output_chunks(&self) -> usize {
+            self.output_chunks.lock().unwrap().len()
+        }
+    }
+
+    mod lifecycle_contract_tests {
+        use super::*;
+
+        const TASK: &str = "base#build";
+
+        fn task() -> TaskId<'static> {
+            TaskId::new("base", "build").into_owned()
+        }
+
+        fn single_task_graph(definition: TaskDefinition) -> Arc<TaskGraph> {
+            Arc::new(build_graph_with_definitions(
+                vec![(task(), definition)],
+                &[],
+                &[0],
+            ))
+        }
+
+        fn ready_then_wait_command(marker: &AbsoluteSystemPathBuf) -> TaskCommandOverride {
+            let node = which::which("node").expect("node is needed for the task executor tests");
+            let marker = marker.as_str().replace('\\', "\\\\");
+            let script = format!(
+                "require('fs').appendFileSync('{marker}', 'ready\\n'); setInterval(() => {{}}, \
+                 1000);"
+            );
+            TaskCommandOverride::Argv(vec![
+                node.to_string_lossy().into_owned(),
+                "-e".to_string(),
+                script,
+            ])
+        }
+
+        async fn wait_until_ready(marker: &AbsoluteSystemPathBuf) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if std::fs::read_to_string(marker.as_std_path())
+                    .is_ok_and(|contents| contents.contains("ready"))
+                {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the task start marker"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn run_cancelled(
+            repo_root: &AbsoluteSystemPathBuf,
+            engine: Arc<TaskGraph>,
+            marker: &AbsoluteSystemPathBuf,
+            run_events: RunEventSender,
+        ) -> (Vec<TaskError>, Vec<TaskId<'static>>) {
+            let manager = ProcessManager::new(false, false);
+            let stopper_manager = manager.clone();
+            let stopper_marker = marker.clone();
+            let stopper = tokio::spawn(async move {
+                wait_until_ready(&stopper_marker).await;
+                stopper_manager.stop().await;
+            });
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                run_fake_scheduler_with(
+                    repo_root,
+                    engine,
+                    ContinueMode::Never,
+                    1,
+                    run_events,
+                    manager,
+                    Arc::new(NoTaskAccess),
+                ),
+            )
+            .await
+            .expect("cancelled scheduler must finish promptly");
+            stopper.await.unwrap();
+            outcome
+        }
+
+        fn observed_events() -> (Arc<ContractObserver>, RunEventSender) {
+            let observer = Arc::new(ContractObserver::default());
+            let logger = Arc::new(Logger::new(vec![Box::new(observer.clone())]));
+            (observer, RunEventSender::new(logger))
+        }
+
+        fn assert_no_task_log(repo_root: &AbsoluteSystemPathBuf) {
+            assert!(
+                !repo_root.join_components(&[".turbo", "task-logs"]).exists(),
+                "task lifecycle must not create or require task-log storage"
+            );
+        }
+
+        #[tokio::test]
+        async fn lifecycle_contract_execution_and_cache_hit_without_logs_or_reporters() {
+            let (_tmp, repo_root, marker) = setup_repo().await;
+            let engine = single_task_graph(TaskDefinition {
+                command: Some(fake_command(&marker, TASK)),
+                output_logs: OutputLogsMode::None,
+                ..Default::default()
+            });
+
+            let (observer, events) = observed_events();
+            let (errors, missing) = run_fake_scheduler_with(
+                &repo_root,
+                engine.clone(),
+                ContinueMode::Never,
+                1,
+                events,
+                ProcessManager::new(false, false),
+                Arc::new(NoTaskAccess),
+            )
+            .await;
+            assert!(errors.is_empty(), "unexpected task errors: {errors:?}");
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(marker_lines(&marker), [TASK]);
+            assert_eq!(observer.started_count(TASK), 1);
+            assert_eq!(
+                observer.cache_statuses(TASK),
+                vec![(String::new(), CacheOutcome::Miss, OutputLogs::None)]
+            );
+            assert_eq!(observer.finished_results(TASK), vec![TaskResult::Success]);
+            assert_eq!(observer.run_started_count(TASK), 1);
+            assert_eq!(
+                observer.run_finished_outcomes(TASK),
+                vec![TaskOutcome::Success { exit_code: 0 }]
+            );
+            assert_eq!(observer.output_chunks(), 0);
+
+            let (errors, missing) = run_fake_scheduler_with(
+                &repo_root,
+                engine.clone(),
+                ContinueMode::Never,
+                1,
+                ContractObserver::detached(),
+                ProcessManager::new(false, false),
+                Arc::new(NoTaskAccess),
+            )
+            .await;
+            assert!(errors.is_empty(), "detached cache hit errored: {errors:?}");
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(
+                marker_lines(&marker),
+                [TASK],
+                "a cache hit must complete without running the command"
+            );
+
+            let (hit_observer, hit_events) = observed_events();
+            let (errors, missing) = run_fake_scheduler_with(
+                &repo_root,
+                engine,
+                ContinueMode::Never,
+                1,
+                hit_events,
+                ProcessManager::new(false, false),
+                Arc::new(NoTaskAccess),
+            )
+            .await;
+            assert!(errors.is_empty(), "cache hit errored: {errors:?}");
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(marker_lines(&marker), [TASK]);
+            assert_eq!(
+                hit_observer.started_count(TASK),
+                0,
+                "a cache hit must not invent a process start"
+            );
+            assert_eq!(
+                hit_observer.cache_statuses(TASK),
+                vec![(String::new(), CacheOutcome::Hit, OutputLogs::None)],
+                "the cache hit reports its status without a status line or replay"
+            );
+            assert_eq!(
+                hit_observer.finished_results(TASK),
+                vec![TaskResult::CacheHit]
+            );
+            assert_eq!(
+                hit_observer.run_finished_outcomes(TASK),
+                vec![TaskOutcome::CacheHit]
+            );
+            assert_eq!(
+                hit_observer.output_chunks(),
+                0,
+                "a cache hit with output_logs=none must not replay output"
+            );
+        }
+
+        #[tokio::test]
+        async fn lifecycle_contract_failure_without_logs_or_reporters() {
+            let (_tmp, repo_root, marker) = setup_repo().await;
+            let engine = single_task_graph(TaskDefinition {
+                command: Some(failing_command(&marker, TASK)),
+                output_logs: OutputLogsMode::None,
+                cache: false,
+                ..Default::default()
+            });
+
+            let (observer, events) = observed_events();
+            let (errors, missing) = run_fake_scheduler_with(
+                &repo_root,
+                engine,
+                ContinueMode::Never,
+                1,
+                events,
+                ProcessManager::new(false, false),
+                Arc::new(NoTaskAccess),
+            )
+            .await;
+            assert!(errors.iter().any(|error| error.task_id() == TASK));
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(marker_lines(&marker), [TASK]);
+            assert_eq!(observer.started_count(TASK), 1);
+            assert_eq!(
+                observer.cache_statuses(TASK),
+                vec![(String::new(), CacheOutcome::Miss, OutputLogs::None)]
+            );
+            assert_eq!(
+                observer.finished_results(TASK),
+                vec![TaskResult::Failure],
+                "one terminal task event per failed attempt"
+            );
+            assert_eq!(observer.run_started_count(TASK), 1);
+            let outcomes = observer.run_finished_outcomes(TASK);
+            assert_eq!(
+                outcomes.len(),
+                1,
+                "one terminal run event per failed attempt"
+            );
+            assert!(matches!(
+                outcomes[0],
+                TaskOutcome::Failed {
+                    exit_code: Some(1),
+                    ..
+                }
+            ));
+            assert_eq!(observer.output_chunks(), 0);
+            assert_no_task_log(&repo_root);
+
+            let (_detached_tmp, detached_root, detached_marker) = setup_repo().await;
+            let detached_engine = single_task_graph(TaskDefinition {
+                command: Some(failing_command(&detached_marker, TASK)),
+                output_logs: OutputLogsMode::None,
+                cache: false,
+                ..Default::default()
+            });
+            let (errors, _) = run_fake_scheduler_with(
+                &detached_root,
+                detached_engine,
+                ContinueMode::Never,
+                1,
+                ContractObserver::detached(),
+                ProcessManager::new(false, false),
+                Arc::new(NoTaskAccess),
+            )
+            .await;
+            assert!(errors.iter().any(|error| error.task_id() == TASK));
+            assert_eq!(marker_lines(&detached_marker), [TASK]);
+            assert_no_task_log(&detached_root);
+        }
+
+        #[tokio::test]
+        async fn lifecycle_contract_cancellation_without_logs_or_reporters() {
+            let (_tmp, repo_root, marker) = setup_repo().await;
+            let engine = single_task_graph(TaskDefinition {
+                command: Some(ready_then_wait_command(&marker)),
+                output_logs: OutputLogsMode::None,
+                cache: false,
+                ..Default::default()
+            });
+
+            let (observer, events) = observed_events();
+            let (errors, missing) = run_cancelled(&repo_root, engine, &marker, events).await;
+            assert!(
+                errors.is_empty(),
+                "cancellation is not a task error: {errors:?}"
+            );
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(marker_lines(&marker), ["ready"]);
+            assert_eq!(observer.started_count(TASK), 1);
+            assert_eq!(
+                observer.cache_statuses(TASK),
+                vec![(String::new(), CacheOutcome::Miss, OutputLogs::None)]
+            );
+            assert_eq!(
+                observer.finished_results(TASK),
+                vec![TaskResult::Success],
+                "cancellation preserves the historical task event result"
+            );
+            assert_eq!(observer.run_started_count(TASK), 1);
+            assert_eq!(
+                observer.run_finished_outcomes(TASK),
+                vec![TaskOutcome::Canceled],
+                "one terminal run event per cancelled attempt"
+            );
+            assert_eq!(observer.output_chunks(), 0);
+            assert_no_task_log(&repo_root);
+
+            let (_detached_tmp, detached_root, detached_marker) = setup_repo().await;
+            let detached_engine = single_task_graph(TaskDefinition {
+                command: Some(ready_then_wait_command(&detached_marker)),
+                output_logs: OutputLogsMode::None,
+                cache: false,
+                ..Default::default()
+            });
+            let (errors, missing) = run_cancelled(
+                &detached_root,
+                detached_engine,
+                &detached_marker,
+                ContractObserver::detached(),
+            )
+            .await;
+            assert!(
+                errors.is_empty(),
+                "detached cancellation errored: {errors:?}"
+            );
+            assert!(missing.is_empty(), "missing hashes: {missing:?}");
+            assert_eq!(marker_lines(&detached_marker), ["ready"]);
+            assert_no_task_log(&detached_root);
+        }
     }
 }

@@ -791,7 +791,9 @@ impl TaskCache {
                     CacheOutcome::Hit,
                 );
             }
-            OutputLogsMode::ErrorsOnly | OutputLogsMode::None => {}
+            OutputLogsMode::ErrorsOnly | OutputLogsMode::None => {
+                self.write_status(task_handle, "", CacheOutcome::Hit);
+            }
         }
 
         Ok(cache_status)
@@ -1122,7 +1124,9 @@ mod test {
     use turborepo_task_id::TaskId;
     use turborepo_types::{OutputLogsMode, RunCacheOpts, TaskDefinition, TaskLogSpec, TaskOutputs};
 
-    use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
+    use super::{
+        OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext, log_output_logs,
+    };
 
     fn resolved_git_state() -> LazyGitState {
         let state = LazyGitState::new();
@@ -1162,7 +1166,7 @@ mod test {
         app_json
             .create_with_contents(serde_json::to_string(&json!({ "name": "app" })).unwrap())
             .unwrap();
-        PackageGraph::builder(repo_root, PackageJson::from_value(root_json).unwrap())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::from_value(root_json).unwrap())
             .build()
             .await
             .unwrap()
@@ -1197,7 +1201,7 @@ mod test {
                 "version = 4\n\n[[package]]\nname = \"cargo-app\"\nversion = \"0.1.0\"\n",
             )
             .unwrap();
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
@@ -2067,6 +2071,24 @@ mod test {
                 replays_cached_output,
                 "{mode:?}: {output}"
             );
+
+            let statuses = sink.cache_statuses();
+            assert_eq!(
+                statuses.len(),
+                1,
+                "{mode:?}: every cache hit reports one status: {statuses:?}"
+            );
+            let (task, status, result, reported_logs) = &statuses[0];
+            assert_eq!(task, &task_cache.task_id.to_string());
+            assert_eq!(*result, CacheOutcome::Hit);
+            assert_eq!(*reported_logs, log_output_logs(mode));
+            match expected {
+                Some(expected) => assert!(
+                    status.contains(expected),
+                    "{mode:?}: reported status {status:?} should contain {expected:?}"
+                ),
+                None => assert!(status.is_empty(), "{mode:?}: {status:?}"),
+            }
         }
     }
 

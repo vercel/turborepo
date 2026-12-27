@@ -13,7 +13,7 @@ use turborepo_setup::{
 use turborepo_tool_install::{Reuse, Selection};
 
 use super::{
-    Error, cleanup,
+    Error, Unsupported, cleanup,
     output::{Note, ToolOutcome, ToolReport, ToolRow},
     provision, root,
     trust::TrustStore,
@@ -132,7 +132,7 @@ pub(super) fn run(
     let selection = match (&staged, &existing) {
         (Some(staged), _) => staged.selection(),
         (_, Some(native)) => native.selection(),
-        _ => return Err(Error::Unsupported("missing native selection")),
+        _ => return Err(Error::Unsupported(Unsupported::MissingNativeSelection)),
     };
     // NativeRecord::preflight admits only Node with npm or pnpm; Node-bundled
     // npm adds no tool and stays bound to Node's bytes.
@@ -163,7 +163,9 @@ pub(super) fn run(
         .chain(host_inventory)
         .collect();
     if desired.is_empty() {
-        return Err(Error::Unsupported("a native Node declaration is required"));
+        return Err(Error::Unsupported(
+            Unsupported::NativeNodeDeclarationRequired,
+        ));
     }
     desired.extend(pnpm.as_ref().map(|plan| plan.inventory_tool().clone()));
     desired.extend(npm.as_ref().map(|plan| plan.inventory_tool().clone()));
@@ -220,7 +222,7 @@ pub(super) fn run(
     let recorded = match (&staged, &existing) {
         (Some(staged), _) => staged.selection_bytes(),
         (_, Some(native)) => native.bytes(),
-        _ => return Err(Error::Unsupported("missing native record")),
+        _ => return Err(Error::Unsupported(Unsupported::MissingNativeRecord)),
     };
     if let Some(staged) = &staged {
         staged.check(&snapshot)?;

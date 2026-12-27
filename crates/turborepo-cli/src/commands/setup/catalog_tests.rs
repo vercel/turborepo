@@ -293,7 +293,10 @@ fn a_failed_precondition_stops_setup_before_any_catalog_request() {
     for flags in [LOCAL, &["--plan", "--tools-only", "--no-frozen"]] {
         let error = run(&f, &u, flags).unwrap_err();
         assert!(
-            matches!(error, Error::Unsupported(reason) if reason.contains("Node declaration")),
+            matches!(
+                error,
+                Error::Unsupported(Unsupported::NativeNodeDeclarationRequired)
+            ),
             "{flags:?}"
         );
         assert_eq!(u.hits(), 0, "{flags:?}");

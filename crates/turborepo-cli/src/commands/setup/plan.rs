@@ -15,7 +15,7 @@ use turborepo_setup::{
 use turborepo_tool_install::{Export, LaunchProgram, UserStore};
 
 use super::{
-    Error, LockMode, SetupRequest, check,
+    Error, LockMode, SetupRequest, Unsupported, check,
     dependencies::Dependencies,
     output::{LeftOut, ResolvedTool},
     provision,
@@ -151,9 +151,9 @@ fn inspect_with(
     let context = check::context()?;
     let platform = context.artifact_platform();
     preflight()?;
-    let lock = sources.previous_lock().ok_or(Error::Unsupported(
-        "--plan --force reports reinstalls of locked selections and requires turbo.lock",
-    ))?;
+    let lock = sources
+        .previous_lock()
+        .ok_or(Error::Unsupported(Unsupported::PlanForceLockRequired))?;
     provision::storage(discovery.snapshot_root()?.as_std_path())?;
     let root = discovery.snapshot_root()?.as_std_path();
     let excludes = exclude_dirs(root, tool_store);
@@ -524,9 +524,7 @@ pub(super) fn describe(
 
 fn revalidate(discovery: &Discovery) -> Result<(), Error> {
     if !discovery.revalidate()? {
-        return Err(Error::Unsupported(
-            "setup discovery changed during plan; retry turbo setup",
-        ));
+        return Err(Error::Unsupported(Unsupported::DiscoveryChangedDuringPlan));
     }
     Ok(())
 }

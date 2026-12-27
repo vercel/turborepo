@@ -237,7 +237,7 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
         metadata: UvWorkspaceMetadata,
         lockfile: &str,
     ) -> turborepo_repository::package_graph::PackageGraph {
-        turborepo_repository::package_graph::PackageGraph::builder_optional(root, None)
+        turborepo_javascript::graph_builder_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(UvLockObservation {
                 root: root.clone(),
@@ -488,7 +488,7 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
         .create_with_contents(&current)
         .unwrap();
 
-    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(Arc::new(ConservativeUv {
             root: root.clone(),
@@ -1170,7 +1170,7 @@ async fn observed_uv_workspace_builds_native_graph_and_quality_plan_without_uv()
             .collect::<std::collections::HashSet<_>>()
     );
 
-    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(contributor)
         .build()

@@ -20,7 +20,9 @@ use turborepo_repository::{
 };
 
 /// Every built-in native ecosystem, in registration order. JavaScript is not
-/// listed: it has no bootstrap adapter and is always enabled.
+/// listed: it has no bootstrap adapter and is always enabled. Its ecosystem
+/// implementation is `turborepo-javascript`, registered on graph builders by
+/// [`crate::RepositoryLoader`].
 pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
     static DESCRIPTORS: OnceLock<Vec<EcosystemDescriptor>> = OnceLock::new();
     DESCRIPTORS.get_or_init(|| {

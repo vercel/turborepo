@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use turborepo_platform::{Architecture, OperatingSystem, Platform as HostPlatform};
 
 use crate::{
+    AdapterId,
     host_tools::HostTools,
     lock::{Artifact, Format, Installation, Lock, Platform, additional},
 };
@@ -185,9 +186,7 @@ const CLONE_LOCAL: &str = "clone-local";
 /// Every lock adapter a snapshot can select. Additional tools (`artifact`)
 /// share the managed projection: artifact digest, format, layout and
 /// executables, never the source URL.
-pub const ADAPTERS: [&str; 11] = [
-    "node", "npm", "pnpm", "yarn", "bun", "rust", "rustup", "uv", "python", "go", "artifact",
-];
+pub const ADAPTERS: [AdapterId; 11] = AdapterId::ALL;
 
 impl ExecutionSnapshot {
     // Lock bounds, canonical option ordering and executable collision checks are
@@ -266,7 +265,7 @@ impl ExecutionSnapshot {
         let mut tools = BTreeMap::new();
         for id in selected_ids {
             let tool = lock.tools().get(id).ok_or(Error::MissingTool)?;
-            if !ADAPTERS.contains(&tool.adapter.as_str()) {
+            if !AdapterId::parse(&tool.adapter).is_some_and(|id| ADAPTERS.contains(&id)) {
                 return Err(Error::UnsupportedAdapter);
             }
             let (version, installation) = if let Some(host) = host_tools.get(id) {
@@ -355,7 +354,7 @@ impl ExecutionSnapshot {
 
 fn semantic_options(tool: &crate::lock::Tool) -> BTreeMap<String, Vec<String>> {
     let mut options = tool.options.clone();
-    if tool.adapter == additional::ADAPTER {
+    if tool.adapter == AdapterId::Artifact.as_str() {
         options.remove(additional::SOURCE);
     }
     options
