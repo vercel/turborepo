@@ -114,6 +114,7 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
     affected_cargo_packages(
         &repo,
         &members(root),
+        &[],
         Some("HEAD".to_owned()),
         None,
         &turborepo_repository::toolchain::ProbeEnv::default(),
