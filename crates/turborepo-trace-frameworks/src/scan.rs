@@ -126,6 +126,7 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
                 });
                 continue;
             }
+            mocks::Bracket::UnknownLiteral => continue,
             mocks::Bracket::No => {
                 let (Some(d), Some(m), Some(lp)) =
                     (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))

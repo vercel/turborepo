@@ -464,6 +464,8 @@ pub enum Bracket<'a> {
     /// A computed access on a runner object whose key or call is not known:
     /// the replacement must not be assumed to hold.
     Hazard,
+    /// A literal method on a runner object that is not a mock API.
+    UnknownLiteral,
     /// Not a computed access this scan reads.
     No,
 }
@@ -527,7 +529,7 @@ pub fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         };
     }
     if is_object(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
-        return Bracket::Hazard;
+        return Bracket::UnknownLiteral;
     }
     Bracket::No
 }
@@ -761,7 +763,7 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                     });
                     continue;
                 }
-                Bracket::No => {}
+                Bracket::UnknownLiteral | Bracket::No => {}
             }
             // `<object>.<method>(`.
             let (Some(d), Some(m)) = (toks.get(i + 1), toks.get(i + 2)) else {
