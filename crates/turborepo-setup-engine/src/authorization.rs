@@ -18,7 +18,7 @@ use turborepo_tool_install::Activation;
 use super::trust::TrustStore;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("managed installation has no matching trusted setup record; run turbo setup")]
     Untrusted,
     #[error("managed installation changed after selection; run turbo setup")]
@@ -51,7 +51,7 @@ impl Error {
     /// installation or updates turbo.lock, and in CI, where setup is frozen,
     /// sends lock updates back to a local setup. Never recommends a setup
     /// that would fail the same way, such as for an unreadable lock.
-    pub(crate) fn guidance(&self, ci: bool) -> String {
+    pub fn guidance(&self, ci: bool) -> String {
         use turborepo_setup::{activation::Error as Plan, lock::StorageError as Storage};
         let repair = |cause: &dyn std::fmt::Display| {
             format!("{cause}; run turbo setup to repair the installation (turbo.lock is unchanged)")
@@ -106,7 +106,7 @@ impl Error {
     /// `turbo run` guidance for a `turbo setup --no-lock` clone, local or CI:
     /// there is no turbo.lock to update or commit, so every repair is the
     /// same clone-local setup.
-    pub(crate) fn no_lock_guidance(&self) -> String {
+    pub fn no_lock_guidance(&self) -> String {
         use turborepo_setup::{activation::Error as Plan, lock::StorageError as Storage};
         let cause = match self {
             Self::Plan(Plan::DeclarationDrift) => "tool declarations no longer match this clone's \
@@ -143,7 +143,7 @@ impl Error {
 /// copies are used immediately or revalidated later. Consumers must call
 /// with_current at each actual probe/dispatch boundary. This is not a
 /// filesystem lease against same-user hostile mutation after validation.
-pub(crate) struct Authorization {
+pub struct Authorization {
     root: PathBuf,
     sources: Snapshot,
     context: ExecutionContext,
@@ -160,7 +160,7 @@ impl Authorization {
     /// missing record fails closed without creating it. `ecosystems` must be
     /// the ones setup captured with (root workspace flags and tools
     /// policy), or Rust, Python and Go selections drift.
-    pub(crate) fn inspect(
+    pub fn inspect(
         root: &Path,
         store: Option<&Path>,
         context: ExecutionContext,
@@ -172,7 +172,7 @@ impl Authorization {
 
     /// [`Authorization::inspect`] with an explicit `TURBO_SETUP_HOST_TOOLS`
     /// set (used by offline inspection and tests without mutating process env).
-    pub(crate) fn inspect_with_host_env(
+    pub fn inspect_with_host_env(
         root: &Path,
         store: Option<&Path>,
         context: ExecutionContext,
@@ -185,7 +185,7 @@ impl Authorization {
     /// `inspect` for a `turbo setup --no-lock` clone: the clone-local
     /// selection its record holds in place of turbo.lock. Node/npm/pnpm
     /// ecosystems only, like `--no-lock` setup.
-    pub(crate) fn inspect_clone_local(
+    pub fn inspect_clone_local(
         root: &Path,
         store: Option<&Path>,
         context: ExecutionContext,
@@ -202,45 +202,44 @@ impl Authorization {
         requested: HostToolSet,
         clone_local: bool,
     ) -> Result<Self, Error> {
-        let root = root.canonicalize().map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+        let root = root
+            .canonicalize()
+            .map_err(|source| crate::authorization::Error::State {
                 operation: "authorize",
                 source,
-            }
-        })?;
+            })?;
         let sources = Snapshot::capture_with(&root, ecosystems)?;
         if context.musl() {
             return Err(turborepo_setup::activation::Error::MuslHost.into());
         }
         let store = super::trust::existing_user_store(store, &root)?.ok_or(Error::Untrusted)?;
         let trust = TrustStore::new(&store, &root).map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+            crate::authorization::Error::State {
                 operation: "authorize",
                 source,
             }
         })?;
-        trust.preflight().map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+        trust
+            .preflight()
+            .map_err(|source| crate::authorization::Error::State {
                 operation: "authorize",
                 source,
-            }
-        })?;
-        let host_tools = trust.recorded_host_tools().map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
-                operation: "authorize",
-                source,
-            }
-        })?;
+            })?;
+        let host_tools =
+            trust
+                .recorded_host_tools()
+                .map_err(|source| crate::authorization::Error::State {
+                    operation: "authorize",
+                    source,
+                })?;
         if !requested.is_empty() {
             let active_lock = if clone_local {
                 let recorded = trust
                     .clone_local_selection()
-                    .map_err(
-                        |source| crate::commands::setup::authorization::Error::State {
-                            operation: "authorize",
-                            source,
-                        },
-                    )?
+                    .map_err(|source| crate::authorization::Error::State {
+                        operation: "authorize",
+                        source,
+                    })?
                     .ok_or(Error::Untrusted)?;
                 Some(
                     turborepo_setup::native_baseline::NativeRecord::decode(&recorded)
@@ -285,12 +284,10 @@ impl Authorization {
         Ok(if clone_local {
             let recorded = trust
                 .clone_local_selection()
-                .map_err(
-                    |source| crate::commands::setup::authorization::Error::State {
-                        operation: "plan",
-                        source,
-                    },
-                )?
+                .map_err(|source| crate::authorization::Error::State {
+                    operation: "plan",
+                    source,
+                })?
                 .ok_or(Error::Untrusted)?;
             ActivationPlan::clone_local_with_host(sources, context, &recorded, host_tools)?
         } else {
@@ -298,7 +295,7 @@ impl Authorization {
         })
     }
 
-    pub(super) fn host_tools(&self) -> &HostTools {
+    pub fn host_tools(&self) -> &HostTools {
         &self.host_tools
     }
 
@@ -307,14 +304,14 @@ impl Authorization {
     /// repository's record before invoking the callback with the plan and the
     /// environment to activate. No resolution, network, writes, locks, probes,
     /// tree reads or task execution.
-    pub(crate) fn with_current<T>(
+    pub fn with_current<T>(
         &self,
         use_plan: impl FnOnce(&ActivationPlan, &Activation) -> T,
     ) -> Result<T, Error> {
         self.sources.ensure_current()?;
         let sources = Snapshot::capture_with(&self.root, self.ecosystems)?;
         let recorded_host = self.trust.recorded_host_tools().map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+            crate::authorization::Error::State {
                 operation: "with_current",
                 source,
             }
@@ -346,7 +343,7 @@ impl Authorization {
     }
 }
 
-pub(super) fn check_host_request_matches_recorded(
+pub fn check_host_request_matches_recorded(
     requested: &HostToolSet,
     recorded: &HostTools,
     lock: &Lock,

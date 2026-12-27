@@ -221,9 +221,9 @@ impl Repo {
 
     /// What managed `turbo run` and `turbo exec` apply, plus the managed bin.
     fn overrides(&self) -> (turborepo_run::EnvironmentVariableMap, PathBuf) {
-        use crate::commands::managed::{ManagedTools, context};
+        use crate::commands::managed::{ManagedTools, context, inspect};
         let root = self.owned.root();
-        let tools = ManagedTools::inspect(
+        let tools = inspect(
             root,
             &root.join("turbo.json"),
             true,

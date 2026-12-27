@@ -20,17 +20,18 @@ const UNSUPPORTED_SETUP: &str =
 fn run_overrides(
     owned: &OwnedSetupFixture,
 ) -> Result<(turborepo_run::EnvironmentVariableMap, PathBuf), String> {
-    use crate::commands::managed::{ManagedTools, context};
+    use crate::commands::managed::{context, inspect};
     let root = owned.root();
-    let tools = ManagedTools::inspect(
+    let tools = inspect(
         root,
         &root.join("turbo.json"),
         true,
         Some(owned.home()),
         context,
-    )?
+    )
+    .map_err(|error| error.to_string())?
     .ok_or("unmanaged")?;
-    let env = tools.revalidate()?;
+    let env = tools.revalidate().map_err(|error| error.to_string())?;
     let bin = std::env::split_paths(&env["PATH"]).next().unwrap();
     Ok((env, bin))
 }

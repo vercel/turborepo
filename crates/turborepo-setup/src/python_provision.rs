@@ -24,6 +24,7 @@ use turborepo_download::ExpectedSha256;
 use turborepo_tool_install::{SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{self, Installation, Lock, Platform},
     node_provision::move_tree,
     python_resolution::{PythonTransport, is_official},
@@ -110,12 +111,15 @@ impl PythonPlan {
             Platform::WindowsX64 => true,
             _ => return Err(Error::UnsupportedTarget),
         };
-        let locked = lock.tools().get("python").ok_or(Error::InvalidLock)?;
+        let locked = lock
+            .tools()
+            .get(AdapterId::Python.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = exact_release(&locked.version).ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &locked.installation else {
             return Err(Error::InvalidLock);
         };
-        if locked.adapter != "python" || !locked.options.is_empty() {
+        if locked.adapter != AdapterId::Python.as_str() || !locked.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -165,7 +169,7 @@ impl PythonPlan {
         let staging = Staging::new("python", STAGING_REVISION, &staging)?;
         Ok(Self {
             tool: Tool {
-                id: "python".into(),
+                id: AdapterId::Python.as_str().into(),
                 version: locked.version.clone(),
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

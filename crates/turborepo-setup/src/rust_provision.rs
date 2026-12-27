@@ -25,6 +25,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     lock::{self, AlternateFormat, Artifact, Format, Installation, Lock, Platform},
     rust_discovery::{Channel, Toolchain},
     rust_metadata::{MAX_MANIFEST_BYTES, Manifest},
@@ -130,7 +131,10 @@ impl RustPlan {
     /// Validate only the selected platform's official component parts.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (host, spelling) = rustup::target(platform).ok_or(Error::UnsupportedTarget)?;
-        let rust = lock.tools().get("rust").ok_or(Error::InvalidLock)?;
+        let rust = lock
+            .tools()
+            .get(AdapterId::Rust.as_str())
+            .ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &rust.installation else {
             return Err(Error::InvalidLock);
         };
@@ -143,7 +147,7 @@ impl RustPlan {
             Channel::Beta(date) | Channel::Nightly(date) => date.is_some(),
             Channel::Stable => false,
         });
-        if rust.adapter != "rust"
+        if rust.adapter != AdapterId::Rust.as_str()
             || !exact
             || rust
                 .options
@@ -215,7 +219,7 @@ impl RustPlan {
         let mut vars = BTreeMap::from([
             (
                 ManagedVar::RustupHome,
-                VarValue::Tree(TreeRef::new("rust", "")),
+                VarValue::Tree(TreeRef::new(AdapterId::Rust.as_str(), "")),
             ),
             (
                 ManagedVar::RustupToolchain,
@@ -232,7 +236,10 @@ impl RustPlan {
         let export = |path: &str| match &proxy_sha256 {
             Some(_) => Export::File(PROXY.to_owned()),
             None => Export::Launch(Launch {
-                program: LaunchProgram::Tree(TreeRef::new("rust", format!("{toolchain}/{path}"))),
+                program: LaunchProgram::Tree(TreeRef::new(
+                    AdapterId::Rust.as_str(),
+                    format!("{toolchain}/{path}"),
+                )),
                 args: Vec::new(),
                 dyld_fallback: dyld_fallback.clone(),
             }),
@@ -252,7 +259,7 @@ impl RustPlan {
         let staging = Staging::new("rust", STAGING_REVISION, &staging)?;
         Ok(Self {
             tool: Tool {
-                id: "rust".into(),
+                id: AdapterId::Rust.as_str().into(),
                 version: rust.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: hex::encode(Sha256::digest(digest)),
