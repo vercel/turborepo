@@ -534,9 +534,15 @@ fn plain_scalar_to_value(value: String) -> FResult<Value> {
     Ok(Value::String(value))
 }
 
+/// A passthrough value may nest this many levels. `parse_value` recurses a
+/// stack frame per level, so deeper nesting overflows the thread that parses
+/// it; pnpm emits a handful of levels at most. Reaching the bound leaves the
+/// input to the serde parser, which enforces its own recursion limit.
+const MAX_VALUE_DEPTH: usize = 64;
+
 /// Build a `serde_yaml_ng::Value` from events for unknown subtrees that
 /// round-trip through `other` fields.
-fn parse_value(events: &mut Events) -> FResult<Value> {
+fn parse_value(events: &mut Events, depth: usize) -> FResult<Value> {
     match events.next()? {
         Event::Scalar(value, style, anchor_id, tag) => {
             if anchor_id != 0 || tag.is_some() {
@@ -550,18 +556,18 @@ fn parse_value(events: &mut Events) -> FResult<Value> {
             }
         }
         Event::SequenceStart(anchor_id, tag) => {
-            if anchor_id != 0 || tag.is_some() {
+            if anchor_id != 0 || tag.is_some() || depth >= MAX_VALUE_DEPTH {
                 return Err(Unsupported::here());
             }
             let mut seq = Vec::new();
             while !matches!(events.peek()?, Event::SequenceEnd) {
-                seq.push(parse_value(events)?);
+                seq.push(parse_value(events, depth + 1)?);
             }
             events.next()?;
             Ok(Value::Sequence(seq))
         }
         Event::MappingStart(anchor_id, tag) => {
-            if anchor_id != 0 || tag.is_some() {
+            if anchor_id != 0 || tag.is_some() || depth >= MAX_VALUE_DEPTH {
                 return Err(Unsupported::here());
             }
             let mut mapping = Mapping::new();
@@ -570,8 +576,8 @@ fn parse_value(events: &mut Events) -> FResult<Value> {
                     events.next()?;
                     break;
                 }
-                let key = parse_value(events)?;
-                let value = parse_value(events)?;
+                let key = parse_value(events, depth + 1)?;
+                let value = parse_value(events, depth + 1)?;
                 // serde_yaml_ng errors on duplicate mapping keys when
                 // deserializing a Value; mirror by falling back.
                 if mapping.insert(key, value).is_some() {
@@ -829,7 +835,7 @@ fn parse_resolution(events: &mut Events) -> FResult<PackageResolution> {
             "repo" => set_once(&mut repo, events.string()?)?,
             "commit" => set_once(&mut commit, events.string()?)?,
             _ => {
-                let value = parse_value(events)?;
+                let value = parse_value(events, 0)?;
                 if other.insert(key.into_owned(), value).is_some() {
                     return Err(Unsupported::here());
                 }
@@ -920,7 +926,7 @@ fn parse_package_snapshot(events: &mut Events) -> FResult<PackageSnapshot> {
             }
             _ => {
                 if !v7.consume(&key, events)? {
-                    let value = parse_value(events)?;
+                    let value = parse_value(events, 0)?;
                     if other.insert(key.into_owned(), value).is_some() {
                         return Err(Unsupported::here());
                     }
@@ -1086,7 +1092,7 @@ fn parse_settings(events: &mut Events) -> FResult<LockfileSettings> {
                 )?;
             }
             _ => {
-                let value = parse_value(events)?;
+                let value = parse_value(events, 0)?;
                 if other.insert(key.into_owned(), value).is_some() {
                     return Err(Unsupported::here());
                 }
@@ -1553,6 +1559,49 @@ packages:
       deeply:
         nested: true
 "#,
+        );
+    }
+
+    #[test]
+    fn test_deeply_nested_passthrough_values_fall_back() {
+        // An unknown settings field can carry block mappings nested deeper
+        // than pnpm ever emits. The scanner accepts them, so the fast path's
+        // value builder must stop at its depth bound and let serde decide.
+        let mut yaml = String::from(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsettings:\n  futureSetting:\n",
+        );
+        for level in 0..=MAX_VALUE_DEPTH {
+            yaml.push_str(&format!("{}k{level}:\n", " ".repeat(4 + level * 2)));
+        }
+        yaml.push_str(&format!(
+            "{}leaf: x\n",
+            " ".repeat(4 + (MAX_VALUE_DEPTH + 1) * 2)
+        ));
+        assert_falls_back(&yaml);
+        assert_eq!(
+            PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_deep_passthrough_nesting_is_bounded_on_small_stack() {
+        const DEPTH: usize = 50_000;
+        let yaml = format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\nsettings:\n  futureSetting: {}{}\n",
+            "[".repeat(DEPTH),
+            "]".repeat(DEPTH),
+        );
+        assert_falls_back(&yaml);
+        let result = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || PnpmLockfile::from_bytes(yaml.as_bytes()).map(|_| ()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "serde should reject nesting past its limit"
         );
     }
 
