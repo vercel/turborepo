@@ -55,5 +55,9 @@ rustflags = [
   "-Cforce-unwind-tables=no",
   "-Clinker=rust-lld",
   "-Clink-arg=--icf=all",
-  "-Clink-arg=--pack-dyn-relocs=relr"
+  "-Clink-arg=--pack-dyn-relocs=relr",
+  # Shorten the source paths baked into panic locations and .rodata.
+  "-Zremap-cwd-prefix=.",
+  "--remap-path-prefix=/tmp/cargo/registry/src=.cargo",
+  "--remap-path-prefix=/tmp/rustup/toolchains=rt",
 ]
