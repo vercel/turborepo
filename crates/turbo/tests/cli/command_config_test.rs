@@ -58,7 +58,7 @@ fn config_prints_resolved_json_and_exits_zero() {
     );
     assert!(stderr.is_empty(), "{stderr}");
     let config = config_json(&output.stdout);
-    assert_eq!(config["apiUrl"], "https://vercel.com/api");
+    assert_eq!(config["apiUrl"], "https://api.vercel.com");
     assert_eq!(config["packageManager"], "npm");
 }
 

@@ -43,7 +43,7 @@ fn test_config_defaults() {
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 
     let cfg = config_json(&output);
-    assert_eq!(cfg["apiUrl"], "https://vercel.com/api");
+    assert_eq!(cfg["apiUrl"], "https://api.vercel.com");
     assert_eq!(cfg["loginUrl"], "https://vercel.com");
     assert!(cfg["teamSlug"].is_null());
     assert_eq!(cfg["signature"], false);

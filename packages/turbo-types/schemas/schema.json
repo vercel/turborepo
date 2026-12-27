@@ -852,7 +852,7 @@
       "type": "object",
       "properties": {
         "apiUrl": {
-          "description": "Set endpoint for API calls to the remote cache.\n\nDocumentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting\n\n@defaultValue `\"https://vercel.com/api\"`",
+          "description": "Set endpoint for API calls to the remote cache.\n\nDocumentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting\n\n@defaultValue `\"https://api.vercel.com\"`",
           "anyOf": [
             {
               "$ref": "#/definitions/String"

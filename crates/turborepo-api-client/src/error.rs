@@ -59,6 +59,8 @@ pub enum Error {
     },
     #[error("[HTTP 403] token is forbidden from accessing {url}")]
     ForbiddenToken { url: String },
+    #[error("[HTTP {status}] {message}")]
+    HttpStatus { status: StatusCode, message: String },
 }
 
 /// What a failed request means for a caller deciding whether recovering a
@@ -92,6 +94,10 @@ impl Error {
             // code; `forbidden` is the code the API sends for a rejected
             // credential.
             Error::UnknownStatus { code, .. } if code == "forbidden" => Rejection::Auth,
+            Error::HttpStatus { status, .. } if is_auth_rejection_status(*status) => {
+                Rejection::Auth
+            }
+            Error::HttpStatus { status, .. } if status.is_server_error() => Rejection::Outage,
             Error::ReqwestError(err) => match err.status() {
                 Some(status) if is_auth_rejection_status(status) => Rejection::Auth,
                 Some(status) if status.is_server_error() => Rejection::Outage,

@@ -192,7 +192,7 @@ mod test {
     #[test]
     fn test_default_api_url_filtered_out() {
         let api_opts = APIClientOpts {
-            api_url: "https://vercel.com/api".into(),
+            api_url: crate::config::DEFAULT_API_URL.into(),
             api_url_source: None,
             team_id: None,
             team_slug: None,

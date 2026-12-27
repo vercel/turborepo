@@ -649,7 +649,7 @@ export interface RemoteCache {
    * Set endpoint for API calls to the remote cache.
    * Documentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting
    *
-   * @defaultValue `"https://vercel.com/api"`
+   * @defaultValue `"https://api.vercel.com"`
    */
   apiUrl?: string;
   /**
