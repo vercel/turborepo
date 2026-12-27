@@ -96,7 +96,7 @@ impl SymlinkIndex {
     /// cycles or targets outside the repository, are skipped rather than
     /// making unrelated tasks look affected. Unrepresentable or unreadable
     /// links mark the index ambiguous so callers fall back conservatively.
-    pub fn new(root: &AbsoluteSystemPath, scan_ignored: bool) -> Self {
+    pub fn new(root: &AbsoluteSystemPath, scan_roots: &[String]) -> Self {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
@@ -153,10 +153,16 @@ impl SymlinkIndex {
         let mut candidate_links = HashSet::new();
         let mut walk_roots = Vec::new();
         let mut seen_roots = HashSet::new();
-        if scan_ignored {
-            walk_roots.push(root.as_std_path().to_path_buf());
-            seen_roots.insert(String::new());
-        } else {
+        let full_root_scan = scan_roots.iter().any(String::is_empty);
+        for relative in scan_roots {
+            if seen_roots.insert(relative.clone()) {
+                let path = root.as_std_path().join(relative);
+                if path.is_dir() {
+                    walk_roots.push(path);
+                }
+            }
+        }
+        if !full_root_scan {
             let mut targets = HashSet::new();
             for link in visible_links.iter().chain(tracked_symlinks.iter()) {
                 if let Ok(Some((target, _))) = resolve_symlink_target(
@@ -207,7 +213,7 @@ impl SymlinkIndex {
                     continue;
                 };
                 candidate_links.insert(link_rel.clone());
-                if !scan_ignored
+                if !full_root_scan
                     && let Ok(Some((target, _))) = resolve_symlink_target(
                         root.as_std_path(),
                         &canonical_root,

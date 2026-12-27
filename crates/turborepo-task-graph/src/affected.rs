@@ -85,7 +85,7 @@ pub fn match_tasks_against_changed_files(
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), usize> = HashMap::new();
     let mut glob_cache = GlobCache::default();
     let mut tasks: Vec<(TaskId<'static>, String, String, usize, bool)> = Vec::new();
-    let mut scan_ignored_links = false;
+    let mut scan_ignored_roots: Vec<String> = Vec::new();
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
@@ -134,18 +134,13 @@ pub fn match_tasks_against_changed_files(
             compiled_cache.insert(cache_key, idx);
             idx
         };
-        if has_explicit_inputs
-            && compiled_inputs[compiled_idx]
-                .explicit_probe_patterns()
-                .iter()
-                .any(|pattern| {
-                    pattern.split('/').any(|part| {
-                        part == "node_modules"
-                            || (part.starts_with('.') && part != "." && part != "..")
-                    })
-                })
-        {
-            scan_ignored_links = true;
+        if has_explicit_inputs {
+            for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
+                scan_ignored_roots.push(scan_root_for_pattern(
+                    pkg_dep_graph.repo_root().as_std_path(),
+                    pattern,
+                ));
+            }
         }
         tasks.push((
             task_id.clone(),
@@ -200,7 +195,9 @@ pub fn match_tasks_against_changed_files(
     let (expanded_changed, symlinks) = if changed_unix.is_empty() {
         (Vec::new(), None)
     } else {
-        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), scan_ignored_links);
+        scan_ignored_roots.sort();
+        scan_ignored_roots.dedup();
+        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), &scan_ignored_roots);
         symlinks.mark_relevant_links(&is_relevant, &link_suffixes);
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {
@@ -251,6 +248,29 @@ pub fn match_tasks_against_changed_files(
     }
 
     Ok(matched)
+}
+
+fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> String {
+    let cut = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
+    let prefix = &pattern[..cut];
+    let ends_component = cut == pattern.len() || prefix.ends_with('/');
+    let mut parts: Vec<&str> = prefix
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if !ends_component {
+        parts.pop();
+    }
+    if parts.contains(&"..") {
+        return String::new();
+    }
+    for len in (0..=parts.len()).rev() {
+        let relative = parts[..len].join("/");
+        if root.join(&relative).is_dir() {
+            return relative;
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]
