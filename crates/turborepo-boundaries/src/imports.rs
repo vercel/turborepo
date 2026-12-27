@@ -19,9 +19,8 @@ use turborepo_repository::{
 };
 use turborepo_spanned::Spanned;
 use turborepo_trace_core::Span;
-use turborepo_trace_lang_js::Comment;
 
-use crate::{BoundariesChecker, BoundariesDiagnostic, Error, line_number};
+use crate::{BoundariesChecker, BoundariesDiagnostic, Error, IgnoredComments, line_number};
 
 /// Resolves imports for one package, using the package's tsconfig if it has
 /// one.
@@ -454,8 +453,7 @@ fn check_import_as_tsconfig_path_alias(
 /// Respects `@boundaries-ignore` comments placed above the import statement.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check_import(
-    comments: &[Comment],
-    source_text: &str,
+    ignored_comments: &IgnoredComments<'_>,
     newline_offsets: &[usize],
     diagnostics: &mut Vec<BoundariesDiagnostic>,
     warnings: &mut Vec<String>,
@@ -472,8 +470,8 @@ pub(crate) fn check_import(
 ) -> Result<(), Error> {
     // If the import is prefixed with `@boundaries-ignore`, we ignore it, but print
     // a warning
-    match BoundariesChecker::get_ignored_comment(comments, source_text, *statement_span) {
-        Some(reason) if reason.is_empty() => {
+    match ignored_comments.reason(*statement_span) {
+        Some("") => {
             warnings.push(
                 "@boundaries-ignore requires a reason, e.g. `// @boundaries-ignore implicit \
                  dependency`"
