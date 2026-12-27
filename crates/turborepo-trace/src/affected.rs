@@ -10,7 +10,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_scm::GitBase;
-use turborepo_trace_core::glob::{Glob, is_glob};
+use turborepo_trace_core::{
+    Fact,
+    glob::{Glob, is_glob},
+};
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
     NodeId, NodeSet, Policy, RefFlags, Verdict,
@@ -1345,12 +1348,12 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     let relations = crate::barrel::Relations::new(engine.graph(), root);
     let graph_facts = crate::barrel::GraphFacts {
         mock_files: &|| {
-            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MockScan::TAG, &|n, _| {
                 Some(n)
             })
         },
         mocks: &|needles| {
-            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MockScan::TAG, &|n, f| {
                 // A call with a computed module name has `null` after its method;
                 // any other call matters only when its text has one of the names.
                 if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {

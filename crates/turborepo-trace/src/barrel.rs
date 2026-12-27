@@ -57,7 +57,7 @@ use turborepo_trace_lang_js::{
     extract::exports::{self as ex, Names, scan_shape},
     symbols::{
         self, Alone, Callee, Oracle, Prop, Step,
-        relation::{Fact, Forward, Used},
+        relation::{Fact, Forward, Relation, Used},
     },
 };
 static T_SHAPE: Span = Span::new("exports: shape (decoded from the file's relation)");
@@ -96,7 +96,7 @@ fn is_js(path: &str) -> bool {
 pub(crate) struct Relations<'g, G> {
     g: &'g G,
     root: PathBuf,
-    cells: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<Box<str>>>>>,
+    cells: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<Relation>>>>,
 }
 
 impl<'g, G: GraphView + Sync> Relations<'g, G> {
@@ -122,8 +122,8 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
         (!rel.split('/').any(|c| c == "node_modules")).then(|| self.root.join(rel))
     }
 
-    /// The relation of `n` (a string that starts with `relation::TAG`).
-    pub(crate) fn get(&self, n: NodeId) -> Option<&str> {
+    /// The relation of `n` (its fact string starts with `relation::TAG`).
+    pub(crate) fn get(&self, n: NodeId) -> Option<&Relation> {
         let cells = self.cells.get_or_init(|| {
             (0..self.g.node_count())
                 .map(|_| std::sync::OnceLock::new())
@@ -134,9 +134,9 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
             .get_or_init(|| {
                 let path = self.file(n)?;
                 let src = std::fs::read(&path).ok()?;
-                symbols::relation::fact(&path, &src).map(String::into_boxed_str)
+                Relation::of(&path, &src)
             })
-            .as_deref()
+            .as_ref()
     }
 
     /// Whether the relation of `n` is worked out already.
@@ -164,7 +164,7 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
             std::fs::read(&path).is_ok_and(|src| symbols::relation::has_this(&src))
                 && self
                     .get(n)
-                    .and_then(Fact::parse)
+                    .and_then(Relation::parse)
                     .is_some_and(|f| f.reads_this())
         };
         likely.iter().take(LIKELY_THIS).any(|&n| says_yes(n))
@@ -1778,7 +1778,7 @@ pub(crate) fn query_source<'a, G: GraphView + Sync>(
     };
     disk.with_facts(ExportFacts {
         node: Box::new(move |path| g.node_by_path(path)),
-        fact: Box::new(|n| relations.get(n)),
+        fact: Box::new(|n| relations.get(n).map(Relation::as_str)),
         ready: Box::new(|n| relations.ready(n)),
         any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
         mocks: Box::new(move |needles| {
@@ -1859,7 +1859,7 @@ fn with_relations<'a, G: GraphView + Sync>(
     match facts {
         Some(facts) => disk.with_facts(ExportFacts {
             node: Box::new(move |path| g.node_by_path(path)),
-            fact: Box::new(move |n| relations.get(n)),
+            fact: Box::new(move |n| relations.get(n).map(Relation::as_str)),
             ready: Box::new(move |n| relations.ready(n)),
             any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
             mocks: Box::new(move |needles| {

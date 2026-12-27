@@ -195,7 +195,7 @@ impl JavaScriptLockfileSnapshots for PackageGraph {
             .collect();
             dependencies.insert(directory.to_unix().to_string(), external);
         }
-        turborepo_rayon_compat::block_in_place(|| {
+        turborepo_blocking::block_in_place(|| {
             let previous_resolution = lockfile_identity_resolution(
                 self.repository_knowledge(),
                 previous.as_ref(),

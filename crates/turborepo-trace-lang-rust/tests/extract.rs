@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::{Base, ExtractCx, Language, PathInterner, RefSink, TraceOptions};
+use turborepo_trace_core::{Base, ExtractCx, Fact, Language, PathInterner, RefSink, TraceOptions};
 use turborepo_trace_lang_rust::RustLanguage;
 
 fn options() -> TraceOptions {
@@ -1075,7 +1075,7 @@ fn deeply_nested_parens_and_path_constructors_emit_overflow_without_stack_overfl
         let overflowed = sink
             .take_facts()
             .iter()
-            .filter_map(|f| turborepo_trace_core::names::decode(f))
+            .filter_map(|f| turborepo_trace_core::names::Names::decode(f))
             .any(|d| d.overflow);
         assert!(overflowed, "expected overflow fact for deeply nested input");
     }

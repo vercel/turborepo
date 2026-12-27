@@ -359,7 +359,7 @@ impl RunTracker {
 
         // Build task summaries in parallel — each task_summary call is read-only
         // on the engine, hash tracker, and package graph.
-        let tasks = turborepo_rayon_compat::block_in_place(|| {
+        let tasks = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             let results: Vec<Result<TaskSummary, crate::task_factory::Error>> = summary_state
                 .tasks

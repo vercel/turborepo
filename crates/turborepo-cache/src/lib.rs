@@ -41,7 +41,7 @@ mod store;
 mod test_cases;
 mod upload_progress;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
@@ -50,7 +50,16 @@ pub use http::UploadMap;
 pub use path_remap::ArchivePathRemap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use turborepo_api_client::{APIAuth, APIClient, CredentialProvider};
 pub use turborepo_log::CacheSource;
+
+/// The API client, credentials, and recovery provider needed to talk to a
+/// Remote Cache.
+pub struct RemoteCache {
+    pub client: APIClient,
+    pub auth: APIAuth,
+    pub credential_provider: Arc<dyn CredentialProvider>,
+}
 
 /// A cache failure, kept to the place it came from: the local store, the remote
 /// store, the archive format, the cache configuration, or the cache's own

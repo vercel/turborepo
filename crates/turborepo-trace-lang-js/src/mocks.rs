@@ -7,9 +7,9 @@
 //! Whether a replacement holds depends on what the test, its setup files and
 //! the helpers it loads do with the same APIs: one `jest.requireActual('./db')`
 //! anywhere and the real module runs after all. [`scan`] finds every use of the
-//! APIs in [`MOCK_APIS`] in a file; [`MockScan::encode`] is the fact
-//! (`mock:{...}`) the extractor records for first-party files, so that the
-//! graph layer reads it without the source.
+//! APIs in [`MOCK_APIS`] in a file; its [`Fact`] (`mock:{...}`) is the
+//! fact the extractor records for first-party files, so that the graph layer
+//! reads it without the source.
 //!
 //! # Matching
 //!
@@ -23,7 +23,10 @@
 
 use std::borrow::Cow;
 
-use turborepo_trace_core::lexkit::{EscapeRules, decode};
+use turborepo_trace_core::{
+    Fact,
+    lexkit::{EscapeRules, decode},
+};
 
 use crate::lexer::{Dialect, Kw, Lexer, NEWLINE_BEFORE, TokKind, Token};
 
@@ -252,7 +255,7 @@ pub struct MockScan {
     pub loose: Vec<LooseUse>,
 }
 
-/// The tag of the fact ([`MockScan::encode`]).
+/// The tag of the fact (its [`Fact::TAG`]).
 pub const MOCK_FACT_TAG: &str = "mock:";
 
 impl MockScan {
@@ -260,9 +263,15 @@ impl MockScan {
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty() && self.loose.is_empty()
     }
+}
+
+impl Fact for MockScan {
+    const TAG: &'static str = MOCK_FACT_TAG;
+
+    type Decoded<'a> = MockScan;
 
     /// The scan as a tagged fact string (`mock:{"calls":[...],"loose":[...]}`).
-    pub fn encode(&self) -> String {
+    fn encode(&self) -> String {
         let calls: Vec<serde_json::Value> = self
             .calls
             .iter()
@@ -291,7 +300,7 @@ impl MockScan {
 
     /// Parses a fact string. `None` for facts of other kinds and for malformed
     /// input (also a call of an API this table does not have).
-    pub fn decode(s: &str) -> Option<MockScan> {
+    fn decode(s: &str) -> Option<MockScan> {
         let v: serde_json::Value = serde_json::from_str(s.strip_prefix(MOCK_FACT_TAG)?).ok()?;
         let mut out = MockScan::default();
         for c in v.get("calls")?.as_array()? {

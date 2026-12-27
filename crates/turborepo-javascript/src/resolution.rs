@@ -419,7 +419,7 @@ impl JavaScriptLockfileChanges for PackageGraph {
             .ok_or(ChangedPackagesError::NoLockfile)?;
         let knowledge = self.repository_knowledge();
         let relationships = self.relationship_knowledge();
-        let previous_resolution = turborepo_rayon_compat::block_in_place(|| {
+        let previous_resolution = turborepo_blocking::block_in_place(|| {
             lockfile_identity_resolution(
                 knowledge,
                 previous_lockfile,
