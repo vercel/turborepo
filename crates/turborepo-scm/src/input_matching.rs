@@ -299,10 +299,18 @@ impl SymlinkIndex {
             return (aliases, false);
         }
         let mut states = 0;
+        let mut ignored_states = 0;
         while let Some((path, used, carry_descendants, carry_ignored)) = queue.pop_front() {
-            states += 1;
-            if states > MAX_STATES {
-                return (Vec::new(), true);
+            if carry_ignored {
+                ignored_states += 1;
+                if ignored_states > MAX_STATES {
+                    continue;
+                }
+            } else {
+                states += 1;
+                if states > MAX_STATES {
+                    return (Vec::new(), true);
+                }
             }
             let parts: Vec<&str> = path.split('/').collect();
             for split in 0..=parts.len() {
