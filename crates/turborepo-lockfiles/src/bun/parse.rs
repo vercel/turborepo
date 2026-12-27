@@ -5,7 +5,10 @@ use biome_json_syntax::{JsonSyntaxKind, JsonSyntaxNode};
 use itertools::Itertools as _;
 use turborepo_spanned::ParseDiagnostic;
 
-use super::{BunLockfile, BunLockfileData, Error, LockfileVersion, PackageIndex};
+use super::{
+    BunLockfile, BunLockfileData, Error, LockfileVersion, MAX_INSTALL_DEPTH, PackageIndex,
+    types::install_depth,
+};
 
 // Biome has already validated the document, including the positions of trailing
 // commas. Keep the original bytes (and avoid an allocation for strict JSON)
@@ -169,11 +172,28 @@ impl FromStr for BunLockfile {
             );
         }
 
+        validate_install_depths(&data)?;
         validate_ident_checksums(&data.packages)?;
         let index = PackageIndex::new(&data.packages);
 
         Ok(Self { data, index })
     }
+}
+
+/// Install keys and workspace prefixes drive nearest-ancestor resolution, so
+/// reject nesting that would amplify resolution work.
+fn validate_install_depths(data: &BunLockfileData) -> Result<(), Error> {
+    for key in data.packages.keys() {
+        if install_depth(key) > MAX_INSTALL_DEPTH {
+            return Err(Error::InstallKeyDepth);
+        }
+    }
+    for workspace in data.workspaces.values() {
+        if install_depth(&workspace.name) > MAX_INSTALL_DEPTH {
+            return Err(Error::InstallKeyDepth);
+        }
+    }
+    Ok(())
 }
 
 /// One ident can be installed at several keys, but every installation of it

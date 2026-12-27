@@ -137,6 +137,79 @@ fn split_nested_key(s: &str) -> Option<(&str, &str)> {
     Some((&s[..slash_pos], &s[slash_pos + 1..]))
 }
 
+/// End offset of the first package-name segment in `rest`.
+fn segment_end(rest: &str) -> usize {
+    if rest.starts_with('@') {
+        match rest.find('/') {
+            Some(s) => rest[s + 1..].find('/').map_or(rest.len(), |e| s + 1 + e),
+            None => rest.len(),
+        }
+    } else {
+        rest.find('/').unwrap_or(rest.len())
+    }
+}
+
+/// Number of package-name segments in an install key (`@a/b/c` is two).
+pub(super) fn install_depth(key: &str) -> usize {
+    if key.is_empty() {
+        return 0;
+    }
+    let mut depth = 0;
+    let mut rest = key;
+    while !rest.is_empty() {
+        depth += 1;
+        let end = segment_end(rest);
+        if end >= rest.len() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    depth
+}
+
+/// Immediate parent install key as a slice of `key`, or `""` for a root key.
+pub(super) fn install_parent(key: &str) -> &str {
+    let mut start = 0;
+    let mut i = 0;
+    while i < key.len() {
+        start = i;
+        let end = segment_end(&key[i..]);
+        if i + end >= key.len() {
+            break;
+        }
+        i += end + 1;
+    }
+    if start == 0 { "" } else { &key[..start - 1] }
+}
+
+/// Install scopes to search from `key`, nearest first, ending at the root.
+pub(super) fn install_ancestors(key: &str) -> Vec<&str> {
+    if key.is_empty() {
+        return vec![""];
+    }
+    let mut starts = Vec::new();
+    let mut rest = key;
+    let mut offset = 0;
+    while !rest.is_empty() {
+        starts.push(offset);
+        let end = segment_end(rest);
+        if end >= rest.len() {
+            break;
+        }
+        offset += end + 1;
+        rest = &key[offset..];
+    }
+    let mut ancestors = Vec::with_capacity(starts.len() + 2);
+    ancestors.push(key);
+    for &start in starts.iter().skip(1).rev() {
+        ancestors.push(&key[..start - 1]);
+    }
+    if ancestors.last() != Some(&"") {
+        ancestors.push("");
+    }
+    ancestors
+}
+
 impl fmt::Display for PackageKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

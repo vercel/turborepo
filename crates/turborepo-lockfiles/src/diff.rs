@@ -426,7 +426,7 @@ pub fn view(lockfile: &dyn Lockfile) -> Result<LockfileView, Error> {
         return Ok(lockfile.diff_view());
     }
     if let Some(lockfile) = any.downcast_ref::<BunLockfile>() {
-        return Ok(lockfile.diff_view());
+        return lockfile.diff_view();
     }
     if let Some(lockfile) = any.downcast_ref::<VltLockfile>() {
         return Ok(lockfile.diff_view());

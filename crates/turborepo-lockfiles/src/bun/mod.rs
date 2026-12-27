@@ -127,6 +127,11 @@ pub(crate) use types::{PackageIdent, PackageKey, VersionSpec};
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 type BTreeSet<T> = std::collections::BTreeSet<T>;
 
+/// Install-key nesting depth. Real lockfiles stay far below this.
+pub(super) const MAX_INSTALL_DEPTH: usize = 256;
+/// Ancestor lookups across one parse or view.
+pub(super) const MAX_RESOLVE_STEPS: usize = 2_000_000;
+
 pub(super) use data::{BunLockfileData, LockfileVersion, PackageEntry, PackageInfo, RootInfo};
 #[cfg(test)]
 pub(super) use data::{OverrideValue, WorkspaceEntry};

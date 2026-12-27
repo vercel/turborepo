@@ -402,37 +402,16 @@ impl crate::TransitiveEdgeResolver for BunEdgeResolver<'_> {
     }
 }
 
-fn bun_segment_end(rest: &str) -> usize {
-    if rest.starts_with('@') {
-        match rest.find('/') {
-            Some(s) => rest[s + 1..].find('/').map_or(rest.len(), |e| s + 1 + e),
-            None => rest.len(),
-        }
-    } else {
-        rest.find('/').unwrap_or(rest.len())
-    }
-}
-
-fn bun_parent_key(key: &str) -> &str {
-    let mut start = 0;
-    let mut i = 0;
-    while i < key.len() {
-        start = i;
-        let end = bun_segment_end(&key[i..]);
-        if i + end >= key.len() {
-            break;
-        }
-        i += end + 1;
-    }
-    if start == 0 { "" } else { &key[..start - 1] }
-}
-
 impl BunLockfile {
-    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+    pub(crate) fn diff_view(&self) -> Result<crate::diff::LockfileView, crate::Error> {
         use std::collections::{BTreeSet, HashMap};
 
         use serde_json::Value;
 
+        use super::{
+            Error, MAX_RESOLVE_STEPS,
+            types::{install_ancestors, install_parent},
+        };
         use crate::{
             bun::data::Negatable,
             diff::{
@@ -441,11 +420,14 @@ impl BunLockfile {
             },
         };
 
-        let mut child: HashMap<(&str, &str), &str> = HashMap::new();
+        let mut children: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
         for key in self.data.packages.keys() {
-            let parent = bun_parent_key(key);
+            let parent = install_parent(key);
             let name = key[parent.len()..].trim_start_matches('/');
-            child.insert((parent, name), key.as_str());
+            children
+                .entry(parent)
+                .or_default()
+                .insert(name, key.as_str());
         }
         let target_of = |key: &str| -> ViewTarget {
             let Some(entry) = self.data.packages.get(key) else {
@@ -458,18 +440,6 @@ impl BunLockfile {
                 ViewTarget::Importer(normalize_importer_path(path))
             } else {
                 ViewTarget::Package(key.to_string())
-            }
-        };
-        let resolve = |from: &str, name: &str| -> Option<String> {
-            let mut parent = from;
-            loop {
-                if let Some(k) = child.get(&(parent, name)) {
-                    return Some((*k).to_string());
-                }
-                if parent.is_empty() {
-                    return None;
-                }
-                parent = bun_parent_key(parent);
             }
         };
         let platform_strings = |neg: &Negatable| -> Vec<String> {
@@ -491,14 +461,19 @@ impl BunLockfile {
                 _ => Vec::new(),
             }
         };
-        let make_edges = |from: &str,
-                          sections: &[(
+        let mut steps = 0usize;
+        let mut make_edges = |from: &str,
+                              sections: &[(
             ViewDepKind,
             Option<&std::collections::BTreeMap<String, String>>,
         )],
-                          optional_peers: &BTreeSet<String>,
-                          include_dev: bool|
-         -> Vec<ViewEdge> {
+                              optional_peers: &BTreeSet<String>,
+                              include_dev: bool|
+         -> Result<Vec<ViewEdge>, crate::Error> {
+            let scopes: Vec<Option<&HashMap<&str, &str>>> = install_ancestors(from)
+                .into_iter()
+                .map(|parent| children.get(parent))
+                .collect();
             let mut edges = Vec::new();
             for (kind, deps) in sections {
                 if *kind == ViewDepKind::Dev && !include_dev {
@@ -506,8 +481,21 @@ impl BunLockfile {
                 }
                 let Some(deps) = deps else { continue };
                 for (name, range) in deps.iter() {
-                    let target = match resolve(from, name) {
-                        Some(key) => target_of(&key),
+                    let mut target_key = None;
+                    for scope in &scopes {
+                        steps = steps.saturating_add(1);
+                        if steps > MAX_RESOLVE_STEPS {
+                            return Err(Error::ResolveBudget.into());
+                        }
+                        if let Some(entries) = scope
+                            && let Some(key) = entries.get(name.as_str())
+                        {
+                            target_key = Some(*key);
+                            break;
+                        }
+                    }
+                    let target = match target_key {
+                        Some(key) => target_of(key),
                         None => ViewTarget::Unresolved(range.clone()),
                     };
                     if *kind == ViewDepKind::Peer
@@ -524,7 +512,7 @@ impl BunLockfile {
                     });
                 }
             }
-            edges
+            Ok(edges)
         };
 
         let mut importers = Vec::new();
@@ -550,7 +538,7 @@ impl BunLockfile {
                 .unwrap_or_default();
             let mut imp = ViewImporter::new(path);
             imp.name = (!workspace.name.is_empty()).then(|| workspace.name.clone());
-            imp.dependencies = make_edges(prefix, &sections, &optional_peers, true);
+            imp.dependencies = make_edges(prefix, &sections, &optional_peers, true)?;
             importers.push(imp);
         }
 
@@ -594,7 +582,7 @@ impl BunLockfile {
                     (ViewDepKind::Peer, Some(&info.peer_dependencies)),
                     (ViewDepKind::Dev, Some(&info.dev_dependencies)),
                 ];
-                pkg.dependencies = make_edges(key, &sections, &optional_peers, false);
+                pkg.dependencies = make_edges(key, &sections, &optional_peers, false)?;
                 pkg.platform = ViewPlatform {
                     os: platform_strings(&info.os),
                     cpu: platform_strings(&info.cpu),
@@ -644,7 +632,12 @@ impl BunLockfile {
         }
         meta.patched_dependencies = self.data.patched_dependencies.clone();
 
-        LockfileView::from_parts(packages, importers, Default::default(), meta)
+        Ok(LockfileView::from_parts(
+            packages,
+            importers,
+            Default::default(),
+            meta,
+        ))
     }
 }
 
