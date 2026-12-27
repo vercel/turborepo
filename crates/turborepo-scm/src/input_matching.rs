@@ -84,6 +84,7 @@ pub struct SymlinkIndex {
     link_paths: HashSet<String>,
     ignored_links: HashSet<String>,
     visible_targets: HashSet<String>,
+    relevance_overflow: bool,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
     /// select tasks conservatively rather than silently drop an alias.
@@ -108,6 +109,7 @@ impl SymlinkIndex {
             link_paths: HashSet::new(),
             ignored_links: HashSet::new(),
             visible_targets: HashSet::new(),
+            relevance_overflow: false,
             tracked_links: OnceLock::new(),
             ambiguous: false,
         };
@@ -324,9 +326,16 @@ impl SymlinkIndex {
             }
         }
         let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut states = 0usize;
         while let Some((target, suffix)) = pending.pop_front() {
             if !visited.insert((target.clone(), suffix.clone())) {
                 continue;
+            }
+            states += 1;
+            if states > 8192 {
+                self.relevance_overflow = true;
+                self.visible_targets = relevant;
+                return;
             }
             let prefix = format!("{target}/");
             let start = self
@@ -391,6 +400,9 @@ impl SymlinkIndex {
             }
         }
         if self.by_target.is_empty() {
+            if self.relevance_overflow && !aliases.is_empty() {
+                return (Vec::new(), true);
+            }
             return (aliases, false);
         }
         let mut states = 0;
@@ -481,6 +493,9 @@ impl SymlinkIndex {
                     }
                 }
             }
+        }
+        if self.relevance_overflow && !aliases.is_empty() {
+            return (Vec::new(), true);
         }
         (aliases, false)
     }
