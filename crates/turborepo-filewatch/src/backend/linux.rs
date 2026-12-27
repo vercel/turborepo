@@ -247,7 +247,7 @@ pub(crate) async fn start(
     registry: Arc<SubscriptionRegistry>,
     mut watch_control_rx: ControlReceiver,
 ) -> Result<StartedWatcher, WatchError> {
-    prepare_cookie_dir(&cookie_dir).await?;
+    prepare_cookie_dir(&watch_root, &cookie_dir).await?;
 
     let (send_file_events, mut recv_file_events) = mpsc::unbounded_channel();
     let task_root = watch_root.clone();
