@@ -161,7 +161,17 @@ impl SymlinkIndex {
                 continue;
             };
             index.link_paths.insert(link_rel.clone());
-            let ignored = !visible_links.contains(&link_rel) && !tracked_paths.contains(&link_rel);
+            let tracked = tracked_paths.contains(&link_rel);
+            let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
+            let ignored = if under_node_modules {
+                // Git default inputs still hash committed file symlinks under
+                // node_modules, but directory links there are not traversed.
+                !(tracked
+                    && std::fs::metadata(root.as_std_path().join(&link_rel))
+                        .is_ok_and(|metadata| metadata.is_file()))
+            } else {
+                !visible_links.contains(&link_rel) && !tracked
+            };
             if ignored {
                 index.ignored_links.insert(link_rel.clone());
             }
