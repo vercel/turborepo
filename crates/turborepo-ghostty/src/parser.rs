@@ -1,26 +1,20 @@
-use libghostty_vt::{
-    RenderState, Terminal,
-    error::Error as GhosttyInnerError,
-    fmt::{Format, Formatter},
-    grid_ref::TrackedGridRef,
-    point::{Coordinate, Point},
-    terminal::ScrollViewport,
+use crate::{
+    Error, RenderState, Result,
+    terminal::{Anchor, ScrollViewport, Terminal},
 };
-
-use crate::{Error, Result};
 
 const DEFAULT_CELL_WIDTH_PX: u32 = 8;
 const DEFAULT_CELL_HEIGHT_PX: u32 = 16;
 
-/// Virtual terminal parser backed by Ghostty's libghostty-vt.
+/// Virtual terminal parser for task output.
 pub struct Parser {
-    pub terminal: Terminal<'static>,
-    pub render_state: RenderState<'static>,
+    pub terminal: Terminal,
+    pub render_state: RenderState,
     selection_start: Option<(u16, u16)>,
     /// Last viewport selection endpoints, retained for introspection.
     selection_range: Option<(u16, u16, u16, u16)>,
-    selection_start_ref: Option<TrackedGridRef<'static>>,
-    selection_end_ref: Option<TrackedGridRef<'static>>,
+    selection_start_ref: Option<Anchor>,
+    selection_end_ref: Option<Anchor>,
     max_scrollback: usize,
 }
 
@@ -32,8 +26,8 @@ impl Parser {
             // history at page granularity, so it is not equivalent.
             terminal.set_scrollback_max_bytes(Some(0))?;
         } else {
-            // Preserve the caller's line limit without replacing Ghostty's
-            // default byte cap or interpreting the line count as bytes.
+            // Preserve the caller's line limit without replacing the default
+            // byte cap or interpreting the line count as bytes.
             terminal.set_scrollback_max_lines(Some(scrollback_len))?;
         }
         let render_state = RenderState::new()?;
@@ -54,7 +48,7 @@ impl Parser {
     }
 
     pub fn size(&self) -> Result<(u16, u16)> {
-        Ok((self.terminal.rows()?, self.terminal.cols()?))
+        Ok((self.terminal.rows(), self.terminal.cols()))
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -67,13 +61,8 @@ impl Parser {
     }
 
     pub fn scroll_by(&mut self, up: bool, magnitude: usize) -> Result<()> {
-        let delta = if up {
-            -(isize::try_from(magnitude)
-                .map_err(|_| Error::Ghostty(GhosttyInnerError::InvalidValue))?)
-        } else {
-            isize::try_from(magnitude)
-                .map_err(|_| Error::Ghostty(GhosttyInnerError::InvalidValue))?
-        };
+        let magnitude = isize::try_from(magnitude).map_err(|_| Error::InvalidValue)?;
+        let delta = if up { -magnitude } else { magnitude };
         self.terminal
             .scroll_viewport(ScrollViewport::Delta(delta))?;
         Ok(())
@@ -90,13 +79,7 @@ impl Parser {
     }
 
     pub fn format_screen_vt(&self) -> Result<Vec<u8>> {
-        let mut formatter = Formatter::new(&self.terminal)?;
-        formatter
-            .set_format(Format::Vt)?
-            .set_trim(true)?
-            .set_extras(libghostty_vt::fmt::Extras::NONE)?;
-        let bytes = formatter.format_alloc(None)?;
-        Ok(bytes.to_vec())
+        Ok(self.terminal.format_vt())
     }
 
     pub fn clear_selection(&mut self) -> Result<()> {
@@ -104,14 +87,14 @@ impl Parser {
         self.selection_range = None;
         self.selection_start_ref = None;
         self.selection_end_ref = None;
-        self.terminal.set_selection(None)?;
+        self.terminal.set_selection(None);
         Ok(())
     }
 
     pub fn begin_selection(&mut self, row: u16, col: u16) -> Result<()> {
         self.clear_selection()?;
         self.selection_start = Some((row, col));
-        self.selection_start_ref = Some(self.terminal.track_grid_ref(viewport_point(row, col))?);
+        self.selection_start_ref = self.terminal.anchor_at_viewport(row, col);
         Ok(())
     }
 
@@ -120,6 +103,7 @@ impl Parser {
             self.selection_start = None;
             self.selection_start_ref = None;
             self.selection_end_ref = None;
+            self.terminal.set_selection(None);
         }
     }
 
@@ -141,56 +125,40 @@ impl Parser {
             return Ok(());
         };
         self.selection_range = Some((start_row, start_col, end_row, end_col));
-        self.selection_end_ref = Some(
-            self.terminal
-                .track_grid_ref(viewport_point(end_row, end_col))?,
-        );
+        self.selection_end_ref = self.terminal.anchor_at_viewport(end_row, end_col);
         self.refresh_selection()
     }
 
     fn refresh_selection(&mut self) -> Result<()> {
-        let (Some(start), Some(end)) = (&self.selection_start_ref, &self.selection_end_ref) else {
-            self.terminal.set_selection(None)?;
+        let (Some(start), Some(end)) = (self.selection_start_ref, self.selection_end_ref) else {
+            self.terminal.set_selection(None);
             return Ok(());
         };
-        let snapshots = (
-            start.snapshot(&self.terminal)?,
-            end.snapshot(&self.terminal)?,
-        );
-        let (Some(start), Some(end)) = snapshots else {
+        if !self.terminal.line_exists(start.line_id) || !self.terminal.line_exists(end.line_id) {
             self.selection_start = None;
             self.selection_range = None;
             self.selection_start_ref = None;
             self.selection_end_ref = None;
-            self.terminal.set_selection(None)?;
+            self.terminal.set_selection(None);
             return Ok(());
-        };
-        let selection = self.terminal.select(start, end, false);
-        self.terminal.set_selection(Some(selection))?;
+        }
+        self.terminal.set_selection(Some((start, end)));
         Ok(())
     }
 
     pub fn selected_text(&mut self) -> Result<Option<String>> {
         self.refresh_selection()?;
-        let Some(selection) = self.terminal.selection()? else {
-            return Ok(None);
-        };
-        let mut formatter = Formatter::new(&self.terminal)?;
-        formatter.set_selection(Some(selection))?.set_unwrap(true)?;
-        let bytes = formatter.format_alloc(None)?;
-        Ok(Some(String::from_utf8_lossy(bytes.as_ref()).into_owned()))
+        Ok(self.terminal.selection_text())
     }
 
     pub fn has_selection(&self) -> bool {
         self.selection_range.is_some()
             && self
                 .selection_start_ref
-                .as_ref()
-                .is_some_and(TrackedGridRef::has_value)
+                .is_some_and(|anchor| self.terminal.line_exists(anchor.line_id))
             && self
                 .selection_end_ref
-                .as_ref()
-                .is_some_and(TrackedGridRef::has_value)
+                .is_some_and(|anchor| self.terminal.line_exists(anchor.line_id))
     }
 
     pub fn selection_range(&self) -> Option<(u16, u16, u16, u16)> {
@@ -199,9 +167,12 @@ impl Parser {
 
     /// Refresh the terminal selection from stored viewport coordinates.
     ///
-    /// Call before rendering or copying so grid refs stay valid after output
-    /// or scroll changes.
+    /// Call before rendering or copying so selection anchors stay valid after
+    /// output or scroll changes.
     pub fn prepare_render(&mut self) -> Result<()> {
+        if self.selection_start_ref.is_none() && self.selection_end_ref.is_none() {
+            return Ok(());
+        }
         self.refresh_selection()
     }
 
@@ -228,13 +199,6 @@ impl Parser {
     pub fn max_scrollback(&self) -> usize {
         self.max_scrollback
     }
-}
-
-fn viewport_point(row: u16, col: u16) -> Point {
-    Point::Viewport(Coordinate {
-        x: col,
-        y: u32::from(row),
-    })
 }
 
 #[cfg(test)]

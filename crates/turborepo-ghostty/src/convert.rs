@@ -1,51 +1,48 @@
-use libghostty_vt::style::{self, Underline};
 use ratatui::style::{Color, Modifier, Style};
 
-pub(crate) fn rgb_color(c: libghostty_vt::color::Rgb) -> Color {
-    Color::Rgb(c.r, c.g, c.b)
-}
+use crate::terminal::{CellStyle, StyleColor};
 
-fn resolve_color(color: &style::StyleColor) -> Option<Color> {
+fn resolve_color(color: StyleColor) -> Option<Color> {
     match color {
-        style::StyleColor::None => None,
-        style::StyleColor::Rgb(c) => Some(rgb_color(*c)),
-        style::StyleColor::Palette(idx) => Some(Color::Indexed(idx.0)),
+        StyleColor::None => None,
+        StyleColor::Palette(index) => Some(Color::Indexed(index)),
+        StyleColor::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
     }
 }
 
-pub(crate) fn style(s: &style::Style) -> Style {
+pub(crate) fn style(style: &CellStyle) -> Style {
     let mut result = Style::default();
 
-    if let Some(fg) = resolve_color(&s.fg_color) {
+    if let Some(fg) = resolve_color(style.fg) {
         result = result.fg(fg);
     }
-    if let Some(bg) = resolve_color(&s.bg_color) {
+    if let Some(bg) = resolve_color(style.bg) {
         result = result.bg(bg);
     }
 
     let mut mods = Modifier::empty();
-    if s.bold {
+    if style.bold {
         mods |= Modifier::BOLD;
     }
-    if s.italic {
+    if style.italic {
         mods |= Modifier::ITALIC;
     }
-    if s.faint {
+    if style.faint {
         mods |= Modifier::DIM;
     }
-    if s.blink {
+    if style.blink {
         mods |= Modifier::SLOW_BLINK;
     }
-    if s.inverse {
+    if style.inverse {
         mods |= Modifier::REVERSED;
     }
-    if s.invisible {
+    if style.invisible {
         mods |= Modifier::HIDDEN;
     }
-    if s.strikethrough {
+    if style.strikethrough {
         mods |= Modifier::CROSSED_OUT;
     }
-    if !matches!(s.underline, Underline::None) {
+    if style.underline {
         mods |= Modifier::UNDERLINED;
     }
 

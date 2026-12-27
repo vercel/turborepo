@@ -3,7 +3,7 @@ name = "turborepo-ghostty"
 version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
-description = "Ghostty virtual terminal integration for the Turborepo TUI"
+description = "Virtual terminal integration for the Turborepo TUI"
 
 [package.metadata]
 concept = "Virtual terminal that turns task output bytes into a screen the terminal UI draws."
@@ -12,6 +12,5 @@ concept = "Virtual terminal that turns task output bytes into a screen the termi
 workspace = true
 
 [dependencies]
-libghostty-vt = { workspace = true }
 ratatui = { workspace = true }
 thiserror = { workspace = true }

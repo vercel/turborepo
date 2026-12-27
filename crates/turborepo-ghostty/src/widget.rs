@@ -1,16 +1,25 @@
-use libghostty_vt::{
-    RenderState, Terminal,
-    render::{CellIterator, CursorViewport, RowIterator},
-    terminal::CursorStyle as CursorVisualStyle,
-};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::Modifier,
+    style::{Modifier, Style},
     widgets::Widget,
 };
 
-use crate::convert;
+use crate::{
+    Result,
+    terminal::{CursorVisualStyle, Terminal},
+};
+
+/// Render-state handle retained for API compatibility with the terminal widget.
+pub struct RenderState {
+    _private: (),
+}
+
+impl RenderState {
+    pub fn new() -> Result<Self> {
+        Ok(Self { _private: () })
+    }
+}
 
 /// Cursor information extracted during rendering.
 #[derive(Debug, Clone, Default)]
@@ -31,21 +40,18 @@ pub enum CursorStyle {
     Underline,
 }
 
-pub struct TerminalWidget<'a, 'alloc> {
-    terminal: &'a mut Terminal<'alloc>,
-    render_state: &'a mut RenderState<'alloc>,
+pub struct TerminalWidget<'a> {
+    terminal: &'a mut Terminal,
+    _render_state: &'a mut RenderState,
     focused: bool,
     cursor: CursorState,
 }
 
-impl<'a, 'alloc> TerminalWidget<'a, 'alloc> {
-    pub fn new(
-        terminal: &'a mut Terminal<'alloc>,
-        render_state: &'a mut RenderState<'alloc>,
-    ) -> Self {
+impl<'a> TerminalWidget<'a> {
+    pub fn new(terminal: &'a mut Terminal, render_state: &'a mut RenderState) -> Self {
         Self {
             terminal,
-            render_state,
+            _render_state: render_state,
             focused: false,
             cursor: CursorState::default(),
         }
@@ -61,95 +67,57 @@ impl<'a, 'alloc> TerminalWidget<'a, 'alloc> {
     }
 }
 
-impl Widget for &mut TerminalWidget<'_, '_> {
+impl Widget for &mut TerminalWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let Ok(snapshot) = self.render_state.update(self.terminal) else {
-            return;
-        };
-
-        let cursor_visible = snapshot.cursor_visible().unwrap_or(false);
-        let cursor_viewport = snapshot.cursor_viewport().ok().flatten();
-        let cursor_visual_style = snapshot.cursor_visual_style().ok();
-        let cursor_blinking = snapshot.cursor_blinking().unwrap_or(false);
-
         self.cursor = CursorState::default();
         if self.focused
-            && cursor_visible
-            && let Some(CursorViewport {
-                x, y, at_wide_tail, ..
-            }) = cursor_viewport
-            && !at_wide_tail
+            && let Some((x, y)) = self.terminal.cursor_position()
             && x < area.width
             && y < area.height
         {
             self.cursor.position = Some(Position::new(x, y));
-            self.cursor.style = match cursor_visual_style {
-                Some(CursorVisualStyle::Bar) => CursorStyle::Bar,
-                Some(CursorVisualStyle::Underline) => CursorStyle::Underline,
-                _ => CursorStyle::Block,
+            self.cursor.style = match self.terminal.cursor_style() {
+                CursorVisualStyle::Bar => CursorStyle::Bar,
+                CursorVisualStyle::Underline => CursorStyle::Underline,
+                CursorVisualStyle::Block => CursorStyle::Block,
             };
-            self.cursor.blinking = cursor_blinking;
+            self.cursor.blinking = self.terminal.cursor_blinking();
         }
 
-        let Ok(mut row_iter) = RowIterator::new() else {
-            return;
-        };
-        let Ok(mut cell_iter) = CellIterator::new() else {
-            return;
-        };
+        for row in 0..area.height {
+            let row_selection = self.terminal.selection_row_cols(row as usize);
+            for col in 0..area.width {
+                let mut combined = String::new();
+                let mut small = [0u8; 4];
+                let (symbol, mut ratatui_style): (&str, Style) =
+                    match self.terminal.visible_cell(row as usize, col as usize) {
+                        Some(cell) => {
+                            let style = crate::convert::style(&cell.style);
+                            if cell.width == 0 {
+                                (" ", style)
+                            } else if let Some(extra) = &cell.combining {
+                                combined.push(cell.ch);
+                                combined.push_str(extra);
+                                (combined.as_str(), style)
+                            } else {
+                                (cell.ch.encode_utf8(&mut small), style)
+                            }
+                        }
+                        None => (" ", Style::default()),
+                    };
 
-        let Ok(mut row_iteration) = row_iter.update(&snapshot) else {
-            return;
-        };
-
-        let mut row_idx: u16 = 0;
-        while let Some(row) = row_iteration.next() {
-            if row_idx >= area.height {
-                break;
-            }
-
-            let row_selection = row.selection().ok().flatten();
-
-            let Ok(mut cell_iteration) = cell_iter.update(row) else {
-                row_idx += 1;
-                continue;
-            };
-
-            let mut col_idx: u16 = 0;
-            while let Some(cell) = cell_iteration.next() {
-                if col_idx >= area.width {
-                    break;
-                }
-
-                let symbol = match cell.graphemes_len() {
-                    Ok(0) | Err(_) => " ".to_string(),
-                    Ok(_) => match cell.graphemes() {
-                        Ok(chars) => chars.into_iter().collect::<String>(),
-                        Err(_) => " ".to_string(),
-                    },
-                };
-
-                let cell_style = cell.style().ok();
-                let mut ratatui_style = cell_style.as_ref().map(convert::style).unwrap_or_default();
-
-                if row_selection.is_some_and(|selection| {
-                    col_idx >= selection.start_x && col_idx <= selection.end_x
-                }) {
+                if row_selection.is_some_and(|(start_x, end_x)| col >= start_x && col <= end_x) {
                     ratatui_style = ratatui_style.add_modifier(Modifier::REVERSED);
                 }
 
-                let buf_x = area.x + col_idx;
-                let buf_y = area.y + row_idx;
+                let buf_x = area.x + col;
+                let buf_y = area.y + row;
                 if buf_x < buf.area().right() && buf_y < buf.area().bottom() {
                     let buf_cell = &mut buf[(buf_x, buf_y)];
-                    buf_cell.set_symbol(&symbol);
+                    buf_cell.set_symbol(symbol);
                     buf_cell.set_style(ratatui_style);
                 }
-
-                col_idx += 1;
             }
-
-            row_idx += 1;
         }
     }
 }

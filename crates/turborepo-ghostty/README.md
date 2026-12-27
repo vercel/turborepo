@@ -1,10 +1,9 @@
 # turborepo-ghostty
 
-Ghostty-backed virtual terminal support for Turborepo's TUI.
+Pure-Rust virtual terminal support for Turborepo's TUI.
 
-This crate depends on [`libghostty-vt`](https://docs.rs/libghostty-vt) for
-safe Rust bindings to [libghostty-vt](https://ghostty.org), and adds
-Turborepo-specific integration:
+This crate implements a compact VT100/ANSI terminal emulator with truecolor and
+UTF-8 support, scrollback, reflow, and selection handling:
 
 - **`Parser`** — high-level API for task output parsing, scrolling, and selection
 - **`TerminalWidget`** — ratatui widget for rendering terminal state
