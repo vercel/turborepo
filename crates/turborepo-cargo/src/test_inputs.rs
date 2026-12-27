@@ -137,13 +137,10 @@ impl Sources {
         root: &Path,
         tasks: &ScopeNativeTasks,
     ) -> VariantInputExclusions {
-        if self.roots.is_empty()
-            || self.scripts.iter().any(|(_, script)| {
-                std::fs::read_to_string(script).is_ok_and(|contents| {
-                    contents.contains("rustc-cfg=test") || contents.contains("rustc-cfg = \"test\"")
-                })
-            })
-        {
+        // Build scripts can emit arbitrary compiler cfgs (including cfg(test))
+        // for the library consumed by integration tests; keep broad inputs
+        // unless those cfgs are soundly modeled.
+        if self.roots.is_empty() || !self.scripts.is_empty() {
             return BTreeMap::new();
         }
         let Ok(tracer) = Tracer::builder()
