@@ -4618,7 +4618,8 @@ snapshots:
         const CHAIN_LEN: usize = 8192;
 
         let mut yaml = String::from(
-            "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      pkg-0:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n",
+            "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      pkg-0:\n        \
+             specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n",
         );
         for index in 0..CHAIN_LEN {
             yaml.push_str(&format!(
@@ -4646,10 +4647,7 @@ snapshots:
             .unwrap();
 
         let packages = pruned.packages.as_ref().expect("should retain packages");
-        let snapshots = pruned
-            .snapshots
-            .as_ref()
-            .expect("should retain snapshots");
+        let snapshots = pruned.snapshots.as_ref().expect("should retain snapshots");
         assert_eq!(packages.len(), CHAIN_LEN);
         assert_eq!(snapshots.len(), CHAIN_LEN);
         assert!(snapshots.contains_key("pkg-0@1.0.0"));
