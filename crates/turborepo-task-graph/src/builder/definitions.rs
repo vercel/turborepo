@@ -32,6 +32,18 @@ fn can_distribute(config: &TaskConfig) -> bool {
     remainder == TaskConfig::default()
 }
 
+/// Drop execution settings that must not move from a parent/batch to its
+/// independently executed children. Validation dependencies and input/env
+/// declarations still carry.
+fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
+    config.cache = None;
+    config.persistent = None;
+    config.interruptible = None;
+    config.outputs = None;
+    config.output_logs = None;
+    config
+}
+
 /// Memo key for resolved task definitions: the turbo.json chain (by
 /// address; loader-owned for the duration of a build), the task name, and
 /// the package-dependent inputs that survive resolution: path to the repo
@@ -353,12 +365,14 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
                 defaults.merge(batch_defaults);
             }
+            let mut defaults = inheritable_defaults(defaults);
             if let Some(depends_on) = defaults.depends_on.as_mut() {
                 let child = task_id.task();
                 let package = task_id.package();
                 depends_on.value.retain(|entry| {
                     let dependency = entry.task();
-                    !(dependency.task() == child
+                    !(!dependency.is_topological()
+                        && dependency.task() == child
                         && dependency.package().is_none_or(|pkg| pkg == package))
                 });
             }
