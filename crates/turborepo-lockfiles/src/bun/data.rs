@@ -112,6 +112,10 @@ pub enum Error {
         sha1: String,
         sha2: String,
     },
+    #[error("Bun lockfile install key exceeds depth limit")]
+    InstallKeyDepth,
+    #[error("Bun lockfile dependency resolution exceeded work budget")]
+    ResolveBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

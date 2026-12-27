@@ -3822,3 +3822,67 @@ fn test_prune_many_redundant_nested_copies_stays_linear() {
         "pruning {COUNT} redundant nested copies took {elapsed:?}"
     );
 }
+
+#[test]
+fn test_parse_rejects_install_keys_deeper_than_limit() {
+    let deep_key = vec!["p"; MAX_INSTALL_DEPTH + 1].join("/");
+    let mut packages = serde_json::Map::new();
+    packages.insert(deep_key, json!(["pkg@1.0.0", "", {}, "sha512-pkg"]));
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "root" } },
+        "packages": packages
+    }))
+    .unwrap();
+    assert!(matches!(
+        BunLockfile::from_str(&contents),
+        Err(crate::Error::Bun(Error::InstallKeyDepth))
+    ));
+
+    let deep_workspace = vec!["w"; MAX_INSTALL_DEPTH + 1].join("/");
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": deep_workspace } },
+        "packages": {
+            "dep": ["dep@1.0.0", "", {}, "sha512-dep"]
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        BunLockfile::from_str(&contents),
+        Err(crate::Error::Bun(Error::InstallKeyDepth))
+    ));
+}
+
+#[test]
+fn test_view_bounds_ancestor_resolution_work() {
+    let key = vec!["p"; MAX_INSTALL_DEPTH].join("/");
+    let mut dependencies = serde_json::Map::new();
+    for index in 0..(MAX_RESOLVE_STEPS / (MAX_INSTALL_DEPTH + 1) + 1) {
+        dependencies.insert(format!("missing-{index}"), json!("1.0.0"));
+    }
+    let mut packages = serde_json::Map::new();
+    packages.insert(
+        key,
+        json!(["pkg@1.0.0", "", { "dependencies": dependencies }, "sha512-pkg"]),
+    );
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "root" } },
+        "packages": packages
+    }))
+    .unwrap();
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+
+    let started = std::time::Instant::now();
+    let result = crate::view(&lockfile);
+    let elapsed = started.elapsed();
+    assert!(matches!(
+        result,
+        Err(crate::Error::Bun(Error::ResolveBudget))
+    ));
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "bounding resolution work took {elapsed:?}"
+    );
+}
