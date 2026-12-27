@@ -163,32 +163,67 @@ impl SymlinkIndex {
             }
         }
         for literal in literal_paths {
-            let full = root.as_std_path().join(literal);
-            if std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_dir())
-                && seen_roots.insert(literal.clone())
-            {
-                walk_roots.push(full);
-            }
-            let mut current = root.as_std_path().to_path_buf();
-            let mut relative = String::new();
-            for part in literal
-                .split('/')
-                .filter(|part| !part.is_empty() && *part != ".")
-            {
-                if part == ".." {
-                    break;
+            let mut pending = vec![literal.clone()];
+            let mut visited = HashSet::new();
+            let mut hops = 0usize;
+            while let Some(candidate) = pending.pop() {
+                if candidate.is_empty() || !visited.insert(candidate.clone()) {
+                    continue;
                 }
-                current.push(part);
-                if relative.is_empty() {
-                    relative.push_str(part);
-                } else {
-                    relative.push('/');
-                    relative.push_str(part);
+                let mut current = root.as_std_path().to_path_buf();
+                let parts: Vec<&str> = candidate
+                    .split('/')
+                    .filter(|part| !part.is_empty() && *part != ".")
+                    .collect();
+                let mut prefix = String::new();
+                let mut hit_symlink = false;
+                let mut is_directory = !parts.is_empty();
+                for (index, part) in parts.iter().enumerate() {
+                    if *part == ".." {
+                        is_directory = false;
+                        break;
+                    }
+                    current.push(part);
+                    if prefix.is_empty() {
+                        prefix.push_str(part);
+                    } else {
+                        prefix.push('/');
+                        prefix.push_str(part);
+                    }
+                    match std::fs::symlink_metadata(&current) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            hit_symlink = true;
+                            candidate_links.insert(prefix.clone());
+                            hops += 1;
+                            if hops <= MAX_SYMLINK_HOPS
+                                && let Ok(Some((target, _))) = resolve_symlink_target(
+                                    root.as_std_path(),
+                                    &canonical_root,
+                                    &prefix,
+                                    MAX_SYMLINK_HOPS,
+                                    &mut Vec::new(),
+                                )
+                            {
+                                let rest = parts[index + 1..].join("/");
+                                let next = match (target.is_empty(), rest.is_empty()) {
+                                    (true, true) => String::new(),
+                                    (true, false) => rest,
+                                    (false, true) => target,
+                                    (false, false) => format!("{target}/{rest}"),
+                                };
+                                pending.push(next);
+                            }
+                            break;
+                        }
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) | Err(_) => {
+                            is_directory = false;
+                            break;
+                        }
+                    }
                 }
-                if std::fs::symlink_metadata(&current)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    candidate_links.insert(relative.clone());
+                if !hit_symlink && is_directory && seen_roots.insert(candidate.clone()) {
+                    walk_roots.push(root.as_std_path().join(&candidate));
                 }
             }
         }
