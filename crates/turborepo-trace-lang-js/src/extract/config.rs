@@ -225,19 +225,26 @@ fn admit_value(v: &ConfigVal) -> bool {
 }
 
 /// A copy of `v` to retain. Over the budget, an unknown value instead of
-/// another deep copy of the same graph.
+/// another deep copy of the same graph. Every [`ConfigVal`] clone goes through
+/// this budget.
 fn bounded_clone(v: &ConfigVal) -> ConfigVal {
     if admit_value(v) {
-        v.clone()
+        v.clone_unbudgeted()
     } else {
         ConfigVal::unknown("evaluated value budget")
+    }
+}
+
+impl Clone for ConfigVal {
+    fn clone(&self) -> ConfigVal {
+        bounded_clone(self)
     }
 }
 
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// A statically evaluated config value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum ConfigVal {
     /// `null` or `undefined` (also a missing value in alternatives).
     Null,
@@ -336,6 +343,46 @@ impl ConfigObj {
 }
 
 impl ConfigVal {
+    /// Copies this value without charging the budget (the caller already did,
+    /// via [`admit_value`]).
+    fn clone_unbudgeted(&self) -> ConfigVal {
+        match self {
+            ConfigVal::Null => ConfigVal::Null,
+            ConfigVal::Bool(b) => ConfigVal::Bool(*b),
+            ConfigVal::Num(n) => ConfigVal::Num(n.clone()),
+            ConfigVal::Str(v) => ConfigVal::Str(v.clone()),
+            ConfigVal::CwdPath(v) => ConfigVal::CwdPath(v.clone()),
+            ConfigVal::Regex { source, flags } => ConfigVal::Regex {
+                source: source.clone(),
+                flags: flags.clone(),
+            },
+            ConfigVal::Resolve { spec, from_dir } => ConfigVal::Resolve {
+                spec: spec.clone(),
+                from_dir: from_dir.clone(),
+            },
+            ConfigVal::Arr(xs) => {
+                ConfigVal::Arr(xs.iter().map(ConfigVal::clone_unbudgeted).collect())
+            }
+            ConfigVal::Obj(o) => ConfigVal::Obj(ConfigObj {
+                entries: o
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone_unbudgeted()))
+                    .collect(),
+                open: o.open.clone(),
+            }),
+            ConfigVal::Alts(xs) => {
+                ConfigVal::Alts(xs.iter().map(ConfigVal::clone_unbudgeted).collect())
+            }
+            ConfigVal::Function(f) => ConfigVal::Function(f.clone()),
+            ConfigVal::External { module, path } => ConfigVal::External {
+                module: module.clone(),
+                path: path.clone(),
+            },
+            ConfigVal::Unknown(r) => ConfigVal::Unknown(r.clone()),
+        }
+    }
+
     /// A string value.
     pub fn str(s: impl Into<String>) -> ConfigVal {
         ConfigVal::Str(Value::Str(s.into()))
@@ -1036,28 +1083,29 @@ fn eval_module_bounded(
     // caller wanted one export called with its arguments).
     let mut exported: Option<(u64, u32)> = None;
     for slot in 0..if wanted { 0 } else { 2 } {
-        let v = if slot == 0 {
-            ev.out.esm_default.clone()
+        let f = match if slot == 0 {
+            ev.out.esm_default.as_ref()
         } else {
-            ev.out.cjs.clone()
+            ev.out.cjs.as_ref()
+        } {
+            Some(ConfigVal::Function(f)) => f.clone(),
+            _ => continue,
         };
-        if let Some(ConfigVal::Function(f)) = v {
-            exported.get_or_insert(f.id);
-            // What `import d from` gives: the default export, else `module.exports`.
-            if slot == 0 || ev.out.esm_default.is_none() {
-                ev.out.default_function = Some(f.clone());
-            }
-            ev.note_line(
-                f.line,
-                NoteKind::FunctionConfig,
-                "config is a function; called with no arguments".into(),
-            );
-            let r = ev.invoke(&f, Vec::new(), "exported config function");
-            if slot == 0 {
-                ev.out.esm_default = Some(r);
-            } else {
-                ev.out.cjs = Some(r);
-            }
+        exported.get_or_insert(f.id);
+        // What `import d from` gives: the default export, else `module.exports`.
+        if slot == 0 || ev.out.esm_default.is_none() {
+            ev.out.default_function = Some(f.clone());
+        }
+        ev.note_line(
+            f.line,
+            NoteKind::FunctionConfig,
+            "config is a function; called with no arguments".into(),
+        );
+        let r = ev.invoke(&f, Vec::new(), "exported config function");
+        if slot == 0 {
+            ev.out.esm_default = Some(r);
+        } else {
+            ev.out.cjs = Some(r);
         }
     }
     if ev.exhausted {
@@ -2791,11 +2839,6 @@ impl<'s> Ev<'s, '_> {
         if r.is_ok() && !self.out.loaded.iter().any(|s| s == spec) {
             self.out.loaded.push(spec.to_string());
         }
-        if let Ok(m) = &r
-            && let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
-        {
-            let _ = admit_value(v);
-        }
         self.loaded.insert(key, Rc::new(r.clone()));
         r
     }
@@ -3319,8 +3362,8 @@ impl<'s> Ev<'s, '_> {
         if let Some(m) = self.fn_meta.iter_mut().find(|m| m.index == f.id.1) {
             m.invoked = true;
         }
-        match &def.body {
-            Body::Const(v) => return v.clone(),
+        match def.body {
+            Body::Const(v) => return v,
             Body::NextJestFactory => {
                 let custom = match args.into_iter().next() {
                     // `createJestConfig(async () => ({...}))`: next awaits the function.
@@ -4557,12 +4600,13 @@ fn default_of(v: ConfigVal, d: ConfigVal) -> ConfigVal {
 fn clone_loaded(r: &Result<ConfigModule, String>) -> Result<ConfigModule, String> {
     match r {
         Ok(m) => {
-            if let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
-                && !admit_value(v)
+            let cloned = m.clone();
+            if value_budget_hit()
+                && (m.cjs.is_some() || m.esm_default.is_some() || !m.named.is_empty())
             {
                 return Err("helper value budget".into());
             }
-            Ok(m.clone())
+            Ok(cloned)
         }
         Err(e) => Err(e.clone()),
     }
@@ -5827,5 +5871,24 @@ mod tests {
             b"const cfg = { transform: { '^.+\\\\.tsx?$': ['ts-jest', { isolatedModules: true }] \
               } };\nmodule.exports = cfg;\n"
         ));
+    }
+
+    /// A compact shared object graph reused through `module.exports` stops at
+    /// the value budget instead of expanding exponentially through clones.
+    #[test]
+    fn shared_object_graph_through_module_exports_is_bounded() {
+        let mut src = String::from("module.exports = { x: 1 };\n");
+        for _ in 0..18 {
+            src.push_str("module.exports = { a: module.exports, b: module.exports };\n");
+        }
+        let m = ev(&src);
+        assert!(
+            m.notes
+                .iter()
+                .any(|n| n.kind == NoteKind::Truncated && n.detail.contains("budget")),
+            "notes: {:?}",
+            m.notes
+        );
+        assert!(m.config().is_some_and(|v| v.has_unknown()));
     }
 }
