@@ -145,6 +145,22 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
         turborepo_api_client::Error::ReqwestError(e) if e.is_connect() || e.is_timeout() => {
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
         }
+        turborepo_api_client::Error::HttpStatus { status, .. } => {
+            if *status == reqwest::StatusCode::UNAUTHORIZED {
+                return RemoteCacheStatus::Unavailable(AuthenticationFailed);
+            }
+            if *status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return RemoteCacheStatus::Unavailable(
+                    RemoteCacheUnavailableReason::UsageLimitExceeded,
+                );
+            }
+            if status.is_server_error() {
+                return RemoteCacheStatus::Unavailable(
+                    RemoteCacheUnavailableReason::UnexpectedServerError,
+                );
+            }
+            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
+        }
         turborepo_api_client::Error::ReqwestError(e) => {
             if let Some(status) = e.status() {
                 // A bare 401 is reported as an authentication failure here, but

@@ -98,7 +98,7 @@ impl<T: TokenClient> LogoutOptions<T> {
             return self.remove_tokens_with_vercel(&self.api_client).await;
         }
         let vercel_client = turborepo_api_client::APIClient::new(
-            "https://vercel.com/api",
+            turborepo_api_client::DEFAULT_API_URL,
             Some(std::time::Duration::from_secs(30)),
             None,
             env!("CARGO_PKG_VERSION"),

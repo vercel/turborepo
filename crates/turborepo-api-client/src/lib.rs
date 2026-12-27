@@ -142,6 +142,45 @@ fn response_error(response: Response, status: StatusCode) -> Error {
     }
 }
 
+async fn upload_response_error(response: Response, status: StatusCode) -> Error {
+    #[derive(Deserialize)]
+    struct WrappedAPIError {
+        error: APIError,
+    }
+
+    let message = match response.text().await {
+        Ok(body) => {
+            if let Ok(WrappedAPIError { error }) = serde_json::from_str::<WrappedAPIError>(&body) {
+                let code = error.code.trim();
+                let msg = error.message.trim();
+                match (code.is_empty(), msg.is_empty()) {
+                    (false, false) => format!("{code}: {msg}"),
+                    (true, false) => msg.to_string(),
+                    (false, true) => code.to_string(),
+                    (true, true) => "request failed".to_string(),
+                }
+            } else {
+                let trimmed = body.trim();
+                if trimmed.is_empty() || trimmed.starts_with('<') {
+                    "request failed".to_string()
+                } else {
+                    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut chars = single_line.chars();
+                    let truncated: String = chars.by_ref().take(200).collect();
+                    if chars.next().is_some() {
+                        format!("{truncated}...")
+                    } else {
+                        truncated
+                    }
+                }
+            }
+        }
+        Err(_) => "request failed".to_string(),
+    };
+
+    Error::HttpStatus { status, message }
+}
+
 async fn legacy_token_rejection_error(
     response: Response,
     status: StatusCode,
@@ -598,7 +637,7 @@ impl CacheClient for APIClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            return Err(response_error(response, status));
+            return Err(upload_response_error(response, status).await);
         }
         Ok(())
     }
@@ -2772,6 +2811,134 @@ mod test {
 
         introspect.assert_calls_async(2).await;
         revoke.assert_calls_async(0).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_artifact_surfaces_http_status_and_error_body() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-json");
+                then.status(400).json_body(serde_json::json!({
+                    "error": {
+                        "code": "size_limit_exceeded",
+                        "message": "File size limit exceeded (100 MB)"
+                    }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-text");
+                then.status(413).body("Request Entity Too Large");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/html-error");
+                then.status(413)
+                    .body("<html><body>413 Request Entity Too Large</body></html>");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/server-outage");
+                then.status(503).body("upstream unavailable");
+            })
+            .await;
+
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+        let token = Credential::generic("token".into());
+
+        let json_err = client
+            .put_artifact(
+                "too-large-json",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            json_err.to_string(),
+            "[HTTP 400 Bad Request] size_limit_exceeded: File size limit exceeded (100 MB)"
+        );
+        assert_eq!(json_err.classify(), Rejection::Other);
+
+        let text_err = client
+            .put_artifact(
+                "too-large-text",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            text_err.to_string(),
+            "[HTTP 413 Payload Too Large] Request Entity Too Large"
+        );
+        assert_eq!(text_err.classify(), Rejection::Other);
+
+        let html_err = client
+            .put_artifact(
+                "html-error",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            html_err.to_string(),
+            "[HTTP 413 Payload Too Large] request failed"
+        );
+        assert_eq!(html_err.classify(), Rejection::Other);
+
+        let outage_err = client
+            .put_artifact(
+                "server-outage",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            outage_err.to_string(),
+            "[HTTP 503 Service Unavailable] upstream unavailable"
+        );
+        assert_eq!(outage_err.classify(), Rejection::Outage);
 
         Ok(())
     }
