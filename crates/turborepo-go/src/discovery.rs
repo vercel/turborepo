@@ -58,6 +58,18 @@ pub(super) struct GoModModuleRef {
 }
 
 #[derive(Debug, Deserialize)]
+struct GoListImports {
+    #[serde(default, rename = "Imports")]
+    imports: Vec<String>,
+    #[serde(default, rename = "TestImports")]
+    test_imports: Vec<String>,
+    #[serde(default, rename = "XTestImports")]
+    x_test_imports: Vec<String>,
+    #[serde(default, rename = "Error")]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct GoListPackage {
     #[serde(rename = "Dir")]
     directory: String,
@@ -497,6 +509,47 @@ pub(super) fn module_package_inputs(
     ))
 }
 
+/// Import paths used by a module's packages, including internal and external
+/// test packages. `None` means Go could not produce a complete import list, so
+/// callers must fall back to a conservative dependency closure.
+pub(super) fn module_imports(
+    module_dir: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Option<HashSet<String>> {
+    const COMMAND: &str =
+        "go list -e -mod=readonly -json=ImportPath,Imports,TestImports,XTestImports,Error ./...";
+
+    let output = run_go(
+        module_dir,
+        &[
+            "list",
+            "-e",
+            "-mod=readonly",
+            "-json=ImportPath,Imports,TestImports,XTestImports,Error",
+            "./...",
+        ],
+        COMMAND,
+        probe_env,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let packages =
+        serde_json::Deserializer::from_slice(&output.stdout).into_iter::<GoListImports>();
+    let mut imports = HashSet::new();
+    for package in packages {
+        let package = package.ok()?;
+        if package.error.is_some() {
+            return None;
+        }
+        imports.extend(package.imports);
+        imports.extend(package.test_imports);
+        imports.extend(package.x_test_imports);
+    }
+    Some(imports)
+}
+
 pub(super) fn tracked_source_files(
     repo_root: &AbsoluteSystemPath,
 ) -> Option<HashSet<AbsoluteSystemPathBuf>> {
@@ -715,6 +768,37 @@ pub(super) fn replacement_path(reference: &GoModModuleRef) -> Result<&str, Error
         })
 }
 
+/// Resolve one import path to the workspace module that provides it. Workspace
+/// member paths and local replacement targets both match on a module-path
+/// prefix boundary, with the longest prefix winning.
+pub(super) fn internal_target_for_import<'a>(
+    import: &str,
+    module_paths: &'a HashSet<String>,
+    replacement_targets: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let matches_prefix = |candidate: &str| {
+        import == candidate
+            || import
+                .strip_prefix(candidate)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut best: Option<(usize, &'a str)> = None;
+    for module_path in module_paths {
+        if matches_prefix(module_path) && best.is_none_or(|(length, _)| module_path.len() > length)
+        {
+            best = Some((module_path.len(), module_path.as_str()));
+        }
+    }
+    for (replacement_path, target) in replacement_targets {
+        if matches_prefix(replacement_path)
+            && best.is_none_or(|(length, _)| replacement_path.len() > length)
+        {
+            best = Some((replacement_path.len(), target.as_str()));
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
 pub(super) fn relationships_from_mod_graph(
     graph: &str,
     module_paths: &HashSet<String>,
@@ -755,6 +839,7 @@ pub(super) struct MemberProbe {
     /// None when the member resolves elsewhere and its sources are never
     /// hashed.
     package_inputs: Option<Result<PackageInputs, Error>>,
+    imports: Option<HashSet<String>>,
 }
 
 impl MemberProbe {
@@ -766,11 +851,15 @@ impl MemberProbe {
         // File hashing does not follow a member reached through an
         // in-repository symlink, so its sources would be missing from the
         // task hash. Infer nothing rather than cache its build.
-        let package_inputs = (!member_resolves_elsewhere(repo_root, member_dir))
-            .then(|| module_package_inputs(member_dir, probe_env));
+        let probeable = !member_resolves_elsewhere(repo_root, member_dir);
+        let package_inputs = probeable.then(|| module_package_inputs(member_dir, probe_env));
+        let imports = probeable
+            .then(|| module_imports(member_dir, probe_env))
+            .flatten();
         Self {
             manifest: go_mod_edit_json(repo_root, member_dir, probe_env),
             package_inputs,
+            imports,
         }
     }
 }
@@ -827,6 +916,7 @@ pub(super) fn discover_workspace_with_env(
 
     let tracked_sources = tracked_source_files(repo_root);
     let mut modules = Vec::new();
+    let mut module_import_sets = Vec::new();
     let mut identities: HashMap<String, String> = HashMap::new();
     let mut package_directories = HashMap::new();
     let mut member_paths = HashSet::new();
@@ -843,7 +933,12 @@ pub(super) fn discover_workspace_with_env(
             });
         }
 
-        let module_json = probe.manifest?;
+        let MemberProbe {
+            manifest,
+            package_inputs,
+            imports,
+        } = probe;
+        let module_json = manifest?;
         let module_path = match entry.module_path.filter(|path| !path.is_empty()) {
             Some(path) => path,
             None => {
@@ -881,7 +976,7 @@ pub(super) fn discover_workspace_with_env(
         );
         member_paths.insert(module_path.clone());
 
-        let (runnable_target, root_source_inputs) = match probe.package_inputs {
+        let (runnable_target, root_source_inputs) = match package_inputs {
             Some(package_inputs) => package_inputs?,
             None => (None, None),
         };
@@ -906,6 +1001,7 @@ pub(super) fn discover_workspace_with_env(
             module.root_source_inputs = None;
         }
         modules.push(module);
+        module_import_sets.push(imports);
     }
 
     // Go owns workspace precedence, version-specific replacements, and MVS.
@@ -989,10 +1085,55 @@ pub(super) fn discover_workspace_with_env(
     let graph = go_mod_graph(repo_root, probe_env)?;
     let mut relationship_map =
         relationships_from_mod_graph(&graph, &member_paths, &replacement_targets)?;
-    for module in &mut modules {
-        module.relationships = relationship_map
+    for (module, imports) in modules.iter_mut().zip(module_import_sets) {
+        let mut relationships = relationship_map
             .remove(&module.module_path)
             .unwrap_or_default();
+        let mut seen = relationships
+            .iter()
+            .filter_map(|relationship| match relationship.target() {
+                RelationshipTarget::Internal(target) => Some(target.clone()),
+                RelationshipTarget::UnresolvedExternal { .. } => None,
+            })
+            .collect::<HashSet<_>>();
+        match imports {
+            Some(imports) => {
+                for import in imports {
+                    let Some(target) =
+                        internal_target_for_import(&import, &member_paths, &replacement_targets)
+                    else {
+                        continue;
+                    };
+                    if target == module.module_path.as_str() {
+                        continue;
+                    }
+                    let name = package_name(target).to_string();
+                    if seen.insert(name.clone()) {
+                        relationships
+                            .push(Relationship::internal(name, DependencyKind::Production));
+                    }
+                }
+            }
+            None => {
+                // Without a complete import list, treat every other member as
+                // a source dependency for hashing and affectedness. Input-only
+                // relationships avoid inventing task ordering cycles.
+                for other in &member_paths {
+                    if other == &module.module_path {
+                        continue;
+                    }
+                    let name = package_name(other).to_string();
+                    if seen.insert(name.clone()) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
+                    }
+                }
+            }
+        }
+        relationships.sort_by(|left, right| left.declaration_name().cmp(right.declaration_name()));
+        module.relationships = relationships;
     }
 
     let relationships = modules
