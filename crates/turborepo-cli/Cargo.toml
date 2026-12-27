@@ -54,9 +54,7 @@ turborepo-run-context = { workspace = true }
 turborepo-setup = { workspace = true, features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
 turborepo-testkit = { workspace = true }
-turborepo-tool-install = { workspace = true, features = [
-  "test-support",
-] }
+turborepo-tool-install = { workspace = true, features = ["test-support"] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
@@ -103,6 +101,7 @@ turbopath = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-auth = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-boundaries = { workspace = true }
 turborepo-build-info = { workspace = true }
 turborepo-ci = { workspace = true }
@@ -121,7 +120,6 @@ turborepo-process = { workspace = true }
 turborepo-profile-md = { workspace = true }
 turborepo-prune = { workspace = true }
 turborepo-query-api = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-repository-watcher = { workspace = true }
 turborepo-run = { workspace = true, default-features = false }

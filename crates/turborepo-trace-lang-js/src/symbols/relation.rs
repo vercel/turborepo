@@ -1285,6 +1285,43 @@ impl<'a> SeedText<'a> {
     }
 }
 
+/// The stored fact of a file's exports relation: [`TAG`], [`VERSION`] and the
+/// lines [`Fact`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relation(Box<str>);
+
+impl Relation {
+    /// The relation of the file `path` with contents `src`. `None` for a file
+    /// with nothing to say (a file that is not valid UTF-8).
+    pub fn of(path: &Path, src: &[u8]) -> Option<Self> {
+        fact(path, src).map(|f| Relation(f.into_boxed_str()))
+    }
+
+    /// Reads the fact in place.
+    pub fn parse(&self) -> Option<Fact<'_>> {
+        Fact::parse(&self.0)
+    }
+
+    /// The stored text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl turborepo_trace_core::Fact for Relation {
+    const TAG: &'static str = TAG;
+
+    type Decoded<'a> = Fact<'a>;
+
+    fn encode(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn decode(text: &str) -> Option<Fact<'_>> {
+        Fact::parse(text)
+    }
+}
+
 /// A fact string, read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct Fact<'a> {
