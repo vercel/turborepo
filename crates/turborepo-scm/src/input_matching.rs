@@ -185,7 +185,7 @@ impl SymlinkIndex {
         let mut aliases = Vec::new();
         let mut seen_aliases = HashSet::new();
         let mut queued = HashSet::from([changed.to_owned()]);
-        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new())]);
+        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new(), false)]);
         if let Some(links) = self.conservative_links.get(changed) {
             for link in links {
                 let alias = SymlinkAlias {
@@ -193,7 +193,10 @@ impl SymlinkIndex {
                     descendants: true,
                 };
                 if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
-                    aliases.push(alias);
+                    aliases.push(alias.clone());
+                    if queued.insert(alias.path.clone()) {
+                        queue.push_back((alias.path, Vec::new(), true));
+                    }
                 }
             }
         }
@@ -201,7 +204,7 @@ impl SymlinkIndex {
             return (aliases, false);
         }
         let mut states = 0;
-        while let Some((path, used)) = queue.pop_front() {
+        while let Some((path, used, carry_descendants)) = queue.pop_front() {
             states += 1;
             if states > MAX_STATES {
                 return (Vec::new(), true);
@@ -229,13 +232,13 @@ impl SymlinkIndex {
                     } else {
                         SymlinkAlias {
                             path: format!("{link}/{}", rest.join("/")),
-                            descendants: lexical,
+                            descendants: carry_descendants || lexical,
                         }
                     };
                     if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
                         aliases.push(alias.clone());
                         if queued.insert(alias.path.clone()) {
-                            queue.push_back((alias.path, next_used.clone()));
+                            queue.push_back((alias.path, next_used.clone(), alias.descendants));
                         }
                     }
                 }
@@ -268,7 +271,7 @@ impl SymlinkIndex {
                     if seen_aliases.insert((alias.path.clone(), true)) {
                         aliases.push(alias.clone());
                         if queued.insert(alias.path.clone()) {
-                            queue.push_back((alias.path, next_used.clone()));
+                            queue.push_back((alias.path, next_used.clone(), true));
                         }
                     }
                 }
@@ -405,6 +408,12 @@ impl CompiledEffectiveInputs {
     /// Whether `file` matches the task's independently tracked outputs.
     pub fn matches_tracked_output(&self, file: &str) -> bool {
         self.tracked_outputs.walk_matches(file)
+    }
+
+    /// Whether the task's independently tracked outputs could match some path
+    /// below `dir`.
+    pub fn matches_tracked_output_descendants_of(&self, dir: &str) -> bool {
+        self.tracked_outputs.patterns_may_match_descendants_of(dir)
     }
 }
 
@@ -581,6 +590,7 @@ impl ModeGlobs {
                     mode.inclusion_patterns.push(inclusion.as_str().to_string());
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
+                        mode.inclusion_patterns.push(directory.clone());
                         mode.walked
                             .push(cache.compile(inclusion.raw(), &directory)?);
                     }
@@ -609,6 +619,7 @@ impl ModeGlobs {
                     // compared revisions.
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
+                        mode.inclusion_patterns.push(directory.clone());
                         mode.walked
                             .push(cache.compile(inclusion.raw(), &directory)?);
                     }
@@ -695,32 +706,88 @@ impl ModeGlobs {
         if self.package_files == PackageFiles::AllUnlessExcluded && dir_covers_package {
             return true;
         }
+        self.patterns_may_match_descendants_of(dir)
+    }
+
+    fn patterns_may_match_descendants_of(&self, dir: &str) -> bool {
         self.inclusion_patterns
             .iter()
             .any(|pattern| pattern_may_match_under(pattern, dir))
     }
 }
 
-/// Whether a resolved inclusion glob could match some path below `dir`.
-fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
-    let dir_prefix = format!("{dir}/");
-    let literal = pattern
-        .char_indices()
-        .find_map(|(idx, ch)| matches!(ch, '*' | '?' | '[' | '{').then_some(idx))
-        .map_or(pattern, |idx| &pattern[..idx]);
-    if literal.len() == pattern.len() {
-        return pattern == dir
-            || pattern.starts_with(&dir_prefix)
-            || dir.starts_with(&format!("{pattern}/"));
-    }
-    let literal_dir = literal.trim_end_matches('/');
-    if literal_dir.is_empty() {
+fn component_matches(pattern: &str, text: &str) -> bool {
+    if pattern.contains('[') || pattern.contains('{') {
         return true;
     }
-    literal.starts_with(&dir_prefix)
-        || literal_dir == dir
-        || dir.starts_with(&format!("{literal_dir}/"))
-        || literal_dir.starts_with(&dir_prefix)
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_idx, mut text_idx) = (0, 0);
+    let mut star = None;
+    let mut star_text = 0;
+    while text_idx < text.len() {
+        if pattern_idx < pattern.len()
+            && (pattern[pattern_idx] == '?' || pattern[pattern_idx] == text[text_idx])
+        {
+            pattern_idx += 1;
+            text_idx += 1;
+        } else if pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
+            star = Some(pattern_idx);
+            star_text = text_idx;
+            pattern_idx += 1;
+        } else if let Some(star_idx) = star {
+            pattern_idx = star_idx + 1;
+            star_text += 1;
+            text_idx = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
+        pattern_idx += 1;
+    }
+    pattern_idx == pattern.len()
+}
+
+/// Whether a resolved inclusion glob could match some path below `dir`.
+fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
+    let pattern_parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let dir_parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    let add_globstar_closure = |states: &mut HashSet<usize>| {
+        loop {
+            let before = states.len();
+            for index in states.clone() {
+                if index < pattern_parts.len() && pattern_parts[index] == "**" {
+                    states.insert(index + 1);
+                }
+            }
+            if states.len() == before {
+                break;
+            }
+        }
+    };
+    let mut states = HashSet::from([0]);
+    add_globstar_closure(&mut states);
+    for dir_part in &dir_parts {
+        let mut next = HashSet::new();
+        for &index in &states {
+            if index == pattern_parts.len() {
+                continue;
+            }
+            let part = pattern_parts[index];
+            if part == "**" {
+                next.insert(index);
+            } else if component_matches(part, dir_part) {
+                next.insert(index + 1);
+            }
+        }
+        add_globstar_closure(&mut next);
+        if next.is_empty() {
+            return false;
+        }
+        states = next;
+    }
+    states.iter().any(|&index| index < pattern_parts.len())
 }
 
 fn add_walk_exclusions(
@@ -761,6 +828,7 @@ impl ExactGlobs {
             if inclusion.is_literal()
                 && let Some(tree) = globwalk::exact_input_tree(inclusion.as_str())
             {
+                exact.inclusion_patterns.push(tree.clone());
                 exact
                     .inclusions
                     .push(cache.compile(inclusion.raw(), &tree)?);

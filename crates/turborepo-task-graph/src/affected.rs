@@ -151,11 +151,16 @@ pub fn match_tasks_against_changed_files(
                                 .as_ref()
                                 .is_some_and(|index| index.alias_is_tracked(&alias.path)))
                         || (alias.descendants
-                            && compiled.matches_descendants_of(
-                                &alias.path,
-                                &pkg_str,
-                                &pkg_prefix_slash,
-                            ))
+                            && ((*tracked_change
+                                && compiled.matches_tracked_output_descendants_of(&alias.path)
+                                && symlinks
+                                    .as_ref()
+                                    .is_some_and(|index| index.alias_is_tracked(&alias.path)))
+                                || compiled.matches_descendants_of(
+                                    &alias.path,
+                                    &pkg_str,
+                                    &pkg_prefix_slash,
+                                )))
                 });
             if matches {
                 matched.insert(task_id.clone(), (*file_unix).to_owned());
@@ -790,7 +795,7 @@ mod tests {
         std::os::unix::fs::symlink("../real", mid.as_std_path()).unwrap();
         std::os::unix::fs::symlink(
             "../../shared/mid/lib",
-            root.join_components(&["packages", "app", "vendor"])
+            root.join_components(&["packages", "app", "vendor-a"])
                 .as_std_path(),
         )
         .unwrap();
@@ -798,13 +803,125 @@ mod tests {
 
         let pkg_graph = make_pkg_graph(root, &["app"]).await;
         let task = TaskId::new("app", "build");
-        let engine = make_engine(&[(task.clone(), def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["vendor*/**/*.ts"], false))]);
         let result =
             match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
                 .unwrap();
         assert!(
             result.contains_key(&task),
             "deleting an intermediary below a directory link must select its consumer: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retargeted_intermediary_propagates_through_enclosing_directory_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        for target in ["old", "new"] {
+            let dir = root.join_component(target);
+            std::fs::create_dir_all(dir.as_std_path()).unwrap();
+            std::fs::write(
+                dir.join_component("index.ts").as_std_path(),
+                format!("{target} input"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../old", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "app", "vendor"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("packages", root.join_component("rootlink").as_std_path())
+            .unwrap();
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("../new", mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(
+            task.clone(),
+            def_with_inputs(&["../../rootlink/app/vendor/**/*.ts"], false),
+        )]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "intermediary aliases must propagate through enclosing links: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tracked_output_descendant_symlink_matches_after_retarget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        for target in ["old", "new"] {
+            let dir = root.join_component(target);
+            std::fs::create_dir_all(dir.as_std_path()).unwrap();
+            std::fs::write(
+                dir.join_component("bundle.js").as_std_path(),
+                format!("{target} output"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../old", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "app", "dist"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args([
+                    "-c",
+                    "user.email=task-graph-test@example.com",
+                    "-c",
+                    "user.name=Task Graph Test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("../new", mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let mut def = def_with_inputs(&["src/**"], false);
+        def.outputs = TaskOutputs {
+            inclusions: vec!["dist/**/*.js".to_string()],
+            exclusions: Vec::new(),
+        };
+        let engine = make_engine(&[(task.clone(), def)]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "tracked output descendants must match after retargeting: {result:?}"
         );
     }
 
