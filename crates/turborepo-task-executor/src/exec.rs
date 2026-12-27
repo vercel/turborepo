@@ -348,6 +348,7 @@ impl TaskExecutor {
                 .can_cache(&self.task_hash, &self.task_id_for_display)
                 .unwrap_or(true)
         {
+            self.task_cache.save_build_state().await;
             if let Err(e) = self
                 .task_cache
                 .save_outputs(task_duration)
@@ -426,6 +427,11 @@ impl TaskExecutor {
             Some(group) => Some(serial_group_lock(group).lock_owned().await),
             None => None,
         };
+
+        // This is still a cache miss. Only the tool can decide what to reuse.
+        self.task_cache
+            .restore_build_state(|| self.cmd.clone().into())
+            .await;
 
         // The task is only presented as running once its process is about
         // to exist. Everything before this point — cache restore, waiting
@@ -541,7 +547,10 @@ impl TaskExecutor {
             status
         };
         match exit_status {
-            ChildExit::Finished(Some(0)) => Ok(ExecOutcome::Success(SuccessOutcome::Run)),
+            ChildExit::Finished(Some(0)) => {
+                self.task_cache.capture_build_state();
+                Ok(ExecOutcome::Success(SuccessOutcome::Run))
+            }
             ChildExit::Finished(Some(code)) => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
                     tracing::debug!("error reading logs: {e}");

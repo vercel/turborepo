@@ -8,6 +8,7 @@
 //! - Task definition-aware output glob handling
 #![allow(clippy::disallowed_macros)]
 
+mod build_state;
 mod logs;
 
 use std::{
@@ -230,6 +231,16 @@ impl RunCache {
         let caching_disabled = !task_definition.cache;
 
         Ok(TaskCache {
+            build_contract: if !caching_disabled
+                && !self.is_dry_run
+                && task_definition.command.is_none()
+                && package_context.native_tasks().defines(task_id.task())
+            {
+                package_context.task_contract().execution_contract()
+            } else {
+                None
+            },
+            pending_state: None,
             expanded_outputs: Vec::new(),
             run_cache: self.clone(),
             user_output_globs,
@@ -447,6 +458,8 @@ fn exclusions_for_symlinked_prefix(
 /// - Checking and restoring cached outputs
 /// - Saving outputs after task execution
 pub struct TaskCache {
+    build_contract: Option<Arc<dyn turborepo_repository::task_contracts::TaskContract>>,
+    pending_state: Option<build_state::PendingState>,
     expanded_outputs: Vec<AnchoredSystemPathBuf>,
     run_cache: Arc<RunCache>,
     user_output_globs: TaskOutputs,
@@ -1514,6 +1527,8 @@ mod test {
         .unwrap();
 
         TaskCache {
+            build_contract: None,
+            pending_state: None,
             expanded_outputs: Vec::new(),
             run_cache,
             user_output_globs: TaskOutputs {
@@ -2211,6 +2226,50 @@ mod test {
             task_cache.on_error(&mut handle).unwrap();
             assert_eq!(sink.output_string(), expected, "{ui:?} replay");
         }
+    }
+
+    #[tokio::test]
+    async fn build_state_is_isolated_and_never_replaces_a_live_directory() {
+        use turborepo_repository::task_contracts::BuildState;
+
+        use super::build_state::PendingState;
+
+        let temp = tempdir().unwrap();
+        let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let state = || BuildState {
+            key: "state-key".to_owned(),
+            directory: repo.join_components(&["target", "debug"]),
+            files: |_, _| Ok(vec!["library".into()]),
+        };
+        let mut task = task_cache_for_outputs(&repo, vec![]);
+        let dir = temp.path().join("target/debug");
+        assert!(!task.install_state(&state()).await.unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("library"), "original").unwrap();
+        std::fs::write(dir.join("test-binary"), "excluded").unwrap();
+        task.pending_state = Some(PendingState::Capture(state()));
+        task.capture_build_state();
+        std::fs::write(dir.join("library"), "changed").unwrap();
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        assert!(!task.install_state(&state()).await.unwrap());
+        assert_eq!(std::fs::read(dir.join("library")).unwrap(), b"changed");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(task.install_state(&state()).await.unwrap());
+        assert_eq!(std::fs::read(dir.join("library")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        task.pending_state = Some(PendingState::Capture(state()));
+        task.capture_build_state();
+        let Some(PendingState::Ready { stage, .. }) = &task.pending_state else {
+            panic!("missing snapshot")
+        };
+        std::fs::write(stage.path().join("library"), "truncated").unwrap();
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!task.install_state(&state()).await.unwrap());
+        assert!(!dir.exists());
     }
 
     #[tokio::test]

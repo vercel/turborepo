@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 globwalk = { workspace = true }
 itertools = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 
@@ -33,6 +35,5 @@ turborepo-types = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 turborepo-ecosystems = { workspace = true }
 turborepo-javascript = { workspace = true }

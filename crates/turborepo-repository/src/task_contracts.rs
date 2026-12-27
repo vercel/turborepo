@@ -87,12 +87,31 @@ impl<T: PartialEq + Eq + 'static> TaskContractEq for T {
     }
 }
 
+/// Disposable compiler state, separate from the task's declared outputs.
+/// The toolchain identifies compatible builds and limits what may be saved.
+pub struct BuildState {
+    pub key: String,
+    pub directory: turbopath::AbsoluteSystemPathBuf,
+    pub files: fn(&std::path::Path, BuildStateSource) -> std::io::Result<Vec<std::path::PathBuf>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BuildStateSource {
+    BuildDirectory,
+    CacheArchive,
+}
+
 /// Ecosystem-owned dynamic task-contract logic attached to a scope.
 ///
 /// Implementations hold immutable observations captured at repository
 /// construction and derive per-task hash wiring without core naming any
 /// ecosystem.
 pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
+    /// Called only for an inferred command that must actually run.
+    fn build_state(&self, _task: &str, _command: &std::process::Command) -> Option<BuildState> {
+        None
+    }
+
     /// Classifies whether this scope's source directory participates in
     /// dependent automatic input derivation. Defaults to fail-closed
     /// [`DependencySourceInputs::Unknown`].
@@ -239,6 +258,12 @@ impl ScopeTaskContract {
             static_io: BTreeMap::new(),
             static_entrypoints: BTreeMap::new(),
         }
+    }
+
+    /// Retain the toolchain contract until the executor knows whether the
+    /// exact task cache missed, without retaining the package graph.
+    pub fn execution_contract(&self) -> Option<Arc<dyn TaskContract>> {
+        self.dynamic.clone()
     }
 
     /// Returns the underlying dynamic contract when it has concrete type `T`.

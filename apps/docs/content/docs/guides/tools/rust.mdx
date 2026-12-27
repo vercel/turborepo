@@ -269,6 +269,14 @@ Automatic output caching stores only the exact final `bin`, `cdylib`, and `stati
 
 Library builds default to `cache: false` because their Cargo-internal artifacts are not stable Turborepo outputs. Enabling library build caching requires an explicit `cache: true`; configure `outputs` as needed to describe restorable artifacts. `outputs` alone does not override the uncached default.
 
+#### Reusing dependencies on a cache miss
+
+When you edit a test, Turborepo still runs Cargo on a cache miss. If the profile directory is missing, Turborepo can restore compiled dependency libraries from a previous successful run. Cargo checks the fingerprints and decides what to rebuild. An exact task cache hit skips this step.
+
+This works automatically for cacheable, inferred `build` and `test` commands using the host platform and the default `target/` directory. Turborepo leaves existing profile directories alone. It never includes workspace code, test binaries, build scripts, procedural macros, or `incremental/` in this dependency cache. If a library depends on an excluded artifact, Cargo builds it normally.
+
+These libraries use the same local and remote cache settings as task outputs. Only share a cache with trusted writers: your build can link code from it.
+
 #### Layouts
 
 Turborepo resolves exact outputs for these layouts:

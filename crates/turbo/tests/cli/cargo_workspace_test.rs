@@ -1657,6 +1657,81 @@ fn test_command_override_on_cargo_packages() {
     );
 }
 
+#[test]
+fn cargo_reuses_dependencies_on_a_miss_but_only_restores_the_binary_on_a_hit() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    configure_build_without_outputs(dir);
+    // An offline registry replacement exercises Cargo's real non-path
+    // fingerprints without relying on the developer's local registry.
+    fs::create_dir_all(dir.join(".cargo")).unwrap();
+    fs::write(
+        dir.join(".cargo/config.toml"),
+        r#"
+[source.crates-io]
+replace-with = "vendored"
+[source.vendored]
+directory = "vendor"
+"#,
+    )
+    .unwrap();
+    let dep = dir.join("vendor/fixture");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join(".cargo-checksum.json"),
+        r#"{"package":null,"files":{}}"#,
+    )
+    .unwrap();
+    fs::write(dep.join("src/lib.rs"), "pub fn value() -> u8 { 42 }").unwrap();
+    let manifest = dir.join("crates/app/Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, format!("{contents}\nfixture = '1'\n")).unwrap();
+    assert_command_success(
+        &cargo_command(dir)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap(),
+        "lockfile",
+    );
+    commit_changes(dir);
+    let build = || {
+        // Let Cargo build the path dependency. A preceding lib-a#build
+        // would populate the profile, which we intentionally never replace.
+        let output = run_turbo(dir, &["run", "app#build", "--only", "--cache=local:rw"]);
+        assert_command_success(&output, "app build");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let cold = build();
+    assert!(cold.contains("Compiling fixture"), "{cold}");
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    )
+    .unwrap();
+    let warm = build();
+    assert!(
+        warm.contains("app:build: cache miss") && warm.contains("Compiling app"),
+        "{warm}"
+    );
+    assert!(!warm.contains("Compiling fixture"), "{warm}");
+    let binary = cargo_binary(dir, &["target", "debug"]);
+    let result = std::process::Command::new(&binary).output().unwrap();
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "42");
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    let hit = build();
+    assert!(hit.contains("app:build: cache hit"), "{hit}");
+    assert!(binary.is_file());
+    assert!(!dir.join("target/debug/deps").exists());
+    assert!(!dir.join("target/debug/build").exists());
+}
+
 /// A pure Cargo workspace with no root package.json builds a task graph, with
 /// no JavaScript project involved.
 #[test]
