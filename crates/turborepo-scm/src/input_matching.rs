@@ -150,10 +150,32 @@ impl SymlinkIndex {
             })
             .cloned()
             .collect();
-        let full_scan = scan_ignored || !visible_links.is_empty() || !tracked_symlinks.is_empty();
         let mut candidate_links = HashSet::new();
-        if full_scan {
-            let mut builder = ignore::WalkBuilder::new(root.as_std_path());
+        let mut walk_roots = Vec::new();
+        if scan_ignored {
+            walk_roots.push(root.as_std_path().to_path_buf());
+        } else {
+            let mut targets = HashSet::new();
+            for link in visible_links.iter().chain(tracked_symlinks.iter()) {
+                if let Ok(Some((target, _))) = resolve_symlink_target(
+                    root.as_std_path(),
+                    &canonical_root,
+                    link,
+                    MAX_SYMLINK_HOPS,
+                    &mut Vec::new(),
+                ) {
+                    targets.insert(target);
+                }
+            }
+            for target in targets {
+                let target_path = root.as_std_path().join(&target);
+                if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                    walk_roots.push(target_path);
+                }
+            }
+        }
+        for walk_root in walk_roots {
+            let mut builder = ignore::WalkBuilder::new(&walk_root);
             builder
                 .hidden(false)
                 .ignore(false)
