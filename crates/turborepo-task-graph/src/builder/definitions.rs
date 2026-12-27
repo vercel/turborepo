@@ -371,7 +371,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 let package = task_id.package();
                 depends_on.value.retain(|entry| {
                     let dependency = entry.task();
-                    !(!dependency.is_topological()
+                    !(!entry.is_topological()
                         && dependency.task() == child
                         && dependency.package().is_none_or(|pkg| pkg == package))
                 });
