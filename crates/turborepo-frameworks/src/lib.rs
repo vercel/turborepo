@@ -433,8 +433,7 @@ mod tests {
         };
 
         use turborepo_repository::{
-            package_graph::{PackageGraph, PackageName},
-            package_manager::JsPackageManager,
+            package_graph::PackageName, package_manager::JsPackageManager,
             test_support::StaticPackageDiscovery,
         };
 
@@ -470,7 +469,7 @@ mod tests {
         })
         .collect();
         let mut build = std::pin::pin!(
-            PackageGraph::builder(
+            turborepo_javascript::graph_builder(
                 root.try_into().expect("absolute root"),
                 PackageJson::default()
             )

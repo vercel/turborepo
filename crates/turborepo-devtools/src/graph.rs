@@ -93,7 +93,7 @@ mod tests {
             "name": "web",
             "scripts": { "dev": "next dev", "empty": "" }
         }));
-        let graph = PackageGraph::builder(&root, root_manifest)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, web_manifest)])))
             .with_allow_no_package_manager(true)

@@ -277,7 +277,7 @@ fn inventory_graph(
     let runtime = current_thread_runtime();
     let lazy = runtime
         .block_on(
-            PackageGraph::builder(repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -431,7 +431,7 @@ fn topological_dependency_through_declared_native_dep_loads_real_metadata() {
     let full_calls = contributor.full_calls.clone();
     let (_graph, mut plan) = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -532,7 +532,7 @@ async fn javascript_scoped_selections_do_not_load_native_contributors() {
         "py-app",
         &repo_root,
     ));
-    let (graph, mut plan) = PackageGraph::builder(&repo_root, PackageJson::default())
+    let (graph, mut plan) = turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
         .with_package_discovery(
             turborepo_repository::test_support::StaticPackageDiscovery::empty(
                 turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -659,7 +659,7 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
     let full_calls = contributor.full_calls.clone();
     let (graph, mut plan) = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -716,7 +716,7 @@ fn unqualified_task_defined_only_by_native_catalogue_settles_to_zero_tasks() {
     let full_calls = contributor.full_calls.clone();
     let (graph, mut plan) = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -799,7 +799,7 @@ fn strict_entrypoint_catalogue_query_answers_only_from_loaded_owners() {
     let contributor = LazyNativeContributor::new(&repo_root);
     let (graph, mut plan) = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),
@@ -856,7 +856,7 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
     };
     let (_graph, mut plan) = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, root)
+            turborepo_javascript::graph_builder(&repo_root, root)
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
                         turborepo_repository::package_manager::JsPackageManager::npm(),

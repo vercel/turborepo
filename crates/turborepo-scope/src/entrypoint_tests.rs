@@ -99,7 +99,7 @@ async fn injected_graph_with_names(
             },
         ),
     ]);
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(move || {
             let response = response.clone();
             async move { Ok(response) }
@@ -343,7 +343,7 @@ async fn injected_mixed_graph() -> (tempfile::TempDir, AbsoluteSystemPathBuf, Pa
             .unwrap(),
         ),
     ]);
-    let mut graph = PackageGraph::builder(
+    let mut graph = turborepo_javascript::graph_builder(
         &root,
         PackageJson::from_value(serde_json::json!({"name": "root"})).unwrap(),
     )

@@ -153,7 +153,7 @@ async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .observe(root)
         .unwrap();
     let (root_package_json, plan) = observation.into_graph_parts().unwrap();
-    let mut builder = PackageGraph::builder_optional(root, root_package_json);
+    let mut builder = turborepo_javascript::graph_builder_optional(root, root_package_json);
     for contributor in plan.contributors(ContributorOptions {
         resolve_external_dependencies: false,
         ..ContributorOptions::default()
@@ -635,7 +635,7 @@ impl RepositoryContributor for GoWithoutComparison {
 }
 
 async fn build_go_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
-    PackageGraph::builder(
+    turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )

@@ -55,7 +55,7 @@ async fn graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
 }
 
 async fn assemble_graph(root: &AbsoluteSystemPathBuf, directory: &'static str) -> PackageGraph {
-    let builder = PackageGraph::builder(
+    let builder = turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )

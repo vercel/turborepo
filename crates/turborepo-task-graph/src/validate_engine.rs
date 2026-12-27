@@ -401,9 +401,8 @@ mod test {
 
     use turbopath::AbsoluteSystemPath;
     use turborepo_repository::{
-        discovery::WorkspaceData, package_graph::PackageGraph, package_json::PackageJson,
-        package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
-        toolchain::ToolchainId,
+        discovery::WorkspaceData, package_json::PackageJson, package_manager::JsPackageManager,
+        test_support::StaticPackageDiscovery, toolchain::ToolchainId,
     };
     use turborepo_spanned::Spanned;
 
@@ -498,7 +497,7 @@ mod test {
         }
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(dummy_discovery(&tmp))
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
@@ -539,7 +538,7 @@ mod test {
             );
         }
         let engine = engine.seal();
-        let graph = PackageGraph::builder(root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(dummy_discovery(&tmp))
             .build()
             .await
@@ -580,7 +579,7 @@ mod test {
 
         let engine = engine.seal();
 
-        let graph_builder = PackageGraph::builder(
+        let graph_builder = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -632,7 +631,7 @@ mod test {
 
         let engine = engine.seal();
 
-        let graph_builder = PackageGraph::builder(
+        let graph_builder = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -665,7 +664,7 @@ mod test {
 
         let engine = engine.seal();
 
-        let graph_builder = PackageGraph::builder(
+        let graph_builder = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -698,7 +697,7 @@ mod test {
         engine.connect_to_root(&dev);
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -739,7 +738,7 @@ mod test {
         engine.connect_to_root(&dev);
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -786,7 +785,7 @@ mod test {
         }
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -853,7 +852,7 @@ mod test {
         }
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -905,7 +904,7 @@ mod test {
         }
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
@@ -949,7 +948,7 @@ mod test {
         }
         let engine = engine.seal();
 
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )

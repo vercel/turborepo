@@ -1,28 +1,30 @@
 use std::collections::{HashMap, HashSet};
 
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath};
-
-use super::{
-    ChangedPackagesError, ExternalDependencyChange, PackageGraph, PackageName,
-    dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
-    javascript::lockfile_identity_resolution,
-};
-use crate::{
+use turborepo_repository::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
+    package_graph::{
+        ChangedPackagesError, ExternalDependencyChange, PackageGraph, PackageName,
+        dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
+    },
     package_json::PackageJson,
     package_manager::javascript::LockfileFormat,
     repo_files::RepoFiles,
 };
 
+use crate::resolution::{
+    RESOLUTION_DOMAIN, compare_javascript_lockfiles, lockfile_identity_resolution,
+};
+
 fn configuration_matches(path: &str, historical: Option<&[u8]>, local: Option<&[u8]>) -> bool {
     match path {
         ".npmrc" => {
-            use crate::package_manager::npmrc::NpmRc;
+            use turborepo_repository::package_manager::npmrc::NpmRc;
             matches!((NpmRc::from_reader(historical.unwrap_or_default()),
                       NpmRc::from_reader(local.unwrap_or_default())), (Ok(a), Ok(b)) if a == b)
         }
         ".yarnrc.yml" => {
-            use crate::package_manager::yarnrc::YarnRc;
+            use turborepo_repository::package_manager::yarnrc::YarnRc;
             let parse = |contents: Option<&[u8]>| match contents {
                 Some(bytes) => YarnRc::from_reader(bytes),
                 None => Ok(YarnRc::default()),
@@ -45,18 +47,29 @@ fn configuration_matches(path: &str, historical: Option<&[u8]>, local: Option<&[
     }
 }
 
-impl PackageGraph {
+/// JavaScript lockfile comparisons against a graph built from the working tree.
+pub trait JavaScriptLockfileSnapshots {
     /// Whether the dependency-resolution configuration on disk matches the
-    /// configuration returned by `read`. Ignored files are invisible to git
-    /// status, so a clean checkout does not imply this.
-    ///
-    /// Only JavaScript lockfile interpretation reads this configuration from
-    /// disk (workspace linking, catalogs, Yarn settings). `uv.lock` and
-    /// `Cargo.lock` comparisons diff lockfile contents against the graph's
-    /// existing resolution, so a repository without a JavaScript package
-    /// manager has nothing here that git status could miss. A native
-    /// comparison that starts reading such configuration must compare it here.
-    pub fn dependency_configuration_matches(
+    /// configuration returned by `read`.
+    fn dependency_configuration_matches(
+        &self,
+        read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
+    ) -> bool;
+
+    /// Resolve a ref-to-ref comparison independently of the checkout's lockfile
+    /// and dependency declarations.
+    fn changed_packages_from_lockfile_snapshots(
+        &self,
+        path: &AnchoredSystemPath,
+        previous_contents: &[u8],
+        current_contents: &[u8],
+        repo_files: &RepoFiles,
+        read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError>;
+}
+
+impl JavaScriptLockfileSnapshots for PackageGraph {
+    fn dependency_configuration_matches(
         &self,
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> bool {
@@ -85,10 +98,7 @@ impl PackageGraph {
         })
     }
 
-    /// Resolve a ref-to-ref comparison independently of the checkout's lockfile
-    /// and dependency declarations. The execution graph itself remains
-    /// unchanged.
-    pub fn changed_packages_from_lockfile_snapshots(
+    fn changed_packages_from_lockfile_snapshots(
         &self,
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
@@ -97,26 +107,23 @@ impl PackageGraph {
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let unavailable = || ChangedPackagesError::ResolutionUnavailable;
-        // Native resolvers need their own historical metadata adapters. Never
-        // silently compare a historical native lockfile with the working tree.
-        if !self.resolution_files().iter().any(|file| {
-            file.path() == path && file.domain() == &super::javascript::RESOLUTION_DOMAIN
-        }) {
+        if !self
+            .resolution_files()
+            .iter()
+            .any(|file| file.path() == path && file.domain() == &RESOLUTION_DOMAIN)
+        {
             return Err(unavailable());
         }
         let pm = self
             .javascript()
             .package_manager()
             .ok_or_else(unavailable)?;
-
-        // The existing splitter reads package-manager configuration from disk.
-        // Reuse it only if that configuration is identical at the requested ref.
         if !self.dependency_configuration_matches(&read) {
             return Err(unavailable());
         }
 
         let mut manifests = HashMap::new();
-        for (identity, directory) in self.knowledge.package_json_packages() {
+        for (identity, directory) in self.repository_knowledge().package_json_packages() {
             let absolute = self
                 .repo_root()
                 .resolve(directory)
@@ -150,10 +157,10 @@ impl PackageGraph {
         let current = format.parse_lockfile(root, current_contents, yarnrc)?;
         let link_workspaces = pm.link_workspace_packages(self.repo_root(), repo_files);
         let catalogs = pm.read_catalogs(self.repo_root(), repo_files);
-        let paths = WorkspacePathIndex::from_knowledge(&self.knowledge);
+        let paths = WorkspacePathIndex::from_knowledge(self.repository_knowledge());
         let names = WorkspaceNameIndex::from_workspaces(&manifests);
         let mut dependencies = HashMap::new();
-        for (identity, directory) in self.knowledge.package_json_packages() {
+        for (identity, directory) in self.repository_knowledge().package_json_packages() {
             let manifest = &manifests[&PackageName::from(identity)];
             let absolute = self.repo_root().resolve(directory);
             let splitter = DependencySplitter::new(
@@ -190,20 +197,24 @@ impl PackageGraph {
         }
         turborepo_blocking::block_in_place(|| {
             let previous_resolution = lockfile_identity_resolution(
-                &self.knowledge,
+                self.repository_knowledge(),
                 previous.as_ref(),
                 dependencies.clone(),
             )
             .map_err(ChangedPackagesError::Resolution)?;
-            let current_resolution =
-                lockfile_identity_resolution(&self.knowledge, current.as_ref(), dependencies)
-                    .map_err(ChangedPackagesError::Resolution)?;
-            self.compare_lockfiles(
+            let current_resolution = lockfile_identity_resolution(
+                self.repository_knowledge(),
+                current.as_ref(),
+                dependencies,
+            )
+            .map_err(ChangedPackagesError::Resolution)?;
+            let changes = compare_javascript_lockfiles(
                 current.as_ref(),
                 previous.as_ref(),
                 &current_resolution,
                 &previous_resolution,
-            )
+            )?;
+            self.external_dependency_changes(changes)
         })
     }
 }
@@ -337,7 +348,7 @@ mod tests {
         ] {
             fs::write(dir.path().join(path), bytes).unwrap();
         }
-        let graph = PackageGraph::builder(
+        let graph = crate::graph_builder(
             root,
             PackageJson::load(&root.join_component("package.json")).unwrap(),
         )
@@ -475,7 +486,7 @@ mod tests {
                 fs::write(dir.path().join(path), bytes).unwrap();
             }
 
-            let graph = PackageGraph::builder(
+            let graph = crate::graph_builder(
                 root,
                 PackageJson::load(&root.join_component("package.json")).unwrap(),
             )

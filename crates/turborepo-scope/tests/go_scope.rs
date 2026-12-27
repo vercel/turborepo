@@ -101,7 +101,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     runtime()
         .block_on(
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(GoFixtureContributor {
                     root: root.to_owned(),
@@ -129,7 +129,7 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     )]);
     runtime()
         .block_on(
-            PackageGraph::builder(root, PackageJson::default())
+            turborepo_javascript::graph_builder(root, PackageJson::default())
                 .with_package_discovery(move || {
                     let response = response.clone();
                     async move { Ok(response) }
