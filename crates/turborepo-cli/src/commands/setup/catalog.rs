@@ -125,12 +125,7 @@ pub(super) fn resolve(
         tools.insert(request.id.clone(), tool.tool);
     }
     status(None);
-    Ok((
-        snapshot
-            .with_catalog_tools(tools)
-            .map_err(CatalogError::new)?,
-        resolved,
-    ))
+    Ok((snapshot.with_catalog_tools(tools)?, resolved))
 }
 
 /// Production catalog resolution: configured registries and official

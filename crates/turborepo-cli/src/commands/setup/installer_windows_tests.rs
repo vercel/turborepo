@@ -6,7 +6,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::{
-    env, fs,
+    env, fs, io,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
