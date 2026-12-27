@@ -608,6 +608,34 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn symlink_target_below_regular_file_still_matches_consumer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
+            .unwrap();
+        // The target's parent directory was replaced by a regular file.
+        std::fs::write(root.join_component("shared").as_std_path(), "regular file").unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/input.txt",
+            root.join_components(&["packages", "lib-a", "linked"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+
+        let task = TaskId::new("lib-a", "build");
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "a deleted target below a regular file must still match its consumer: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_link_intermediary_requests_conservative_fallback() {
         use std::os::unix::ffi::OsStrExt;
 
