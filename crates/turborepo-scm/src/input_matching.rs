@@ -262,11 +262,45 @@ impl SymlinkIndex {
         index
     }
 
+    /// Treat links whose logical paths can match explicit task inputs or
+    /// tracked outputs as relevant origins, and close that relevance backward
+    /// through link targets. This lets ignored links be expanded only when a
+    /// declared input can actually match below them.
+    pub fn mark_relevant_links(&mut self, is_relevant: &dyn Fn(&str) -> bool) {
+        let mut relevant = std::mem::take(&mut self.visible_targets);
+        for (target, links) in &self.by_target {
+            if relevant.contains(target) {
+                continue;
+            }
+            if links.iter().any(|link| is_relevant(link)) {
+                relevant.insert(target.clone());
+            }
+        }
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (target, links) in &self.by_target {
+                if relevant.contains(target) {
+                    continue;
+                }
+                if links.iter().any(|link| has_any_prefix(&relevant, link)) {
+                    relevant.insert(target.clone());
+                    grew = true;
+                }
+            }
+        }
+        self.visible_targets = relevant;
+    }
+
     /// Logical paths a change to `changed` can appear under through
     /// repository-contained symlinks, plus a flag asking callers to select
     /// conservatively when resolution failed or expansion exceeded its state
     /// budget.
-    pub fn expand(&self, changed: &str, include_ignored: bool) -> (Vec<SymlinkAlias>, bool) {
+    pub fn expand(
+        &self,
+        changed: &str,
+        is_relevant: &dyn Fn(&str) -> bool,
+    ) -> (Vec<SymlinkAlias>, bool) {
         if self.ambiguous {
             return (Vec::new(), true);
         }
@@ -287,8 +321,8 @@ impl SymlinkIndex {
                     aliases.push(alias.clone());
                     if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
                         && (!alias.ignored
-                            || include_ignored
-                            || self.has_visible_replacement(&alias.path))
+                            || self.has_visible_replacement(&alias.path)
+                            || is_relevant(&alias.path))
                     {
                         queue.push_back((alias.path, Vec::new(), alias.descendants, alias.ignored));
                     }
@@ -299,18 +333,10 @@ impl SymlinkIndex {
             return (aliases, false);
         }
         let mut states = 0;
-        let mut ignored_states = 0;
         while let Some((path, used, carry_descendants, carry_ignored)) = queue.pop_front() {
-            if carry_ignored {
-                ignored_states += 1;
-                if ignored_states > MAX_STATES {
-                    continue;
-                }
-            } else {
-                states += 1;
-                if states > MAX_STATES {
-                    return (Vec::new(), true);
-                }
+            states += 1;
+            if states > MAX_STATES {
+                return (Vec::new(), true);
             }
             let parts: Vec<&str> = path.split('/').collect();
             for split in 0..=parts.len() {
@@ -342,8 +368,8 @@ impl SymlinkIndex {
                         aliases.push(alias.clone());
                         if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
                             && (!alias.ignored
-                                || include_ignored
-                                || self.has_visible_replacement(&alias.path))
+                                || self.has_visible_replacement(&alias.path)
+                                || is_relevant(&alias.path))
                         {
                             queue.push_back((
                                 alias.path,
@@ -386,8 +412,8 @@ impl SymlinkIndex {
                         aliases.push(alias.clone());
                         if queued.insert((alias.path.clone(), true, alias.ignored))
                             && (!alias.ignored
-                                || include_ignored
-                                || self.has_visible_replacement(&alias.path))
+                                || self.has_visible_replacement(&alias.path)
+                                || is_relevant(&alias.path))
                         {
                             queue.push_back((alias.path, next_used.clone(), true, alias.ignored));
                         }

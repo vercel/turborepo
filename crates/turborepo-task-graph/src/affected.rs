@@ -81,39 +81,22 @@ pub fn match_tasks_against_changed_files(
         .map(|f| (f.to_unix().to_string(), changed_files.tracked.contains(f)))
         .collect();
 
-    let include_ignored = engine.task_ids().any(|task_id| {
-        engine.task_definition(task_id).is_some_and(|def| {
-            def.inputs.all_globs().next().is_some()
-                || !def.inputs.jit_globs.is_empty()
-                || !def.outputs.inclusions.is_empty()
-        })
-    });
-
-    let (expanded_changed, symlinks) = if changed_unix.is_empty() {
-        (Vec::new(), None)
-    } else {
-        let symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
-        let mut expanded = Vec::with_capacity(changed_unix.len());
-        for (file, tracked) in &changed_unix {
-            let (aliases, overflow) = symlinks.expand(file, include_ignored);
-            if overflow {
-                return Err(AffectednessError::ConservativeSymlinkFallback);
-            }
-            expanded.push((file.as_str(), *tracked, aliases));
-        }
-        (expanded, Some(symlinks))
-    };
-
-    let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
+    let mut compiled_inputs: Vec<CompiledEffectiveInputs> = Vec::new();
+    let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), usize> = HashMap::new();
     let mut glob_cache = GlobCache::default();
+    let mut tasks: Vec<(TaskId<'static>, String, String, usize, bool)> = Vec::new();
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
         let pkg_dir = pkg_dep_graph
             .package_dir(&pkg_name)
             .ok_or_else(|| AffectednessError::UnknownTaskPackage(pkg_name.clone()))?;
-        let pkg_unix = pkg_dir.to_unix();
-        let pkg_str = pkg_unix.to_string();
+        let pkg_str = pkg_dir.to_unix().to_string();
+        let pkg_prefix_slash = if pkg_str.is_empty() {
+            String::new()
+        } else {
+            format!("{pkg_str}/")
+        };
 
         let inputs = engine
             .task_definition(task_id)
@@ -125,9 +108,15 @@ pub fn match_tasks_against_changed_files(
                 declared: &DEFAULT_TASK_INPUTS,
                 tracked_outputs: &DEFAULT_TASK_OUTPUTS,
             });
+        let has_patterns = !inputs.declared.globs.is_empty()
+            || !inputs.declared.derived_globs.is_empty()
+            || !inputs.declared.jit_globs.is_empty()
+            || !inputs.tracked_outputs.inclusions.is_empty();
 
         let cache_key = (pkg_str.clone(), inputs);
-        if !compiled_cache.contains_key(&cache_key) {
+        let compiled_idx = if let Some(&idx) = compiled_cache.get(&cache_key) {
+            idx
+        } else {
             let compiled = CompiledEffectiveInputs::compile(
                 inputs,
                 pkg_dep_graph.repo_root(),
@@ -139,33 +128,71 @@ pub fn match_tasks_against_changed_files(
                 glob: error.glob,
                 error: error.error.to_string(),
             })?;
-            compiled_cache.insert(cache_key.clone(), compiled);
-        }
-        let compiled = &compiled_cache[&cache_key];
-
-        let pkg_prefix_slash = if pkg_str.is_empty() {
-            String::new()
-        } else {
-            format!("{pkg_str}/")
+            let idx = compiled_inputs.len();
+            compiled_inputs.push(compiled);
+            compiled_cache.insert(cache_key, idx);
+            idx
         };
+        tasks.push((
+            task_id.clone(),
+            pkg_str,
+            pkg_prefix_slash,
+            compiled_idx,
+            has_patterns,
+        ));
+    }
 
+    let relevance_cache = std::cell::RefCell::new(HashMap::new());
+    let is_relevant = |path: &str| -> bool {
+        if let Some(&value) = relevance_cache.borrow().get(path) {
+            return value;
+        }
+        let result = tasks.iter().any(
+            |(_, pkg_str, pkg_prefix_slash, compiled_idx, has_patterns)| {
+                *has_patterns && {
+                    let compiled = &compiled_inputs[*compiled_idx];
+                    compiled.matches_declared_explicit(path, pkg_str, pkg_prefix_slash)
+                        || compiled.matches_explicit_descendants_of(path)
+                        || compiled.matches_tracked_output(path)
+                        || compiled.matches_tracked_output_descendants_of(path)
+                }
+            },
+        );
+        relevance_cache.borrow_mut().insert(path.to_owned(), result);
+        result
+    };
+
+    let (expanded_changed, symlinks) = if changed_unix.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
+        symlinks.mark_relevant_links(&is_relevant);
+        let mut expanded = Vec::with_capacity(changed_unix.len());
+        for (file, tracked) in &changed_unix {
+            let (aliases, overflow) = symlinks.expand(file, &is_relevant);
+            if overflow {
+                return Err(AffectednessError::ConservativeSymlinkFallback);
+            }
+            expanded.push((file.as_str(), *tracked, aliases));
+        }
+        (expanded, Some(symlinks))
+    };
+
+    for (task_id, pkg_str, pkg_prefix_slash, compiled_idx, _) in &tasks {
+        let compiled = &compiled_inputs[*compiled_idx];
         for (file_unix, tracked_change, aliases) in &expanded_changed {
-            let matches = compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change)
+            let matches = compiled.matches(file_unix, pkg_str, pkg_prefix_slash, *tracked_change)
                 || aliases.iter().any(|alias| {
                     let declared = if alias.ignored {
-                        compiled.matches_declared_explicit(&alias.path, &pkg_str, &pkg_prefix_slash)
+                        compiled.matches_declared_explicit(&alias.path, pkg_str, pkg_prefix_slash)
                     } else {
-                        compiled.matches_declared(&alias.path, &pkg_str, &pkg_prefix_slash)
+                        compiled.matches_declared(&alias.path, pkg_str, pkg_prefix_slash)
                     };
                     let descendants = alias.descendants
                         && if alias.ignored {
                             compiled.matches_explicit_descendants_of(&alias.path)
                         } else {
-                            compiled.matches_descendants_of(
-                                &alias.path,
-                                &pkg_str,
-                                &pkg_prefix_slash,
-                            )
+                            compiled.matches_descendants_of(&alias.path, pkg_str, pkg_prefix_slash)
                         };
                     declared
                         || (*tracked_change
