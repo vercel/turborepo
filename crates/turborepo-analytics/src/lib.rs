@@ -73,6 +73,7 @@ pub fn start_analytics(
         requests: Mutex::new(None),
         recovery_failed: Arc::new(Mutex::new(None)),
         recovery_in_flight: Arc::new(AtomicBool::new(false)),
+        recovery_done: tokio::sync::watch::channel(0).0,
     };
     let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
@@ -164,6 +165,8 @@ struct AnalyticsBatchSender<C> {
     /// One native recovery worker at a time, however many batches reject in
     /// parallel while recovery is slow.
     recovery_in_flight: Arc<AtomicBool>,
+    /// Bumped when the recovery worker finishes, so waiting batches retry.
+    recovery_done: tokio::sync::watch::Sender<u64>,
 }
 
 impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEvent>
@@ -181,6 +184,8 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let recovery_failed = self.recovery_failed.clone();
         let recovery_in_flight = self.recovery_in_flight.clone();
+        let recovery_done = self.recovery_done.clone();
+        let mut recovery_wait = self.recovery_done.subscribe();
         guard.get_or_insert_with(JoinSet::new).spawn(async move {
             let auth = session.auth();
             let first = tokio::time::timeout(
@@ -200,6 +205,17 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                 Ok(Err(err)) => err,
             };
             if recovery_in_flight.swap(true, Ordering::AcqRel) {
+                let _ = recovery_wait.changed().await;
+                let auth = session.auth();
+                match tokio::time::timeout(REQUEST_TIMEOUT, client.record_analytics(&auth, events))
+                    .await
+                {
+                    Err(_) => {}
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        debug!("failed to record cache usage analytics. error: {}", err)
+                    }
+                }
                 return;
             }
             let rejected_token = auth.token.clone();
@@ -241,6 +257,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                     Err(error) => Err(Box::new(error)),
                 };
                 recovery_in_flight_worker.store(false, Ordering::Release);
+                recovery_done.send_modify(|generation| *generation = generation.wrapping_add(1));
                 let _ = tx.send(result);
             });
             match rx.await {
