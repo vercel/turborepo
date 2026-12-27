@@ -1008,6 +1008,14 @@ mod tests {
     }
 
     #[test]
+    fn literal_runner_utilities_are_not_mock_uses() {
+        let src = "jest.mock('./a', () => ({}));\njest['fn']();\nvi['spyOn'](obj, 'method');\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        assert_eq!(s.calls.len(), 1, "{:?}", s.calls);
+        assert!(s.loose.is_empty(), "{:?}", s.loose);
+    }
+
+    #[test]
     fn the_prefilter_knows_every_api() {
         // Calls that clear the registry are not reported.
         for a in MOCK_APIS.iter().filter(|a| a.role != MockRole::Registry) {

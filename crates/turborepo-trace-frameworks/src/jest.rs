@@ -1766,6 +1766,15 @@ mod tests {
             "{:?}",
             t.uncertainties
         );
+        let t = inputs(b"jest['fn']();\nvi['spyOn'](obj, 'method');\n");
+        assert!(
+            t.uncertainties
+                .iter()
+                .all(|u| u.kind != UncertaintyKind::ComputedSpecifier),
+            "{:?}",
+            t.uncertainties
+        );
+        assert!(t.mock_hazards.is_empty(), "{:?}", t.mock_hazards);
     }
 
     #[test]

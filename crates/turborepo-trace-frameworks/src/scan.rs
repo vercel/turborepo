@@ -438,6 +438,15 @@ jest.unstable_mockModule('esm-thing', () => ({}));
         assert_eq!(only.calls[0].kind, CallKind::RequireActual);
         assert_eq!(only.calls[0].request.as_deref(), Some("./a"));
 
+        // Literal runner utilities are not mock APIs, matching dotted calls.
+        let utilities = scan(
+            b"jest['fn']();\nvi['spyOn'](obj, 'method');\n",
+            Dialect::TS,
+            &["jest", "vi"],
+            "jest-environment",
+        );
+        assert!(utilities.calls.is_empty(), "{:?}", utilities.calls);
+
         let src = br#"import { a } from './a';
 jest.mock('./a', () => ({}));
 jest['requireActual']('./a');
