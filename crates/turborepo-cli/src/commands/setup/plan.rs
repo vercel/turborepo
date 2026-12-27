@@ -6,6 +6,7 @@ use std::{
 };
 
 use turborepo_setup::{
+    SetupSession,
     activation::ActivationPlan,
     host_tools::{HostToolConfig, HostToolRecord},
     lock::{Declaration, Installation, Platform, Snapshot, Tool, reconcile},
@@ -27,6 +28,7 @@ use super::{
 /// A missing lock, local declaration drift or `--update-lock` proposes the
 /// candidate setup would publish. `--force` only reinstalls locked selections.
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn report(
     discovery: &Discovery,
     sources: Snapshot,
@@ -35,6 +37,7 @@ pub(super) fn report(
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
+    setup: &SetupSession,
 ) -> Result<String, Error> {
     report_with_host(
         discovery,
@@ -45,6 +48,7 @@ pub(super) fn report(
         transports,
         preflight,
         status,
+        setup,
     )
 }
 
@@ -58,6 +62,7 @@ pub(super) fn report_with_host(
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
+    setup: &SetupSession,
 ) -> Result<String, Error> {
     let proposed = request.update_lock
         || match sources.previous_lock() {
@@ -91,6 +96,7 @@ pub(super) fn report_with_host(
         transports,
         preflight,
         status,
+        setup,
     )
 }
 
@@ -252,6 +258,7 @@ fn propose(
     mut transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
+    setup: &SetupSession,
 ) -> Result<String, Error> {
     let platform = provision::platform()?;
     let root = discovery.snapshot_root()?.as_std_path();
@@ -268,16 +275,11 @@ fn propose(
     check()?;
     let policy = preflight()?;
     let fixture = transports.as_mut().and_then(provision::Transports::catalog);
-    let (sources, catalog) = super::catalog::resolve(sources, request, fixture, &policy, status)?;
+    let (sources, catalog) =
+        super::catalog::resolve(sources, request, fixture, &policy, status, setup)?;
     let upstream = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
     })?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("propose", source))
-        })?;
     // Read for reuse below, and so Python resolution can list downloads with
     // an installed uv.
     let store = super::trust::user_store(tool_store.as_deref(), root)?;
@@ -293,13 +295,7 @@ fn propose(
         |resolution| {
             // Setup's own resolver, so the proposal is the candidate it would
             // write, except that planning runs only a uv the store holds.
-            provision::resolve(
-                &runtime,
-                resolution,
-                &upstream,
-                &store,
-                UvExecution::Installed,
-            )
+            provision::resolve(setup, resolution, &upstream, &store, UvExecution::Installed)
         },
         |candidate| {
             provision::plans(&sources, candidate)

@@ -245,9 +245,12 @@ mod tests {
             }
             fn discover_packages(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
                 let root = self.root.clone();
-                Box::pin(async move {
+                {
                     let aggregate = turborepo_repository::toolchain::DiscoveredPackage::aggregate(
                         "agg".to_string(),
                         root.join_components(&["agg", "package.json"]),
@@ -263,12 +266,15 @@ mod tests {
                             root,
                         )],
                     ))
-                })
+                }
             }
             fn discover_package_scopes(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-                Box::pin(async { Ok(Default::default()) })
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(Default::default())
             }
         }
 

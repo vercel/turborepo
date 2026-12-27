@@ -3,7 +3,7 @@ use std::{
     io,
 };
 
-use turborepo_setup::{lock::Snapshot, source_policy::ToolDownloadPolicy};
+use turborepo_setup::{SetupSession, lock::Snapshot, source_policy::ToolDownloadPolicy};
 use turborepo_setup_catalog::{Catalog, CatalogTransport, Registry};
 use turborepo_turbo_json::SetupRegistry;
 
@@ -58,6 +58,7 @@ pub(super) fn resolve(
     fixture: Option<Fixture>,
     policy: &ToolDownloadPolicy,
     status: &dyn Fn(Option<&str>),
+    setup: &SetupSession,
 ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
     if !resolves(request) || request.offline {
         return Ok((snapshot, Vec::new()));
@@ -89,12 +90,6 @@ pub(super) fn resolve(
         Some(transport) => transport,
         None => CatalogTransport::new(policy, &plans)?,
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("resolve", source))
-        })?;
     let mut tools = BTreeMap::new();
     let mut resolved = Vec::new();
     for (request, plan) in requests.iter().zip(&plans) {
@@ -102,9 +97,13 @@ pub(super) fn resolve(
             "Resolving {} {}",
             request.id, request.version
         )));
-        let tool = runtime.block_on(turborepo_setup_catalog::resolve(
-            request, plan, host, &transport,
-        ))?;
+        let tool = setup
+            .block_on(turborepo_setup_catalog::resolve(
+                request, plan, host, &transport,
+            ))
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("resolve", source))
+            })??;
         resolved.push(ResolvedTool {
             id: request.id.clone(),
             version: request.version.clone(),

@@ -37,8 +37,7 @@ mod test {
     use turborepo_repository::{
         test_support::StaticPackageDiscovery,
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
-            DiscoveredPackageScopes, DiscoveredPackages, WorkspaceRoot,
+            DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, WorkspaceRoot,
         },
     };
     use turborepo_spanned::Spanned;
@@ -253,18 +252,28 @@ mod test {
             self.id.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move { Ok(DiscoveredPackages::new(Vec::new(), self.roots.clone())) })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(DiscoveredPackages::new(Vec::new(), self.roots.clone()))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let output = self.discover_packages()?;
                 Ok(DiscoveredPackageScopes::from_full_observation(
                     output.packages(),
                     output.workspace_roots(),
                 ))
-            })
+            }
         }
     }
 
@@ -277,8 +286,13 @@ mod test {
             ToolchainId::new("missing-root")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
                 Ok(DiscoveredPackages::new(
                     vec![DiscoveredPackage::package(
                         Some("orphan".to_string()),
@@ -286,17 +300,22 @@ mod test {
                     )],
                     Vec::new(),
                 ))
-            })
+            }
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let output = self.discover_packages()?;
                 Ok(DiscoveredPackageScopes::from_full_observation(
                     output.packages(),
                     output.workspace_roots(),
                 ))
-            })
+            }
         }
     }
 
@@ -311,23 +330,33 @@ mod test {
             self.id.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
                 Ok(DiscoveredPackages::new(
                     self.packages.clone(),
                     vec![WorkspaceRoot::new("custom", self.root.clone())],
                 ))
-            })
+            }
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let output = self.discover_packages()?;
                 Ok(DiscoveredPackageScopes::from_full_observation(
                     output.packages(),
                     output.workspace_roots(),
                 ))
-            })
+            }
         }
     }
 
@@ -409,38 +438,48 @@ mod test {
             self.id.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             let packages = self.full_packages.clone();
             let root = self.root.clone();
-            Box::pin(async move {
+            {
                 Ok(DiscoveredPackages::new(
                     packages,
                     vec![WorkspaceRoot::new("lazy", root)],
                 ))
-            })
+            }
         }
 
         fn prefetch_packages(&self) {
             self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
             self.inventory_calls.fetch_add(1, Ordering::SeqCst);
             let scopes = self.scopes.clone();
             let root = self.root.clone();
             let fails = self.inventory_fails;
-            Box::pin(async move {
+            {
                 if fails {
                     return Err(turborepo_repository::toolchain::Error::Failed(
-                        "malformed native manifest".into(),
+                        format!("malformed native manifest: {}", self.id).into(),
                     ));
                 }
                 Ok(DiscoveredPackageScopes::new(
                     scopes,
                     vec![WorkspaceRoot::new("lazy", root)],
                 ))
-            })
+            }
         }
     }
 
@@ -687,6 +726,44 @@ mod test {
             graph.package_toolchain(&native),
             Some(&ToolchainId::new("lazy-native"))
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_inventories_run_together_and_surface_the_first_error() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let mut contributors = Vec::new();
+        for (id, fails) in [("first", true), ("second", false), ("third", false)] {
+            let mut contributor = LazyContributor::new(
+                ToolchainId::new(id),
+                &root,
+                &[id],
+                vec![LazyContributor::native_package(&root, id)],
+            );
+            contributor.inventory_fails = fails;
+            contributors.push(contributor);
+        }
+        let calls = contributors
+            .iter()
+            .map(|contributor| {
+                (
+                    contributor.inventory_calls.clone(),
+                    contributor.prefetch_calls.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut builder = turborepo_javascript::graph_builder(&root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
+            .with_contributor_prefetch(true);
+        for contributor in contributors {
+            builder = builder.with_contributor(Arc::new(contributor));
+        }
+        let error = builder.build_lazy().await.err().unwrap();
+        assert!(error.to_string().contains("first"), "{error}");
+        for (inventory_calls, prefetch_calls) in calls {
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(prefetch_calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

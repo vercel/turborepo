@@ -27,6 +27,7 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
             let mut report = telemetry::Report::default();
             let result = crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
                 let transports = f.transports(u.origin());
+                let session = turborepo_setup::SetupSession::new();
                 run_reporting(
                     args,
                     setup_args,
@@ -34,6 +35,7 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
                     f.git.clone(),
                     &mut report,
                     &output::Console::capture(output::Mode::Plain).0,
+                    &session,
                     || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
                 )
                 .map(|completed| completed.exit_code())
@@ -212,6 +214,7 @@ impl NpmFixture {
                 )
                 .unwrap(),
             };
+            let session = turborepo_setup::SetupSession::new();
             report = Some(plan::report(
                 &discovery,
                 sources,
@@ -225,6 +228,7 @@ impl NpmFixture {
                         .policy_at(&self.f.owned.root().join("apps/web/src"))?)
                 },
                 &|_| {},
+                &session,
             )?);
             Ok(0)
         })

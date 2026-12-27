@@ -70,7 +70,7 @@ impl WatchStack {
             )
             .map_err(|error| WatchStackError::PackageWatcher(format!("{error:?}")))?,
         );
-        let scm = SCM::from_options(&repo_root, scm_options);
+        let scm = turborepo_blocking::block_in_place(|| SCM::from_options(&repo_root, scm_options));
         let hash_watcher = Arc::new(HashWatcher::new(
             repo_root,
             package_watcher.watch_discovery(),

@@ -1586,20 +1586,28 @@ snapshots:
             turborepo_repository::toolchain::ToolchainId::new("fallback-native")
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             let observation = self.observation(self.full);
-            Box::pin(async move { Ok(observation) })
+            Ok(observation)
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
             let scope = turborepo_repository::toolchain::DiscoveredPackageScope::new(
                 Some("native-pkg".to_string()),
                 self.root.join_components(&["native", "manifest"]),
             );
             let root = self.root.clone();
-            Box::pin(async move {
+            {
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::new(
                         vec![scope],
@@ -1609,7 +1617,7 @@ snapshots:
                         )],
                     ),
                 )
-            })
+            }
         }
     }
 

@@ -105,6 +105,7 @@ echo "host-node-ran:$*"
     )
     .unwrap();
     let snapshot = Snapshot::capture_with(root, Ecosystems::default()).unwrap();
+    let session = turborepo_setup::SetupSession::new();
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
@@ -121,6 +122,7 @@ echo "host-node-ran:$*"
         Some(f.transports(server.origin())),
         || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
         &|_| {},
+        &session,
     )
     .unwrap();
     assert!(
@@ -814,6 +816,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         },
     )
     .unwrap();
+    let session = turborepo_setup::SetupSession::new();
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
@@ -830,6 +833,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         Some(f.transports(server.origin())),
         || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
         &|_| {},
+        &session,
     )
     .unwrap();
     assert!(

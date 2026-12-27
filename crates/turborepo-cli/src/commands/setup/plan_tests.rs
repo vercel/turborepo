@@ -343,6 +343,7 @@ impl Fixture {
             let sources =
                 turborepo_setup::lock::Snapshot::capture_with(self.owned.root(), ecosystems)?;
             let transports = Some(loopback(self, upstream));
+            let session = turborepo_setup::SetupSession::new();
             report = Some(plan::report(
                 &discovery,
                 sources,
@@ -355,6 +356,7 @@ impl Fixture {
                         .policy_at(&self.owned.root().join("apps/web/src"))?)
                 },
                 &|_| {},
+                &session,
             )?);
             Ok(0)
         })

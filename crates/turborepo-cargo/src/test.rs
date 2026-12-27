@@ -648,10 +648,7 @@ async fn test_cargo_toolchain_accepts_root_package() {
     write(&root, &["src", "lib.rs"], "");
     generate_lockfile(&root);
 
-    let discovered = CargoContributor::new(root)
-        .discover_packages()
-        .await
-        .unwrap();
+    let discovered = CargoContributor::new(root).discover_packages().unwrap();
     let names: Vec<_> = discovered
         .packages()
         .iter()
@@ -1786,7 +1783,7 @@ async fn test_missing_workspace_name_is_an_error() {
     );
 
     let toolchain = CargoContributor::new(root.clone());
-    let err = toolchain.discover_packages().await.unwrap_err();
+    let err = toolchain.discover_packages().unwrap_err();
     assert!(
         err.to_string().contains("[workspace.metadata]"),
         "the error must show the fix, got: {err}"
@@ -1795,7 +1792,6 @@ async fn test_missing_workspace_name_is_an_error() {
     std::fs::remove_file(root.join_component(CARGO_LOCK)).unwrap();
     let err = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap_err();
     assert!(
         err.to_string().contains("[workspace.metadata]"),
@@ -1885,7 +1881,6 @@ async fn test_cargo_toolchain_falls_back_without_lockfile() {
     std::fs::remove_file(root.join_component(CARGO_LOCK).as_std_path()).unwrap();
     let (packages, _, resolutions, _, prune_domains) = CargoContributor::new(root)
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     assert_eq!(packages.len(), 4);
@@ -1917,7 +1912,6 @@ async fn test_cargo_toolchain_falls_back_without_lockfile() {
 async fn assert_cargo_lockfile_fallback(root: &AbsoluteSystemPathBuf, original_lock: &str) {
     let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     assert_eq!(packages.len(), 4);
@@ -1986,7 +1980,6 @@ async fn test_cargo_toolchain_rejects_excluded_path_dependency() {
 
     let error = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap_err();
     let error = error.to_string().replace('\\', "/");
     assert!(error.contains("local"), "{error}");
@@ -2003,7 +1996,7 @@ async fn test_cargo_toolchain_emits_native_relationships() {
     assert_eq!(toolchain.id(), ToolchainId::RUST);
 
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].kind(), "cargo");
     assert_eq!(roots[0].path(), root.as_ref());
@@ -2148,7 +2141,6 @@ version = "0.1.0"
 
     let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     let app = packages
@@ -2176,7 +2168,7 @@ async fn test_cargo_toolchain_empty_without_manifest() {
     let (_tmp, root) = tempdir_root();
     let toolchain = CargoContributor::new(root);
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert!(packages.is_empty());
     assert!(roots.is_empty());
     assert!(resolutions.is_empty());
@@ -2191,7 +2183,7 @@ async fn test_cargo_toolchain_empty_for_memberless_workspace() {
 
     let toolchain = CargoContributor::new(root);
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert!(packages.is_empty());
     assert_eq!(roots.len(), 1);
     assert!(resolutions.is_empty());
@@ -2443,7 +2435,7 @@ async fn test_cargo_command_override_frame() {
     write_fixture_workspace(&root);
 
     let toolchain = CargoContributor::new(root.clone());
-    toolchain.discover_packages().await.unwrap();
+    toolchain.discover_packages().unwrap();
 
     let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
     let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
@@ -2483,7 +2475,7 @@ async fn test_lint_and_format_inputs_include_tool_config_above_crates() {
     let (_tmp, root) = tempdir_root();
     write_fixture_workspace(&root);
     let toolchain = CargoContributor::new(root.clone());
-    let discovered = toolchain.discover_packages().await.unwrap();
+    let discovered = toolchain.discover_packages().unwrap();
     let contracts: HashMap<_, _> = discovered
         .packages()
         .iter()
@@ -2608,7 +2600,7 @@ async fn test_cargo_derived_task_io() {
     write_fixture_workspace(&root);
 
     let toolchain = CargoContributor::new(root.clone());
-    let discovered = toolchain.discover_packages().await.unwrap();
+    let discovered = toolchain.discover_packages().unwrap();
     let contracts: HashMap<_, _> = discovered
         .packages()
         .iter()
@@ -3427,7 +3419,6 @@ async fn test_discover_package_scopes_reports_roots_and_aggregate() {
 
     let (scopes, workspace_roots) = CargoContributor::new(root.clone())
         .discover_package_scopes()
-        .await
         .expect("the inventory must not require cargo or rustc")
         .into_parts();
     assert_eq!(

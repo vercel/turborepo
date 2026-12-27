@@ -1495,9 +1495,8 @@ mod tests {
         task_contracts::{PrunePackageMode, ScopeTaskContract},
         test_support::StaticPackageDiscovery,
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-            WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+            ToolchainId, WorkspaceRoot,
         },
     };
     use turborepo_spanned::Spanned;
@@ -1636,49 +1635,55 @@ mod tests {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let native_contract = || {
-                    ScopeTaskContract::derived(
-                        ToolchainId::RUST,
-                        None,
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                    )
-                    .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
-                };
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(
-                            Some("cargo-app".to_string()),
-                            self.root.join_components(&["crates", "app", "Cargo.toml"]),
-                        )
-                        .with_native_relationships(Vec::new())
-                        .with_task_contract(native_contract()),
-                        DiscoveredPackage::aggregate(
-                            "cargo-workspace".to_string(),
-                            self.root.join_component("Cargo.toml"),
-                        )
-                        .with_native_relationships(vec![Relationship::internal(
-                            "cargo-app",
-                            DependencyKind::Production,
-                        )])
-                        .with_task_contract(native_contract()),
-                    ],
-                    vec![WorkspaceRoot::new("cargo", self.root.clone())],
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let native_contract = || {
+                ScopeTaskContract::derived(
+                    ToolchainId::RUST,
+                    None,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
                 )
-                .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
-            })
+                .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
+            };
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(
+                        Some("cargo-app".to_string()),
+                        self.root.join_components(&["crates", "app", "Cargo.toml"]),
+                    )
+                    .with_native_relationships(Vec::new())
+                    .with_task_contract(native_contract()),
+                    DiscoveredPackage::aggregate(
+                        "cargo-workspace".to_string(),
+                        self.root.join_component("Cargo.toml"),
+                    )
+                    .with_native_relationships(vec![Relationship::internal(
+                        "cargo-app",
+                        DependencyKind::Production,
+                    )])
+                    .with_task_contract(native_contract()),
+                ],
+                vec![WorkspaceRoot::new("cargo", self.root.clone())],
+            )
+            .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    observed.packages(),
-                    observed.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let observed = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                observed.packages(),
+                observed.workspace_roots(),
+            ))
         }
     }
 
@@ -1695,71 +1700,77 @@ mod tests {
             self.toolchain.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let (member, aggregate, manifest, root_manifest) =
-                    if self.toolchain == ToolchainId::GO {
-                        ("go-app", "go-workspace", "apps/go/go.mod", "go.work")
-                    } else {
-                        (
-                            "py-app",
-                            "python-workspace",
-                            "packages/python/pyproject.toml",
-                            "pyproject.toml",
-                        )
-                    };
-                let contract = || {
-                    ScopeTaskContract::derived(
-                        self.toolchain.clone(),
-                        None,
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                    )
-                    .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
-                };
-                let member_path = self
-                    .root
-                    .join_components(&manifest.split('/').collect::<Vec<_>>());
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(Some(member.into()), member_path)
-                            .with_native_relationships(Vec::new())
-                            .with_native_tasks(vec![NativeTask::command_task(
-                                "build",
-                                format!("{} build", self.toolchain),
-                                NativeCommandProgram::Tool(self.toolchain.as_str().into()),
-                                NativeCommandArguments::new(vec!["build".into()]),
-                                None,
-                                WorkingDirectoryPolicy::RepositoryRoot,
-                            )])
-                            .with_task_contract(contract()),
-                        DiscoveredPackage::aggregate(
-                            aggregate.into(),
-                            self.root.join_component(root_manifest),
-                        )
-                        .with_native_relationships(vec![Relationship::internal(
-                            member,
-                            DependencyKind::Production,
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let (member, aggregate, manifest, root_manifest) = if self.toolchain == ToolchainId::GO
+            {
+                ("go-app", "go-workspace", "apps/go/go.mod", "go.work")
+            } else {
+                (
+                    "py-app",
+                    "python-workspace",
+                    "packages/python/pyproject.toml",
+                    "pyproject.toml",
+                )
+            };
+            let contract = || {
+                ScopeTaskContract::derived(
+                    self.toolchain.clone(),
+                    None,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                )
+                .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
+            };
+            let member_path = self
+                .root
+                .join_components(&manifest.split('/').collect::<Vec<_>>());
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(Some(member.into()), member_path)
+                        .with_native_relationships(Vec::new())
+                        .with_native_tasks(vec![NativeTask::command_task(
+                            "build",
+                            format!("{} build", self.toolchain),
+                            NativeCommandProgram::Tool(self.toolchain.as_str().into()),
+                            NativeCommandArguments::new(vec!["build".into()]),
+                            None,
+                            WorkingDirectoryPolicy::RepositoryRoot,
                         )])
                         .with_task_contract(contract()),
-                    ],
-                    vec![WorkspaceRoot::new(
-                        self.toolchain.as_str(),
-                        self.root.clone(),
-                    )],
-                )
-                .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
-            })
+                    DiscoveredPackage::aggregate(
+                        aggregate.into(),
+                        self.root.join_component(root_manifest),
+                    )
+                    .with_native_relationships(vec![Relationship::internal(
+                        member,
+                        DependencyKind::Production,
+                    )])
+                    .with_task_contract(contract()),
+                ],
+                vec![WorkspaceRoot::new(
+                    self.toolchain.as_str(),
+                    self.root.clone(),
+                )],
+            )
+            .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    observed.packages(),
-                    observed.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let observed = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                observed.packages(),
+                observed.workspace_roots(),
+            ))
         }
     }
 

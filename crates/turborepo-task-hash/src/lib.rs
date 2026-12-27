@@ -1165,8 +1165,8 @@ mod test {
         package_json::PackageJson,
         relationships::{DependencyKind, Relationship},
         toolchain::{
-            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
-            ToolchainId, WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
         },
     };
     use turborepo_types::TaskDefinition;
@@ -1603,61 +1603,65 @@ mod test {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let crate_name = "cargo-app".to_string();
-                let workspace_name = "cargo-workspace".to_string();
-                let compiler = ExternalPackageIdentity::new("rustc", FIXTURE_RUSTC_VERSION);
-                let packages = vec![
-                    DiscoveredPackage::package(
-                        Some(crate_name.clone()),
-                        self.repo_root
-                            .join_components(&["crates", "app", "Cargo.toml"]),
-                    )
-                    .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(
-                        workspace_name.clone(),
-                        self.repo_root.join_component("Cargo.toml"),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        crate_name.clone(),
-                        DependencyKind::Production,
-                    )]),
-                ];
-                let resolution = ExternalResolutionDomain::new(
-                    cargo::RESOLUTION_DOMAIN.clone(),
-                    ToolchainId::RUST,
-                    AnchoredSystemPathBuf::default(),
-                    [crate_name.clone(), workspace_name.clone()],
-                    [AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap()],
-                    ExternalResolutionData::Resolved {
-                        completeness: ResolutionCompleteness::Complete,
-                        packages: vec![
-                            PackageResolution::new(crate_name, [compiler.clone()]),
-                            PackageResolution::new(workspace_name, [compiler]),
-                        ],
-                    },
-                );
-                Ok(DiscoveredPackages::new(
-                    packages,
-                    vec![WorkspaceRoot::new("cargo", self.repo_root.clone())],
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let crate_name = "cargo-app".to_string();
+            let workspace_name = "cargo-workspace".to_string();
+            let compiler = ExternalPackageIdentity::new("rustc", FIXTURE_RUSTC_VERSION);
+            let packages = vec![
+                DiscoveredPackage::package(
+                    Some(crate_name.clone()),
+                    self.repo_root
+                        .join_components(&["crates", "app", "Cargo.toml"]),
                 )
-                .with_external_resolution(resolution))
-            })
+                .with_native_relationships(Vec::new()),
+                DiscoveredPackage::aggregate(
+                    workspace_name.clone(),
+                    self.repo_root.join_component("Cargo.toml"),
+                )
+                .with_native_relationships(vec![Relationship::internal(
+                    crate_name.clone(),
+                    DependencyKind::Production,
+                )]),
+            ];
+            let resolution = ExternalResolutionDomain::new(
+                cargo::RESOLUTION_DOMAIN.clone(),
+                ToolchainId::RUST,
+                AnchoredSystemPathBuf::default(),
+                [crate_name.clone(), workspace_name.clone()],
+                [AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap()],
+                ExternalResolutionData::Resolved {
+                    completeness: ResolutionCompleteness::Complete,
+                    packages: vec![
+                        PackageResolution::new(crate_name, [compiler.clone()]),
+                        PackageResolution::new(workspace_name, [compiler]),
+                    ],
+                },
+            );
+            Ok(DiscoveredPackages::new(
+                packages,
+                vec![WorkspaceRoot::new("cargo", self.repo_root.clone())],
+            )
+            .with_external_resolution(resolution))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 
@@ -1681,37 +1685,38 @@ mod test {
             ToolchainId::PYTHON
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(
-                            Some("py-app".to_string()),
-                            self.repo_root.join_components(&[
-                                "packages",
-                                "py-app",
-                                "pyproject.toml",
-                            ]),
-                        )
-                        .with_native_relationships(Vec::new()),
-                    ],
-                    vec![WorkspaceRoot::new("uv", self.repo_root.clone())],
-                ))
-            })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(
+                        Some("py-app".to_string()),
+                        self.repo_root
+                            .join_components(&["packages", "py-app", "pyproject.toml"]),
+                    )
+                    .with_native_relationships(Vec::new()),
+                ],
+                vec![WorkspaceRoot::new("uv", self.repo_root.clone())],
+            ))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 

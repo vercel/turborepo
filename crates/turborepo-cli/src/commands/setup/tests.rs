@@ -835,6 +835,7 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
         let mut report = telemetry::Report::default();
         let result = crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
             let transports = f.transports(u.origin());
+            let session = turborepo_setup::SetupSession::new();
             run_reporting(
                 args,
                 setup_args,
@@ -842,6 +843,7 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
                 f.git.clone(),
                 &mut report,
                 &output::Console::capture(output::Mode::Plain).0,
+                &session,
                 || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
             )
             .map(|completed| completed.exit_code())

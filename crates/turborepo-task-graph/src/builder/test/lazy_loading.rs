@@ -21,9 +21,8 @@ use turborepo_repository::{
     package_json::PackageJson,
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-        ToolchainId, WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages,
+        RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_spanned::Spanned;
@@ -54,10 +53,15 @@ impl RepositoryContributor for LazyNativeContributor {
         ToolchainId::new("lazy-native")
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
         self.full_calls.fetch_add(1, Ordering::SeqCst);
         let root = self.repo_root.clone();
-        Box::pin(async move {
+        {
             let package = DiscoveredPackage::package(
                 Some("native".to_string()),
                 root.join_components(&["native", "manifest"]),
@@ -75,12 +79,17 @@ impl RepositoryContributor for LazyNativeContributor {
                 vec![package],
                 vec![WorkspaceRoot::new("lazy-native", root)],
             ))
-        })
+        }
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
         let root = self.repo_root.clone();
-        Box::pin(async move {
+        {
             Ok(DiscoveredPackageScopes::new(
                 vec![DiscoveredPackageScope::new(
                     Some("native".to_string()),
@@ -88,7 +97,7 @@ impl RepositoryContributor for LazyNativeContributor {
                 )],
                 vec![WorkspaceRoot::new("lazy-native", root)],
             ))
-        })
+        }
     }
 }
 
@@ -111,41 +120,47 @@ impl RepositoryContributor for DeclaredDependencyContributor {
         ToolchainId::new("declared-relationships")
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            Ok(DiscoveredPackages::new(
-                vec![
-                    DiscoveredPackage::package(Some(self.name.to_string()), self.manifest_path())
-                        .with_native_relationships(vec![Relationship::internal(
-                            "native",
-                            DependencyKind::Production,
-                        )])
-                        .with_task_contract(
-                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
-                                .with_package_json_scope(),
-                        ),
-                ],
-                vec![WorkspaceRoot::new(
-                    "declared-relationships",
-                    self.repo_root.clone(),
-                )],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        Ok(DiscoveredPackages::new(
+            vec![
+                DiscoveredPackage::package(Some(self.name.to_string()), self.manifest_path())
+                    .with_native_relationships(vec![Relationship::internal(
+                        "native",
+                        DependencyKind::Production,
+                    )])
+                    .with_task_contract(
+                        turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                            .with_package_json_scope(),
+                    ),
+            ],
+            vec![WorkspaceRoot::new(
+                "declared-relationships",
+                self.repo_root.clone(),
+            )],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            Ok(DiscoveredPackageScopes::new(
-                vec![
-                    DiscoveredPackageScope::new(Some(self.name.to_string()), self.manifest_path())
-                        .with_package_json_scope(),
-                ],
-                vec![WorkspaceRoot::new(
-                    "declared-relationships",
-                    self.repo_root.clone(),
-                )],
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        Ok(DiscoveredPackageScopes::new(
+            vec![
+                DiscoveredPackageScope::new(Some(self.name.to_string()), self.manifest_path())
+                    .with_package_json_scope(),
+            ],
+            vec![WorkspaceRoot::new(
+                "declared-relationships",
+                self.repo_root.clone(),
+            )],
+        ))
     }
 }
 
@@ -191,7 +206,12 @@ impl RepositoryContributor for CountingNativeContributor {
         self.id.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
         self.full_calls.fetch_add(1, Ordering::SeqCst);
         let root = self.repo_root.clone();
         let package_name = self.package_name.to_string();
@@ -199,7 +219,7 @@ impl RepositoryContributor for CountingNativeContributor {
         let toolchain = self.toolchain;
         let program = self.program;
 
-        Box::pin(async move {
+        {
             let task = NativeTask::command_task(
                 "build",
                 format!("{toolchain} build"),
@@ -216,16 +236,21 @@ impl RepositoryContributor for CountingNativeContributor {
                 vec![package],
                 vec![WorkspaceRoot::new(toolchain, root)],
             ))
-        })
+        }
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
         let root = self.repo_root.clone();
         let package_name = self.package_name.to_string();
         let manifest_path = self.manifest_path();
         let toolchain = self.toolchain;
 
-        Box::pin(async move {
+        {
             Ok(DiscoveredPackageScopes::new(
                 vec![DiscoveredPackageScope::new(
                     Some(package_name),
@@ -233,7 +258,7 @@ impl RepositoryContributor for CountingNativeContributor {
                 )],
                 vec![WorkspaceRoot::new(toolchain, root)],
             ))
-        })
+        }
     }
 }
 

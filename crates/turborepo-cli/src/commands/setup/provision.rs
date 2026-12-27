@@ -7,7 +7,7 @@
 use std::{fs, io, path::Path};
 
 use turborepo_setup::{
-    AdapterId,
+    AdapterId, SetupSession,
     artifact_provision::{ArtifactPlan, ArtifactTransport},
     bun_provision::{BunPlan, BunTransport},
     go_provision::GoPlan,
@@ -653,13 +653,13 @@ pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
 /// proposal. Callers run their own checks before calling it, and say whether
 /// this run installs what it resolves.
 pub(super) fn resolve(
-    runtime: &tokio::runtime::Runtime,
+    setup: &SetupSession,
     request: turborepo_setup::lock::reconcile::Resolution<'_>,
     sources: &Transports,
     store: &turborepo_tool_install::UserStore,
     uv_execution: turborepo_setup::native_resolution::UvExecution,
 ) -> Result<turborepo_setup::lock::Lock, turborepo_setup::lock::reconcile::Error> {
-    runtime
+    setup
         .block_on(
             turborepo_setup::native_resolution::resolve_with_rust_and_bun(
                 request,
@@ -679,6 +679,9 @@ pub(super) fn resolve(
                 &sources.bun,
             ),
         )
+        .map_err(|source| {
+            turborepo_setup::lock::reconcile::Error::Resolution(format!("setup runtime: {source}"))
+        })?
         .map_err(|e| turborepo_setup::lock::reconcile::Error::Resolution(e.to_string()))
 }
 
@@ -688,6 +691,7 @@ pub(super) enum LockAction {
     Update,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     discovery: &super::root::Discovery,
     snapshot: Snapshot,
@@ -696,6 +700,7 @@ pub(super) fn run(
     transports: Option<Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     lock_status: &dyn Fn(Option<&str>),
+    setup: &SetupSession,
 ) -> Result<ToolReport, Error> {
     let (force, offline) = (request.force, request.offline);
     let mut lock_written = None;
@@ -784,18 +789,12 @@ pub(super) fn run(
         let policy = preflight()?;
         let fixture = transports.as_mut().and_then(Transports::catalog);
         let (snapshot, tools) =
-            super::catalog::resolve(snapshot, request, fixture, &policy, lock_status)?;
+            super::catalog::resolve(snapshot, request, fixture, &policy, lock_status, setup)?;
         resolved = tools;
         let sources = transports
             .take()
             .map(Ok)
             .unwrap_or_else(|| Transports::official(&policy, discovery.policy().mirrors()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|source| {
-                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-            })?;
         if let Some(action) = lock_action {
             let tools = snapshot.declarations().keys().map(String::as_str);
             lock_status(Some(&super::output::lock_message(action, tools)));
@@ -807,7 +806,7 @@ pub(super) fn run(
             |request| {
                 check().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
                 resolve(
-                    &runtime,
+                    setup,
                     request,
                     &sources,
                     trust.store(),
@@ -945,12 +944,6 @@ pub(super) fn run(
             )));
         }
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })?;
     // The store decides reuse: a sealed tree is reused, re-hashed first under
     // --force or --offline, and anything else is prepared from verified
     // artifacts.
@@ -966,106 +959,110 @@ pub(super) fn run(
         prepared_go,
         prepared_yarn,
         prepared_bun,
-    ) = runtime.block_on(async {
-        tokio::try_join!(
-            async {
-                match &node {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.node, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &pnpm {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &npm {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &uv {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.uv, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &python {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.python, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &rustup {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.rustup, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &artifact_transport {
-                    Some(transport) => {
-                        let (session, desired) = (&session, &desired);
-                        futures::future::try_join_all(artifacts.iter().map(|plan| async move {
-                            Ok::<_, Error>(
-                                plan.prepare(session, desired, transport, preparation)
-                                    .await?,
-                            )
-                        }))
-                        .await
+    ) = setup
+        .block_on(async {
+            tokio::try_join!(
+                async {
+                    match &node {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.node, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
                     }
-                    None => Ok(Vec::new()),
-                }
-            },
-            async {
-                match &go {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.go, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &yarn {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-            async {
-                match &bun {
-                    Some(plan) => Ok::<_, Error>(
-                        plan.prepare(&session, &desired, &transports.bun, preparation)
-                            .await?,
-                    ),
-                    None => Ok(None),
-                }
-            },
-        )
-    })?;
+                },
+                async {
+                    match &pnpm {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &npm {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &uv {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.uv, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &python {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.python, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &rustup {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.rustup, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &artifact_transport {
+                        Some(transport) => {
+                            let (session, desired) = (&session, &desired);
+                            futures::future::try_join_all(artifacts.iter().map(|plan| async move {
+                                Ok::<_, Error>(
+                                    plan.prepare(session, desired, transport, preparation)
+                                        .await?,
+                                )
+                            }))
+                            .await
+                        }
+                        None => Ok(Vec::new()),
+                    }
+                },
+                async {
+                    match &go {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.go, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &yarn {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match &bun {
+                        Some(plan) => Ok::<_, Error>(
+                            plan.prepare(&session, &desired, &transports.bun, preparation)
+                                .await?,
+                        ),
+                        None => Ok(None),
+                    }
+                },
+            )
+        })
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })??;
     preflight()?;
     revalidate(discovery)?;
     snapshot.check_guard(&guard)?;
@@ -1076,13 +1073,17 @@ pub(super) fn run(
         (Some(plan), Some(rustup)) => {
             let scratch = session.scratch("rustup-")?;
             let rustup = rustup.executable(&session, prepared_rustup.as_ref(), scratch.path())?;
-            runtime.block_on(plan.prepare(
-                &session,
-                &desired,
-                &rustup,
-                &transports.rustup,
-                preparation,
-            ))?
+            setup
+                .block_on(plan.prepare(
+                    &session,
+                    &desired,
+                    &rustup,
+                    &transports.rustup,
+                    preparation,
+                ))
+                .map_err(|source| {
+                    crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+                })??
         }
         _ => None,
     };

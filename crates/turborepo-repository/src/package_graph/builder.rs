@@ -643,9 +643,15 @@ impl PackageGraphBuilder<'_> {
         // never prefetched: no toolchain subprocess starts until static
         // analysis says the toolchain is in play. Errors still surface in
         // their original order: JavaScript first, then each inventory.
+        let inventory_results = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            extra_contributors
+                .par_iter()
+                .map(|contributor| (contributor.id(), contributor.discover_package_scopes()))
+                .collect::<Vec<_>>()
+        });
         let mut inventories = Vec::with_capacity(extra_contributors.len());
-        for contributor in &extra_contributors {
-            let inventory = contributor.discover_package_scopes().await;
+        for (contributor, (id, inventory)) in extra_contributors.iter().zip(inventory_results) {
             let failed = match &inventory {
                 Ok(inventory) => {
                     if prefetch_contributors && !inventory.scopes().is_empty() {
@@ -655,7 +661,7 @@ impl PackageGraphBuilder<'_> {
                 }
                 Err(_) => true,
             };
-            inventories.push((contributor.id(), inventory));
+            inventories.push((id, inventory));
             if failed {
                 break;
             }
@@ -824,28 +830,37 @@ impl LazyPlan {
         graph: &PackageGraph,
     ) -> Result<crate::static_dependencies::StaticAffectedness, Error> {
         let mut result = crate::static_dependencies::StaticAffectedness::default();
-        for owner in graph.unloaded_owners() {
-            match self.contributor(&owner) {
-                Some(contributor) => match contributor.discover_static_dependencies().await? {
-                    Some(packages) => {
-                        let reported = packages
-                            .iter()
-                            .map(|package| package.package.clone())
-                            .collect::<HashSet<_>>();
-                        let expected = graph
-                            .package_task_contexts()
-                            .filter(|context| {
-                                graph.is_real_package(context.package())
-                                    && context.toolchain() == Some(&owner)
-                            })
-                            .map(|context| context.package().to_string())
-                            .collect::<HashSet<_>>();
-                        result.unsupported |= reported != expected;
-                        result.packages.extend(packages);
-                    }
-                    None => result.unsupported = true,
-                },
-                None => result.unsupported = true,
+        let owners = graph.unloaded_owners().into_iter().collect::<Vec<_>>();
+        let discoveries = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            owners
+                .par_iter()
+                .map(|owner| {
+                    self.contributor(owner)
+                        .map(|contributor| contributor.discover_static_dependencies())
+                })
+                .collect::<Vec<_>>()
+        });
+        for (owner, discovery) in owners.into_iter().zip(discoveries) {
+            match discovery {
+                Some(Ok(Some(packages))) => {
+                    let reported = packages
+                        .iter()
+                        .map(|package| package.package.clone())
+                        .collect::<HashSet<_>>();
+                    let expected = graph
+                        .package_task_contexts()
+                        .filter(|context| {
+                            graph.is_real_package(context.package())
+                                && context.toolchain() == Some(&owner)
+                        })
+                        .map(|context| context.package().to_string())
+                        .collect::<HashSet<_>>();
+                    result.unsupported |= reported != expected;
+                    result.packages.extend(packages);
+                }
+                Some(Ok(None)) | None => result.unsupported = true,
+                Some(Err(error)) => return Err(error.into()),
             }
         }
         result.index_inputs();
@@ -895,6 +910,7 @@ impl LazyPlan {
     /// converge, and the graph a consumer finalizes is built only after its
     /// demands have settled.
     pub async fn load(&mut self, owners: &HashSet<ToolchainId>) -> Result<PackageGraph, Error> {
+        let mut requests = Vec::new();
         for owner in owners {
             if self
                 .observations
@@ -911,8 +927,18 @@ impl LazyPlan {
                 tracing::debug!(toolchain = %owner, "load requested for an unregistered toolchain");
                 continue;
             };
-            let output = contributor.discover_packages().await?;
-            if let Some(slot) = self.observations.iter_mut().find(|(id, _)| id == owner) {
+            requests.push((owner.clone(), contributor.clone()));
+        }
+        let discoveries = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            requests
+                .par_iter()
+                .map(|(owner, contributor)| (owner.clone(), contributor.discover_packages()))
+                .collect::<Vec<_>>()
+        });
+        for (owner, output) in discoveries {
+            let output = output?;
+            if let Some(slot) = self.observations.iter_mut().find(|(id, _)| id == &owner) {
                 slot.1 = ContributorObservation::Full(output);
             }
         }
@@ -1432,10 +1458,15 @@ impl<'a> ResolvedPackageManager<'a> {
                         ContributorObservation::Full(output),
                     ));
                 }
-                for contributor in &extra_contributors {
-                    let id = contributor.id();
-                    let output = contributor.discover_packages().await?;
-                    contributor_outputs.push((id, ContributorObservation::Full(output)));
+                let native_outputs = turborepo_blocking::block_in_place(|| {
+                    use rayon::prelude::*;
+                    extra_contributors
+                        .par_iter()
+                        .map(|contributor| (contributor.id(), contributor.discover_packages()))
+                        .collect::<Vec<_>>()
+                });
+                for (id, output) in native_outputs {
+                    contributor_outputs.push((id, ContributorObservation::Full(output?)));
                 }
                 contributor_outputs
             }
