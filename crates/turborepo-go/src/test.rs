@@ -2624,6 +2624,58 @@ fn module_inputs_resolve_through_a_symlinked_repository_path() {
 
 #[cfg(unix)]
 #[test]
+fn symlinked_member_does_not_fail_large_workspace_discovery() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    root.create_dir_all().unwrap();
+    let target = root.join_components(&["services", "linked"]);
+    target.create_dir_all().unwrap();
+    std::os::unix::fs::symlink(
+        target.as_std_path(),
+        root.join_component("linked-api").as_std_path(),
+    )
+    .unwrap();
+
+    let mut layout = (0..64)
+        .map(|index| {
+            (
+                format!("services/svc{index}"),
+                format!("example.com/svc{index}"),
+                String::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    layout.push((
+        "linked-api".to_string(),
+        "example.com/linked".to_string(),
+        String::new(),
+    ));
+    write_workspace(
+        &root,
+        &layout
+            .iter()
+            .map(|(dir, module_path, contents)| {
+                (dir.as_str(), module_path.as_str(), contents.as_str())
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let workspace = discover_workspace(&root).expect("symlinked member discovery succeeds");
+    assert_eq!(workspace.modules.len(), 65);
+    let linked = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/linked")
+        .expect("linked module");
+    assert_eq!(linked.runnable_target, None);
+    assert!(linked.root_source_inputs.is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn only_members_reached_through_an_in_repository_symlink_resolve_elsewhere() {
     let tempdir = tempfile::tempdir().unwrap();
     let root = resolution_root(&tempdir).join_component("repo");
