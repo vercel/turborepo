@@ -528,7 +528,7 @@ pub(super) fn module_imports(
     module_dir: &AbsoluteSystemPath,
     probe_env: &ProbeEnv,
 ) -> Option<ModuleImports> {
-    const COMMAND: &str = "go list -e -mod=readonly -deps \
+    const COMMAND: &str = "go list -e -mod=readonly -deps -test \
                            -json=ImportPath,Module,DepOnly,Imports,TestImports,XTestImports,Error \
                            ./...";
 
@@ -539,6 +539,7 @@ pub(super) fn module_imports(
             "-e",
             "-mod=readonly",
             "-deps",
+            "-test",
             "-json=ImportPath,Module,DepOnly,Imports,TestImports,XTestImports,Error",
             "./...",
         ],
