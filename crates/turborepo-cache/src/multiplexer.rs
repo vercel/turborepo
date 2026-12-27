@@ -83,14 +83,8 @@ impl CacheMultiplexer {
         let http_cache = if use_http_cache {
             remote
                 .map(|remote| {
-                    HTTPCache::new(
-                        remote.client,
-                        opts,
-                        remote.auth,
-                        remote.credential_provider,
-                        run_events.clone(),
-                    )
-                    .map(Arc::new)
+                    HTTPCache::new(remote.client, opts, remote.session, run_events.clone())
+                        .map(Arc::new)
                 })
                 .transpose()?
         } else {
@@ -481,7 +475,7 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_analytics::{AnalyticsSink, start_analytics};
-    use turborepo_api_client::{APIAuth, APIClient, StaticCredentialProvider};
+    use turborepo_api_client::{APIAuth, APIClient, ApiSession, StaticCredentialProvider};
     use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
@@ -529,12 +523,14 @@ mod tests {
                     true,
                 )
                 .unwrap(),
-                auth: APIAuth {
-                    team_id: Some("my-team".to_string()),
-                    token: Credential::from("my-token".to_string()),
-                    team_slug: None,
-                },
-                credential_provider: Arc::new(StaticCredentialProvider),
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: Some("my-team".to_string()),
+                        token: Credential::from("my-token".to_string()),
+                        team_slug: None,
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )
@@ -580,12 +576,14 @@ mod tests {
             &root,
             Some(RemoteCache {
                 client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
-                auth: APIAuth {
-                    team_id: None,
-                    team_slug: None,
-                    token: Credential::from("token"),
-                },
-                credential_provider: Arc::new(StaticCredentialProvider),
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -619,12 +617,14 @@ mod tests {
             root,
             Some(RemoteCache {
                 client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
-                auth: APIAuth {
-                    team_id: None,
-                    team_slug: None,
-                    token: Credential::from("token"),
-                },
-                credential_provider: Arc::new(StaticCredentialProvider),
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?)
@@ -1656,8 +1656,7 @@ mod tests {
             &root,
             Some(RemoteCache {
                 client: api_client,
-                auth: api_auth,
-                credential_provider: Arc::new(StaticCredentialProvider),
+                session: ApiSession::new(api_auth, Arc::new(StaticCredentialProvider)),
             }),
             Some(run_events),
         )?;
