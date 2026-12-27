@@ -164,11 +164,6 @@ pub enum Error {
     )]
     MissingModulePath { path: String },
     #[error(
-        "could not determine complete Go imports for {path} in a large workspace. Fix the \
-         reported source errors so `go list ./...` succeeds."
-    )]
-    IncompleteModuleImports { path: String },
-    #[error(
         "duplicate Go module identity {module_path:?} (also declared at {other_manifest}). Give \
          every go.work member a unique `module` path."
     )]
