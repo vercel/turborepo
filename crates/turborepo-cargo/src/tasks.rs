@@ -278,6 +278,11 @@ pub(super) fn package_tasks_with_tests(
                 unit_members.push(name);
             }
             variant.set_expansion_parent(parent_name.clone());
+            variant.set_batch_parent(if is_integration {
+                "test:integration"
+            } else {
+                "test:unit"
+            });
             individual.push(variant);
         } else {
             children.push(variant);
