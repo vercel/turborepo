@@ -68,6 +68,10 @@ opt-level = "z"
 [profile.release-turborepo]
 inherits = "release"
 strip = true
+# -Oz codegen, and panic=abort so the binary carries no landing pads or unwind
+# tables (a panicking worker thread aborts the process instead of unwinding).
+opt-level = "z"
+panic = "abort"
 
 # `turbo trace`: the trace crates off its hot path (the parser, the flow analysis, the graph
 # and the store keep opt-level 3) are optimized for size: -3.3 MB, timing within noise.

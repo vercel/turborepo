@@ -35,3 +35,25 @@ rustflags = [
   "-Csymbol-mangling-version=v0",
   "-Clink-arg=-fuse-ld=lld"
 ]
+
+# Build std from the pinned toolchain's source so it takes the release profile's
+# size settings too; needs the `rust-src` component in rust-toolchain.toml.
+[unstable]
+build-std = ["std", "panic_abort"]
+build-std-features = ["optimize_for_size"]
+
+# Size-tuned release builds: drop DWARF unwind tables (the profile pairs this
+# with panic=abort), fold duplicate monomorphizations with lld's --icf, and
+# pack the static-pie relocations into DT_RELR instead of a full .rela.dyn.
+[target.x86_64-unknown-linux-musl]
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cforce-unwind-tables=no",
+  "-Clinker=rust-lld",
+  "-Clink-arg=--icf=all",
+  "-Clink-arg=--pack-dyn-relocs=relr"
+]
