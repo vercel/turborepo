@@ -128,7 +128,7 @@ impl PackageKey {
 fn split_nested_key(s: &str) -> Option<(&str, &str)> {
     if let Some(scoped_child_pos) = s.rfind("/@") {
         let child = &s[scoped_child_pos + 1..];
-        if child[1..].contains('/') {
+        if child[1..].matches('/').count() == 1 {
             return Some((&s[..scoped_child_pos], child));
         }
     }
@@ -553,6 +553,30 @@ mod tests {
         let key = PackageKey::parse("@babel/core/@babel/traverse");
         assert_eq!(key.name(), "@babel/traverse");
         assert_eq!(key.parent(), Some("@babel/core".to_string()));
+    }
+
+    #[test]
+    fn test_package_key_nested_under_scoped_package_child() {
+        let key = PackageKey::parse("r/@s/b/c");
+        assert_eq!(
+            key,
+            PackageKey::Nested {
+                parent: "r/@s/b".to_string(),
+                name: "c".to_string()
+            }
+        );
+        assert_eq!(key.name(), "c");
+        assert_eq!(key.parent(), Some("r/@s/b".to_string()));
+        assert_eq!(key.to_string(), "r/@s/b/c");
+
+        let key = PackageKey::parse("parent/@scope/a/b");
+        assert_eq!(key.name(), "b");
+        assert_eq!(key.parent(), Some("parent/@scope/a".to_string()));
+
+        let key = PackageKey::parse("@scope/parent/@s/b/c");
+        assert_eq!(key.name(), "c");
+        assert_eq!(key.parent(), Some("@scope/parent/@s/b".to_string()));
+        assert_eq!(key.to_string(), "@scope/parent/@s/b/c");
     }
 
     #[test]
