@@ -560,7 +560,7 @@ pub(super) fn module_imports(
         // `go list -deps` emits an error-bearing placeholder for a dependency
         // that has not been generated yet. The importing package still reports
         // that import path, so only errors on matched packages are incomplete.
-        if package.error.is_some() && !package.dep_only {
+        if package.error.is_some() {
             return None;
         }
         if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {
@@ -898,7 +898,6 @@ pub(super) fn relationships_from_mod_graph(
 /// One member's Go command output, gathered outside the validation loop so
 /// members can be probed at once.
 pub(super) enum ImportsProbe {
-    Skipped,
     Incomplete,
     Complete(ModuleImports),
 }
@@ -924,10 +923,7 @@ impl MemberProbe {
         let package_inputs = probeable.then(|| module_package_inputs(member_dir, probe_env));
         let imports = match module_imports(member_dir, probe_env) {
             Some(imports) => ImportsProbe::Complete(imports),
-            // A member whose sources are already skipped for inference must
-            // not fail authoritative discovery when its imports are invalid.
-            None if probeable => ImportsProbe::Incomplete,
-            None => ImportsProbe::Skipped,
+            None => ImportsProbe::Incomplete,
         };
         Self {
             manifest: go_mod_edit_json(repo_root, member_dir, probe_env),
@@ -1190,7 +1186,7 @@ pub(super) fn discover_workspace_with_env(
     });
     for index in module_order {
         let module = &mut modules[index];
-        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Skipped);
+        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Incomplete);
         let source = module.package_name().to_string();
         let mut relationships = std::mem::take(&mut module.relationships);
         let mut seen = relationships
@@ -1266,26 +1262,21 @@ pub(super) fn discover_workspace_with_env(
                     }
                 }
             }
-            ImportsProbe::Skipped => {}
             ImportsProbe::Incomplete => {
-                if member_paths.len() > 64 {
-                    return Err(Error::IncompleteModuleImports {
-                        path: module.manifest_path.to_string(),
-                    });
-                }
-                // Without a complete import list, treat every other member as
-                // a source dependency for hashing and affectedness. Input-only
-                // relationships avoid inventing task ordering cycles.
-                for other in &member_paths {
-                    if other == &module.module_path {
-                        continue;
-                    }
-                    let name = package_name(other).to_string();
-                    if seen.insert(name.clone()) {
-                        relationships.push(Relationship::internal_input(
-                            name,
-                            DependencyKind::Production,
-                        ));
+                // Conservative closure for small workspaces; for large ones,
+                // avoid synthesizing a quadratic relationship set.
+                if member_paths.len() <= 64 {
+                    for other in &member_paths {
+                        if other == &module.module_path {
+                            continue;
+                        }
+                        let name = package_name(other).to_string();
+                        if seen.insert(name.clone()) {
+                            relationships.push(Relationship::internal_input(
+                                name,
+                                DependencyKind::Production,
+                            ));
+                        }
                     }
                 }
             }
