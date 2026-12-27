@@ -369,7 +369,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 if !direct_child {
                     defaults.tags = None;
                 }
-                }
                 defaults.merge(processed_task_definition);
                 processed_task_definition = defaults;
             }
