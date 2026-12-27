@@ -81,13 +81,21 @@ pub fn match_tasks_against_changed_files(
         .map(|f| (f.to_unix().to_string(), changed_files.tracked.contains(f)))
         .collect();
 
+    let include_ignored = engine.task_ids().any(|task_id| {
+        engine.task_definition(task_id).is_some_and(|def| {
+            def.inputs.all_globs().next().is_some()
+                || !def.inputs.jit_globs.is_empty()
+                || !def.outputs.inclusions.is_empty()
+        })
+    });
+
     let (expanded_changed, symlinks) = if changed_unix.is_empty() {
         (Vec::new(), None)
     } else {
         let symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root());
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {
-            let (aliases, overflow) = symlinks.expand(file);
+            let (aliases, overflow) = symlinks.expand(file, include_ignored);
             if overflow {
                 return Err(AffectednessError::ConservativeSymlinkFallback);
             }
@@ -561,6 +569,66 @@ mod tests {
             result.contains_key(&tracked),
             "tracked output link must still match: {result:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_only_tasks_do_not_expand_ignored_workspace_graphs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut names = vec!["core".to_string()];
+        for layer in 1..=4 {
+            for index in 0..6 {
+                names.push(format!("l{layer}-{index}"));
+            }
+        }
+        let pkg_graph =
+            make_pkg_graph(root, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        std::fs::create_dir_all(root.join_components(&["packages", "core"]).as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["packages", "core", "index.ts"])
+                .as_std_path(),
+            "export {}",
+        )
+        .unwrap();
+        for layer in 1..=4 {
+            for index in 0..6 {
+                let name = format!("l{layer}-{index}");
+                let node_modules =
+                    root.join_components(&["packages", &name, "node_modules", "@repo"]);
+                std::fs::create_dir_all(node_modules.as_std_path()).unwrap();
+                let dependencies: Vec<String> = if layer == 1 {
+                    vec!["core".to_string()]
+                } else {
+                    (0..6).map(|dep| format!("l{}-{dep}", layer - 1)).collect()
+                };
+                for dep in dependencies {
+                    let target = format!("../../../{}", dep);
+                    std::os::unix::fs::symlink(
+                        target,
+                        node_modules.join_component(&dep).as_std_path(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let tasks: Vec<(TaskId<'static>, TaskDefinition)> = names
+            .iter()
+            .map(|name| {
+                let id: TaskId<'static> =
+                    TaskId::new(Box::leak(name.clone().into_boxed_str()), "build");
+                (id, TaskDefinition::default())
+            })
+            .collect();
+        let engine = make_engine(&tasks);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/core/index.ts"]),
+        )
+        .unwrap();
+        assert!(result.contains_key(&TaskId::new("core", "build")));
+        assert!(!result.contains_key(&TaskId::new("l4-0", "build")));
     }
 
     #[cfg(unix)]

@@ -215,7 +215,7 @@ impl SymlinkIndex {
     /// repository-contained symlinks, plus a flag asking callers to select
     /// conservatively when resolution failed or expansion exceeded its state
     /// budget.
-    pub fn expand(&self, changed: &str) -> (Vec<SymlinkAlias>, bool) {
+    pub fn expand(&self, changed: &str, include_ignored: bool) -> (Vec<SymlinkAlias>, bool) {
         if self.ambiguous {
             return (Vec::new(), true);
         }
@@ -234,7 +234,9 @@ impl SymlinkIndex {
                 };
                 if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                     aliases.push(alias.clone());
-                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
+                        && (!alias.ignored || include_ignored)
+                    {
                         queue.push_back((alias.path, Vec::new(), alias.descendants, alias.ignored));
                     }
                 }
@@ -277,7 +279,9 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
+                            && (!alias.ignored || include_ignored)
+                        {
                             queue.push_back((
                                 alias.path,
                                 next_used.clone(),
@@ -317,7 +321,9 @@ impl SymlinkIndex {
                     };
                     if seen_aliases.insert((alias.path.clone(), true, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert((alias.path.clone(), true, alias.ignored)) {
+                        if queued.insert((alias.path.clone(), true, alias.ignored))
+                            && (!alias.ignored || include_ignored)
+                        {
                             queue.push_back((alias.path, next_used.clone(), true, alias.ignored));
                         }
                     }
