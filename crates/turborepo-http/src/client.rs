@@ -163,8 +163,8 @@ impl ClientConfig {
     /// own.
     pub fn build_with(&self, builder: ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
         // Make sure rustls can verify P-521 certificate chains before building
-        // anything: ring on its own cannot, which breaks servers behind a P-521
-        // issuer. See `ensure_crypto_provider`.
+        // anything: the default provider must support them for servers behind a
+        // P-521 issuer. See `ensure_crypto_provider`.
         #[cfg(feature = "rustls-tls")]
         crate::ensure_crypto_provider();
 

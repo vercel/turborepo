@@ -164,7 +164,7 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 base64 = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }

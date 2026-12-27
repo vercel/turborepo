@@ -1,27 +1,15 @@
 //! Process-wide rustls crypto provider configuration.
 //!
-//! rustls' default `ring` crypto provider has no support for P-521
-//! (`secp521r1`) ECDSA at all. As a result, any TLS certificate chain that
-//! contains a P-521 issuer is rejected during verification with
-//! `UnsupportedSignatureAlgorithmForPublicKeyContext`, even though curl, Node,
-//! and the OS-native TLS stacks happily accept the same chain. This shows up in
-//! the wild against remote caches behind Cloudflare Zero Trust / WARP TLS
-//! inspection, where the inspecting CA is a P-521 ECDSA certificate (see
+//! The process installs the `aws-lc-rs` provider as its rustls default. It
+//! supports P-521 (`secp521r1`) ECDSA certificate chains natively, which the
+//! `ring` provider cannot verify; without it a chain with a P-521 issuer fails
+//! with `UnsupportedSignatureAlgorithmForPublicKeyContext` behind TLS
+//! inspection setups such as Cloudflare Zero Trust / WARP (see
 //! <https://github.com/vercel/turborepo/issues/13035>).
-//!
-//! `ring` cannot verify P-521 signatures, so we install a process-wide
-//! `CryptoProvider` that keeps `ring` for everything it already does and only
-//! borrows the P-521 certificate-signature verification algorithms from
-//! `aws-lc-rs`. This is the narrowest change that fixes the chain while leaving
-//! cipher suites, key exchange, and handshake signing untouched.
 
 use std::sync::Once;
 
-use rustls::{
-    SignatureScheme,
-    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
-    pki_types::SignatureVerificationAlgorithm,
-};
+use rustls::crypto::CryptoProvider;
 
 static INSTALL: Once = Once::new();
 
@@ -40,51 +28,6 @@ pub fn ensure_crypto_provider() {
         }
         // Ignore the error: the only failure mode is that another thread
         // installed a default between the check above and here, which is fine.
-        let _ = provider_with_p521().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
-}
-
-/// Builds a `ring`-based provider whose certificate signature verification
-/// algorithms are augmented with the aws-lc-rs P-521 implementations.
-fn provider_with_p521() -> CryptoProvider {
-    let base = rustls::crypto::ring::default_provider();
-    CryptoProvider {
-        signature_verification_algorithms: signature_algorithms_with_p521(
-            base.signature_verification_algorithms,
-        ),
-        ..base
-    }
-}
-
-/// Returns `ring`'s supported signature algorithms with the three P-521 ECDSA
-/// verification algorithms (SHA-256/384/512) added. `ring` never supplies P-521
-/// algorithms, so these are purely additive.
-fn signature_algorithms_with_p521(
-    ring_algs: WebPkiSupportedAlgorithms,
-) -> WebPkiSupportedAlgorithms {
-    const P521_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
-        webpki::aws_lc_rs::ECDSA_P521_SHA256,
-        webpki::aws_lc_rs::ECDSA_P521_SHA384,
-        webpki::aws_lc_rs::ECDSA_P521_SHA512,
-    ];
-
-    // `all` is used to verify signatures within the certificate chain (the
-    // P-521 issuer case from the bug report).
-    let mut all: Vec<&'static dyn SignatureVerificationAlgorithm> = ring_algs.all.to_vec();
-    all.extend_from_slice(P521_ALGS);
-
-    // `mapping` is used to verify the server's handshake signature, keyed by the
-    // TLS `SignatureScheme`. Add P-521 so endpoints presenting a P-521 leaf can
-    // complete the handshake too. ECDSA_NISTP521_SHA512 is the only ECDSA P-521
-    // scheme defined by TLS.
-    let mut mapping = ring_algs.mapping.to_vec();
-    mapping.push((
-        SignatureScheme::ECDSA_NISTP521_SHA512,
-        const { &[webpki::aws_lc_rs::ECDSA_P521_SHA512] },
-    ));
-
-    WebPkiSupportedAlgorithms {
-        all: Box::leak(all.into_boxed_slice()),
-        mapping: Box::leak(mapping.into_boxed_slice()),
-    }
 }

@@ -19,7 +19,7 @@ test-support = []
 [dependencies]
 hex = { workspace = true }
 reqwest = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
@@ -31,6 +31,8 @@ url = { workspace = true }
 [dev-dependencies]
 # Proves a body the server encoded still reaches the digest as it arrived.
 reqwest = { workspace = true, features = ["gzip"] }
+# Negative control for P-521 chains: an unaugmented ring provider cannot verify them.
+rustls = { workspace = true, features = ["ring", "std"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",
