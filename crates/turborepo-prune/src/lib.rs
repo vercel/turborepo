@@ -1150,23 +1150,28 @@ impl Prune {
         }
         let metadata = original_dir.symlink_metadata()?;
         let target_dir = self.full_directory.resolve(package_directory);
+        verify_output_destination(&self.full_directory, &target_dir)?;
         target_dir
-            .create_dir_all_with_permissions(metadata.permissions())
+            .create_dir_all_with_permissions_under(&self.full_directory, metadata.permissions())
             .map_err(|source| crate::Error::Io {
                 operation: "copy_package_dir",
                 source,
             })?;
+        verify_output_destination(&self.full_directory, &target_dir)?;
 
         self.copy_plan().copy(&original_dir, &target_dir)?;
 
         if self.docker {
-            let docker_package_dir = self.docker_directory().resolve(package_directory);
+            let docker_directory = self.docker_directory();
+            let docker_package_dir = docker_directory.resolve(package_directory);
+            verify_output_destination(&docker_directory, &docker_package_dir)?;
             docker_package_dir
                 .ensure_dir()
                 .map_err(|source| crate::Error::Io {
                     operation: "copy_package_dir",
                     source,
                 })?;
+            verify_output_destination(&docker_directory, &docker_package_dir)?;
             if let Some(manifest_name) = abs_manifest_path.file_name() {
                 copy::copy_file(
                     &abs_manifest_path,
@@ -1204,23 +1209,28 @@ impl Prune {
             })?;
         let metadata = original_dir.symlink_metadata()?;
         let target_dir = self.full_directory.resolve(workspace_directory);
+        verify_output_destination(&self.full_directory, &target_dir)?;
         target_dir
-            .create_dir_all_with_permissions(metadata.permissions())
+            .create_dir_all_with_permissions_under(&self.full_directory, metadata.permissions())
             .map_err(|source| crate::Error::Io {
                 operation: "copy_workspace",
                 source,
             })?;
+        verify_output_destination(&self.full_directory, &target_dir)?;
 
         self.copy_plan().copy(&original_dir, &target_dir)?;
 
         if self.docker {
-            let docker_workspace_dir = self.docker_directory().resolve(workspace_directory);
+            let docker_directory = self.docker_directory();
+            let docker_workspace_dir = docker_directory.resolve(workspace_directory);
+            verify_output_destination(&docker_directory, &docker_workspace_dir)?;
             docker_workspace_dir
                 .ensure_dir()
                 .map_err(|source| crate::Error::Io {
                     operation: "copy_workspace",
                     source,
                 })?;
+            verify_output_destination(&docker_directory, &docker_workspace_dir)?;
             let docker_package_json = docker_workspace_dir.join_component(definition_name);
             copy::copy_file(&package_json_path, docker_package_json)?;
             self.create_docker_bin_stubs(
@@ -2868,6 +2878,104 @@ mod tests {
                 std::fs::read_to_string(&external_target).unwrap(),
                 "do-not-overwrite",
                 "external symlink target was modified for {symlink_rel} (docker={docker})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_rejects_workspace_output_dir_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cases: &[(&str, bool)] = &[
+            ("out/apps/web", false),
+            ("out/full/apps/web", true),
+            ("out/json/apps/web", true),
+        ];
+
+        for &(symlink_rel, docker) in cases {
+            let repo_dir = tempfile::tempdir().unwrap();
+            let outside_dir = tempfile::tempdir().unwrap();
+            let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+            let external_dir = outside_dir.path().join("private");
+            std::fs::create_dir(&external_dir).unwrap();
+            std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let sentinel = external_dir.join("secret.txt");
+            std::fs::write(&sentinel, "private").unwrap();
+
+            repo_root
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+                .unwrap();
+            repo_root
+                .join_component("vlt.json")
+                .create_with_contents(r#"{"workspaces": ["apps/*"]}"#)
+                .unwrap();
+            repo_root
+                .join_component("turbo.json")
+                .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+                .unwrap();
+            repo_root
+                .join_component("vlt-lock.json")
+                .create_with_contents(
+                    r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#,
+                )
+                .unwrap();
+            let app_dir = repo_root.join_components(&["apps", "web"]);
+            app_dir.create_dir_all().unwrap();
+            app_dir
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "web", "version": "1.0.0"}"#)
+                .unwrap();
+
+            let link_path = repo_dir.path().join(symlink_rel);
+            if let Some(parent) = link_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&external_dir, &link_path).unwrap();
+
+            let input = PruneInput {
+                repo_root: repo_root.clone(),
+                scope: vec!["web".to_string()],
+                docker,
+                output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+                use_gitignore: false,
+                production: false,
+                allow_missing_package_manager: false,
+                future_flags: FutureFlags::default(),
+                color_config: ColorConfig::new(true),
+                root_turbo_json_path: repo_root.join_component("turbo.json"),
+                root_config: None,
+            };
+            let result = crate::prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "expected prune (docker={docker}) to reject symlink at {symlink_rel}"
+            );
+            let mode = std::fs::metadata(&external_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "external directory permissions changed for {symlink_rel} (docker={docker})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).unwrap(),
+                "private",
+                "external directory was modified for {symlink_rel} (docker={docker})"
             );
         }
     }
