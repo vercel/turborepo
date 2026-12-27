@@ -22,6 +22,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use turborepo_trace_core::{DirCache, Fsx, UncertaintyKind, fsx};
@@ -56,8 +57,9 @@ pub struct Rule {
     pub prereqs: Vec<String>,
     /// Order-only prerequisites (after `|`).
     pub order_only: Vec<String>,
-    /// Raw recipe lines (prefix removed, continuations kept as `\` + newline).
-    pub recipe: Vec<String>,
+    /// Raw recipe lines (prefix removed, continuations kept as `\` + newline),
+    /// shared by every target of the rule that contributed them.
+    pub recipe: Arc<Vec<String>>,
     /// `::` rule.
     pub double_colon: bool,
     /// A pattern rule (`%` in the targets).
@@ -211,6 +213,7 @@ pub fn parse_file(fs: &Fsx, path: &Path) -> Db {
         cond: Vec::new(),
         prefix: '\t',
         cur_rules: Vec::new(),
+        pending_recipe: Vec::new(),
         stack: Vec::new(),
         visits: 0,
         bytes: 0,
@@ -218,6 +221,7 @@ pub fn parse_file(fs: &Fsx, path: &Path) -> Db {
         incomplete: false,
     };
     p.include(path, 0, true);
+    p.end_recipe();
     if !p.cond.is_empty() {
         p.db.issue(UncertaintyKind::ParseIncomplete, "missing `endif`");
     }
@@ -240,6 +244,7 @@ pub fn parse_str(path: &Path, src: &str) -> Db {
         cond: Vec::new(),
         prefix: '\t',
         cur_rules: Vec::new(),
+        pending_recipe: Vec::new(),
         stack: vec![path.to_path_buf()],
         visits: 1,
         bytes: src.len().min(MAX_PARSE_BYTES),
@@ -250,6 +255,7 @@ pub fn parse_str(path: &Path, src: &str) -> Db {
         p.note_incomplete("make parse byte limit");
     }
     p.text(src, 0);
+    p.end_recipe();
     db
 }
 
@@ -259,6 +265,8 @@ struct Parser<'d> {
     prefix: char,
     /// Rules receiving recipe lines.
     cur_rules: Vec<usize>,
+    /// Recipe lines of the current recipe block, shared when it ends.
+    pending_recipe: Vec<String>,
     /// Files being read (cycle guard).
     stack: Vec<PathBuf>,
     /// Include attempts so far, shared by the whole parse.
@@ -343,12 +351,30 @@ impl Parser<'_> {
         self.db
             .vars
             .insert("MAKEFILE_LIST".into(), Var::simple(list));
-        let saved = std::mem::take(&mut self.cur_rules);
+        let saved_rules = std::mem::take(&mut self.cur_rules);
+        let saved_recipe = std::mem::take(&mut self.pending_recipe);
         self.text(&text, depth);
-        self.cur_rules = saved;
-        self.cur_rules.clear();
+        self.end_recipe();
+        self.cur_rules = saved_rules;
+        self.pending_recipe = saved_recipe;
+        self.end_recipe();
         self.stack.pop();
         true
+    }
+
+    /// Finishes the current recipe block, sharing its lines across every rule
+    /// the recipe belongs to.
+    fn end_recipe(&mut self) {
+        if self.cur_rules.is_empty() {
+            self.pending_recipe.clear();
+            return;
+        }
+        let lines = Arc::new(std::mem::take(&mut self.pending_recipe));
+        for r in std::mem::take(&mut self.cur_rules) {
+            if let Some(rule) = self.db.rules.get_mut(r) {
+                rule.recipe = Arc::clone(&lines);
+            }
+        }
     }
 
     /// Whether the current line is skipped. Does not allocate.
@@ -395,9 +421,9 @@ impl Parser<'_> {
                     body.push_str(next.strip_prefix(self.prefix).unwrap_or(next));
                 }
                 if let Some(ctx) = self.active() {
+                    self.pending_recipe.push(body);
                     for &r in &self.cur_rules {
                         if let Some(rule) = self.db.rules.get_mut(r) {
-                            rule.recipe.push(body.clone());
                             for c in &ctx {
                                 push_issue(&mut rule.issues, c.clone());
                             }
@@ -442,7 +468,7 @@ impl Parser<'_> {
                     body.push(l);
                 }
                 if let Some(ctx) = self.active() {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let header = def_rest.trim();
                     let (name, op) = match header.rfind(['=']) {
                         Some(_) => {
@@ -466,12 +492,12 @@ impl Parser<'_> {
             let Some(ctx) = self.active() else { continue };
             match word {
                 "include" | "-include" | "sinclude" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.include_directive(word, rest, depth, &ctx);
                     continue;
                 }
                 "vpath" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.db.issue(
                         UncertaintyKind::UnsupportedSyntax,
                         "vpath: prerequisites may be found in other directories",
@@ -479,7 +505,7 @@ impl Parser<'_> {
                     continue;
                 }
                 "undefine" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let (_, w, r) = strip_modifiers(t);
                     let n = if w == "undefine" { r } else { rest };
                     let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
@@ -488,7 +514,7 @@ impl Parser<'_> {
                     continue;
                 }
                 "load" | "-load" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.db
                         .issue(UncertaintyKind::UnsupportedSyntax, "load: make extension");
                     continue;
@@ -511,7 +537,7 @@ impl Parser<'_> {
                     op_start,
                     op,
                 } => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let name = &body[..name_end];
                     let value = body[op_start + op.len()..].trim_start();
                     self.assign(name, op, value, &mods, ctx, false);
@@ -520,7 +546,7 @@ impl Parser<'_> {
                     self.rule(body, colon, double, ctx);
                 }
                 LineKind::Other => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     if mods.iter().any(|m| m == "export" || m == "unexport") {
                         // `export VAR1 VAR2`.
                         let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
@@ -568,7 +594,7 @@ impl Parser<'_> {
     fn conditional(&mut self, word: &str, rest: &str) {
         match word {
             "endif" => {
-                self.cur_rules.clear();
+                self.end_recipe();
                 if self.cond.pop().is_none() {
                     self.db
                         .issue(UncertaintyKind::ParseIncomplete, "extraneous `endif`");
@@ -902,7 +928,7 @@ impl Parser<'_> {
                     });
                 }
                 // A target-specific variable line does not start a recipe context.
-                self.cur_rules.clear();
+                self.end_recipe();
                 return;
             }
         }
@@ -992,7 +1018,7 @@ impl Parser<'_> {
                 }
                 _ => {}
             }
-            self.cur_rules.clear();
+            self.end_recipe();
             return;
         }
         // Old-style suffix rule: `.c.o:` → `%.o: %.c`, `.c:` → `%: %.c`.
@@ -1009,11 +1035,11 @@ impl Parser<'_> {
         if self.db.rules.len() >= MAX_RULES {
             self.db
                 .issue(UncertaintyKind::ParseIncomplete, "too many make rules");
-            self.cur_rules.clear();
+            self.end_recipe();
             return;
         }
-        let recipe: Vec<String> = inline.into_iter().collect();
-        self.cur_rules.clear();
+        let inline: Vec<String> = inline.into_iter().collect();
+        self.end_recipe();
         match tpat {
             Some(tp) if !pattern => {
                 // Static pattern rule: one rule per target.
@@ -1026,7 +1052,7 @@ impl Parser<'_> {
                         targets: vec![t.clone()],
                         prereqs: prereqs.iter().map(|p| subst_stem(p, &stem)).collect(),
                         order_only: order_only.iter().map(|p| subst_stem(p, &stem)).collect(),
-                        recipe: recipe.clone(),
+                        recipe: Arc::default(),
                         double_colon: double,
                         pattern: false,
                         stem: Some(stem),
@@ -1050,7 +1076,7 @@ impl Parser<'_> {
                     targets,
                     prereqs,
                     order_only,
-                    recipe,
+                    recipe: Arc::default(),
                     double_colon: double,
                     pattern,
                     stem: None,
@@ -1060,6 +1086,7 @@ impl Parser<'_> {
                 self.push_rule(rule);
             }
         }
+        self.pending_recipe = inline;
     }
 
     fn push_rule(&mut self, r: Rule) {
@@ -1347,7 +1374,7 @@ mod tests {
         assert_eq!(val(&d, "SRCS"), "a.c b.c");
         assert_eq!(val(&d, "X"), "a#b");
         assert_eq!(val(&d, "RECIPE"), "\techo one\n\techo two");
-        assert_eq!(d.rules[0].recipe, vec!["@echo hi".to_string()]);
+        assert_eq!(*d.rules[0].recipe, vec!["@echo hi".to_string()]);
     }
 
     #[test]
@@ -1400,7 +1427,7 @@ mod tests {
              build\n",
         );
         assert_eq!(d.default_goal().as_deref(), Some("build"));
-        assert_eq!(d.rules[0].recipe, vec![" go test ./...".to_string()]);
+        assert_eq!(*d.rules[0].recipe, vec![" go test ./...".to_string()]);
     }
 
     #[test]
