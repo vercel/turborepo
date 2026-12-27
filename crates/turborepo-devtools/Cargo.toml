@@ -16,7 +16,7 @@ futures = { workspace = true }
 tokio = { workspace = true, features = ["full", "sync"] }
 
 # Web server + WebSocket
-axum = { workspace = true, features = ["ws"] }
+axum = { workspace = true, features = ["http1", "query", "ws"] }
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }

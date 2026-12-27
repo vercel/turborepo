@@ -752,9 +752,7 @@ mod test {
             }),
         );
 
-        let server_fut = tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming(stream);
+        let server_fut = tonic::transport::Server::builder().serve_with_incoming(service, stream);
 
         let tmp_dir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();

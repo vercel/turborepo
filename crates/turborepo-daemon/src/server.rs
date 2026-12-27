@@ -253,8 +253,7 @@ where
                 // maximum time we will wait for a response, regardless of the client's
                 // preferences. it cannot be exceeded.
                 .timeout(REQUEST_TIMEOUT)
-                .add_service(service)
-                .serve_with_incoming_shutdown(stream, shutdown_fut)
+                .serve_with_incoming_shutdown(service, stream, shutdown_fut)
         };
         // Wait for the server to exit.
         // This can be triggered by timeout, root watcher, or an RPC
@@ -878,10 +877,13 @@ mod test {
 
         let server_handle = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(crate::proto::turbod_server::TurbodServer::new(inner))
-                .serve_with_incoming_shutdown(incoming, async move {
-                    let _ = shutdown_rx.recv().await;
-                }),
+                .serve_with_incoming_shutdown(
+                    crate::proto::turbod_server::TurbodServer::new(inner),
+                    incoming,
+                    async move {
+                        let _ = shutdown_rx.recv().await;
+                    },
+                ),
         );
 
         let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
