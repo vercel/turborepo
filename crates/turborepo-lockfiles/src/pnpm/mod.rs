@@ -22,6 +22,11 @@ pub enum Error {
         name: String,
         version: String,
     },
+    #[error(
+        "The pnpm lockfile expands shared package metadata into {spent} bytes of snapshot \
+         entries, past the {limit} a document its size can hold"
+    )]
+    SnapshotMetadataExpansion { spent: usize, limit: usize },
     #[error(transparent)]
     NextFormat(#[from] NextFormatError),
 }

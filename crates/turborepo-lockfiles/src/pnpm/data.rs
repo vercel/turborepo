@@ -1812,8 +1812,53 @@ fn parse_override_selector(selector: &str) -> crate::ChangedOverride {
     }
 }
 
+/// Bytes the view copies out of one package entry into every snapshot that
+/// shares it. Each snapshot of a package resolves to that package's `packages`
+/// entry, so a small document with one large entry and many peer-suffixed
+/// snapshots would otherwise allocate θ(N×M) memory.
+fn package_metadata_bytes(info: &PackageSnapshot) -> usize {
+    let resolution = &info.resolution;
+    let mut bytes = info
+        .name
+        .as_deref()
+        .map_or(0, str::len)
+        .saturating_add(info.version.as_deref().map_or(0, str::len))
+        .saturating_add(resolution.integrity.as_deref().map_or(0, str::len));
+    bytes = bytes.saturating_add(if let Some(tarball) = &resolution.tarball {
+        tarball.len()
+    } else if let Some(directory) = &resolution.directory {
+        "directory:".len() + directory.len()
+    } else if let Some(repo) = &resolution.repo {
+        "git+".len() + repo.len() + 1 + resolution.commit.as_deref().map_or(0, str::len)
+    } else if let Some(kind) = &resolution.type_field {
+        let path = resolution
+            .other
+            .get("path")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .unwrap_or("");
+        kind.len() + 1 + path.len()
+    } else {
+        0
+    });
+    for key in ["os", "cpu", "libc"] {
+        bytes = bytes.saturating_add(match info.other.get(key) {
+            Some(serde_yaml_ng::Value::String(value)) => value.len(),
+            Some(serde_yaml_ng::Value::Sequence(values)) => values
+                .iter()
+                .filter_map(serde_yaml_ng::Value::as_str)
+                .map(str::len)
+                .fold(0, usize::saturating_add),
+            _ => 0,
+        });
+    }
+    bytes
+}
+
+/// Metadata bytes the view may copy per byte of lockfile document it reads.
+const METADATA_EXPANSION_BUDGET_FACTOR: usize = 32;
+
 impl PnpmLockfile {
-    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+    pub(crate) fn diff_view(&self) -> Result<crate::diff::LockfileView, crate::Error> {
         use crate::diff::{
             LockfileView, ViewCatalogEntry, ViewDepKind, ViewEdge, ViewFlags, ViewImporter,
             ViewMeta, ViewPackage, ViewPlatform, ViewTarget, join_importer_path, pnpm_patch_hash,
@@ -1905,16 +1950,40 @@ impl PnpmLockfile {
             }
         };
 
-        let package_from_snapshot = |id: &str,
-                                     snapshot: &PackageSnapshotV7,
-                                     info: Option<&PackageSnapshot>|
-         -> ViewPackage {
+        let mut declared = 0usize;
+        if let Some(packages) = &self.packages {
+            for (key, info) in packages {
+                declared = declared
+                    .saturating_add(key.len())
+                    .saturating_add(package_metadata_bytes(info));
+            }
+        }
+        if let Some(snapshots) = &self.snapshots {
+            for key in snapshots.keys() {
+                declared = declared.saturating_add(key.len());
+            }
+        }
+        let limit = declared.saturating_mul(METADATA_EXPANSION_BUDGET_FACTOR);
+        let mut metadata_spent = 0usize;
+
+        let mut package_from_snapshot = |id: &str,
+                                         snapshot: &PackageSnapshotV7,
+                                         info: Option<&PackageSnapshot>|
+         -> Result<ViewPackage, crate::Error> {
             let (mut name, mut version) = parse_name_version(id);
             let mut integrity = None;
             let mut resolution = None;
             let mut platform = ViewPlatform::default();
             let mut flags = ViewFlags::default();
             if let Some(info) = info {
+                metadata_spent = metadata_spent.saturating_add(package_metadata_bytes(info));
+                if metadata_spent > limit {
+                    return Err(super::Error::SnapshotMetadataExpansion {
+                        spent: metadata_spent,
+                        limit,
+                    }
+                    .into());
+                }
                 if let Some(n) = &info.name {
                     name = n.clone();
                 }
@@ -1979,7 +2048,7 @@ impl PnpmLockfile {
                     });
                 }
             }
-            pkg
+            Ok(pkg)
         };
 
         let mut packages = Vec::new();
@@ -1991,7 +2060,7 @@ impl PnpmLockfile {
                     .unwrap_or_else(|_| key.clone());
                 covered.insert(package_key.clone());
                 let info = self.get_packages(&package_key);
-                packages.push(package_from_snapshot(&normalize_id(key), snapshot, info));
+                packages.push(package_from_snapshot(&normalize_id(key), snapshot, info)?);
             }
             if let Some(entries) = &self.packages {
                 for (key, info) in entries {
@@ -2007,7 +2076,7 @@ impl PnpmLockfile {
                             transitive_peer_dependencies: None,
                         },
                         Some(info),
-                    ));
+                    )?);
                 }
             }
         } else if let Some(entries) = &self.packages {
@@ -2016,7 +2085,7 @@ impl PnpmLockfile {
                     &normalize_id(key),
                     &info.snapshot,
                     Some(info),
-                ));
+                )?);
             }
         }
 
@@ -2118,7 +2187,12 @@ impl PnpmLockfile {
                     .insert(selector.clone(), patch.hash().to_string());
             }
         }
-        LockfileView::from_parts(packages, importers, Default::default(), meta)
+        Ok(LockfileView::from_parts(
+            packages,
+            importers,
+            Default::default(),
+            meta,
+        ))
     }
 }
 
@@ -4947,5 +5021,46 @@ snapshots:
             crate::all_transitive_closures_sorted(&lockfile, lockfile.test_workspaces(), false)
                 .unwrap();
         assert_eq!(closures["apps/web"], vec![std::sync::Arc::new(package)]);
+    }
+
+    fn peer_variant_lockfile(variants: usize, metadata_bytes: usize) -> String {
+        let integrity = "a".repeat(metadata_bytes);
+        let mut yaml = format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  foo@1.0.0:\n    \
+             resolution: {{integrity: {integrity}}}\nsnapshots:\n"
+        );
+        for variant in 0..variants {
+            yaml.push_str(&format!("  foo@1.0.0(peer{variant}@1.0.0): {{}}\n"));
+        }
+        yaml
+    }
+
+    #[test]
+    fn refuses_peer_variants_that_expand_shared_metadata_past_the_budget() {
+        const VARIANTS: usize = 2_000;
+        let yaml = peer_variant_lockfile(VARIANTS, 64 * 1024);
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let error = crate::view(&lockfile).unwrap_err();
+        let crate::Error::Pnpm(crate::pnpm::Error::SnapshotMetadataExpansion { spent, limit }) =
+            error
+        else {
+            panic!("{error}");
+        };
+        assert!(spent > limit, "{spent} metadata bytes within {limit}");
+    }
+
+    #[test]
+    fn peer_variants_keep_shared_metadata_within_the_budget() {
+        const VARIANTS: usize = 1_000;
+        let yaml = peer_variant_lockfile(VARIANTS, 64);
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let view = crate::view(&lockfile).unwrap();
+        assert_eq!(view.packages().len(), VARIANTS);
+        let expected = "a".repeat(64);
+        assert!(
+            view.packages()
+                .iter()
+                .all(|pkg| pkg.integrity.as_deref() == Some(expected.as_str()))
+        );
     }
 }
