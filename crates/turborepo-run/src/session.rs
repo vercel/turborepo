@@ -222,15 +222,6 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// Reduce a URL to its origin before writing it to a log message, dropping
-/// userinfo, path, query, and fragment.
-fn loggable_origin(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(url) => url.origin().ascii_serialization(),
-        Err(_) => "<invalid URL>".to_string(),
-    }
-}
-
 /// Whether a command must reject observability configuration that the future
 /// flag does not enable. This is shared by every command, including commands
 /// that stop before opening a session.
@@ -502,11 +493,10 @@ impl RunSession {
                     let api_url = &opts.api_client_opts.api_url;
                     if !origins_match(endpoint, api_url) {
                         tracing::warn!(
-                            "use_remote_cache_token is enabled but the OTEL endpoint origin ({}) \
-                             does not match the API URL origin ({}). Skipping cache token \
-                             injection to prevent sending credentials to an unrelated endpoint.",
-                            loggable_origin(endpoint),
-                            loggable_origin(api_url)
+                            "use_remote_cache_token is enabled but the OTEL endpoint is not an \
+                             allowed match for the API URL. Both URLs must be valid, share an \
+                             origin, and contain no userinfo. Skipping cache token injection to \
+                             prevent sending credentials to an unrelated endpoint."
                         );
                         return None;
                     }
@@ -595,27 +585,5 @@ impl RunSession {
 
     pub(crate) async fn resolve_remote_cache_status(&mut self) -> RemoteCacheStatus {
         self.cache.resolve_remote_cache_status().await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::loggable_origin;
-
-    #[test]
-    fn loggable_origin_drops_credentials_and_paths() {
-        assert_eq!(
-            loggable_origin("https://user:pass@otel.example:4318/v1/metrics?token=secret#frag"),
-            "https://otel.example:4318"
-        );
-        assert_eq!(
-            loggable_origin("https://api.vercel.com/query?token=secret"),
-            "https://api.vercel.com"
-        );
-    }
-
-    #[test]
-    fn loggable_origin_hides_invalid_urls() {
-        assert_eq!(loggable_origin("not a url?token=secret"), "<invalid URL>");
     }
 }
