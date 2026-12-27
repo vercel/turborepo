@@ -20,6 +20,10 @@ use turborepo_types::{
 
 use crate::{Built, TaskGraph};
 
+const GLOB_META: [char; 13] = [
+    '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum AffectednessError {
     #[error("engine task refers to unknown package {0}")]
@@ -138,11 +142,8 @@ pub fn match_tasks_against_changed_files(
             idx
         };
         if has_explicit_inputs {
-            const GLOB_CHARS: [char; 13] = [
-                '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
-            ];
             for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
-                if pattern.contains(GLOB_CHARS) {
+                if pattern_has_glob_meta(pattern) {
                     if let Some(root) =
                         scan_root_for_pattern(pkg_dep_graph.repo_root().as_std_path(), pattern)
                     {
@@ -267,12 +268,23 @@ pub fn match_tasks_against_changed_files(
     Ok(matched)
 }
 
+fn pattern_has_glob_meta(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if GLOB_META.contains(&ch) {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> Option<String> {
-    const GLOB_CHARS: [char; 13] = [
-        '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
-    ];
     let pattern = unescape_literal_path(pattern);
-    let cut = pattern.find(GLOB_CHARS).unwrap_or(pattern.len());
+    let cut = pattern.find(GLOB_META).unwrap_or(pattern.len());
     let prefix = &pattern[..cut];
     let ends_component = cut == pattern.len() || prefix.ends_with('/');
     let mut parts: Vec<&str> = prefix
