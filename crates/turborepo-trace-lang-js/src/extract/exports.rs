@@ -568,34 +568,13 @@ fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
 /// Matching delimiter indexes (`NONE` for other tokens), or `None` if
 /// unbalanced.
 fn mates(t: &[Token]) -> Option<Vec<u32>> {
-    let mut mate = vec![NONE; t.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, tok) in t.iter().enumerate() {
-        let open = match tok.kind {
-            TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                stack.push(i);
-                continue;
-            }
-            TokKind::RParen => TokKind::LParen,
-            TokKind::RBracket => TokKind::LBracket,
-            TokKind::RBrace => TokKind::LBrace,
-            TokKind::TemplateTail => TokKind::TemplateHead,
-            TokKind::TemplateMiddle => {
-                if t[*stack.last()?].kind != TokKind::TemplateHead {
-                    return None;
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        let o = stack.pop()?;
-        if t[o].kind != open {
-            return None;
-        }
-        mate[o] = i as u32;
-        mate[i] = o as u32;
-    }
-    stack.is_empty().then_some(mate)
+    crate::lexer::PAIRED_BRACKETS
+        .mates(t.len(), |i| t[i].kind)
+        .map(|m| {
+            m.into_iter()
+                .map(|m| m.map_or(NONE, |x| x as u32))
+                .collect()
+        })
 }
 
 struct Scanner<'s> {

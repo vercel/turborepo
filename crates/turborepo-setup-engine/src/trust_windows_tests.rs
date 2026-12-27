@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use turborepo_tool_install::{EnvKey, UserStore};
 
 use super::*;
-use crate::commands::setup::dacl::{
+use crate::dacl::{
     self,
     tests::{icacls, junction},
 };

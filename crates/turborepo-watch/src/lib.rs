@@ -1213,7 +1213,9 @@ mod test {
                 completion: Arc::new(Mutex::new(None)),
             },
             run_task: tokio::spawn(async {
-                Err(turborepo_run::Error::ManagedTools("run turbo setup".into()))
+                Err(turborepo_run::Error::ManagedTools(
+                    turborepo_run::ManagedError::SetupRequired,
+                ))
             }),
         });
         let failures: Vec<_> = lifecycle

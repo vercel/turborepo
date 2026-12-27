@@ -11,7 +11,7 @@ use turborepo_setup::{
 use super::*;
 use crate::commands::{
     exec,
-    managed::{ManagedTools, context},
+    managed::{ManagedTools, context, inspect},
     setup::authorization::{Authorization, Error as AuthorizationError},
 };
 
@@ -207,7 +207,7 @@ echo "host-node-ran:$*"
             .unwrap()
             .starts_with(installed.bin.to_str().unwrap())
     );
-    let managed_run = ManagedTools::inspect(
+    let managed_run = inspect(
         root,
         &root.join("turbo.json"),
         true,
@@ -248,7 +248,7 @@ echo "host-node-ran:$*"
 "#,
     );
     assert!(
-        ManagedTools::inspect(
+        inspect(
             root,
             &root.join("turbo.json"),
             true,
@@ -283,7 +283,7 @@ echo "host-node-ran:$*"
     let (code, _) = run_host_setup(&f, server.origin(), FROZEN, host_config.clone()).unwrap();
     assert_eq!(code, 0);
     assert_eq!(server.hits(), 2); // Still 0 additional downloads!
-    let managed_run_patched = ManagedTools::inspect(
+    let managed_run_patched = inspect(
         root,
         &root.join("turbo.json"),
         true,

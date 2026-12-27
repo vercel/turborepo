@@ -7,7 +7,7 @@
 use std::{fs, io, path::Path};
 
 use turborepo_setup::{
-    SetupSession,
+    AdapterId, SetupSession,
     artifact_provision::{ArtifactPlan, ArtifactTransport},
     bun_provision::{BunPlan, BunTransport},
     go_provision::GoPlan,
@@ -32,7 +32,7 @@ use turborepo_tool_install::{Reuse, Selection};
 use turborepo_turbo_json::SetupMirrors;
 
 use super::{
-    Error, cleanup,
+    Error, Unsupported, cleanup,
     output::{LockReminder, Note, ToolOutcome, ToolReport, ToolRow},
 };
 
@@ -134,7 +134,8 @@ impl Transports {
 }
 
 fn supported(id: &str, tool: &turborepo_setup::lock::Tool) -> bool {
-    SUPPORTED.contains(&id) || tool.adapter == additional::ADAPTER
+    AdapterId::parse(id).is_some_and(|id| SUPPORTED.contains(&id))
+        || tool.adapter == additional::ADAPTER
 }
 
 // Lock-derived, credential-free provenance for each missing host artifact.
@@ -178,10 +179,8 @@ pub(super) fn platform() -> Result<Platform, Error> {
         ("linux", "x86_64") => glibc_host(Platform::LinuxX64Gnu),
         ("linux", "aarch64") => glibc_host(Platform::LinuxArm64Gnu),
         ("windows", "x86_64") => windows_x64_platform(windows_host_machine()),
-        ("windows", "aarch64") => Err(Error::Unsupported(WINDOWS_ARM64)),
-        _ => Err(Error::Unsupported(
-            "managed promotion requires macOS, GNU Linux or Windows x64",
-        )),
+        ("windows", "aarch64") => Err(Error::Unsupported(Unsupported::WindowsArm64)),
+        _ => Err(Error::Unsupported(Unsupported::PromotionHost)),
     }
 }
 
@@ -192,15 +191,10 @@ fn glibc_host(platform: Platform) -> Result<Platform, Error> {
     match turborepo_platform::host_libc() {
         Ok(Some(Libc::Glibc { .. })) => Ok(platform),
         Ok(Some(Libc::Musl { .. })) => Err(Error::MuslHost),
-        Ok(None) => Err(Error::Unsupported(
-            "managed promotion requires macOS or GNU Linux",
-        )),
+        Ok(None) => Err(Error::Unsupported(Unsupported::PromotionHostNoLibc)),
         Err(error) => Err(Error::UnclassifiedLibc(error)),
     }
 }
-
-const WINDOWS_ARM64: &str = "managed setup is not qualified for Windows arm64, including x64 \
-                             turbo under emulation; use WSL or a Windows x64 machine";
 
 /// Releases ship the x64 binary as the Windows arm64 copy, so an x64 build
 /// must still check the host. Native arm64 is unqualified and never borrows
@@ -210,10 +204,8 @@ pub(super) fn windows_x64_platform(host_machine: Option<u16>) -> Result<Platform
     const ARM64: u16 = 0xAA64;
     match host_machine {
         Some(AMD64) => Ok(Platform::WindowsX64),
-        Some(ARM64) => Err(Error::Unsupported(WINDOWS_ARM64)),
-        _ => Err(Error::Unsupported(
-            "managed setup could not confirm a Windows x64 host",
-        )),
+        Some(ARM64) => Err(Error::Unsupported(Unsupported::WindowsArm64)),
+        _ => Err(Error::Unsupported(Unsupported::WindowsHostUnconfirmed)),
     }
 }
 
@@ -236,7 +228,7 @@ pub(super) fn windows_host_machine() -> Option<u16> {
 pub(super) fn revalidate(discovery: &super::root::Discovery) -> Result<(), Error> {
     if !discovery.revalidate()? {
         return Err(Error::Unsupported(
-            "setup discovery changed during provisioning",
+            Unsupported::DiscoveryChangedDuringProvisioning,
         ));
     }
     Ok(())
@@ -246,7 +238,7 @@ pub(super) fn storage(root: &Path) -> Result<(), Error> {
     for path in [root.join(".turbo"), root.join(".turbo/setup-lock")] {
         match fs::symlink_metadata(path) {
             Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
-                return Err(Error::Unsupported("unsafe .turbo storage path"));
+                return Err(Error::Unsupported(Unsupported::UnsafeStoragePath));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -307,8 +299,17 @@ impl Plans {
     }
 }
 
-const SUPPORTED: [&str; 10] = [
-    "node", "npm", "pnpm", "uv", "python", "rust", "rustup", "go", "yarn", "bun",
+const SUPPORTED: [AdapterId; 10] = [
+    AdapterId::Node,
+    AdapterId::Npm,
+    AdapterId::Pnpm,
+    AdapterId::Uv,
+    AdapterId::Python,
+    AdapterId::Rust,
+    AdapterId::Rustup,
+    AdapterId::Go,
+    AdapterId::Yarn,
+    AdapterId::Bun,
 ];
 pub(super) fn plans(
     snapshot: &Snapshot,
@@ -329,40 +330,37 @@ pub(super) fn plans_with_host(
         return Err(Error::AdditionalToolDrift(drift));
     }
     if lock.tools().iter().any(|(id, tool)| !supported(id, tool)) {
-        return Err(Error::Unsupported(
-            "only managed Node, npm, pnpm, uv, Python, Rust, Go, Yarn, Bun, and additional tools \
-             are supported",
-        ));
+        return Err(Error::Unsupported(Unsupported::ManagedToolsCohort));
     }
     if !host_tools.is_empty() {
         host_tools.validate_for_lock(snapshot, lock)?;
     }
     let mut host_inventory = Vec::new();
-    let host_node = host_tools.get("node");
-    let node = if let Some(locked_node) = lock.tools().get("node") {
+    let host_node = host_tools.get(AdapterId::Node.as_str());
+    let node = if let Some(locked_node) = lock.tools().get(AdapterId::Node.as_str()) {
         if let Some(host) = host_node {
             let version = semver::Version::parse(&locked_node.version)
-                .map_err(|_| Error::Unsupported("invalid locked Node version"))?;
+                .map_err(|_| Error::Unsupported(Unsupported::InvalidLockedNodeVersion))?;
             if !snapshot
                 .node_requirements()?
                 .matches_locked_version(&version)
             {
                 return Err(Error::Unsupported(
-                    "locked Node does not satisfy native declarations",
+                    Unsupported::LockedNodeDeclarationMismatch,
                 ));
             }
-            host_inventory.push(host.inventory_tool("node", platform)?);
+            host_inventory.push(host.inventory_tool(AdapterId::Node.as_str(), platform)?);
             None
         } else {
             let node = NodePlan::from_lock(lock, platform)?;
             let version = semver::Version::parse(&node.inventory_tool().version)
-                .map_err(|_| Error::Unsupported("invalid locked Node version"))?;
+                .map_err(|_| Error::Unsupported(Unsupported::InvalidLockedNodeVersion))?;
             if !snapshot
                 .node_requirements()?
                 .matches_locked_version(&version)
             {
                 return Err(Error::Unsupported(
-                    "locked Node does not satisfy native declarations",
+                    Unsupported::LockedNodeDeclarationMismatch,
                 ));
             }
             Some(node)
@@ -377,8 +375,11 @@ pub(super) fn plans_with_host(
     };
     let (mut pnpm, mut npm, mut yarn, mut bun) = (None, None, None, None);
     if let Some(manager) = snapshot.package_manager()? {
-        let node =
-            || node_binding.ok_or(Error::Unsupported("a native Node declaration is required"));
+        let node = || {
+            node_binding.ok_or(Error::Unsupported(
+                Unsupported::NativeNodeDeclarationRequired,
+            ))
+        };
         match manager.manager {
             Manager::Pnpm => {
                 pnpm = Some(PnpmPlan::from_declaration_with_node(
@@ -402,28 +403,26 @@ pub(super) fn plans_with_host(
             Manager::Bun => {
                 bun = Some(BunPlan::from_declaration(lock, platform, &manager)?);
             }
-            _ => return Err(Error::Unsupported("package manager provisioning")),
+            _ => return Err(Error::Unsupported(Unsupported::PackageManagerProvisioning)),
         }
     }
-    let host_python = host_tools.get("python");
+    let host_python = host_tools.get(AdapterId::Python.as_str());
     let uv = match snapshot.uv_requirement()? {
         Some(requirement) => {
             let plan = UvPlan::from_lock_with_host(lock, platform, host_python)?;
             let version = semver::Version::parse(&plan.inventory_tool().version)
-                .map_err(|_| Error::Unsupported("invalid locked uv version"))?;
+                .map_err(|_| Error::Unsupported(Unsupported::InvalidLockedUvVersion))?;
             if !requirement.matches(&version) {
-                return Err(Error::Unsupported(
-                    "locked uv does not satisfy native declarations",
-                ));
+                return Err(Error::Unsupported(Unsupported::LockedUvDeclarationMismatch));
             }
             Some(plan)
         }
         None => None,
     };
-    let host_rust = host_tools.get("rust");
+    let host_rust = host_tools.get(AdapterId::Rust.as_str());
     let rustup = if host_rust.is_none() {
         lock.tools()
-            .contains_key("rustup")
+            .contains_key(AdapterId::Rustup.as_str())
             .then(|| RustupPlan::from_lock(lock, platform))
             .transpose()?
     } else {
@@ -434,24 +433,24 @@ pub(super) fn plans_with_host(
             if let Some(host) = host_python {
                 let locked = lock
                     .tools()
-                    .get("python")
-                    .ok_or(Error::Unsupported("invalid locked Python version"))?;
+                    .get(AdapterId::Python.as_str())
+                    .ok_or(Error::Unsupported(Unsupported::InvalidLockedPythonVersion))?;
                 let version = semver::Version::parse(&locked.version)
-                    .map_err(|_| Error::Unsupported("invalid locked Python version"))?;
+                    .map_err(|_| Error::Unsupported(Unsupported::InvalidLockedPythonVersion))?;
                 if !requirement.matches(&version) {
                     return Err(Error::Unsupported(
-                        "locked Python does not satisfy native declarations",
+                        Unsupported::LockedPythonDeclarationMismatch,
                     ));
                 }
-                host_inventory.push(host.inventory_tool("python", platform)?);
+                host_inventory.push(host.inventory_tool(AdapterId::Python.as_str(), platform)?);
                 None
             } else {
                 let plan = PythonPlan::from_lock(lock, platform)?;
                 let version = semver::Version::parse(&plan.inventory_tool().version)
-                    .map_err(|_| Error::Unsupported("invalid locked Python version"))?;
+                    .map_err(|_| Error::Unsupported(Unsupported::InvalidLockedPythonVersion))?;
                 if !requirement.matches(&version) {
                     return Err(Error::Unsupported(
-                        "locked Python does not satisfy native declarations",
+                        Unsupported::LockedPythonDeclarationMismatch,
                     ));
                 }
                 Some(plan)
@@ -459,56 +458,57 @@ pub(super) fn plans_with_host(
         }
         None => None,
     };
-    let rust = match (lock.tools().get("rust"), &rustup, host_rust) {
+    let rust = match (
+        lock.tools().get(AdapterId::Rust.as_str()),
+        &rustup,
+        host_rust,
+    ) {
         (None, _, _) => None,
         (Some(tool), _, Some(host)) => {
-            if !lock.tools().contains_key("rustup") {
-                return Err(Error::Unsupported("managed Rust requires locked rustup"));
+            if !lock.tools().contains_key(AdapterId::Rustup.as_str()) {
+                return Err(Error::Unsupported(Unsupported::RustRequiresRustup));
             }
             let toolchain = snapshot.rust_toolchain()?.ok_or(Error::Unsupported(
-                "managed Rust requires a root rust-toolchain declaration",
+                Unsupported::RustToolchainDeclarationRequired,
             ))?;
             if !turborepo_setup::rust_provision::satisfies(&toolchain, tool) {
-                return Err(Error::Unsupported(
-                    "locked Rust does not satisfy the rust-toolchain declaration",
-                ));
+                return Err(Error::Unsupported(Unsupported::LockedRustToolchainMismatch));
             }
-            host_inventory.push(host.inventory_tool("rust", platform)?);
+            host_inventory.push(host.inventory_tool(AdapterId::Rust.as_str(), platform)?);
             None
         }
         (Some(_), None, None) => {
-            return Err(Error::Unsupported("managed Rust requires locked rustup"));
+            return Err(Error::Unsupported(Unsupported::RustRequiresRustup));
         }
         (Some(tool), Some(_), None) => {
             let toolchain = snapshot.rust_toolchain()?.ok_or(Error::Unsupported(
-                "managed Rust requires a root rust-toolchain declaration",
+                Unsupported::RustToolchainDeclarationRequired,
             ))?;
             if !turborepo_setup::rust_provision::satisfies(&toolchain, tool) {
-                return Err(Error::Unsupported(
-                    "locked Rust does not satisfy the rust-toolchain declaration",
-                ));
+                return Err(Error::Unsupported(Unsupported::LockedRustToolchainMismatch));
             }
             Some(RustPlan::from_lock(lock, platform)?)
         }
     };
     let artifacts = ArtifactPlan::from_lock(lock, platform)?;
-    let go = match (snapshot.go_requirements()?, lock.tools().get("go")) {
+    let go = match (
+        snapshot.go_requirements()?,
+        lock.tools().get(AdapterId::Go.as_str()),
+    ) {
         (Some(requirements), Some(tool)) => {
             let version = turborepo_setup::go_discovery::GoVersion::parse(&tool.version);
             if !version.is_some_and(|v| requirements.matches_locked(v)) {
-                return Err(Error::Unsupported(
-                    "locked Go does not satisfy native declarations",
-                ));
+                return Err(Error::Unsupported(Unsupported::LockedGoDeclarationMismatch));
             }
-            if let Some(host) = host_tools.get("go") {
-                host_inventory.push(host.inventory_tool("go", platform)?);
+            if let Some(host) = host_tools.get(AdapterId::Go.as_str()) {
+                host_inventory.push(host.inventory_tool(AdapterId::Go.as_str(), platform)?);
                 None
             } else {
                 Some(GoPlan::from_lock(lock, platform)?)
             }
         }
         (None, None) => None,
-        _ => return Err(Error::Unsupported("turbo.lock Go selection is undeclared")),
+        _ => return Err(Error::Unsupported(Unsupported::GoSelectionUndeclared)),
     };
     if node.is_none()
         && uv.is_none()
@@ -521,7 +521,7 @@ pub(super) fn plans_with_host(
         && yarn.is_none()
         && host_inventory.is_empty()
     {
-        return Err(Error::Unsupported("turbo.lock selects no managed tools"));
+        return Err(Error::Unsupported(Unsupported::LockSelectsNoManagedTools));
     }
     Ok(Plans {
         node,
@@ -628,21 +628,21 @@ pub(super) fn lock_report(
 /// ecosystems that join resolution extend these, never one caller.
 pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
     let declared = snapshot.declarations();
-    let js_manager = declared.contains_key("npm")
-        || declared.contains_key("pnpm")
-        || declared.contains_key("yarn");
-    if !declared.contains_key("node")
+    let js_manager = declared.contains_key(AdapterId::Npm.as_str())
+        || declared.contains_key(AdapterId::Pnpm.as_str())
+        || declared.contains_key(AdapterId::Yarn.as_str());
+    if !declared.contains_key(AdapterId::Node.as_str())
         && (js_manager
-            || (!declared.contains_key("uv")
-                && !declared.contains_key("rustup")
-                && !declared.contains_key("go")
-                && !declared.contains_key("bun")))
+            || (!declared.contains_key(AdapterId::Uv.as_str())
+                && !declared.contains_key(AdapterId::Rustup.as_str())
+                && !declared.contains_key(AdapterId::Go.as_str())
+                && !declared.contains_key(AdapterId::Bun.as_str())))
     {
         return Err(Error::Unsupported(
             if snapshot.ecosystems().python && !js_manager {
-                "a native Node or uv declaration is required"
+                Unsupported::NativeNodeOrUvDeclarationRequired
             } else {
-                "a native Node declaration is required"
+                Unsupported::NativeNodeDeclarationRequired
             },
         ));
     }
@@ -717,14 +717,11 @@ pub(super) fn run(
     let root = discovery.snapshot_root()?.as_std_path();
     let host = platform()?;
     if offline {
-        let lock = snapshot.previous_lock().ok_or(Error::Unsupported(
-            "offline setup requires turbo.lock; run turbo setup --tools-only without --offline",
-        ))?;
+        let lock = snapshot
+            .previous_lock()
+            .ok_or(Error::Unsupported(Unsupported::OfflineLockMissingToolsOnly))?;
         if !lock.matches_native(snapshot.declarations())? || !snapshot.matches_additional(lock) {
-            return Err(Error::Unsupported(
-                "offline setup cannot resolve changed tool declarations; run turbo setup \
-                 --tools-only without --offline",
-            ));
+            return Err(Error::Unsupported(Unsupported::OfflineDeclarationsChanged));
         }
     } else if request.lock == super::LockMode::Frozen {
         super::lock_diagnostics::frozen(&snapshot)?;
@@ -741,10 +738,7 @@ pub(super) fn run(
         if resolution_mode == turborepo_setup::lock::reconcile::Mode::Refresh
             && lock.tools().iter().any(|(id, tool)| !supported(id, tool))
         {
-            return Err(Error::Unsupported(
-                "only managed Node, npm, pnpm, uv, Python, Rust, Go, Yarn, Bun, and additional \
-                 tools are supported",
-            ));
+            return Err(Error::Unsupported(Unsupported::ManagedToolsCohort));
         }
         let matching = resolution_mode == turborepo_setup::lock::reconcile::Mode::Local
             && lock.matches_native(snapshot.declarations())?
@@ -866,9 +860,9 @@ pub(super) fn run(
     let lock = snapshot
         .previous_lock()
         .ok_or(Error::Unsupported(if force {
-            "locked provisioning requires turbo.lock"
+            Unsupported::LockedProvisioningLockRequired
         } else {
-            "frozen mode requires turbo.lock"
+            Unsupported::FrozenLockRequired
         }))?;
     // Only skip provisioning for tools the host can supply.
     let mut exclude_dirs = vec![root.join(".turbo/bin")];
@@ -1102,44 +1096,44 @@ pub(super) fn run(
         if let Some((_, prepared)) = additional(tool) {
             return prepared.ok_or_else(missing)?.stage(tool, destination);
         }
-        match tool.id.as_str() {
-            "node" => prepared_node
+        match AdapterId::parse(tool.id.as_str()) {
+            Some(AdapterId::Node) => prepared_node
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "pnpm" => prepared_pnpm
+            Some(AdapterId::Pnpm) => prepared_pnpm
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "npm" => prepared_npm
+            Some(AdapterId::Npm) => prepared_npm
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "uv" => prepared_uv
+            Some(AdapterId::Uv) => prepared_uv
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "python" => prepared_python
+            Some(AdapterId::Python) => prepared_python
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "rustup" => prepared_rustup
+            Some(AdapterId::Rustup) => prepared_rustup
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "rust" => prepared_rust
+            Some(AdapterId::Rust) => prepared_rust
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "yarn" => prepared_yarn
+            Some(AdapterId::Yarn) => prepared_yarn
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "bun" => prepared_bun
+            Some(AdapterId::Bun) => prepared_bun
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
-            "go" => prepared_go
+            Some(AdapterId::Go) => prepared_go
                 .as_ref()
                 .ok_or_else(missing)?
                 .stage(tool, destination),
@@ -1234,14 +1228,14 @@ pub(super) fn run(
             outcome,
         });
     }
-    if let Some(npm) = lock.tools().get("npm")
+    if let Some(npm) = lock.tools().get(AdapterId::Npm.as_str())
         && matches!(
             npm.installation,
             turborepo_setup::lock::Installation::Bundled { .. }
         )
     {
         report.rows.push(ToolRow {
-            id: "npm".into(),
+            id: AdapterId::Npm.as_str().into(),
             version: npm.version.clone(),
             outcome: ToolOutcome::BundledWithNode,
         });

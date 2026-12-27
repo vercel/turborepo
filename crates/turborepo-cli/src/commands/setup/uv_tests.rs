@@ -259,7 +259,9 @@ fn disabled_python_flag_ignores_uv_declarations() {
     let before = publication_guards::state(owned.root());
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
-        Err(Error::Unsupported("a native Node declaration is required"))
+        Err(Error::Unsupported(
+            Unsupported::NativeNodeDeclarationRequired
+        ))
     ));
     assert_eq!(publication_guards::state(owned.root()), before);
     assert_eq!(upstream.hits(), 0);
@@ -273,7 +275,7 @@ fn disabled_python_flag_ignores_uv_declarations() {
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
         Err(Error::Unsupported(
-            "a native Node or uv declaration is required"
+            Unsupported::NativeNodeOrUvDeclarationRequired
         ))
     ));
     assert!(locked(&owned).is_none());

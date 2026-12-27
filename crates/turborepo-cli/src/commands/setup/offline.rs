@@ -7,7 +7,7 @@ use turborepo_setup::{
 };
 
 use super::{
-    Error as SetupError,
+    Error as SetupError, Unsupported,
     authorization::Authorization,
     check,
     output::{Note, ToolOutcome, ToolReport, ToolRow},
@@ -32,7 +32,7 @@ fn inspect(
         preflight()?;
         if !discovery.revalidate()? {
             return Err(SetupError::Unsupported(
-                "setup discovery changed during offline reuse; retry turbo setup",
+                Unsupported::DiscoveryChangedDuringOfflineReuse,
             ));
         }
         sources.ensure_current()?;
@@ -40,14 +40,12 @@ fn inspect(
     };
     inputs()?;
     let lock = sources.previous_lock().ok_or(SetupError::Unsupported(
-        "offline setup requires turbo.lock; run turbo setup --tools-only online and commit the \
-         lock",
+        Unsupported::OfflineLockMissingOnline,
     ))?;
     // Offline never resolves changed declarations, regardless of lock mode.
     if !lock.matches_native(sources.declarations())? || !sources.matches_additional(lock) {
         return Err(SetupError::Unsupported(
-            "offline setup cannot resolve changed tool declarations; run turbo setup --tools-only \
-             without --offline",
+            Unsupported::OfflineDeclarationsChanged,
         ));
     }
     // Reuse exactly the same native constraints, authored integrity and host
@@ -155,7 +153,7 @@ pub(super) fn run(
     // Name every tool the store lacks before taking a lock or writing.
     let lock = sources
         .previous_lock()
-        .ok_or(SetupError::Unsupported("offline setup requires turbo.lock"))?;
+        .ok_or(SetupError::Unsupported(Unsupported::OfflineLockMissing))?;
     let root = discovery.snapshot_root()?.as_std_path();
     let fixture = transports
         .as_ref()

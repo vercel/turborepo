@@ -7,7 +7,6 @@ pub mod engine_loader;
 mod error;
 mod frontend;
 mod log_sinks;
-mod managed;
 mod microfrontends_proxy;
 pub mod opts;
 mod plan;
@@ -16,11 +15,10 @@ mod task_plan;
 
 pub use frontend::RunFrontend;
 pub use log_sinks::LogSinks;
-pub use managed::ManagedRun;
 pub use session::{CacheHandle, RunSession};
 pub use shutdown::RunStopper;
 pub use task_plan::TaskPlan;
-pub use turborepo_task_executor::ManagedEnvironment;
+pub use turborepo_setup_engine::{ManagedEnvironment, ManagedError, ManagedRun};
 pub(crate) mod scope;
 mod shutdown;
 #[cfg(test)]

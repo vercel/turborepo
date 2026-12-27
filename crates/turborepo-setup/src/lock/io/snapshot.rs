@@ -13,6 +13,7 @@ use super::{
     read_nested, read_optional, records, rust_toolchain,
 };
 use crate::{
+    AdapterId,
     go_discovery::{GO_MOD, GO_WORK, GoRequirements, MAX_MANIFEST_BYTES as GO_LIMIT},
     lock::{
         Tool,
@@ -139,10 +140,13 @@ impl Snapshot {
         })?;
         if ecosystems.python {
             if let Some(uv) = read_uv(&captured)? {
-                native.insert("uv".into(), vec![uv.declaration()]);
+                native.insert(AdapterId::Uv.as_str().into(), vec![uv.declaration()]);
             }
             if let Some(python) = read_python(&captured)? {
-                native.insert("python".into(), vec![python.declaration()]);
+                native.insert(
+                    AdapterId::Python.as_str().into(),
+                    vec![python.declaration()],
+                );
             }
         }
         let additional::Projection {
@@ -308,7 +312,7 @@ impl Snapshot {
         let locked: BTreeMap<_, _> = lock
             .tools()
             .iter()
-            .filter(|(_, tool)| tool.adapter == additional::ADAPTER)
+            .filter(|(_, tool)| tool.adapter == AdapterId::Artifact.as_str())
             .collect();
         let ids = locked.keys().copied().chain(self.additional.keys());
         ids.filter(|id| locked.get(*id).copied() != self.additional.get(*id))
@@ -346,7 +350,11 @@ impl Snapshot {
 
     /// The enabled root toolchain request, parsed from the captured bytes.
     pub fn rust_toolchain(&self) -> Result<Option<crate::rust_discovery::Toolchain>, StorageError> {
-        let Some(declaration) = self.native.get("rust").and_then(|values| values.first()) else {
+        let Some(declaration) = self
+            .native
+            .get(AdapterId::Rust.as_str())
+            .and_then(|values| values.first())
+        else {
             return Ok(None);
         };
         let file = RUST_TOOLCHAIN_FILES
@@ -501,13 +509,16 @@ impl Snapshot {
         };
         for lock in candidate.into_iter().chain(self.previous.as_ref()) {
             if lock.tools().iter().any(|(id, tool)| {
-                if tool.adapter == additional::ADAPTER {
+                if tool.adapter == AdapterId::Artifact.as_str() {
                     return !additional::covered(id, tool);
                 }
                 id != &tool.adapter
-                    || !NATIVE.contains(&tool.adapter.as_str())
-                    || (matches!(tool.adapter.as_str(), "uv" | "python") && !python)
-                    || (tool.adapter == "go" && !self.ecosystems.go)
+                    || !AdapterId::parse(&tool.adapter).is_some_and(|id| NATIVE.contains(&id))
+                    || (matches!(
+                        AdapterId::parse(&tool.adapter),
+                        Some(AdapterId::Uv | AdapterId::Python)
+                    ) && !python)
+                    || (tool.adapter == AdapterId::Go.as_str() && !self.ecosystems.go)
                     || tool
                         .declarations
                         .iter()

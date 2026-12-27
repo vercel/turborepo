@@ -38,6 +38,7 @@ use turborepo_run_summary::{
     TaskState,
 };
 use turborepo_scm::OidHash;
+use turborepo_setup_engine::ManagedError;
 use turborepo_spanned::TURBO_SITE;
 use turborepo_task_graph::{TaskError, TaskNode};
 use turborepo_task_hash::{
@@ -167,7 +168,7 @@ fn recursive_root_script(
 #[derive(Debug, thiserror::Error, Diagnostic)]
 pub enum Error {
     #[error("managed setup validation failed: {0}")]
-    ManagedTools(String),
+    ManagedTools(ManagedError),
     #[error("Cannot find package {package_name} for task {task_id}.")]
     MissingPackage {
         package_name: PackageName,
