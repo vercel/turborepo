@@ -556,7 +556,7 @@ pub(crate) fn run(
     // already finished. Credential recovery is the one piece of work that must
     // finish: a token refresh can rotate the refresh token before its response
     // arrives, so wait for that bounded pool task before releasing the runtime.
-    let _ = turborepo_analytics::wait_for_pending_recoveries(std::time::Duration::from_secs(30));
+    turborepo_analytics::wait_for_pending_recoveries();
     runtime.shutdown_background();
 
     result

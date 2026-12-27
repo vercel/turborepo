@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use thiserror::Error;
@@ -39,15 +39,10 @@ static PENDING_RECOVERIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Wait for in-flight credential recovery to finish before the process shuts
 /// down its runtime. Analytics has no other blocking work to wait for.
-pub fn wait_for_pending_recoveries(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+pub fn wait_for_pending_recoveries() {
     while PENDING_RECOVERIES.load(Ordering::Acquire) > 0 {
-        if Instant::now() >= deadline {
-            return false;
-        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    true
 }
 
 static EVENT_TIMEOUT: Duration = Duration::from_millis(200);
