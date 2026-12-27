@@ -1271,35 +1271,40 @@ impl PnpmLockfile {
         pruned_snapshots: &mut Option<Snapshots>,
     ) -> Result<(), crate::Error> {
         if let Some(snapshots) = self.snapshots.as_ref() {
-            let Some(snapshot) = snapshots.get(key) else {
-                return Ok(());
-            };
-
-            if let Some(pruned_snapshots) = pruned_snapshots.as_mut() {
-                // Already retained: this is a revisit through another
-                // dependency edge, closure key, or importer. Checking first
-                // avoids cloning the snapshot only to replace an identical
-                // copy (most visits are revisits).
-                if pruned_snapshots.contains_key(key) {
-                    return Ok(());
-                }
-                pruned_snapshots.insert(key.to_string(), snapshot.clone());
-            }
-
-            let package_key = self.package_key_for_snapshot(key)?;
-            if let Some(package) = self.get_packages(&package_key) {
-                pruned_packages
-                    .entry(package_key)
-                    .or_insert_with(|| package.clone());
-            }
-
-            for (dep_name, dep_version) in snapshot.dependencies() {
-                let dep_key = if self.has_package(&dep_version) {
-                    dep_version
-                } else {
-                    self.format_key(&dep_name, &dep_version)
+            // Snapshot chains come straight from the lockfile and can be deep
+            // enough to overflow the stack if traversed recursively.
+            let mut pending = vec![key.to_string()];
+            while let Some(key) = pending.pop() {
+                let Some(snapshot) = snapshots.get(&key) else {
+                    continue;
                 };
-                self.retain_package(&dep_key, pruned_packages, pruned_snapshots)?;
+
+                if let Some(pruned_snapshots) = pruned_snapshots.as_mut() {
+                    // Already retained: this is a revisit through another
+                    // dependency edge, closure key, or importer. Checking first
+                    // avoids cloning the snapshot only to replace an identical
+                    // copy (most visits are revisits).
+                    if pruned_snapshots.contains_key(&key) {
+                        continue;
+                    }
+                    pruned_snapshots.insert(key.clone(), snapshot.clone());
+                }
+
+                let package_key = self.package_key_for_snapshot(&key)?;
+                if let Some(package) = self.get_packages(&package_key) {
+                    pruned_packages
+                        .entry(package_key)
+                        .or_insert_with(|| package.clone());
+                }
+
+                for (dep_name, dep_version) in snapshot.dependencies() {
+                    let dep_key = if self.has_package(&dep_version) {
+                        dep_version
+                    } else {
+                        self.format_key(&dep_name, &dep_version)
+                    };
+                    pending.push(dep_key);
+                }
             }
 
             return Ok(());
@@ -4606,6 +4611,49 @@ snapshots:
                 "should retain {dependency} snapshot"
             );
         }
+    }
+
+    #[test]
+    fn test_subgraph_retains_deep_importer_snapshot_chain() {
+        const CHAIN_LEN: usize = 8192;
+
+        let mut yaml = String::from(
+            "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      pkg-0:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n",
+        );
+        for index in 0..CHAIN_LEN {
+            yaml.push_str(&format!(
+                "  pkg-{index}@1.0.0:\n    resolution: {{integrity: sha512-{index}}}\n"
+            ));
+        }
+        yaml.push_str("\nsnapshots:\n");
+        for index in 0..CHAIN_LEN {
+            if index + 1 == CHAIN_LEN {
+                yaml.push_str(&format!("  pkg-{index}@1.0.0: {{}}\n"));
+            } else {
+                yaml.push_str(&format!(
+                    "  pkg-{index}@1.0.0:\n    dependencies:\n      pkg-{}: 1.0.0\n",
+                    index + 1
+                ));
+            }
+        }
+
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let pruned = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || lockfile.subgraph_suffixed(&[], &[]).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let packages = pruned.packages.as_ref().expect("should retain packages");
+        let snapshots = pruned
+            .snapshots
+            .as_ref()
+            .expect("should retain snapshots");
+        assert_eq!(packages.len(), CHAIN_LEN);
+        assert_eq!(snapshots.len(), CHAIN_LEN);
+        assert!(snapshots.contains_key("pkg-0@1.0.0"));
+        assert!(snapshots.contains_key(&format!("pkg-{}@1.0.0", CHAIN_LEN - 1)));
     }
 
     // A lockfile using pnpm's `runtime:` protocol (devEngines.runtime with
