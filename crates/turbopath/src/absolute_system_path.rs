@@ -191,11 +191,28 @@ impl AbsoluteSystemPath {
     fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let dir = OpenOptions::new()
+        match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&self.0)?;
-        dir.set_permissions(permissions)
+            .open(&self.0)
+        {
+            Ok(dir) => dir.set_permissions(permissions),
+            // A directory the owner can write and search but not read (for
+            // example mode 0300) cannot be opened read-only. Verify the path is
+            // still a real directory and repair its mode path-based, which an
+            // owner can do without directory read access.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                let metadata = fs::symlink_metadata(&self.0)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to use symlink as directory: {self}"),
+                    ));
+                }
+                fs::set_permissions(&self.0, permissions)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(not(unix))]
@@ -812,6 +829,22 @@ mod tests {
                 0o700
             );
             assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_repairs_unreadable_directory() -> Result<()> {
+            let test_dir = tempfile::TempDir::with_prefix("mkdir-all-unreadable")?;
+            let target = test_dir.path().join("out");
+            fs::create_dir(&target)?;
+            fs::set_permissions(&target, Permissions::from_mode(0o300))?;
+
+            let path = AbsoluteSystemPathBuf::new(target.to_str().unwrap())?;
+            path.create_dir_all_with_permissions(Permissions::from_mode(0o755))?;
+            assert_eq!(
+                fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
+                0o755
+            );
             Ok(())
         }
 
