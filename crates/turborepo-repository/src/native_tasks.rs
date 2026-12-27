@@ -148,7 +148,7 @@ impl NativeCommandTemplate {
 /// What a native task does when selected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NativeTaskExecution {
-    Command(NativeCommandTemplate),
+    Command(Box<NativeCommandTemplate>),
     /// Same-scope tasks that this task aggregates.
     Aggregate(Box<[String]>),
     None,
@@ -287,7 +287,7 @@ impl NativeTask {
             name: name.clone(),
             authored: false,
             registered: true,
-            execution: NativeTaskExecution::Command(NativeCommandTemplate {
+            execution: NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                 program,
                 arguments,
                 serial_group,
@@ -296,7 +296,7 @@ impl NativeTask {
                 batch_parent: None,
                 expansion_parent: None,
                 harness_start: None,
-            }),
+            })),
             display: Some(display),
             script: None,
             cwd_policy,
@@ -635,7 +635,7 @@ pub fn observation_from_scripts(
             authored: executable,
             registered: false,
             execution: if executable {
-                NativeTaskExecution::Command(NativeCommandTemplate {
+                NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                     program: NativeCommandProgram::PackageManager,
                     arguments: NativeCommandArguments {
                         prefix: vec!["run".to_string(), name.clone()],
@@ -649,7 +649,7 @@ pub fn observation_from_scripts(
                     batch_parent: None,
                     expansion_parent: None,
                     harness_start: None,
-                })
+                }))
             } else {
                 NativeTaskExecution::None
             },

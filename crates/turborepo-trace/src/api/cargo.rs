@@ -200,10 +200,6 @@ fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 impl UnitGraph {
-    fn load(root: &Path, manifest: &Path, probe_env: &ProbeEnv) -> anyhow::Result<Self> {
-        Self::load_excluding(root, manifest, probe_env, &[])
-    }
-
     fn load_excluding(
         root: &Path,
         manifest: &Path,
