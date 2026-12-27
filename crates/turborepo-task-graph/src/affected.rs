@@ -1054,6 +1054,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn enclosing_visible_alias_keeps_nested_node_modules_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        for dir in [
+            vec!["packages", "app"],
+            vec!["packages", "ui", "node_modules", "@repo"],
+            vec!["packages", "core"],
+        ] {
+            std::fs::create_dir_all(root.join_components(&dir).as_std_path()).unwrap();
+        }
+        std::fs::write(
+            root.join_components(&["packages", "core", "index.ts"])
+                .as_std_path(),
+            "export {}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../ui",
+            root.join_components(&["packages", "app", "shared"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../core",
+            root.join_components(&["packages", "ui", "node_modules", "@repo", "core"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app", "ui", "core"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task.clone(), TaskDefinition::default())]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/core/index.ts"]),
+        )
+        .unwrap();
+        assert!(
+            !result.contains_key(&task),
+            "nested node_modules link stay ignored through enclosing alias: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn excluded_file_alias_does_not_select_task() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
