@@ -35,7 +35,7 @@ fn exec_runs_authorized_managed_tools_and_never_runs_stale_ones() {
     f.run(&u, FROZEN).unwrap();
 
     let root = f.owned.root();
-    let tools = ManagedTools::inspect(
+    let tools = managed::inspect(
         root,
         &root.join("turbo.json"),
         true,
@@ -207,7 +207,10 @@ fn exec_after_lock_drift_fails_with_setup_guidance_and_runs_nothing() {
             &crate::Env::capture(),
             managed::context,
         );
-        assert!(fresh.err().unwrap().contains("turbo setup"), "case {case}");
+        assert!(
+            fresh.err().unwrap().to_string().contains("turbo setup"),
+            "case {case}"
+        );
         f.no_execution();
     }
 }

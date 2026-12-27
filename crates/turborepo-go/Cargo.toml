@@ -18,17 +18,17 @@ native-tls = ["turborepo-testkit/native-tls"]
 rustls-tls = ["turborepo-testkit/rustls-tls"]
 
 [dependencies]
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 turbopath = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-testkit = { workspace = true }

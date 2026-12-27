@@ -29,7 +29,10 @@ rustls-tls = [
 ]
 heap-dhat = ["dep:dhat", "turborepo-testkit/heap-dhat"]
 # Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
-test-support = ["turborepo-setup/test-support"]
+test-support = [
+  "turborepo-setup/test-support",
+  "turborepo-setup-engine/test-support",
+]
 pprof = ["turborepo-tracing/pprof", "turborepo-testkit/pprof"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
@@ -51,12 +54,11 @@ turborepo-download = { workspace = true, features = ["test-support"] }
 # Loopback TLS fixtures for the docs client, which the factory builds.
 turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
+turborepo-setup = { workspace = true, features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
+turborepo-setup-engine = { workspace = true, features = ["test-support"] }
 turborepo-testkit = { workspace = true }
-turborepo-tool-install = { path = "../turborepo-tool-install", features = [
-  "test-support",
-] }
+turborepo-tool-install = { workspace = true, features = ["test-support"] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
@@ -75,7 +77,7 @@ humantime = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
-pidlock = { path = "../pidlock" }
+pidlock = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 same-file = { workspace = true }
@@ -101,18 +103,20 @@ usage = { workspace = true, features = ["completions"] }
 turbo-updater = { workspace = true }
 turbopath = { workspace = true }
 turborepo-ai-agents = { workspace = true }
+turborepo-analytics = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-auth = { path = "../turborepo-auth" }
+turborepo-auth = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-boundaries = { workspace = true }
 turborepo-build-info = { workspace = true }
 turborepo-ci = { workspace = true }
-turborepo-config = { path = "../turborepo-config" }
+turborepo-config = { workspace = true }
 turborepo-daemon = { workspace = true }
-turborepo-devtools = { path = "../turborepo-devtools" }
-turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-devtools = { workspace = true }
+turborepo-dirs = { workspace = true }
 turborepo-gitignore = { workspace = true }
 turborepo-http = { workspace = true }
-turborepo-json-rewrite = { path = "../turborepo-json-rewrite" }
+turborepo-json-rewrite = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-microfrontends = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
@@ -121,26 +125,26 @@ turborepo-process = { workspace = true }
 turborepo-profile-md = { workspace = true }
 turborepo-prune = { workspace = true }
 turborepo-query-api = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-repository-watcher = { workspace = true }
 turborepo-run = { workspace = true, default-features = false }
 turborepo-secret = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-setup = { workspace = true }
 turborepo-setup-catalog = { workspace = true }
+turborepo-setup-engine = { workspace = true }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-style = { workspace = true }
 turborepo-task-graph = { workspace = true }
 turborepo-task-id = { workspace = true }
-turborepo-telemetry = { path = "../turborepo-telemetry" }
-turborepo-tool-install = { path = "../turborepo-tool-install" }
+turborepo-telemetry = { workspace = true }
+turborepo-tool-install = { workspace = true }
 turborepo-trace = { workspace = true }
 turborepo-tracing = { workspace = true }
 turborepo-tui = { workspace = true }
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
+turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
-turborepo-vercel-api = { path = "../turborepo-vercel-api" }
+turborepo-vercel-api = { workspace = true }
 turborepo-watch = { workspace = true }
 webbrowser = { workspace = true }
 which = { workspace = true }

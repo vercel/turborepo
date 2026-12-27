@@ -648,10 +648,7 @@ async fn test_cargo_toolchain_accepts_root_package() {
     write(&root, &["src", "lib.rs"], "");
     generate_lockfile(&root);
 
-    let discovered = CargoContributor::new(root)
-        .discover_packages()
-        .await
-        .unwrap();
+    let discovered = CargoContributor::new(root).discover_packages().unwrap();
     let names: Vec<_> = discovered
         .packages()
         .iter()
@@ -1786,7 +1783,7 @@ async fn test_missing_workspace_name_is_an_error() {
     );
 
     let toolchain = CargoContributor::new(root.clone());
-    let err = toolchain.discover_packages().await.unwrap_err();
+    let err = toolchain.discover_packages().unwrap_err();
     assert!(
         err.to_string().contains("[workspace.metadata]"),
         "the error must show the fix, got: {err}"
@@ -1795,7 +1792,6 @@ async fn test_missing_workspace_name_is_an_error() {
     std::fs::remove_file(root.join_component(CARGO_LOCK)).unwrap();
     let err = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap_err();
     assert!(
         err.to_string().contains("[workspace.metadata]"),
@@ -1885,7 +1881,6 @@ async fn test_cargo_toolchain_falls_back_without_lockfile() {
     std::fs::remove_file(root.join_component(CARGO_LOCK).as_std_path()).unwrap();
     let (packages, _, resolutions, _, prune_domains) = CargoContributor::new(root)
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     assert_eq!(packages.len(), 4);
@@ -1917,7 +1912,6 @@ async fn test_cargo_toolchain_falls_back_without_lockfile() {
 async fn assert_cargo_lockfile_fallback(root: &AbsoluteSystemPathBuf, original_lock: &str) {
     let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     assert_eq!(packages.len(), 4);
@@ -1986,7 +1980,6 @@ async fn test_cargo_toolchain_rejects_excluded_path_dependency() {
 
     let error = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap_err();
     let error = error.to_string().replace('\\', "/");
     assert!(error.contains("local"), "{error}");
@@ -2003,7 +1996,7 @@ async fn test_cargo_toolchain_emits_native_relationships() {
     assert_eq!(toolchain.id(), ToolchainId::RUST);
 
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].kind(), "cargo");
     assert_eq!(roots[0].path(), root.as_ref());
@@ -2148,7 +2141,6 @@ version = "0.1.0"
 
     let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
         .discover_packages()
-        .await
         .unwrap()
         .into_parts();
     let app = packages
@@ -2176,7 +2168,7 @@ async fn test_cargo_toolchain_empty_without_manifest() {
     let (_tmp, root) = tempdir_root();
     let toolchain = CargoContributor::new(root);
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert!(packages.is_empty());
     assert!(roots.is_empty());
     assert!(resolutions.is_empty());
@@ -2191,7 +2183,7 @@ async fn test_cargo_toolchain_empty_for_memberless_workspace() {
 
     let toolchain = CargoContributor::new(root);
     let (packages, roots, resolutions, changes, prune_domains) =
-        toolchain.discover_packages().await.unwrap().into_parts();
+        toolchain.discover_packages().unwrap().into_parts();
     assert!(packages.is_empty());
     assert_eq!(roots.len(), 1);
     assert!(resolutions.is_empty());
@@ -2443,7 +2435,7 @@ async fn test_cargo_command_override_frame() {
     write_fixture_workspace(&root);
 
     let toolchain = CargoContributor::new(root.clone());
-    toolchain.discover_packages().await.unwrap();
+    toolchain.discover_packages().unwrap();
 
     let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
     let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
@@ -2483,7 +2475,7 @@ async fn test_lint_and_format_inputs_include_tool_config_above_crates() {
     let (_tmp, root) = tempdir_root();
     write_fixture_workspace(&root);
     let toolchain = CargoContributor::new(root.clone());
-    let discovered = toolchain.discover_packages().await.unwrap();
+    let discovered = toolchain.discover_packages().unwrap();
     let contracts: HashMap<_, _> = discovered
         .packages()
         .iter()
@@ -2608,7 +2600,7 @@ async fn test_cargo_derived_task_io() {
     write_fixture_workspace(&root);
 
     let toolchain = CargoContributor::new(root.clone());
-    let discovered = toolchain.discover_packages().await.unwrap();
+    let discovered = toolchain.discover_packages().unwrap();
     let contracts: HashMap<_, _> = discovered
         .packages()
         .iter()
@@ -3427,7 +3419,6 @@ async fn test_discover_package_scopes_reports_roots_and_aggregate() {
 
     let (scopes, workspace_roots) = CargoContributor::new(root.clone())
         .discover_package_scopes()
-        .await
         .expect("the inventory must not require cargo or rustc")
         .into_parts();
     assert_eq!(
@@ -3447,4 +3438,71 @@ async fn test_discover_package_scopes_reports_roots_and_aggregate() {
         aggregate.scope_kind(),
         toolchain::DiscoveredScopeKind::Aggregate
     ));
+}
+
+#[test]
+fn workspace_members_inherit_internal_dependencies_from_workspace() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root.join(CARGO_TOML)).unwrap()).unwrap();
+    let workspace_dependencies = root["workspace"]["dependencies"].as_table().unwrap();
+
+    let mut member_manifests = Vec::new();
+    let mut member_names = HashSet::new();
+    for entry in std::fs::read_dir(repo_root.join("crates")).unwrap() {
+        let manifest_path = entry.unwrap().path().join(CARGO_TOML);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let Some(package) = manifest.get("package") else {
+            continue;
+        };
+        member_names.insert(package["name"].as_str().unwrap().to_string());
+        member_manifests.push((manifest_path, manifest));
+    }
+
+    for (manifest_path, manifest) in member_manifests {
+        let mut tables = Vec::new();
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                tables.push((section.to_string(), table));
+            }
+        }
+        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+            for (target, value) in targets {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = value.get(section).and_then(toml::Value::as_table) {
+                        tables.push((format!("target.{target}.{section}"), table));
+                    }
+                }
+            }
+        }
+
+        for (section, table) in tables {
+            for (name, spec) in table {
+                if !member_names.contains(name) {
+                    continue;
+                }
+                let spec = spec.as_table().unwrap();
+                assert_eq!(
+                    spec.get("workspace").and_then(toml::Value::as_bool),
+                    Some(true),
+                    "{manifest_path:?} [{section}] {name} must inherit from workspace.dependencies"
+                );
+                assert!(
+                    !spec.contains_key("path") && !spec.contains_key("version"),
+                    "{manifest_path:?} [{section}] {name} must not declare its own path or version"
+                );
+                assert!(
+                    workspace_dependencies
+                        .get(name)
+                        .and_then(|value| value.get("path"))
+                        .is_some(),
+                    "workspace.dependencies must declare a path for {name}"
+                );
+            }
+        }
+    }
 }

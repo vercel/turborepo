@@ -14,12 +14,12 @@ workspace = true
 
 [dependencies]
 crop = "0.4.0"
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 go-parse-duration = { workspace = true }
 humantime = { workspace = true }
 itertools.workspace = true
 jsonc-parser = { workspace = true }
-pidlock = { version = "0.1.4", path = "../pidlock" }
+pidlock = { workspace = true }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std"] }
 tokio-retry = "0.3.0"
@@ -27,12 +27,13 @@ tower-lsp = "0.20.0"
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
-turbopath = { version = "0.1.0", path = "../turborepo-paths" }
+turbopath = { workspace = true }
 turborepo-daemon = { workspace = true }
 turborepo-ecosystems = { workspace = true }
-turborepo-repository = { version = "0.1.0", path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-stdio = { workspace = true }
 usage = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+turborepo-javascript = { workspace = true }

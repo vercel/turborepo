@@ -43,7 +43,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use turborepo_trace_core::names::{self as facts, Encoded};
+use turborepo_trace_core::{
+    Fact,
+    names::{self as facts, Encoded, Names, TestNames},
+};
 use turborepo_trace_graph::{
     AffectedOptions, AffectedReport, Change, EdgeAttr, Engine, EntryResult, GraphView, NameIndex,
     NodeId, NodeSet, Policy, RefFlags, RefKind, UncertainSite, Verdict,
@@ -1052,8 +1055,8 @@ pub(crate) fn build<V: GraphView>(
         };
     }
     let mut index = NameIndex::new();
-    let mut per_file = g.map_facts(facts::TAG, &|n, fact| {
-        facts::decode(fact).map(|d| {
+    let mut per_file = g.map_facts(Names::TAG, &|n, fact| {
+        Names::decode(fact).map(|d| {
             let mine: Vec<ClosedSpan> = closed.iter().filter(|c| c.node == n).copied().collect();
             file_names(
                 &keys,
@@ -1098,8 +1101,8 @@ pub(crate) fn build<V: GraphView>(
     }
     // The code that only a crate's own tests load. A crate that depends on the
     // crate is built without it, so these names are kept apart, by crate.
-    let tests = g.map_facts(facts::TEST_TAG, &|n, fact| {
-        let d = facts::decode_as(fact, facts::TEST_TAG)?;
+    let tests = g.map_facts(TestNames::TAG, &|n, fact| {
+        let d = TestNames::decode(fact)?;
         let dir = crate::rustnames::crate_dir(g, n)?;
         let mut f = file_names(
             &keys,
@@ -1130,7 +1133,7 @@ pub(crate) fn build<V: GraphView>(
     let mut data_files = 0;
     for e in &data {
         if e.fact != UNANALYZED
-            && let Some(d) = facts::decode(&e.fact)
+            && let Some(d) = Names::decode(&e.fact)
         {
             data_files += 1;
             let n = NodeId(e.node);
@@ -1572,7 +1575,7 @@ mod tests {
         let keys = Keys::of(&changes);
         // Two names of the changed path: one string at offset 120, one at 40 and 300.
         let fact = "names:0,0,0,0,0\n7@120\tservices/a/src/routes\n3@40-300\tsrc/routes";
-        let d = facts::decode(fact).unwrap();
+        let d = Names::decode(fact).unwrap();
         let n = NodeId(4);
         let shapes = |closed: &[ClosedSpan]| -> Vec<String> {
             file_names(&keys, n, "lib/table.ts", &|| None, &d, false, closed, true)
@@ -1608,7 +1611,7 @@ mod tests {
             "9>1\tshared/app.",
         ]
         .join("\n");
-        let d = facts::decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         let n = NodeId(4);
         let changes = [
             Change::new(ChangeKind::Modified, "web/package.json"),

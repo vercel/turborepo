@@ -7,7 +7,6 @@ members = [
   "crates/pidlock",
   "crates/turbo",
   "crates/turbo-updater",
-  "packages/turbo-repository/rust",
 ]
 
 [workspace.package]
@@ -99,7 +98,7 @@ usage = { package = "usage-rs", version = "=6.5.0" }
 miette = { version = "7.5.0", features = ["fancy"] }
 
 turbo-updater = { path = "crates/turbo-updater" }
-turbopath = { path = "crates/turborepo-paths" }
+turbopath = { path = "crates/turbopath" }
 turborepo-analytics = { path = "crates/turborepo-analytics" }
 turborepo-archive = { path = "crates/turborepo-archive" }
 turborepo-tool-install = { path = "crates/turborepo-tool-install" }
@@ -138,6 +137,7 @@ turborepo-profile-md = { path = "crates/turborepo-profile-md" }
 turborepo-repository = { path = "crates/turborepo-repository" }
 turborepo-ecosystems = { path = "crates/turborepo-ecosystems" }
 turborepo-cargo = { path = "crates/turborepo-cargo" }
+turborepo-javascript = { path = "crates/turborepo-javascript" }
 turborepo-go = { path = "crates/turborepo-go" }
 turborepo-uv = { path = "crates/turborepo-uv" }
 turborepo-repository-watcher = { path = "crates/turborepo-repository-watcher" }
@@ -156,6 +156,7 @@ turborepo-scm = { path = "crates/turborepo-scm" }
 turborepo-scope = { path = "crates/turborepo-scope" }
 turborepo-secret = { path = "crates/turborepo-secret" }
 turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
+turborepo-setup-engine = { path = "crates/turborepo-setup-engine" }
 turborepo-signals = { path = "crates/turborepo-signals" }
 turborepo-stdio = { path = "crates/turborepo-stdio" }
 turborepo-style = { path = "crates/turborepo-style" }
@@ -165,10 +166,10 @@ turborepo-task-filter = { path = "crates/turborepo-task-filter" }
 turborepo-task-hash = { path = "crates/turborepo-task-hash" }
 turborepo-turbo-json = { path = "crates/turborepo-turbo-json" }
 turborepo-otel = { path = "crates/turborepo-otel" }
-turborepo-rayon-compat = { path = "crates/turborepo-rayon-compat" }
+turborepo-blocking = { path = "crates/turborepo-blocking" }
 turborepo-run = { path = "crates/turborepo-run", default-features = false }
 turborepo-run-context = { path = "crates/turborepo-run-context" }
-wax = { path = "crates/turborepo-wax" }
+wax = { path = "crates/wax" }
 turborepo-shim = { path = "crates/turborepo-shim" }
 turborepo-vercel-api = { path = "crates/turborepo-vercel-api" }
 turborepo-vercel-api-mock = { path = "crates/turborepo-vercel-api-mock" }
@@ -185,6 +186,13 @@ turborepo-trace-lockfile = { path = "crates/turborepo-trace-lockfile" }
 turborepo-trace-store = { path = "crates/turborepo-trace-store" }
 turborepo-trace-tasks = { path = "crates/turborepo-trace-tasks" }
 turborepo-trace-testkit = { path = "crates/turborepo-trace-testkit" }
+globwalk = { path = "crates/globwalk" }
+pidlock = { path = "crates/pidlock" }
+turborepo-devtools = { path = "crates/turborepo-devtools" }
+turborepo-dirs = { path = "crates/turborepo-dirs" }
+turborepo-filewatch = { path = "crates/turborepo-filewatch" }
+turborepo-graph-utils = { path = "crates/turborepo-graph-utils" }
+turborepo-setup = { path = "crates/turborepo-setup" }
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640" }
 
 reqwest = { version = "0.12.28", default-features = false }

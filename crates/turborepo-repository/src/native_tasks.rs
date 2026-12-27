@@ -118,19 +118,37 @@ pub struct NativeCommandTemplate {
     /// Same-scope commands that together implement this command when the
     /// caller has not customized its execution.
     expansion: Box<[String]>,
+    /// Named variants whose commands are combined into this batch.
+    batch_members: Box<[String]>,
+    /// The batch task whose configuration a named variant also inherits.
+    batch_parent: Option<String>,
+    pub expansion_parent: Option<String>,
+    // The tool arguments end before the separator. Both offsets are
+    // captured when the fixed harness arguments are attached.
+    harness_start: Option<(usize, usize)>,
 }
 
 impl NativeCommandTemplate {
     /// A single variant is still addressable, but needs no aggregate node.
     pub fn expansion(&self) -> Option<&[String]> {
-        (self.expansion.len() > 1).then_some(&self.expansion)
+        (!self.expansion.is_empty()).then_some(&self.expansion)
+    }
+
+    /// The named variants combined into this batch command.
+    pub fn batch_members(&self) -> &[String] {
+        &self.batch_members
+    }
+
+    /// The batch task a named variant inherits settings from.
+    pub fn batch_parent(&self) -> Option<&str> {
+        self.batch_parent.as_deref()
     }
 }
 
 /// What a native task does when selected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NativeTaskExecution {
-    Command(NativeCommandTemplate),
+    Command(Box<NativeCommandTemplate>),
     /// Same-scope tasks that this task aggregates.
     Aggregate(Box<[String]>),
     None,
@@ -216,11 +234,40 @@ impl NativeTask {
         let NativeTaskExecution::Command(template) = &mut self.execution else {
             return self;
         };
-        template.arguments.suffix.extend_from_slice(arguments);
-        if let Some(display) = &mut self.display {
-            for argument in arguments {
-                display.push(' ');
-                display.push_str(argument);
+        let suffix = &mut template.arguments.suffix;
+        let extra = format!(" {}", arguments.join(" "));
+        if let Some((arg, byte)) = &mut template.harness_start {
+            suffix.splice(*arg..*arg, arguments.iter().cloned());
+            *arg += arguments.len();
+            if let Some(display) = &mut self.display {
+                display.insert_str(*byte, &extra);
+                *byte += extra.len();
+            }
+        } else {
+            suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&extra);
+            }
+        }
+        self
+    }
+
+    /// Append fixed arguments for the harness, sharing its separator with
+    /// any additional arguments supplied on the command line.
+    pub fn with_harness_arguments(mut self, arguments: &[String]) -> Self {
+        if !arguments.is_empty()
+            && let NativeTaskExecution::Command(template) = &mut self.execution
+            && let Some(PassThroughSeparator::Fixed(separator)) =
+                template.arguments.pass_through_separator.take()
+        {
+            template.harness_start = Some((
+                template.arguments.suffix.len(),
+                self.display.as_ref().map_or(0, String::len),
+            ));
+            template.arguments.suffix.push(separator.clone());
+            template.arguments.suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&format!(" {separator} {}", arguments.join(" ")));
             }
         }
         self
@@ -240,12 +287,16 @@ impl NativeTask {
             name: name.clone(),
             authored: false,
             registered: true,
-            execution: NativeTaskExecution::Command(NativeCommandTemplate {
+            execution: NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                 program,
                 arguments,
                 serial_group,
                 expansion: Box::default(),
-            }),
+                batch_members: Box::default(),
+                batch_parent: None,
+                expansion_parent: None,
+                harness_start: None,
+            })),
             display: Some(display),
             script: None,
             cwd_policy,
@@ -253,24 +304,56 @@ impl NativeTask {
         }
     }
 
-    /// Give an inferred command a set of independently addressable variants.
-    /// The original template remains the fallback for unsplittable requests.
-    pub fn expand_command(
-        &mut self,
-        variants: impl IntoIterator<Item = (String, Vec<String>)>,
-    ) -> Vec<Self> {
-        let children: Vec<_> = variants
-            .into_iter()
-            .map(|(name, args)| {
-                let mut child = self.clone().with_added_arguments(&args);
-                child.name = name;
-                child
-            })
-            .collect();
+    /// An independently addressable variant, retaining the command's contract.
+    pub fn command_variant(&self, name: String, args: &[String]) -> Self {
+        let mut child = self.clone().with_added_arguments(args);
+        child.name = name;
+        child
+    }
+
+    /// Record the named variants whose commands this batch combines.
+    pub fn set_batch_members(&mut self, members: impl IntoIterator<Item = String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_members = members.into_iter().collect();
+        }
+    }
+
+    /// Mark this named variant as expanding from `parent` so a direct run
+    /// resolves the parent's defaults.
+    pub fn set_expansion_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.expansion_parent = Some(parent.into());
+        }
+    }
+
+    /// Mark this named variant as belonging to a batch task whose settings it
+    /// inherits when the batch falls back to named execution.
+    pub fn set_batch_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_parent = Some(parent.into());
+        }
+    }
+
+    /// Register both directions so a direct invocation can resolve its
+    /// parent's settings without scanning every task in the scope.
+    pub fn set_expansion(&mut self, children: &mut [Self]) {
+        let batch_single = children.len() == 1
+            && matches!(
+                &children[0].execution,
+                NativeTaskExecution::Command(command) if !command.batch_members().is_empty()
+            );
+        if children.len() < 2 && !batch_single {
+            return;
+        }
+        let parent = self.name.clone();
+        for child in children.iter_mut() {
+            if let NativeTaskExecution::Command(variant) = &mut child.execution {
+                variant.expansion_parent = Some(parent.clone());
+            }
+        }
         if let NativeTaskExecution::Command(command) = &mut self.execution {
             command.expansion = children.iter().map(|child| child.name.clone()).collect();
         }
-        children
     }
 
     /// Construct a synthesized same-scope aggregate task.
@@ -552,7 +635,7 @@ pub fn observation_from_scripts(
             authored: executable,
             registered: false,
             execution: if executable {
-                NativeTaskExecution::Command(NativeCommandTemplate {
+                NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                     program: NativeCommandProgram::PackageManager,
                     arguments: NativeCommandArguments {
                         prefix: vec!["run".to_string(), name.clone()],
@@ -562,7 +645,11 @@ pub fn observation_from_scripts(
                     },
                     serial_group: None,
                     expansion: Box::default(),
-                })
+                    batch_members: Box::default(),
+                    batch_parent: None,
+                    expansion_parent: None,
+                    harness_start: None,
+                }))
             } else {
                 NativeTaskExecution::None
             },

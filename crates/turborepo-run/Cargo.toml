@@ -40,12 +40,13 @@ turbopath = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-analytics = { workspace = true }
 turborepo-api-client = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-boundaries = { workspace = true }
 turborepo-build-info = { workspace = true }
 turborepo-cache = { workspace = true }
 turborepo-ci = { workspace = true }
 turborepo-config = { workspace = true }
-turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-dirs = { workspace = true }
 turborepo-ecosystems = { workspace = true }
 turborepo-env = { workspace = true }
 turborepo-log = { workspace = true }
@@ -54,7 +55,6 @@ turborepo-microfrontends-config = { workspace = true }
 turborepo-microfrontends-proxy = { workspace = true }
 turborepo-process = { workspace = true }
 turborepo-query-api = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-run-cache = { workspace = true }
 turborepo-run-context = { workspace = true }
@@ -62,7 +62,8 @@ turborepo-run-summary = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-scope = { workspace = true }
 turborepo-secret = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-setup = { workspace = true }
+turborepo-setup-engine = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-stdio = { workspace = true }
@@ -94,6 +95,7 @@ tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-go = { workspace = true }
 turborepo-hash = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-testkit = { workspace = true }
 turborepo-uv = { workspace = true }

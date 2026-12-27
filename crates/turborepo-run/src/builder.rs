@@ -8,7 +8,9 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, RelativeUnixPathBuf,
 };
 use turborepo_analytics::AnalyticsHandle;
-use turborepo_api_client::{APIAuth, SharedHttpClient};
+use turborepo_api_client::{
+    APIAuth, CredentialProvider, SharedHttpClient, StaticCredentialProvider,
+};
 use turborepo_build_info::TurboState;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_process::ProcessManager;
@@ -124,6 +126,7 @@ pub struct RunBuilder {
     processes: ProcessManager,
     opts: Opts,
     api_auth: Option<APIAuth>,
+    credential_provider: Arc<dyn CredentialProvider>,
     repo_root: AbsoluteSystemPathBuf,
     color_config: ColorConfig,
     version: &'static str,
@@ -195,9 +198,12 @@ impl RunBuilder {
             version,
             managed_environment,
             root_config,
+            credential_provider,
         } = input;
 
         let api_auth = opts.api_auth.clone();
+        let credential_provider =
+            credential_provider.unwrap_or_else(|| Arc::new(StaticCredentialProvider));
         let filter_selectors: Arc<[TargetSelector]> =
             parse_target_selectors(&opts.scope_opts.filter_patterns)
                 .map_err(ResolutionError::from)?
@@ -211,6 +217,7 @@ impl RunBuilder {
             color_config: ui,
             version,
             api_auth,
+            credential_provider,
             entrypoint_packages: None,
 
             should_validate_engine: true,
@@ -703,7 +710,7 @@ impl RunBuilder {
                 // A dry run executes no tasks, so nothing can move `HEAD`
                 // before its summary is built. Resolve the summary's SCM state
                 // (a git subprocess outside CI) now, overlapping graph
-                // construction, instead of after the visitor finishes.
+                // construction, instead of after the scheduler finishes.
                 let scm_state_prefetch = prefetch_summary_scm_state.then(|| {
                     ScmStatePrefetch::spawn(&EnvironmentVariableMap::infer(), &scm, &repo_root)
                 });
@@ -1298,6 +1305,7 @@ impl RunBuilder {
                     discovery.workspace.as_ref(),
                     &builder.opts,
                     builder.api_auth.clone(),
+                    builder.credential_provider.clone(),
                     &builder.http_client,
                 )
                 .await?,
@@ -1474,6 +1482,7 @@ impl RunBuilder {
             discovery.workspace.as_ref(),
             &builder.opts,
             builder.api_auth.clone(),
+            builder.credential_provider.clone(),
             &builder.http_client,
         )
         .await?;
@@ -1517,11 +1526,13 @@ impl RunBuilder {
         let query_server = builder.query_server.clone();
         let output_watcher = builder.output_watcher.clone();
         let api_auth = builder.api_auth.clone();
+        let credential_provider = builder.credential_provider.clone();
         let (mut session, analytics_handle) = RunSession::open(RunSessionInput {
             workspace: discovery.workspace.as_ref(),
             run_telemetry: &discovery.run_telemetry,
             opts: &builder.opts,
             api_auth,
+            credential_provider,
             http_client: &builder.http_client,
             scm: &discovery.workspace.scm,
             repo_index: &discovery.repo_index,
@@ -1913,7 +1924,7 @@ mod origins_match_tests {
             .build()
             .unwrap();
         rt.block_on(
-            PackageGraph::builder(root, Default::default())
+            turborepo_javascript::graph_builder(root, Default::default())
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .build(),
@@ -2023,6 +2034,7 @@ mod origins_match_tests {
                 version: "test",
                 managed_environment: None,
                 root_config: None,
+                credential_provider: None,
             },
             None,
         )
@@ -2152,7 +2164,7 @@ mod origins_match_tests {
         );
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
-        PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
+        turborepo_javascript::graph_builder_optional(repo_root, Some(PackageJson::default()))
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
@@ -2297,6 +2309,7 @@ mod origins_match_tests {
                 version: "test",
                 managed_environment: None,
                 root_config: None,
+                credential_provider: None,
             },
             None,
         )
@@ -2315,6 +2328,7 @@ mod origins_match_tests {
                 version: "test",
                 managed_environment: None,
                 root_config: None,
+                credential_provider: None,
             },
             None,
         ) else {
@@ -2596,6 +2610,7 @@ mod origins_match_tests {
                 version: "test",
                 managed_environment: None,
                 root_config: None,
+                credential_provider: None,
             },
             None,
         )
@@ -2944,6 +2959,7 @@ mod retained_workspace_tests {
             version: "test",
             managed_environment: None,
             root_config: None,
+            credential_provider: None,
         }
     }
 

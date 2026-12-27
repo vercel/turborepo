@@ -152,31 +152,37 @@ impl RepositoryContributor for UvLockObservation {
         ToolchainId::PYTHON
     }
 
-    fn discover_packages(&self) -> toolchain::DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let workspace = discover_workspace_from_manifests(&self.root, false)
-                .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-            assemble_uv_contribution(
-                &self.root,
-                workspace,
-                Some(self.metadata.clone()),
-                Ok(self.lockfile.clone()),
-                None,
-                vec![WorkspaceRoot::new("uv", self.root.clone())],
-                &ProbeEnv::default(),
-                || Err("fixture has no native toolchain identity".to_string()),
-            )
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let workspace = discover_workspace_from_manifests(&self.root, false)
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+        assemble_uv_contribution(
+            &self.root,
+            workspace,
+            Some(self.metadata.clone()),
+            Ok(self.lockfile.clone()),
+            None,
+            vec![WorkspaceRoot::new("uv", self.root.clone())],
+            &ProbeEnv::default(),
+            || Err("fixture has no native toolchain identity".to_string()),
+        )
     }
 
-    fn discover_package_scopes(&self) -> toolchain::DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(toolchain::DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(toolchain::DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 
@@ -237,7 +243,7 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
         metadata: UvWorkspaceMetadata,
         lockfile: &str,
     ) -> turborepo_repository::package_graph::PackageGraph {
-        turborepo_repository::package_graph::PackageGraph::builder_optional(root, None)
+        turborepo_javascript::graph_builder_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(UvLockObservation {
                 root: root.clone(),
@@ -421,7 +427,6 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
             PackageChanges,
         },
         external_resolution::ResolutionIncompleteReason,
-        toolchain::{DiscoverPackageScopesFuture, DiscoverPackagesFuture},
     };
 
     struct ConservativeUv {
@@ -434,33 +439,39 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
             ToolchainId::PYTHON
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let workspace = discover_workspace_from_manifests(&self.root, false)
-                    .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-                assemble_uv_contribution(
-                    &self.root,
-                    workspace,
-                    None,
-                    Ok(self.lockfile.clone()),
-                    Some(ResolutionIncompleteReason::new(
-                        "uv-lockfile-unavailable",
-                        "uv metadata is unavailable",
-                    )),
-                    vec![WorkspaceRoot::new("uv", self.root.clone())],
-                    &ProbeEnv::default(),
-                    || Err("fixture has no native toolchain identity".to_string()),
-                )
-            })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let workspace = discover_workspace_from_manifests(&self.root, false)
+                .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+            assemble_uv_contribution(
+                &self.root,
+                workspace,
+                None,
+                Ok(self.lockfile.clone()),
+                Some(ResolutionIncompleteReason::new(
+                    "uv-lockfile-unavailable",
+                    "uv metadata is unavailable",
+                )),
+                vec![WorkspaceRoot::new("uv", self.root.clone())],
+                &ProbeEnv::default(),
+                || Err("fixture has no native toolchain identity".to_string()),
+            )
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    &[],
-                    &[WorkspaceRoot::new("uv", self.root.clone())],
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                &[],
+                &[WorkspaceRoot::new("uv", self.root.clone())],
+            ))
         }
     }
 
@@ -488,7 +499,7 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
         .create_with_contents(&current)
         .unwrap();
 
-    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(Arc::new(ConservativeUv {
             root: root.clone(),
@@ -1099,36 +1110,42 @@ impl RepositoryContributor for ObservedUvContributor {
         ToolchainId::PYTHON
     }
 
-    fn discover_packages(&self) -> toolchain::DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let workspace = discover_workspace_from_manifests(&self.root, false)
-                .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-            assemble_uv_contribution(
-                &self.root,
-                workspace,
-                None,
-                Err("fixture has no lockfile".to_string()),
-                Some(
-                    turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
-                        "uv-fixture",
-                        "no lockfile",
-                    ),
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let workspace = discover_workspace_from_manifests(&self.root, false)
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+        assemble_uv_contribution(
+            &self.root,
+            workspace,
+            None,
+            Err("fixture has no lockfile".to_string()),
+            Some(
+                turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
+                    "uv-fixture",
+                    "no lockfile",
                 ),
-                vec![WorkspaceRoot::new("uv", self.root.clone())],
-                &ProbeEnv::default(),
-                || Err("fixture omits native toolchain identity".to_string()),
-            )
-        })
+            ),
+            vec![WorkspaceRoot::new("uv", self.root.clone())],
+            &ProbeEnv::default(),
+            || Err("fixture omits native toolchain identity".to_string()),
+        )
     }
 
-    fn discover_package_scopes(&self) -> toolchain::DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(toolchain::DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(toolchain::DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 
@@ -1157,7 +1174,7 @@ async fn observed_uv_workspace_builds_native_graph_and_quality_plan_without_uv()
             .unwrap();
     }
     let contributor = Arc::new(ObservedUvContributor { root: root.clone() });
-    let observed = contributor.discover_packages().await.unwrap();
+    let observed = contributor.discover_packages().unwrap();
     let names = observed
         .packages()
         .iter()
@@ -1170,7 +1187,7 @@ async fn observed_uv_workspace_builds_native_graph_and_quality_plan_without_uv()
             .collect::<std::collections::HashSet<_>>()
     );
 
-    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(contributor)
         .build()

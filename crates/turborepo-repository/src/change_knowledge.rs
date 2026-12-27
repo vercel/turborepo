@@ -168,7 +168,7 @@ impl ChangeKnowledge {
                     .to_anchored_system_path_buf();
                 resolution_files.push(ResolutionFile::new(
                     path,
-                    crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
+                    crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
                 ));
                 membership_paths.extend(
                     package_manager
@@ -361,7 +361,7 @@ mod tests {
             change.resolution_files(),
             [resolution_file(
                 "package-lock.json",
-                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
             )]
         );
         assert!(change.package_directories().contains_key("web"));
@@ -380,7 +380,7 @@ mod tests {
             change.resolution_files(),
             [resolution_file(
                 "pnpm-lock.yaml",
-                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
             )]
         );
         let watch = change.to_watch_spec();
@@ -486,7 +486,7 @@ mod tests {
             [
                 resolution_file(
                     "package-lock.json",
-                    &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                    &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
                 ),
                 resolution_file("Cargo.lock", &CARGO_RESOLUTION_DOMAIN),
             ]

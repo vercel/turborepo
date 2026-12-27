@@ -8,6 +8,7 @@ pub use crate::registry_provision::{
     Error, NodeBinding, PreparedRegistry as PreparedNpm, RegistryTransport as NpmTransport,
 };
 use crate::{
+    AdapterId,
     lock::{Lock, Platform},
     node_provision::NodePlan,
     package_manager::{CorepackIntegrity, Manager},
@@ -53,7 +54,10 @@ impl NpmPlan {
         node: NodeBinding<'_>,
         declaration: &crate::package_manager::Declaration,
     ) -> Result<Option<Self>, Error> {
-        let tool = lock.tools().get("npm").ok_or(Error::InvalidLock)?;
+        let tool = lock
+            .tools()
+            .get(AdapterId::Npm.as_str())
+            .ok_or(Error::InvalidLock)?;
         if declaration.manager != Manager::Npm
             || crate::js_resolution::exact_manager(declaration).map_err(|_| Error::InvalidLock)?
                 != tool.version

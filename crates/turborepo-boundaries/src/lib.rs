@@ -819,7 +819,7 @@ impl BoundariesChecker {
             // the bar, so the final position is exactly the package count.
             let total = packages_to_check.len();
             let completed = AtomicUsize::new(0);
-            turborepo_rayon_compat::block_in_place(|| {
+            turborepo_blocking::block_in_place(|| {
                 packages_to_check
                     .par_iter()
                     .map(|(package_name, package_name_source, package_directory)| {

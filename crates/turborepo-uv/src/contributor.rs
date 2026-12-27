@@ -242,12 +242,15 @@ pub(super) fn static_package_dependencies(
 }
 
 impl RepositoryContributor for UvContributor {
-    fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
-        Box::pin(async move {
-            turborepo_rayon_compat::block_in_place(|| static_package_dependencies(&self.repo_root))
-                .map(Some)
-                .map_err(|error| toolchain::Error::Failed(Box::new(error)))
-        })
+    fn discover_static_dependencies(
+        &self,
+    ) -> Result<
+        Option<Vec<turborepo_repository::static_dependencies::StaticPackageDependencies>>,
+        turborepo_repository::toolchain::Error,
+    > {
+        static_package_dependencies(&self.repo_root)
+            .map(Some)
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))
     }
 
     fn id(&self) -> ToolchainId {
@@ -261,11 +264,15 @@ impl RepositoryContributor for UvContributor {
     /// beyond identity — tasks, relationships, external resolution, hashing,
     /// and prune — stay with full discovery, which remains authoritative
     /// (including its manifest fallback when uv is unavailable).
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let inventory =
-                turborepo_rayon_compat::block_in_place(|| package_scope_inventory(&self.repo_root))
-                    .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        {
+            let inventory = package_scope_inventory(&self.repo_root)
+                .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
             let workspace_roots = self.workspace_roots();
             let Some((members, aggregate)) = inventory else {
                 return Ok(DiscoveredPackageScopes::new(Vec::new(), workspace_roots));
@@ -282,21 +289,26 @@ impl RepositoryContributor for UvContributor {
                 .into_aggregate(),
             );
             Ok(DiscoveredPackageScopes::new(scopes, workspace_roots))
-        })
+        }
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        {
             // Try uv's authoritative view first. Manifest discovery is a
             // fallback, not a prerequisite: differences between uv's workspace
             // semantics and our conservative parser must not reject a workspace
             // whose metadata resolved successfully.
-            let exact = turborepo_rayon_compat::block_in_place(|| {
+            let exact = (|| {
                 let metadata = workspace_metadata(&self.repo_root, &self.probe_env)?;
                 let workspace = discover_workspace_from_metadata(&self.repo_root, &metadata)?;
                 let lockfile = read_lockfile(&self.repo_root)?;
                 Ok::<_, Error>((metadata, workspace, lockfile))
-            });
+            })();
             let (metadata, workspace, lockfile, resolution_incomplete) = match exact {
                 Ok((metadata, workspace, lockfile)) => {
                     (Some(metadata), workspace, Ok(lockfile), None)
@@ -314,11 +326,11 @@ impl RepositoryContributor for UvContributor {
                     );
                     // The fallback fails closed on local path sources it
                     // cannot hash, exactly as exact discovery would.
-                    let manifest_workspace = turborepo_rayon_compat::block_in_place(|| {
+                    let manifest_workspace = (|| {
                         let workspace = discover_workspace_from_manifests(&self.repo_root, true)?;
                         reject_unsupported_local_sources(&self.repo_root, &workspace)?;
                         Ok::<_, Error>(workspace)
-                    })
+                    })()
                     .map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
                     let raw_lockfile = if can_prune_without_metadata {
                         read_lockfile(&self.repo_root).map_err(|error| error.to_string())
@@ -344,13 +356,9 @@ impl RepositoryContributor for UvContributor {
                 resolution_incomplete,
                 self.workspace_roots(),
                 &self.probe_env,
-                || {
-                    turborepo_rayon_compat::block_in_place(|| {
-                        toolchain_identities(&self.repo_root, &self.probe_env)
-                    })
-                },
+                || toolchain_identities(&self.repo_root, &self.probe_env),
             )
-        })
+        }
     }
 }
 

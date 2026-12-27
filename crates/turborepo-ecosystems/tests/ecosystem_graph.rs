@@ -12,6 +12,7 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 use turborepo_ecosystems::{registry, registry_from_flags, registry_from_root_manifests};
+use turborepo_javascript::JavaScriptLockfileSnapshots;
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
     bootstrap::RepositoryBootstrap,
@@ -22,9 +23,8 @@ use turborepo_repository::{
     },
     external_resolution::PackageResolutionState,
     package_graph::{
-        ChangedPackagesError, PackageGraph, PackageGraphBuilder, PackageGraphNodeKind, PackageName,
-        PackageNode, PackageTaskContextKind, PruneDependencyMode, TaskEntrypointPreference,
-        WorkspacePackage,
+        ChangedPackagesError, PackageGraph, PackageGraphNodeKind, PackageName, PackageNode,
+        PackageTaskContextKind, PruneDependencyMode, TaskEntrypointPreference, WorkspacePackage,
     },
     package_json::PackageJson,
     package_manager::JsPackageManager,
@@ -113,7 +113,7 @@ async fn test_cargo_toolchain_packages_in_graph() {
     // process/build.
     for iteration in 0..8 {
         let _defer_resolution = iteration % 2 == 1;
-        let pkg_graph = PackageGraph::builder(
+        let pkg_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({ "name": "root", "dependencies": { "a": "1" } }))
                 .unwrap(),
@@ -294,7 +294,7 @@ async fn test_pure_cargo_workspace_has_no_javascript() {
     let (_tmp, root) = canonical_tempdir();
     write_cargo_workspace_fixture(&root);
 
-    let pkg_graph = PackageGraph::builder_optional(&root, None)
+    let pkg_graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_bootstrap_registry(&registry([ToolchainId::RUST]))
         .build()
         .await
@@ -509,19 +509,19 @@ async fn test_registry_descriptors_decide_native_membership() {
     let (_tmp, root) = canonical_tempdir();
     write_cargo_workspace_fixture(&root);
 
-    let enabled = PackageGraph::builder_optional(&root, None)
+    let enabled = turborepo_javascript::graph_builder_optional(&root, None)
         .with_bootstrap_registry(&registry_from_flags(
             &json!({ "experimentalCargoWorkspaces": true }),
         ))
         .build()
         .await
         .unwrap();
-    let disabled = PackageGraph::builder_optional(&root, None)
+    let disabled = turborepo_javascript::graph_builder_optional(&root, None)
         .with_bootstrap_registry(&registry_from_flags(&json!({})))
         .build()
         .await
         .unwrap();
-    let detected = PackageGraph::builder_optional(&root, None)
+    let detected = turborepo_javascript::graph_builder_optional(&root, None)
         .with_bootstrap_registry(&registry_from_root_manifests(&root))
         .build()
         .await
@@ -623,7 +623,7 @@ checksum = "reg-b-1.0.0"
             root.join_component("Cargo.lock")
                 .create_with_contents(&current)
                 .unwrap();
-            let graph = PackageGraph::builder_optional(&root, None)
+            let graph = turborepo_javascript::graph_builder_optional(&root, None)
                 .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
                     root.clone(),
                     false,
@@ -680,7 +680,7 @@ async fn cargo_and_javascript_keep_separate_dependency_graphs() {
     let (_tmp, root) = canonical_tempdir();
     write_cargo_workspace_fixture(&root);
 
-    let graph = PackageGraph::builder(
+    let graph = turborepo_javascript::graph_builder(
         &root,
         PackageJson::from_value(json!({ "name": "root" })).unwrap(),
     )
@@ -855,7 +855,7 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
         "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
     )?;
 
-    let graph = PackageGraphBuilder::new(
+    let graph = turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json"))?,
     )
@@ -962,7 +962,7 @@ async fn configuration_matches_without_javascript_package_manager() {
     ] {
         fs::write(canonical.join(path), contents).unwrap();
     }
-    let graph = PackageGraph::builder_optional(root, None)
+    let graph = turborepo_javascript::graph_builder_optional(root, None)
         .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
             root.to_owned(),
             false,
@@ -1012,7 +1012,7 @@ async fn snapshot_comparison_accepts_only_javascript_owned_resolution_files() {
         fs::write(canonical.join(path), bytes).unwrap();
     }
 
-    let graph = PackageGraph::builder(
+    let graph = turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )

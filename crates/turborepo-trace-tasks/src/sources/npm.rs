@@ -13,7 +13,10 @@ use std::{cell::RefCell, collections::BTreeMap, path::PathBuf};
 use turborepo_trace_core::UncertaintyKind;
 
 use crate::{
-    recognizers::run::node_like,
+    recognizers::{
+        run::node_like,
+        util::{Args, DoubleDash, WordArg},
+    },
     registry::{Recognition, RecognizeCx, Recognizer, is_pm_builtin, registry},
     sources::{DiscoveredTask, SourceCx, TaskSource, read_json},
     spec::{Command, EntryLang, TaskRef, TaskSpec},
@@ -117,40 +120,53 @@ impl Recognizer for PackageManager {
             cx.whole_package(out, &format!("{pm} command over the recognition budget"));
             return Recognition::Partial;
         }
+        const PM_VALUE_FLAGS: &[&str] = &[
+            "-F",
+            "--filter",
+            "--filter-prod",
+            "--workspace",
+            "-C",
+            "--dir",
+            "--prefix",
+            "--cwd",
+            "--loglevel",
+        ];
         let mut filters: Vec<String> = Vec::new();
         let mut recursive = false;
         let mut dir: Option<String> = None;
         let mut rest: Vec<crate::spec::Word> = Vec::new();
-        let mut i = 0;
+        let mut args = Args::new(&cmd, 0, PM_VALUE_FLAGS);
         // Global options before (and mixed with) the subcommand.
-        while i < words.len() {
-            let current = words[i].clone();
-            let w = current.text.as_str();
-            i += 1;
-            let (k, inline) = match w.split_once('=') {
-                Some((k, v)) if k.starts_with('-') => (k, Some(v.to_string())),
-                _ => (w, None),
-            };
-            let mut value = || {
-                inline.clone().or_else(|| {
-                    let next = words.get(i).map(|word| word.text.clone());
-                    if next.is_some() {
-                        i += 1;
+        while let Some(arg) = args.next_word_arg() {
+            let (k, inline, current) = match arg {
+                WordArg::Pos { word, .. } => {
+                    if word.text == "-" && rest.is_empty() && !args.after_double_dash() {
+                        continue;
                     }
-                    next
-                })
+                    rest.push(word.clone());
+                    continue;
+                }
+                WordArg::Opt {
+                    name, value, word, ..
+                } => (name, value, word),
+            };
+            let value = |args: &mut Args<'_>| -> Option<String> {
+                if let Some(v) = inline {
+                    return Some(v.to_string());
+                }
+                args.take_word().map(|w| w.text.clone())
             };
             match k {
                 "-F" | "--filter" | "--filter-prod" | "-w" | "--workspace"
                     if !(pm == "pnpm" && k == "-w") =>
                 {
-                    if let Some(v) = value() {
+                    if let Some(v) = value(&mut args) {
                         filters.push(v);
                     }
                 }
                 "-w" | "--workspace-root" if pm == "pnpm" => dir = Some(".root".into()),
                 "-r" | "--recursive" | "-ws" | "--workspaces" => recursive = true,
-                "-C" | "--dir" | "--prefix" | "--cwd" => dir = value(),
+                "-C" | "--dir" | "--prefix" | "--cwd" => dir = value(&mut args),
                 "--parallel"
                 | "--stream"
                 | "-s"
@@ -163,12 +179,8 @@ impl Recognizer for PackageManager {
                 | "--loglevel"
                 | "--frozen-lockfile" => {
                     if k == "--loglevel" {
-                        let _ = value();
+                        let _ = value(&mut args);
                     }
-                }
-                "--" => {
-                    rest.extend(words[i..].iter().cloned());
-                    break;
                 }
                 _ if k.starts_with('-') && rest.is_empty() => {}
                 _ => rest.push(current.clone()),
@@ -441,16 +453,17 @@ impl Recognizer for RunAll {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("npm", "npm-run-all");
-        let mut words = cmd.args();
+        const RUN_ALL_VALUE_FLAGS: &[&str] =
+            &["--npm-path", "--max-parallel", "-r", "--race-delay"];
+        let args = Args::new(cmd, 0, RUN_ALL_VALUE_FLAGS)
+            .double_dash(DoubleDash::Stop)
+            .collect_all();
         let mut names = Vec::new();
-        while let Some(w) = words.next() {
-            match w {
-                "--" => break,
-                "--npm-path" | "--max-parallel" | "-r" | "--race-delay" => {
-                    words.next();
-                }
-                w if w.starts_with('-') => {}
-                w => names.push(w.to_string()),
+        for arg in args {
+            if let crate::recognizers::util::Arg::Pos(w) = arg
+                && w != "-"
+            {
+                names.push(w.to_string());
             }
         }
         let mut complete = true;
@@ -600,13 +613,13 @@ impl Recognizer for Concurrently {
         // (the registry adds it for the uncertainty).
         const MAX_COMMANDS: usize = 64;
         let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
-        let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
-        let mut i = 0;
+        let mut args = Args::new(cmd, 0, &[]).double_dash(DoubleDash::Word);
         let mut commands = 0;
         let mut worst = Recognition::Full;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
+        while let Some(arg) = args.next_word_arg() {
+            let w = match arg {
+                WordArg::Opt { word, .. } | WordArg::Pos { word, .. } => word,
+            };
             let recovered;
             let t = if w.dynamic {
                 recovered = crate::sources::gha::script::recover_word_source_unknown(
@@ -623,7 +636,7 @@ impl Recognizer for Concurrently {
             };
             if t.starts_with('-') {
                 if !t.contains('=') && VALUE.contains(&t) {
-                    i += 1;
+                    let _ = args.take_word();
                 }
                 continue;
             }

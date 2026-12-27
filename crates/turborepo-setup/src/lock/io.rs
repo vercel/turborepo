@@ -7,7 +7,7 @@ use std::{
 
 use super::{Declaration, Error, Lock, MAX_LOCK_BYTES, declarations};
 use crate::{
-    NodeDiscoveryError, NodeRequirements, node_discovery::UniqueJson, package_manager,
+    AdapterId, NodeDiscoveryError, NodeRequirements, node_discovery::UniqueJson, package_manager,
     writer_storage::WriterStorage,
 };
 
@@ -16,8 +16,17 @@ pub use snapshot::Snapshot;
 
 pub type DeclarationMap = BTreeMap<String, Vec<Declaration>>;
 const LOCK_NAME: &str = "turbo.lock";
-const NATIVE: [&str; 10] = [
-    "node", "npm", "pnpm", "uv", "python", "rust", "rustup", "go", "yarn", "bun",
+const NATIVE: [AdapterId; 10] = [
+    AdapterId::Node,
+    AdapterId::Npm,
+    AdapterId::Pnpm,
+    AdapterId::Uv,
+    AdapterId::Python,
+    AdapterId::Rust,
+    AdapterId::Rustup,
+    AdapterId::Go,
+    AdapterId::Yarn,
+    AdapterId::Bun,
 ];
 /// rustup's root toolchain files. Both at once is ambiguous, not precedence.
 const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
@@ -117,7 +126,7 @@ impl Lock {
     /// would satisfy them. Unknown adapters are outside this native probe.
     pub fn matches_native(&self, current: &DeclarationMap) -> Result<bool, Error> {
         for (id, values) in current {
-            if !NATIVE.contains(&id.as_str()) {
+            if !AdapterId::parse(id).is_some_and(|id| NATIVE.contains(&id)) {
                 return Err(Error::Invalid("non-native declaration map"));
             }
             declarations(values)?;
@@ -128,7 +137,9 @@ impl Lock {
         }
         let mut locked = BTreeMap::new();
         for (id, tool) in self.tools() {
-            if NATIVE.contains(&id.as_str()) || NATIVE.contains(&tool.adapter.as_str()) {
+            if AdapterId::parse(id).is_some_and(|id| NATIVE.contains(&id))
+                || AdapterId::parse(&tool.adapter).is_some_and(|id| NATIVE.contains(&id))
+            {
                 if id != &tool.adapter {
                     return Ok(false);
                 }
@@ -282,17 +293,17 @@ pub(crate) fn probe_native_with(
         })
         .collect();
     if !sources.is_empty() {
-        result.insert("node".into(), sources);
+        result.insert(AdapterId::Node.as_str().into(), sources);
     }
     if let Some(manifest) = manifest {
         let UniqueJson(value) =
             serde_json::from_str(&manifest).map_err(|_| StorageError::Declarations)?;
         if let Some(manager) = package_manager::discover_package_manager(&value)? {
             let name = match manager.manager {
-                package_manager::Manager::Npm => "npm",
-                package_manager::Manager::Pnpm => "pnpm",
-                package_manager::Manager::Yarn => "yarn",
-                package_manager::Manager::Bun => "bun",
+                package_manager::Manager::Npm => AdapterId::Npm.as_str(),
+                package_manager::Manager::Pnpm => AdapterId::Pnpm.as_str(),
+                package_manager::Manager::Yarn => AdapterId::Yarn.as_str(),
+                package_manager::Manager::Bun => AdapterId::Bun.as_str(),
                 _ => return Err(StorageError::Declarations),
             };
             let mut sources = Vec::new();
@@ -344,7 +355,7 @@ pub(crate) fn probe_native_with(
             // The private installer serves whichever channel the file names.
             [(file, bytes)] => {
                 result.insert(
-                    "rustup".into(),
+                    AdapterId::Rustup.as_str().into(),
                     vec![Declaration {
                         file: (*file).into(),
                         field: None,
@@ -352,7 +363,10 @@ pub(crate) fn probe_native_with(
                     }],
                 );
                 let toolchain = rust_toolchain(file, bytes.clone())?;
-                result.insert("rust".into(), toolchain.declarations().to_vec());
+                result.insert(
+                    AdapterId::Rust.as_str().into(),
+                    toolchain.declarations().to_vec(),
+                );
             }
             _ => return Err(StorageError::Declarations),
         }
@@ -365,12 +379,12 @@ pub(crate) fn probe_native_with(
             field: Some(source.field.into()),
             request: source.request.clone(),
         });
-        result.insert("go".into(), sources.collect());
+        result.insert(AdapterId::Go.as_str().into(), sources.collect());
     }
     if ecosystems.python
         && let Some(uv) = crate::uv_discovery::UvRequirement::read_with(&mut read)?
     {
-        result.insert("uv".into(), vec![uv.declaration()]);
+        result.insert(AdapterId::Uv.as_str().into(), vec![uv.declaration()]);
     }
     for values in result.values_mut() {
         declarations(values)?;

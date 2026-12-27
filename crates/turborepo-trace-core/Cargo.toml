@@ -34,7 +34,7 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-turborepo-trace-core = { path = ".", features = ["trace-mode"] }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 
 [lints]
 workspace = true

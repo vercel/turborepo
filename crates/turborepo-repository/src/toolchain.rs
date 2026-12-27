@@ -2,10 +2,10 @@
 //!
 //! A [`RepositoryContributor`] discovers ecosystem packages and contributes
 //! immutable observations. JavaScript is the first implementation
-//! ([`JavaScriptContributor`]); additional producers (e.g. Cargo) register
-//! alongside it during package-graph construction. A [`PackageManifest`]
-//! declares the manifest files through which file-oriented consumers assign
-//! files to the same ecosystem's packages.
+//! (`turborepo_javascript::JavaScriptContributor`); additional producers (e.g.
+//! Cargo) register alongside it during package-graph construction. A
+//! [`PackageManifest`] declares the manifest files through which file-oriented
+//! consumers assign files to the same ecosystem's packages.
 //!
 //! # Design rules
 //!
@@ -30,8 +30,8 @@
 //! goes away. When the list is empty, JavaScript is fully behind the
 //! abstraction.
 //!
-//! - [`JavaScriptContributor::package_manager`] and
-//!   [`JavaScriptContributor::lockfile`]: package-manager resolution and the
+//! - `JavaScriptContributor::package_manager` and
+//!   `JavaScriptContributor::lockfile`: package-manager resolution and the
 //!   lockfile it resolves feed workspace links and the changed-lockfile
 //!   comparison in the package graph builder.
 //! - `JavaScriptContributor::workspace_manifests`: the builder classifies the
@@ -51,27 +51,24 @@ use std::{
     sync::Arc,
 };
 
-use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
-};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_lockfiles::Lockfile;
 use turborepo_spanned::Spanned;
 
 use crate::{
     bootstrap::javascript::ResolvedJavaScript,
     change_knowledge::ChangeObservation,
-    discovery::{self, CachingPackageDiscovery, PackageDiscovery},
+    discovery::{self, PackageDiscovery},
     external_resolution::ExternalResolutionDomain,
-    package_graph::dep_splitter::classify_manifests,
-    package_json::{FileSystemPackageJsonLoader, PackageJson, PackageJsonLoader},
+    knowledge::{RelationshipKnowledge, RepositoryKnowledge},
+    package_graph::ResolutionError,
+    package_json::{PackageJson, PackageJsonLoader},
     package_manager::JsPackageManager,
     prune_knowledge::PruneDomain,
     relationships::Relationship,
+    repo_files::RepoFiles,
+    resolution_diff::ResolutionDiff,
 };
-
-/// Below this many workspaces, JavaScript discovery parses `package.json`
-/// manifests on the calling thread instead of the rayon pool.
-const PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES: usize = 32;
 
 /// Identifies a toolchain: the language ecosystem a package belongs to.
 ///
@@ -537,14 +534,9 @@ pub enum Error {
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// The future returned by [`RepositoryContributor::discover_packages`]. Boxed
-/// so the contributor trait stays object-safe.
 pub type DiscoverPackagesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DiscoveredPackages, Error>> + Send + 'a>>;
 
-/// The future returned by
-/// [`RepositoryContributor::discover_package_scopes`]. Boxed so the
-/// contributor trait stays object-safe.
 pub type DiscoverPackageScopesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DiscoveredPackageScopes, Error>> + Send + 'a>>;
 
@@ -785,6 +777,85 @@ pub struct PackageBoundary {
     pub name: String,
     pub precedence: u8,
 }
+/// The JavaScript contributor surface the package graph builder needs beyond
+/// [`RepositoryContributor`]. The implementation lives in
+/// `turborepo-javascript`; core supplies these construction inputs and consumes
+/// the immutable observations.
+pub trait JavaScriptToolchain: Send + Sync {
+    fn discover_packages(&self) -> DiscoverPackagesFuture<'_>;
+
+    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_>;
+
+    fn discover_preparsed_packages(
+        &self,
+        package_jsons: HashMap<AbsoluteSystemPathBuf, PackageJson>,
+    ) -> DiscoverPackagesFuture<'_>;
+
+    fn package_manager(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<JsPackageManager, discovery::Error>> + Send + '_>>;
+
+    fn workspace_root(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkspaceRoot, Error>> + Send + '_>>;
+
+    fn lockfile(&self) -> Option<Arc<dyn Lockfile>>;
+
+    fn workspace_manifests(&self) -> Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>;
+
+    fn workspace_manifest_contents(&self) -> Arc<HashMap<AnchoredSystemPathBuf, String>>;
+
+    fn external_resolution_domain(
+        &self,
+        knowledge: &RepositoryKnowledge,
+        relationships: &RelationshipKnowledge,
+        package_manager: &JsPackageManager,
+    ) -> Result<ExternalResolutionDomain, ResolutionError>;
+
+    fn resolution_differ(
+        &self,
+        package_manager: JsPackageManager,
+        root_package_json: PackageJson,
+        knowledge: &RepositoryKnowledge,
+        relationships: &RelationshipKnowledge,
+        lockfile: Option<Arc<dyn Lockfile>>,
+    ) -> Arc<dyn ResolutionDiff>;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "graph assembly supplies the immutable prune inputs"
+    )]
+    fn prune_domain(
+        &self,
+        repo_root: &AbsoluteSystemPath,
+        knowledge: &RepositoryKnowledge,
+        relationships: &RelationshipKnowledge,
+        package_manager: &JsPackageManager,
+        root_package_json: &PackageJson,
+        workspace_manifest_contents: Option<&HashMap<AnchoredSystemPathBuf, String>>,
+        lockfile: Option<Arc<dyn Lockfile>>,
+        resolution_domain: Option<&ExternalResolutionDomain>,
+    ) -> Arc<dyn PruneDomain>;
+}
+
+/// Inputs the package graph builder supplies when constructing the JavaScript
+/// contributor implementation.
+pub struct JavaScriptContributorInputs {
+    pub repo_root: AbsoluteSystemPathBuf,
+    pub root_package_json: PackageJson,
+    pub package_discovery: Box<dyn PackageDiscovery + Send + Sync>,
+    pub package_manager: Option<JsPackageManager>,
+    pub resolved_javascript: Option<ResolvedJavaScript>,
+    pub package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
+    pub repo_files: RepoFiles,
+    pub resolve_external_dependencies: bool,
+    pub lockfile: Option<Arc<dyn Lockfile>>,
+}
+
+/// Constructs the JavaScript contributor from builder inputs. Registered by the
+/// composition layer (`turborepo-ecosystems`) or a graph's owning caller.
+pub type JavaScriptContributorFactory =
+    Arc<dyn Fn(JavaScriptContributorInputs) -> Arc<dyn JavaScriptToolchain> + Send + Sync>;
 
 /// A language ecosystem that contributes packages to the repository.
 ///
@@ -795,7 +866,7 @@ pub trait RepositoryContributor: Send + Sync {
 
     /// Discover this contributor's packages/scopes and native workspace roots
     /// in one observation envelope.
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_>;
+    fn discover_packages(&self) -> Result<DiscoveredPackages, Error>;
 
     /// Hint that [`RepositoryContributor::discover_packages`] will be
     /// requested, so toolchain subprocesses may start in the background and
@@ -840,7 +911,7 @@ pub trait RepositoryContributor: Send + Sync {
     /// example a malformed manifest). Core does not fall back to
     /// [`RepositoryContributor::discover_packages`] on failure: doing so would
     /// silently run subprocesses for runs that never touch this toolchain.
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_>;
+    fn discover_package_scopes(&self) -> Result<DiscoveredPackageScopes, Error>;
 
     /// Subprocess-free, conservative package inputs for affectedness only.
     /// Separate from identity inventory and authoritative task relationships.
@@ -848,22 +919,12 @@ pub trait RepositoryContributor: Send + Sync {
     /// input across target/feature/marker choices. Unknown inputs must be
     /// marked unresolved. None means this contributor cannot provide static
     /// dependency knowledge.
-    fn discover_static_dependencies(&self) -> DiscoverStaticDependenciesFuture<'_> {
-        Box::pin(async { Ok(None) })
+    fn discover_static_dependencies(
+        &self,
+    ) -> Result<Option<Vec<crate::static_dependencies::StaticPackageDependencies>>, Error> {
+        Ok(None)
     }
 }
-
-pub type DiscoverStaticDependenciesFuture<'a> = Pin<
-    Box<
-        dyn Future<
-                Output = Result<
-                    Option<Vec<crate::static_dependencies::StaticPackageDependencies>>,
-                    Error,
-                >,
-            > + Send
-            + 'a,
-    >,
->;
 
 /// Watch classification projected from immutable change knowledge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1005,396 +1066,6 @@ pub fn directory_source_globs(directory: &str) -> [String; 4] {
     ]
 }
 
-/// The JavaScript contributor: packages discovered from `package.json`
-/// manifests.
-///
-/// Wraps a [`PackageDiscovery`] strategy (local filesystem walk,
-/// daemon-backed, or a composition) — the strategy decides *how* manifests
-/// are found, the contributor owns *what a JavaScript package is*: it either
-/// loads and parses discovered manifests or accepts typed pre-parsed manifests,
-/// then attaches the same JavaScript package contract to both paths.
-pub struct JavaScriptContributor {
-    discovery: CachingPackageDiscovery,
-    repo_root: AbsoluteSystemPathBuf,
-    known_package_manager: Option<JsPackageManager>,
-    resolved_javascript: Option<ResolvedJavaScript>,
-    package_json_loader: Arc<dyn PackageJsonLoader>,
-    root_package_json: Option<PackageJson>,
-    /// Whether discovery reads the lockfile and computes each package's
-    /// external versions. Graphs built without external dependencies skip it.
-    resolve_external_dependencies: bool,
-    /// A caller-supplied lockfile
-    /// (`PackageGraphBuilder::with_lockfile`) used instead of reading the
-    /// repository's lockfile.
-    injected_lockfile: Option<Arc<dyn Lockfile>>,
-    /// The lockfile the most recent discovery resolved against.
-    ///
-    /// Known debt (see module docs): the package graph builder keeps its
-    /// remaining lockfile consumers — workspace links and the changed-lockfile
-    /// comparison — until JavaScript facts move to one graph view.
-    lockfile: std::sync::Mutex<Option<Arc<dyn Lockfile>>>,
-    /// The workspace manifests from the most recent discovery, keyed by their
-    /// repository-relative path. The package graph builder still classifies the
-    /// root manifest's dependencies itself, and that rule needs each
-    /// workspace's declared version — documented debt, see the module docs.
-    workspace_manifests: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>>,
-    /// The original manifest text captured with the same discovery, keyed by
-    /// repository-relative path, for generation-owned prune planning.
-    workspace_manifest_contents: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, String>>>,
-    repo_files: crate::repo_files::RepoFiles,
-}
-
-type LockfileRead = Result<Box<dyn Lockfile>, crate::package_manager::Error>;
-
-impl JavaScriptContributor {
-    pub fn new(
-        discovery: CachingPackageDiscovery,
-        repo_root: AbsoluteSystemPathBuf,
-        known_package_manager: Option<JsPackageManager>,
-        root_package_json: Option<PackageJson>,
-    ) -> Self {
-        Self {
-            discovery,
-            repo_root,
-            known_package_manager,
-            resolved_javascript: None,
-            package_json_loader: Arc::new(FileSystemPackageJsonLoader),
-            root_package_json,
-            resolve_external_dependencies: true,
-            injected_lockfile: None,
-            lockfile: std::sync::Mutex::new(None),
-            workspace_manifests: std::sync::Mutex::new(Arc::default()),
-            workspace_manifest_contents: std::sync::Mutex::new(Arc::default()),
-            repo_files: crate::repo_files::RepoFiles::new(),
-        }
-    }
-
-    /// The workspace manifests parsed by the most recent discovery, keyed by
-    /// their repository-relative path.
-    ///
-    /// Known debt (see module docs): the package graph builder classifies the
-    /// root manifest's dependencies against the workspace set, which needs each
-    /// workspace's declared version to resolve a workspace specifier.
-    pub(crate) fn workspace_manifests(&self) -> Arc<HashMap<AnchoredSystemPathBuf, PackageJson>> {
-        self.workspace_manifests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub(crate) fn workspace_manifest_contents(
-        &self,
-    ) -> Arc<HashMap<AnchoredSystemPathBuf, String>> {
-        self.workspace_manifest_contents
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub(crate) fn with_repo_files(mut self, repo_files: crate::repo_files::RepoFiles) -> Self {
-        self.repo_files = repo_files;
-        self
-    }
-
-    pub(crate) fn with_resolved_javascript(mut self, resolved: Option<ResolvedJavaScript>) -> Self {
-        self.resolved_javascript = resolved;
-        self
-    }
-
-    pub(crate) fn with_package_json_loader(mut self, loader: Arc<dyn PackageJsonLoader>) -> Self {
-        self.package_json_loader = loader;
-        self
-    }
-
-    /// Use a caller-supplied lockfile instead of reading the repository's.
-    pub(crate) fn with_lockfile(mut self, lockfile: Option<Arc<dyn Lockfile>>) -> Self {
-        self.injected_lockfile = lockfile;
-        self
-    }
-
-    /// Whether discovery reads the lockfile and computes each package's
-    /// external versions.
-    pub(crate) fn with_external_dependencies(mut self, resolve: bool) -> Self {
-        self.resolve_external_dependencies = resolve;
-        self
-    }
-
-    /// The lockfile the most recent discovery resolved against.
-    pub(crate) fn lockfile(&self) -> Option<Arc<dyn Lockfile>> {
-        self.lockfile
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn set_lockfile(&self, lockfile: Option<Arc<dyn Lockfile>>) {
-        *self
-            .lockfile
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = lockfile;
-    }
-
-    /// The repository's JavaScript package manager.
-    ///
-    /// Known debt (see module docs): dependency splitting and the changed
-    /// lockfile comparison in the package graph builder are not yet trait
-    /// concerns, so they reach into the JavaScript toolchain directly for this.
-    pub async fn package_manager(&self) -> Result<JsPackageManager, discovery::Error> {
-        match self.known_package_manager.as_ref() {
-            Some(package_manager) => Ok(*package_manager),
-            None => Ok(self.discovery.discover_packages().await?.package_manager),
-        }
-    }
-
-    pub(crate) async fn workspace_root(&self) -> Result<WorkspaceRoot, Error> {
-        let package_manager = self.package_manager().await?;
-        Ok(WorkspaceRoot::new(
-            package_manager.command(),
-            self.repo_root.clone(),
-        ))
-    }
-
-    /// Starts the lockfile read on its own thread so it overlaps package
-    /// discovery and manifest parsing, as the graph builder's read did.
-    fn start_lockfile_read(&self) -> Option<std::thread::JoinHandle<LockfileRead>> {
-        if !self.resolve_external_dependencies || self.injected_lockfile.is_some() {
-            return None;
-        }
-        let package_manager = self.known_package_manager?;
-        let root_package_json = self.root_package_json.clone()?;
-        let repo_root = self.repo_root.clone();
-        let repo_files = self.repo_files.clone();
-        let globs = self
-            .resolved_javascript
-            .as_ref()
-            .and_then(ResolvedJavaScript::workspace_globs)
-            .cloned();
-        std::thread::Builder::new()
-            .name("javascript-lockfile".to_string())
-            .spawn(move || {
-                package_manager.read_lockfile_with_globs(
-                    &repo_root,
-                    &root_package_json,
-                    &repo_files,
-                    globs.as_ref(),
-                )
-            })
-            .ok()
-    }
-
-    /// The lockfile this observation resolves against: the caller's, the
-    /// overlapping read, or a read now that the package manager is known.
-    /// `None` when the lockfile could not be read or parsed.
-    fn resolve_lockfile(
-        &self,
-        package_manager: &JsPackageManager,
-        pending: Option<std::thread::JoinHandle<LockfileRead>>,
-    ) -> Option<Arc<dyn Lockfile>> {
-        if !self.resolve_external_dependencies {
-            return None;
-        }
-        if let Some(lockfile) = self.injected_lockfile.clone() {
-            return Some(lockfile);
-        }
-        let read = match pending {
-            Some(handle) => turborepo_rayon_compat::block_in_place(|| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            }),
-            None => {
-                let root_package_json = self.root_package_json.as_ref()?;
-                let globs = self
-                    .resolved_javascript
-                    .as_ref()
-                    .and_then(ResolvedJavaScript::workspace_globs);
-                package_manager.read_lockfile_with_globs(
-                    &self.repo_root,
-                    root_package_json,
-                    &self.repo_files,
-                    globs,
-                )
-            }
-        };
-        match read {
-            Ok(lockfile) => Some(Arc::from(lockfile)),
-            Err(error) => {
-                crate::package_graph::javascript::warn_lockfile_read_error(
-                    package_manager,
-                    &self.repo_root,
-                    error,
-                );
-                None
-            }
-        }
-    }
-
-    /// Completes one observation: joins the overlapping lockfile read (or
-    /// reads now that the package manager is known) and retains the lockfile
-    /// for the graph's external-version computation.
-    fn finish_observation(
-        &self,
-        package_manager: &JsPackageManager,
-        packages: Vec<DiscoveredPackage>,
-        pending_lockfile: Option<std::thread::JoinHandle<LockfileRead>>,
-    ) -> DiscoveredPackages {
-        let lockfile = self.resolve_lockfile(package_manager, pending_lockfile);
-        self.set_lockfile(lockfile);
-        let workspace_root = WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
-        DiscoveredPackages::new(packages, vec![workspace_root])
-    }
-
-    /// Computes this contributor's external resolution domain: the external
-    /// versions each JavaScript package resolves to through the lockfile
-    /// discovery read.
-    ///
-    /// Membership and classified relationships only exist once every
-    /// contributor's scopes are known, so the graph asks the contributor for
-    /// its domain during assembly rather than during discovery.
-    pub(crate) fn external_resolution_domain(
-        &self,
-        knowledge: &crate::knowledge::RepositoryKnowledge,
-        relationships: &crate::knowledge::RelationshipKnowledge,
-        package_manager: &JsPackageManager,
-    ) -> Result<ExternalResolutionDomain, crate::package_graph::javascript::ResolutionError> {
-        let definition_source = AnchoredSystemPathBuf::try_from(package_manager.lockfile_name())
-            .map_err(|error| {
-                crate::package_graph::javascript::ResolutionError::from(error.to_string())
-            })?;
-        let lockfile = self.lockfile();
-        turborepo_rayon_compat::block_in_place(|| {
-            crate::package_graph::javascript::knowledge_resolution_domain(
-                &self.repo_root,
-                knowledge,
-                relationships,
-                lockfile.as_deref(),
-                definition_source,
-            )
-        })
-    }
-
-    /// Converts parsed manifests into JavaScript packages: each manifest's
-    /// dependencies are classified against the discovered workspaces and its
-    /// `scripts` become its native tasks.
-    fn packages_from_manifests(
-        &self,
-        package_manager: &JsPackageManager,
-        manifests: Vec<(AbsoluteSystemPathBuf, PackageJson, String)>,
-    ) -> Vec<DiscoveredPackage> {
-        let package_manager = package_manager.with_resolved_nub_lockfile(&self.repo_root);
-        let (link_workspace_packages, catalogs) = match &self.resolved_javascript {
-            Some(resolved) => {
-                let settings = resolved.pnpm_settings();
-                (
-                    package_manager.link_workspace_packages_resolved(&self.repo_root, settings),
-                    package_manager.read_catalogs_resolved(&self.repo_root, settings),
-                )
-            }
-            None => (
-                package_manager.link_workspace_packages(&self.repo_root, &self.repo_files),
-                package_manager.read_catalogs(&self.repo_root, &self.repo_files),
-            ),
-        };
-        let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
-            .iter()
-            .map(|(manifest_path, _, _)| {
-                AnchoredSystemPathBuf::relative_path_between(&self.repo_root, manifest_path)
-            })
-            .collect();
-        let inputs: Vec<(&AnchoredSystemPath, &PackageJson)> = relative_paths
-            .iter()
-            .zip(manifests.iter())
-            .map(|(path, (_, package_json, _))| (path.as_ref(), package_json))
-            .collect();
-        let contents: Vec<&str> = manifests
-            .iter()
-            .map(|(_, _, contents)| contents.as_str())
-            .collect();
-        self.record_workspace_manifests(&inputs, &contents);
-        let classified = classify_manifests(
-            &self.repo_root,
-            &inputs,
-            self.root_package_json.as_ref(),
-            link_workspace_packages,
-            catalogs.as_ref(),
-        );
-        manifests
-            .into_iter()
-            .zip(classified)
-            .map(|((manifest_path, descriptor, _), relationships)| {
-                let name = descriptor.name.as_ref().map(|name| name.as_inner().clone());
-                let name_source = descriptor
-                    .name
-                    .as_ref()
-                    .filter(|source| name.as_deref() == Some(source.as_str()))
-                    .map(|source| source.to(()));
-                let tasks = crate::native_tasks::observation_from_package_json(
-                    name.clone().unwrap_or_default(),
-                    &descriptor,
-                )
-                .tasks;
-                let package = DiscoveredPackage::package(name, manifest_path)
-                    .with_native_relationships(relationships)
-                    .with_native_tasks(tasks)
-                    .with_task_contract(crate::task_contracts::ScopeTaskContract::javascript());
-                match name_source {
-                    Some(name_source) => package.with_name_source(name_source),
-                    None => package,
-                }
-            })
-            .collect()
-    }
-
-    /// Retains what this discovery read, so graph construction can resolve a
-    /// workspace specifier against the workspace's declared version.
-    fn record_workspace_manifests(
-        &self,
-        inputs: &[(&AnchoredSystemPath, &PackageJson)],
-        contents: &[&str],
-    ) {
-        let parsed = inputs
-            .iter()
-            .map(|(path, package_json)| ((*path).to_owned(), (*package_json).clone()))
-            .collect();
-        *self
-            .workspace_manifests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(parsed);
-        let captured = inputs
-            .iter()
-            .zip(contents)
-            .map(|((path, _), contents)| ((*path).to_owned(), (*contents).to_owned()))
-            .collect();
-        *self
-            .workspace_manifest_contents
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(captured);
-    }
-
-    /// Converts typed pre-parsed manifests into the same package and workspace
-    /// observations as filesystem discovery, including explicit JS contracts.
-    pub(crate) async fn discover_preparsed_packages(
-        &self,
-        package_jsons: std::collections::HashMap<AbsoluteSystemPathBuf, PackageJson>,
-    ) -> Result<DiscoveredPackages, Error> {
-        let pending_lockfile = self.start_lockfile_read();
-        let package_manager = self.package_manager().await?;
-        let manifests = package_jsons
-            .into_iter()
-            .map(|(path, package_json)| {
-                let contents = path
-                    .read_to_string()
-                    .unwrap_or_else(|_| serde_json::to_string(&package_json).unwrap_or_default());
-                (path, package_json, contents)
-            })
-            .collect();
-        let packages = turborepo_rayon_compat::block_in_place(|| {
-            self.packages_from_manifests(&package_manager, manifests)
-        });
-        Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
-    }
-}
-
 #[cfg(windows)]
 // Avoid npm.cmd so Windows Ctrl+C reaches npm/node without cmd.exe emitting
 // "Terminate batch job (Y/N)?" during graceful shutdown.
@@ -1534,90 +1205,9 @@ pub(crate) fn package_manager_command(
     (package_manager_binary.as_os_str().to_owned(), Vec::new())
 }
 
-impl RepositoryContributor for JavaScriptContributor {
-    fn id(&self) -> ToolchainId {
-        ToolchainId::JAVASCRIPT
-    }
-
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            use tracing::Instrument;
-            // The lockfile read starts before package discovery so it overlaps
-            // discovery and manifest parsing, as the builder's read did.
-            let pending_lockfile = self.start_lockfile_read();
-            let response = self
-                .discovery
-                .discover_packages()
-                .instrument(tracing::info_span!("workspace_discovery"))
-                .await?;
-            let package_manager = match self.known_package_manager.as_ref() {
-                Some(known) if known.command() != response.package_manager.command() => {
-                    return Err(discovery::Error::InvalidResponse(format!(
-                        "package manager family `{}` does not match authoritative family `{}`",
-                        response.package_manager.command(),
-                        known.command()
-                    ))
-                    .into());
-                }
-                Some(known) => *known,
-                None => response.package_manager,
-            };
-            // Parse manifests in parallel; manifest parsing dominates discovery
-            // time on large repositories. A handful of manifests parse faster on
-            // the calling thread than fanned out across the rayon pool, where
-            // every woken worker also allocates in its own memory region.
-            let packages = {
-                let _span = tracing::info_span!("manifest_parse").entered();
-                turborepo_rayon_compat::block_in_place(|| {
-                    let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
-                        let (package_json, _) = workspace.into_paths();
-                        let (descriptor, contents) =
-                            self.package_json_loader.load_with_contents(&package_json)?;
-                        Ok((package_json, descriptor, contents))
-                    };
-                    let manifests =
-                        if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
-                            response
-                                .workspaces
-                                .into_iter()
-                                .map(parse)
-                                .collect::<Result<Vec<_>, Error>>()
-                        } else {
-                            use rayon::prelude::*;
-                            response
-                                .workspaces
-                                .into_par_iter()
-                                .map(parse)
-                                .collect::<Result<Vec<_>, Error>>()
-                        }?;
-                    Ok::<_, Error>(self.packages_from_manifests(&package_manager, manifests))
-                })?
-            };
-            Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
-        })
-    }
-
-    /// JavaScript discovery parses already-located `package.json` manifests
-    /// in-process, so its scope inventory is a projection of its full
-    /// observation: same scopes, same workspace roots, no subprocesses.
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        relationships::{DependencyKind, RelationshipTarget},
-        test_support::StaticPackageDiscovery,
-    };
 
     #[test]
     fn test_toolchain_id_is_open() {
@@ -1715,117 +1305,6 @@ mod tests {
         assert_eq!(aggregate.name.as_deref(), Some("workspace"));
         assert_eq!(aggregate.name_source, None);
         assert_eq!(aggregate.scope_kind, DiscoveredScopeKind::Aggregate);
-    }
-
-    #[tokio::test]
-    async fn javascript_discovery_reports_only_the_base_canonical_manager_root() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_root = repo_root.join_components(&["packages", "app"]);
-        std::fs::create_dir_all(package_root.as_std_path()).unwrap();
-        let package_json = package_root.join_component("package.json");
-        package_json
-            .create_with_contents(r#"{"name":"app"}"#)
-            .unwrap();
-        let toolchain = JavaScriptContributor::new(
-            CachingPackageDiscovery::new(StaticPackageDiscovery::from(
-                discovery::DiscoveryResponse {
-                    workspaces: vec![discovery::WorkspaceData::new(package_json, None).unwrap()],
-                    package_manager: JsPackageManager::pnpm6(),
-                },
-            )),
-            repo_root.clone(),
-            None,
-            None,
-        );
-
-        let discovered = toolchain.discover_packages().await.unwrap();
-        assert_eq!(discovered.packages().len(), 1);
-        assert_eq!(discovered.workspace_roots().len(), 1);
-        assert_eq!(discovered.workspace_roots()[0].kind(), "pnpm");
-        assert_eq!(discovered.workspace_roots()[0].path(), repo_root.as_ref());
-        let contract = discovered.packages()[0]
-            .clone()
-            .into_parts()
-            .task_contract
-            .expect("JavaScript discovery supplies its task contract");
-        assert_eq!(contract.toolchain(), Some(&ToolchainId::JAVASCRIPT));
-        assert_eq!(
-            contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
-            Some(vec!["node".into()])
-        );
-    }
-
-    #[tokio::test]
-    async fn javascript_discovery_classifies_relationships_and_scripts_into_tasks() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let app_root = repo_root.join_components(&["packages", "app"]);
-        let lib_root = repo_root.join_components(&["packages", "lib"]);
-        std::fs::create_dir_all(app_root.as_std_path()).unwrap();
-        std::fs::create_dir_all(lib_root.as_std_path()).unwrap();
-        let app_json = app_root.join_component("package.json");
-        let lib_json = lib_root.join_component("package.json");
-        app_json
-            .create_with_contents(
-                r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*","react":"^18.0.0"},"scripts":{"build":"next build"}}"#,
-            )
-            .unwrap();
-        lib_json
-            .create_with_contents(r#"{"name":"lib","version":"1.0.0"}"#)
-            .unwrap();
-        let toolchain = JavaScriptContributor::new(
-            CachingPackageDiscovery::new(StaticPackageDiscovery::from(
-                discovery::DiscoveryResponse {
-                    workspaces: vec![
-                        discovery::WorkspaceData::new(app_json, None).unwrap(),
-                        discovery::WorkspaceData::new(lib_json, None).unwrap(),
-                    ],
-                    package_manager: JsPackageManager::pnpm6(),
-                },
-            )),
-            repo_root.clone(),
-            None,
-            None,
-        );
-
-        let discovered = toolchain.discover_packages().await.unwrap();
-        let app = discovered
-            .packages()
-            .iter()
-            .find(|package| package.name() == Some("app"))
-            .unwrap()
-            .clone()
-            .into_parts();
-        assert_eq!(
-            app.native_relationships,
-            vec![
-                Relationship::internal("lib", DependencyKind::Production),
-                Relationship::new(
-                    "react",
-                    DependencyKind::Production,
-                    RelationshipTarget::UnresolvedExternal {
-                        name: "react".to_string(),
-                        specifier: "^18.0.0".to_string(),
-                    },
-                ),
-            ]
-        );
-        let tasks = app
-            .native_tasks
-            .expect("JavaScript discovery supplies native tasks");
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].name(), "build");
-        assert_eq!(tasks[0].display(), Some("next build"));
-
-        let lib = discovered
-            .packages()
-            .iter()
-            .find(|package| package.name() == Some("lib"))
-            .unwrap()
-            .clone()
-            .into_parts();
-        assert!(lib.native_relationships.is_empty());
     }
 
     #[test]

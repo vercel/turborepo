@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::Ex
 use miette::Diagnostic;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_process::exit_code;
 use turborepo_run::{EnvironmentVariableMap, ManagedEnvironment};
 use turborepo_shim::{INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR};
 use turborepo_style::ColorConfig;
@@ -61,6 +62,40 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+/// `turbo exec` before the version banner, telemetry, and runtime start.
+pub(crate) struct Exec<'a> {
+    pub print_env: Option<PrintEnv>,
+    pub command: &'a [OsString],
+    pub args: &'a Args,
+    pub color_config: ColorConfig,
+    pub env: &'a Env,
+}
+
+impl crate::cli::PreRuntimeCommand for Exec<'_> {
+    type Context = AbsoluteSystemPathBuf;
+    type Error = cli::Error;
+
+    fn run(self, repo_root: AbsoluteSystemPathBuf) -> Result<i32, cli::Error> {
+        if let Some(format) = self.print_env {
+            crate::commands::exec::print_env(
+                &repo_root,
+                self.args,
+                format,
+                self.color_config,
+                self.env,
+            )
+        } else {
+            crate::commands::exec::run(
+                &repo_root,
+                self.args,
+                self.command,
+                self.color_config,
+                self.env,
+            )
+        }
+    }
+}
+
 pub(crate) fn run(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
@@ -103,7 +138,9 @@ pub(crate) fn print_env(
     let Some(tools) = managed::select_tools(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
-    let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
+    let (overrides, bin) = tools
+        .activation()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
@@ -190,7 +227,9 @@ pub(crate) fn spawn(
     };
     let display = || program.to_string_lossy().into_owned();
     // Selection-time validation is not a lease: recheck at the spawn boundary.
-    let overrides = tools.revalidate().map_err(Error::Stale)?;
+    let overrides = tools
+        .revalidate()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     let path = overrides
         .get("PATH")
         .map(OsString::from)
@@ -214,17 +253,6 @@ pub(crate) fn spawn(
     Ok(exit_code(status))
 }
 
-/// A child's signal death becomes the shell's `128 + signal`, the status a
-/// shell reports for a program it ran directly. Windows exit codes, including
-/// NTSTATUS values such as `STATUS_CONTROL_C_EXIT`, pass through unchanged.
-pub(crate) fn exit_code(status: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(1)
-}
-
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -235,6 +263,7 @@ mod tests {
     };
 
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
 
     use super::*;
 
@@ -245,10 +274,10 @@ mod tests {
     }
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
             if self.stale {
-                return Err("the managed pnpm generation changed".into());
+                return Err(ManagedError::GenerationChanged);
             }
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.path.clone());
@@ -458,6 +487,7 @@ mod windows_tests {
 
     use serde_json::{Value, json};
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::{
@@ -497,7 +527,7 @@ fs.writeFileSync('pids.json', JSON.stringify([process.pid, child.pid]));
     struct Tools(String);
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.0.clone());
             map.insert("MANAGED_RUNTIME".into(), "1".into());

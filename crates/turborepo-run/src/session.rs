@@ -5,8 +5,10 @@ use std::{sync::Arc, time::Duration};
 
 use tracing::Instrument;
 use turborepo_analytics::{AnalyticsHandle, AnalyticsSink, start_analytics};
-use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
-use turborepo_cache::AsyncCache;
+use turborepo_api_client::{
+    APIAuth, APIClient, ApiSession, CacheClient, CredentialProvider, SharedHttpClient,
+};
+use turborepo_cache::{AsyncCache, RemoteCache};
 use turborepo_log::{Logger, RunEventSender, SinkRegistration};
 use turborepo_run_cache::{OutputWatcher, RunCache};
 use turborepo_run_context::Workspace;
@@ -288,11 +290,13 @@ impl CacheHandle {
         workspace: &Workspace,
         opts: &Opts,
         api_auth: Option<APIAuth>,
+        credential_provider: Arc<dyn CredentialProvider>,
         http_client: &SharedHttpClient,
     ) -> Result<Self, Error> {
         let api_client =
             resolve_api_client(opts, &api_auth, http_client, workspace.version, false).await?;
-        open_cache_with_client(workspace, opts, api_client, api_auth, None)
+        let session = api_auth.map(|auth| ApiSession::new(auth, credential_provider.clone()));
+        open_cache_with_client(workspace, opts, api_client, session, None)
     }
 
     /// The cache underneath, for artifacts that are not task outputs.
@@ -320,17 +324,18 @@ fn open_cache_with_client(
     workspace: &Workspace,
     opts: &Opts,
     api_client: Option<APIClient>,
-    api_auth: Option<APIAuth>,
+    session: Option<ApiSession>,
     run_events: Option<RunEventSender>,
 ) -> Result<CacheHandle, Error> {
     let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
     let preflight_handle = if opts.remote_cache_disabled_reason.is_none() {
-        if let (Some(client), Some(auth)) = (api_client.clone(), api_auth.as_ref()) {
+        if let (Some(client), Some(session)) = (api_client.clone(), session.as_ref()) {
+            let auth = session.auth();
             Some(start_remote_cache_preflight(
                 client,
-                auth.token.clone(),
-                auth.team_id.clone(),
-                auth.team_slug.clone(),
+                auth.token,
+                auth.team_id,
+                auth.team_slug,
                 read_only_tx,
             ))
         } else {
@@ -340,15 +345,12 @@ fn open_cache_with_client(
         None
     };
 
+    let remote = api_client
+        .zip(session)
+        .map(|(client, session)| RemoteCache { client, session });
     let async_cache = {
         let _span = tracing::info_span!("async_cache_new").entered();
-        AsyncCache::new(
-            &opts.cache_opts,
-            &workspace.repo_root,
-            api_client,
-            api_auth,
-            run_events,
-        )?
+        AsyncCache::new(&opts.cache_opts, &workspace.repo_root, remote, run_events)?
     };
     // Apply a read-only status whenever the preflight resolves, without
     // delaying the run on it. Uploads that start afterwards are skipped.
@@ -375,6 +377,7 @@ pub(crate) struct RunSessionInput<'a> {
     pub run_telemetry: &'a GenericEventBuilder,
     pub opts: &'a Opts,
     pub api_auth: Option<APIAuth>,
+    pub credential_provider: Arc<dyn CredentialProvider>,
     pub http_client: &'a SharedHttpClient,
     pub scm: &'a SCM,
     pub repo_index: &'a PendingRepoIndex,
@@ -393,8 +396,6 @@ pub struct RunSession {
     telemetry_sink: Arc<TelemetrySink>,
     _telemetry_registration: Arc<SinkRegistration>,
     _observability_registration: Option<Arc<SinkRegistration>>,
-    #[allow(dead_code)]
-    api_auth: Option<APIAuth>,
 }
 
 impl RunSession {
@@ -406,6 +407,7 @@ impl RunSession {
             run_telemetry,
             opts,
             api_auth,
+            credential_provider,
             http_client,
             scm,
             repo_index,
@@ -415,17 +417,18 @@ impl RunSession {
 
         let api_client =
             resolve_api_client(opts, &api_auth, http_client, workspace.version, true).await?;
+        let session = api_auth.map(|auth| ApiSession::new(auth, credential_provider));
         let logger =
             turborepo_log::global_logger().unwrap_or_else(|| Arc::new(Logger::new(Vec::new())));
         let run_events = RunEventSender::new(logger);
         let telemetry_sink = Arc::new(TelemetrySink::new(run_telemetry.clone()));
         let telemetry_registration = Arc::new(run_events.add_sink(telemetry_sink.clone()));
-        let (analytics_handle, analytics_registration) = api_auth
+        let (analytics_handle, analytics_registration) = session
             .as_ref()
-            .filter(|auth| auth.is_linked())
-            .and_then(|auth| {
+            .filter(|session| session.auth().is_linked())
+            .and_then(|session| {
                 api_client.clone().map(|api_client| {
-                    let (sender, handle) = start_analytics(auth.clone(), api_client);
+                    let (sender, handle) = start_analytics(session.clone(), api_client);
                     let registration = run_events.add_sink(Arc::new(AnalyticsSink::new(sender)));
                     (handle, Arc::new(registration))
                 })
@@ -436,7 +439,7 @@ impl RunSession {
             workspace,
             opts,
             api_client,
-            api_auth.clone(),
+            session.clone(),
             Some(run_events.clone()),
         )?;
         let scm_state = cache.scm_state().clone();
@@ -465,6 +468,7 @@ impl RunSession {
             .experimental_observability
             .as_ref()
             .and_then(|obs_opts| {
+                let auth = session.as_ref().map(ApiSession::auth);
                 let token = obs_opts.otel.as_ref().and_then(|otel| {
                     if !otel.use_remote_cache_token.unwrap_or(false) {
                         return None;
@@ -479,7 +483,7 @@ impl RunSession {
                         );
                         return None;
                     }
-                    let credential = &api_auth.as_ref()?.token;
+                    let credential = &auth.as_ref()?.token;
                     if let Ok(url) = Url::parse(endpoint) {
                         if let Err(error) =
                             turborepo_api_client::validate_credential_destination(credential, &url)
@@ -537,7 +541,6 @@ impl RunSession {
                 telemetry_sink,
                 _telemetry_registration: telemetry_registration,
                 _observability_registration: observability_registration,
-                api_auth,
             },
             analytics_handle,
         ))

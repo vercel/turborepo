@@ -4,11 +4,10 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{Instrument, Level};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_api_client::{APIAuth, APIClient};
 use turborepo_log::RunEventSender;
 
 use crate::{
-    ArchivePathRemap, CacheError, CacheHitMetadata, CacheOpts, http::UploadMap,
+    ArchivePathRemap, CacheError, CacheHitMetadata, CacheOpts, RemoteCache, http::UploadMap,
     multiplexer::CacheMultiplexer,
 };
 
@@ -44,14 +43,11 @@ impl AsyncCache {
     pub fn new(
         opts: &CacheOpts,
         repo_root: &AbsoluteSystemPath,
-        api_client: Option<APIClient>,
-        api_auth: Option<APIAuth>,
+        remote: Option<RemoteCache>,
         run_events: Option<RunEventSender>,
     ) -> Result<AsyncCache, CacheError> {
         let max_workers = usize::try_from(opts.workers).unwrap_or(usize::MAX);
-        let real_cache = Arc::new(CacheMultiplexer::new(
-            opts, repo_root, api_client, api_auth, run_events,
-        )?);
+        let real_cache = Arc::new(CacheMultiplexer::new(opts, repo_root, remote, run_events)?);
         // Buffer up to max_workers requests so that callers don't block
         // waiting for a semaphore permit inside the worker loop. The
         // semaphore already limits actual concurrency.
@@ -343,20 +339,20 @@ impl AsyncCache {
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, time::Duration};
+    use std::{assert_matches, sync::Arc, time::Duration};
 
     use anyhow::Result;
     use camino::Utf8PathBuf;
     use futures::future::try_join_all;
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_api_client::{APIAuth, APIClient, ApiSession, StaticCredentialProvider};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
         AsyncCache, CacheActions, CacheConfig, CacheHitMetadata, CacheOpts, CacheSource,
-        RemoteCacheOpts,
+        RemoteCache, RemoteCacheOpts,
         test_cases::{TestCase, get_test_cases},
     };
 
@@ -392,17 +388,16 @@ mod tests {
         let cache = AsyncCache::new(
             &opts,
             &root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("test-token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("test-token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -460,17 +455,16 @@ mod tests {
         let cache = AsyncCache::new(
             &opts,
             &root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("test-token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("test-token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -542,11 +536,16 @@ mod tests {
         let cache = AsyncCache::new(
             &opts,
             &root,
-            Some(client),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token,
+            Some(RemoteCache {
+                client,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token,
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -622,13 +621,20 @@ mod tests {
             "2.0.0",
             true,
         )?;
-        let api_auth = Some(APIAuth {
+        let api_auth = APIAuth {
             team_id: Some("my-team-id".to_string()),
             token: Credential::from("my-token".to_string()),
             team_slug: None,
-        });
-        let async_cache =
-            AsyncCache::new(&opts, &repo_root_path, Some(api_client), api_auth, None)?;
+        };
+        let async_cache = AsyncCache::new(
+            &opts,
+            &repo_root_path,
+            Some(RemoteCache {
+                client: api_client,
+                session: ApiSession::new(api_auth, Arc::new(StaticCredentialProvider)),
+            }),
+            None,
+        )?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
@@ -711,12 +717,7 @@ mod tests {
             cache_max_size: None,
         };
 
-        let api_auth = Some(APIAuth {
-            team_id: Some("my-team-id".to_string()),
-            token: Credential::from("my-token".to_string()),
-            team_slug: None,
-        });
-        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, api_auth, None)?;
+        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, None)?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
@@ -808,12 +809,7 @@ mod tests {
             cache_max_size: None,
         };
 
-        let api_auth = Some(APIAuth {
-            team_id: Some("my-team-id".to_string()),
-            token: Credential::from("my-token".to_string()),
-            team_slug: None,
-        });
-        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, api_auth, None)?;
+        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, None)?;
 
         assert_matches!(async_cache.exists(&hash).await, Ok(None));
 
@@ -884,13 +880,20 @@ mod tests {
             "2.0.0",
             true,
         )?;
-        let api_auth = Some(APIAuth {
+        let api_auth = APIAuth {
             team_id: Some("my-team-id".to_string()),
             token: Credential::from("my-token".to_string()),
             team_slug: None,
-        });
-        let async_cache =
-            AsyncCache::new(&opts, &repo_root_path, Some(api_client), api_auth, None)?;
+        };
+        let async_cache = AsyncCache::new(
+            &opts,
+            &repo_root_path,
+            Some(RemoteCache {
+                client: api_client,
+                session: ApiSession::new(api_auth, Arc::new(StaticCredentialProvider)),
+            }),
+            None,
+        )?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;

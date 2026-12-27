@@ -95,7 +95,7 @@ impl MicrofrontendsConfigs {
         // Probing every package directory for a config is two file reads per
         // package; do them in parallel. Package order is preserved (rayon's
         // indexed collect), so downstream config processing is unaffected.
-        let loaded: Vec<LoadedConfig> = turborepo_rayon_compat::block_in_place(|| {
+        let loaded: Vec<LoadedConfig> = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             packages
                 .into_par_iter()
@@ -628,9 +628,7 @@ mod test {
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
-    use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
-    };
+    use turborepo_repository::{package_json::PackageJson, package_manager::JsPackageManager};
     use turborepo_turbo_json::{TurboJsonLoader, TurboJsonReader};
 
     use super::*;
@@ -660,7 +658,7 @@ mod test {
             .create_with_contents(r#"{"name":"root-app","packageManager":"pnpm@9.0.0"}"#)
             .unwrap();
         write_mfe_config(&root, "root-app");
-        let graph = PackageGraph::builder(&root, root_package_json)
+        let graph = turborepo_javascript::graph_builder(&root, root_package_json)
             .with_single_package_mode(true)
             .build()
             .await
@@ -701,7 +699,7 @@ mod test {
                 }"#,
             )
             .unwrap();
-        let graph = PackageGraph::builder(&root, root_package_json)
+        let graph = turborepo_javascript::graph_builder(&root, root_package_json)
             .with_single_package_mode(true)
             .build()
             .await
@@ -746,7 +744,7 @@ mod test {
                 r#"{"version":"1","applications":{"root-app":{"development":{"local":true}}}}"#,
             )
             .unwrap();
-        let graph = PackageGraph::builder(&root, root_package_json)
+        let graph = turborepo_javascript::graph_builder(&root, root_package_json)
             .with_single_package_mode(true)
             .build()
             .await
@@ -828,7 +826,7 @@ mod test {
             "workspaces": ["apps/*"]
         }))
         .unwrap();
-        let graph = PackageGraph::builder(&root, root_package_json)
+        let graph = turborepo_javascript::graph_builder(&root, root_package_json)
             .with_package_manager(JsPackageManager::npm())
             .build()
             .await
@@ -876,7 +874,7 @@ mod test {
             .unwrap();
         let manifest = PackageJson::from_value(json!({"name": "member"})).unwrap();
         let path = root.join_components(&["packages", "web", "package.json"]);
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(path, manifest)])))
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
@@ -915,7 +913,7 @@ mod test {
         write_mfe_config(&root, "aggregate");
         write_mfe_config(&root.join_component("member"), "member");
 
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
@@ -968,7 +966,7 @@ mod test {
                 .unwrap()
                 .extend(manifest.as_object().unwrap().clone());
             let root_package_json = PackageJson::from_value(root_manifest).unwrap();
-            let graph = PackageGraph::builder(&root, root_package_json)
+            let graph = turborepo_javascript::graph_builder(&root, root_package_json)
                 .with_single_package_mode(true)
                 .build()
                 .await
@@ -1001,7 +999,7 @@ mod test {
         }))
         .unwrap();
         let package_path = root.join_components(&["packages", "mfe", "package.json"]);
-        let graph = PackageGraph::builder(&root, root_package_json)
+        let graph = turborepo_javascript::graph_builder(&root, root_package_json)
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, mfe_package_json)])))
             .build()

@@ -8,7 +8,9 @@ use std::{
 
 pub(crate) use error::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client, TokenClient, is_vercel_url};
+use turborepo_api_client::{
+    Attempt, CacheClient, Client, SessionOutcome, TokenClient, is_vercel_url,
+};
 use turborepo_secret::Credential;
 use turborepo_style::{BOLD, ColorConfig, start_spinner};
 use url::Url;
@@ -112,47 +114,43 @@ async fn reuse_existing_token_with_recovery<T>(
 where
     T: Client + TokenClient + CacheClient,
 {
-    match reuse_existing_token(
-        token.clone(),
-        api_client,
-        linked_team_id,
-        linked_team_slug,
-        Some(valid_token_callback(
-            valid_message,
-            color_config,
-            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
-        )),
-    )
-    .await
-    {
-        Ok(Some(token)) => return Ok(Some(token)),
-        Ok(None) => {}
-        Err(err) if err.is_auth_rejection() => {}
-        Err(err) => return Err(err),
-    }
+    let session = crate::auth::api_session_for_token(token.into_inner());
+    let outcome = session
+        .run(|auth| {
+            let token = Token::existing_secret(auth.token);
+            async move {
+                match reuse_existing_token(
+                    token,
+                    api_client,
+                    linked_team_id,
+                    linked_team_slug,
+                    Some(valid_token_callback(
+                        valid_message,
+                        color_config,
+                        RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
+                    )),
+                )
+                .await
+                {
+                    Ok(Some(token)) => Attempt::Done(Some(token)),
+                    Ok(None) => Attempt::Rejected(crate::auth::TokenAttemptError::Rejected),
+                    Err(err) if err.is_auth_rejection() => {
+                        Attempt::Rejected(crate::auth::TokenAttemptError::Rejected)
+                    }
+                    Err(err) => Attempt::Failed(crate::auth::TokenAttemptError::Error(err)),
+                }
+            }
+        })
+        .await;
 
-    let Some(recovered_token) =
-        crate::auth::recover_token_after_forbidden(token.into_inner()).await?
-    else {
-        return Ok(None);
-    };
-
-    match reuse_existing_token(
-        Token::existing_secret(recovered_token),
-        api_client,
-        linked_team_id,
-        linked_team_slug,
-        Some(valid_token_callback(
-            valid_message,
-            color_config,
-            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
-        )),
-    )
-    .await
-    {
-        Ok(result) => Ok(result),
-        Err(err) if err.is_auth_rejection() => Ok(None),
-        Err(err) => Err(err),
+    match outcome {
+        SessionOutcome::Done(token) | SessionOutcome::Recovered(token) => Ok(token),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Error(err)) => Err(err),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Rejected)
+        | SessionOutcome::Rejected(_) => Ok(None),
+        SessionOutcome::RecoveryFailed { error, .. } => {
+            Err(crate::auth::credential_recovery_error(error))
+        }
     }
 }
 

@@ -72,10 +72,10 @@ fn run_with(
     let args = f.args(flags);
     crate::cli::dispatch_setup(&args, |args, setup_args| {
         let mut transports = f.transports(u.origin());
-        transports.catalog = Some(catalog::Fixture {
-            aqua: Registry::aqua_for_tests(NAMES, REGISTRY),
-            transport: CatalogTransport::loopback_http_for_tests(u.origin()).unwrap(),
-        });
+        transports.catalog = Some(catalog::FixtureCatalog::boxed(
+            Registry::aqua_for_tests(NAMES, REGISTRY),
+            CatalogTransport::loopback_http_for_tests(u.origin()).unwrap(),
+        ));
         configure(&mut transports);
         run_with_policy(args, setup_args, Some(transports), f.git.clone(), || {
             Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?)
@@ -293,7 +293,10 @@ fn a_failed_precondition_stops_setup_before_any_catalog_request() {
     for flags in [LOCAL, &["--plan", "--tools-only", "--no-frozen"]] {
         let error = run(&f, &u, flags).unwrap_err();
         assert!(
-            matches!(error, Error::Unsupported(reason) if reason.contains("Node declaration")),
+            matches!(
+                error,
+                Error::Unsupported(Unsupported::NativeNodeDeclarationRequired)
+            ),
             "{flags:?}"
         );
         assert_eq!(u.hits(), 0, "{flags:?}");

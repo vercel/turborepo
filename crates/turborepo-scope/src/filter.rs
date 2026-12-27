@@ -804,8 +804,8 @@ mod test {
         relationships::{DependencyKind, Relationship, RelationshipTarget},
         test_support::StaticPackageDiscovery,
         toolchain::{
-            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
-            ToolchainId, WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
         },
     };
     use turborepo_spanned::Spanned;
@@ -856,35 +856,39 @@ mod test {
             ToolchainId::new("aggregate-test")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let root = self
-                    .definition_path
-                    .parent()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| self.definition_path.clone());
-                Ok(DiscoveredPackages::new(
-                    vec![DiscoveredPackage::aggregate(
-                        "cargo-workspace".to_string(),
-                        self.definition_path.clone(),
-                    )],
-                    vec![WorkspaceRoot::new("cargo", root)],
-                ))
-            })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let root = self
+                .definition_path
+                .parent()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.definition_path.clone());
+            Ok(DiscoveredPackages::new(
+                vec![DiscoveredPackage::aggregate(
+                    "cargo-workspace".to_string(),
+                    self.definition_path.clone(),
+                )],
+                vec![WorkspaceRoot::new("cargo", root)],
+            ))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 
@@ -948,7 +952,7 @@ mod test {
                 .build()
                 .unwrap();
             rt.block_on(
-                PackageGraph::builder(turbo_root, Default::default())
+                turborepo_javascript::graph_builder(turbo_root, Default::default())
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1614,7 +1618,7 @@ mod test {
                 .build()
                 .unwrap();
             rt.block_on(
-                PackageGraph::builder(turbo_root, Default::default())
+                turborepo_javascript::graph_builder(turbo_root, Default::default())
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1655,7 +1659,7 @@ mod test {
             .build()
             .unwrap()
             .block_on(
-                PackageGraph::builder_optional(turbo_root, root_package_json)
+                turborepo_javascript::graph_builder_optional(turbo_root, root_package_json)
                     .with_package_discovery(
                         StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
                     )
@@ -1869,21 +1873,27 @@ mod test {
             self.id.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async { Ok(self.output.clone()) })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(self.output.clone())
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async {
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        self.output.packages(),
-                        self.output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    self.output.packages(),
+                    self.output.workspace_roots(),
+                ),
+            )
         }
     }
 
@@ -1924,7 +1934,7 @@ mod test {
             .then(|| Relationship::internal("rust-pkg", DependencyKind::Production))
             .into_iter()
             .collect();
-        let mut builder = PackageGraph::builder(&root, PackageJson::default())
+        let mut builder = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::pnpm6()))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {

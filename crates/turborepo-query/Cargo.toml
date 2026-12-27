@@ -12,7 +12,7 @@ async-graphql = { workspace = true }
 async-graphql-axum = { workspace = true }
 axum = { workspace = true }
 camino = { workspace = true }
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }
 oxc_allocator = { workspace = true }
@@ -28,7 +28,7 @@ tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-query-api = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-stdio = { workspace = true }
@@ -41,10 +41,9 @@ webbrowser = { workspace = true }
 tempfile = { workspace = true }
 turborepo-cargo = { workspace = true }
 turborepo-go = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-support",
-] }
+turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-style = { workspace = true }

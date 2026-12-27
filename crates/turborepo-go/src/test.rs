@@ -1,11 +1,9 @@
 use std::{fs, time::Instant};
 
 use turborepo_repository::{
-    discovery::DiscoveryResponse,
-    package_graph::{PackageGraph, PackageName},
-    package_json::PackageJson,
-    package_manager::JsPackageManager,
-    test_support::StaticPackageDiscovery,
+    discovery::DiscoveryResponse, package_graph::PackageName, package_json::PackageJson,
+    package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
+    toolchain::DiscoveredPackageScopes,
 };
 
 use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
@@ -82,7 +80,6 @@ async fn scope_inventory_reports_invalid_go_work_diagnostic_without_toolchain() 
     // invokes `go work edit -json` before returning the focused diagnostic.
     let error = GoContributor::new(root.clone())
         .discover_package_scopes()
-        .await
         .unwrap_err();
     let message = error.to_string();
     assert!(message.contains("go.work at"), "{message}");
@@ -2791,83 +2788,87 @@ impl RepositoryContributor for MemoryGoContributor {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let workspace = DiscoveredWorkspace {
-                modules: self.modules.clone(),
-                graph: self.graph.clone(),
-                listed: self
-                    .listed
-                    .iter()
-                    .map(|(path, version, sum)| listed_module(path, version, sum))
-                    .collect(),
-                prune: Some(self.prune.as_ref().map_or_else(
-                    || {
-                        GoPruneKnowledge {
-                            domain: PRUNE_DOMAIN.clone(),
-                            go: "1.22".to_string(),
-                            toolchain: None,
-                            package_directories: self
-                                .modules
-                                .iter()
-                                .map(|module| {
-                                    let relative = AnchoredSystemPathBuf::new(
-                                        &self.root,
-                                        module.manifest_path.parent().unwrap(),
-                                    )
-                                    .unwrap();
-                                    (
-                                        module.package_name().to_string(),
-                                        relative.to_unix().to_string(),
-                                    )
-                                })
-                                .collect(),
-                            relationships: self
-                                .modules
-                                .iter()
-                                .map(|module| {
-                                    (
-                                        module.package_name().to_string(),
-                                        module
-                                            .relationships
-                                            .iter()
-                                            .filter_map(|relationship| {
-                                                match relationship.target() {
-                                                    RelationshipTarget::Internal(name) => {
-                                                        Some(name.clone())
-                                                    }
-                                                    _ => None,
-                                                }
-                                            })
-                                            .collect(),
-                                    )
-                                })
-                                .collect(),
-                            replacements: Vec::new(),
-                        }
-                    },
-                    MemoryGoPrune::knowledge,
-                )),
-            };
-            let environment = memory_environment(&self.root);
-            contributed_packages(&self.root, workspace, &environment, || {
-                Ok(
-                    ExternalPackageIdentity::new("go", "go version go1.24.0 fixture/planning")
-                        .with_human_name("go"),
-                )
-            })
-            .map_err(contribution_failure)
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let workspace = DiscoveredWorkspace {
+            modules: self.modules.clone(),
+            graph: self.graph.clone(),
+            listed: self
+                .listed
+                .iter()
+                .map(|(path, version, sum)| listed_module(path, version, sum))
+                .collect(),
+            prune: Some(self.prune.as_ref().map_or_else(
+                || {
+                    GoPruneKnowledge {
+                        domain: PRUNE_DOMAIN.clone(),
+                        go: "1.22".to_string(),
+                        toolchain: None,
+                        package_directories: self
+                            .modules
+                            .iter()
+                            .map(|module| {
+                                let relative = AnchoredSystemPathBuf::new(
+                                    &self.root,
+                                    module.manifest_path.parent().unwrap(),
+                                )
+                                .unwrap();
+                                (
+                                    module.package_name().to_string(),
+                                    relative.to_unix().to_string(),
+                                )
+                            })
+                            .collect(),
+                        relationships: self
+                            .modules
+                            .iter()
+                            .map(|module| {
+                                (
+                                    module.package_name().to_string(),
+                                    module
+                                        .relationships
+                                        .iter()
+                                        .filter_map(|relationship| match relationship.target() {
+                                            RelationshipTarget::Internal(name) => {
+                                                Some(name.clone())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                        replacements: Vec::new(),
+                    }
+                },
+                MemoryGoPrune::knowledge,
+            )),
+        };
+        let environment = memory_environment(&self.root);
+        contributed_packages(&self.root, workspace, &environment, || {
+            Ok(
+                ExternalPackageIdentity::new("go", "go version go1.24.0 fixture/planning")
+                    .with_human_name("go"),
+            )
         })
+        .map_err(contribution_failure)
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let output = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
@@ -3056,7 +3057,6 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
     write_memory_workspace_files(&root);
     let inventory = GoContributor::new(root.clone())
         .discover_package_scopes()
-        .await
         .unwrap();
     let contributed = contributed_packages(
         &root,
@@ -3106,7 +3106,7 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
 
     // A pure Go repository has no root `package.json` at all, so the graph
     // is built without a JavaScript root scope.
-    let graph = PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(std::sync::Arc::new(contributor))
         .build()
@@ -3215,7 +3215,7 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
             PackageJson::from_value(serde_json::json!({ "name": "@repo/lib" })).unwrap(),
         ),
     ]);
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {
@@ -3279,7 +3279,7 @@ async fn contribution_reports_go_identity_collisions_with_both_manifests() {
         prune: None,
     };
 
-    let error = PackageGraph::builder_optional(&root, None)
+    let error = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(std::sync::Arc::new(contributor))
         .build()
@@ -3329,7 +3329,7 @@ async fn go_module_and_javascript_package_can_share_a_name() {
         PackageJson::from_value(serde_json::json!({ "name": "js-pkg" })).unwrap(),
     )]);
 
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {

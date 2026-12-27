@@ -20,7 +20,7 @@ memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-turborepo-lockfiles = { path = "../turborepo-lockfiles" }
+turborepo-lockfiles = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

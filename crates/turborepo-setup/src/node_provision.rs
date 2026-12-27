@@ -11,7 +11,7 @@ use turborepo_platform::OperatingSystem::Windows;
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
-    NodeArtifact,
+    AdapterId, NodeArtifact,
     lock::{self, Format, Installation, Lock, Platform},
     mirror::Mirror,
 };
@@ -137,9 +137,12 @@ impl NodePlan {
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (target, spelling) =
             crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
-        let node = lock.tools().get("node").ok_or(Error::InvalidLock)?;
+        let node = lock
+            .tools()
+            .get(AdapterId::Node.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = Version::parse(&node.version).map_err(|_| Error::InvalidLock)?;
-        if node.adapter != "node"
+        if node.adapter != AdapterId::Node.as_str()
             || version.to_string() != node.version
             || !crate::node_resolution::valid_bundled_npm_option(&node.options)
         {
@@ -191,7 +194,7 @@ impl NodePlan {
         }
         Ok(Self {
             tool: Tool {
-                id: "node".into(),
+                id: AdapterId::Node.as_str().into(),
                 version: node.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

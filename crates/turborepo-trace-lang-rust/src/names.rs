@@ -574,15 +574,21 @@ struct Group {
 struct Scan<'a> {
     src: &'a [u8],
     toks: &'a [Tok],
+    /// Matching bracket partners of every token.
+    mates: Vec<Option<usize>>,
     /// Offsets of the line breaks.
     lines: Vec<u32>,
 }
 
 impl<'a> Scan<'a> {
     fn new(src: &'a [u8], toks: &'a [Tok]) -> Self {
+        let mates = crate::lexer::BRACKETS
+            .mates(toks.len(), |i| toks[i].kind)
+            .unwrap_or_else(|| vec![None; toks.len()]);
         Scan {
             src,
             toks,
+            mates,
             lines: memchr::memchr_iter(b'\n', src).map(|i| i as u32).collect(),
         }
     }
@@ -772,20 +778,11 @@ impl<'a> Scan<'a> {
 
     /// The token that closes the group opened at `open`, or the last token.
     fn matching(&self, open: usize) -> usize {
-        let mut depth = 0usize;
-        for (i, t) in self.toks.iter().enumerate().skip(open) {
-            match t.kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return i;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.toks.len().saturating_sub(1)
+        self.mates
+            .get(open)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.toks.len().saturating_sub(1))
     }
 
     /// Whether the token before `i` makes `i` a segment of a longer path or a

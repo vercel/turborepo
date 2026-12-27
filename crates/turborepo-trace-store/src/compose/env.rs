@@ -156,7 +156,7 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    Phase, RefFlags, RefKind,
+    Fact, LangTraits, Phase, RefFlags, RefKind,
     env::{EnvAlt, EnvBase, EnvCall, EnvFact, EnvFrom, EnvName, EnvPart, EnvValue},
     glob::{Glob, is_glob},
 };
@@ -1030,7 +1030,7 @@ impl<'g> Eval<'g> {
         for e in GraphView::out_edges(self.g, NodeId(node)) {
             if e.specifier == Some(call.module.as_str())
                 && let Some(target) = e.to
-                && GraphView::lang(self.g, target) == Some("js")
+                && GraphView::lang(self.g, target).is_some_and(|l| LangTraits::of(l).env_facts)
                 && let Some(helper) = self.helpers.get(&(target.0, call.export.as_str()))
             {
                 let key = self.helper_key(target.0, call, calls, bindings, depth);
@@ -1422,7 +1422,7 @@ impl<'g> Eval<'g> {
             // the function.
             if e.specifier == Some(call.module.as_str())
                 && let Some(t) = e.to
-                && GraphView::lang(self.g, t) == Some("js")
+                && GraphView::lang(self.g, t).is_some_and(|l| LangTraits::of(l).env_facts)
                 && !targets.contains(&t.0)
             {
                 targets.push(t.0);

@@ -9,9 +9,8 @@ use turborepo_repository::{
     package_json::DependencyKind,
     relationships::Relationship,
     toolchain::{
-        self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
-        RepositoryContributor, ToolchainId, WorkspaceRoot,
+        self, DiscoveredPackage, DiscoveredPackageScope, DiscoveredPackageScopes,
+        DiscoveredPackages, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -27,7 +26,7 @@ use crate::{
     static_manifest::{package_scope_inventory, static_package_dependencies},
     tasks::{
         CargoPackageDetails, CargoPackageKind, CargoTaskContract, CargoWorkspaceDetails,
-        native_tasks_for_package, package_tasks_with_tests,
+        package_tasks_with_tests,
     },
 };
 
@@ -200,12 +199,15 @@ pub(super) fn validate_contributor_metadata(
 }
 
 impl RepositoryContributor for CargoContributor {
-    fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
-        Box::pin(async move {
-            turborepo_rayon_compat::block_in_place(|| static_package_dependencies(&self.repo_root))
-                .map(Some)
-                .map_err(|error| toolchain::Error::Failed(Box::new(error)))
-        })
+    fn discover_static_dependencies(
+        &self,
+    ) -> Result<
+        Option<Vec<turborepo_repository::static_dependencies::StaticPackageDependencies>>,
+        turborepo_repository::toolchain::Error,
+    > {
+        static_package_dependencies(&self.repo_root)
+            .map(Some)
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))
     }
 
     fn id(&self) -> ToolchainId {
@@ -241,25 +243,29 @@ impl RepositoryContributor for CargoContributor {
     }
 
     #[expect(clippy::expect_used, reason = "CARGO_TOML is a validated static path")]
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            // Discovery spawns `cargo metadata` synchronously, so keep it off
-            // the async runtime like the JavaScript manifest-parsing path.
-            let (workspace, metadata) = turborepo_rayon_compat::block_in_place(|| {
-                if self.resolve_external_dependencies {
-                    let probe = match self.take_prefetched() {
-                        Some(prefetched) => prefetched
-                            .join()
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                        None => probe_locked_metadata(&self.repo_root, &self.probe_env),
-                    };
-                    discover_contributor_workspace(&self.repo_root, probe, &self.probe_env)
-                } else {
-                    discover_crates_with_env(&self.repo_root, &self.probe_env)
-                        .map(|workspace| (workspace, ContributorMetadata::Absent))
-                }
-            })
-            .map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        {
+            // Discovery spawns `cargo metadata` synchronously; callers run it
+            // off the async runtime on the blocking pool.
+            let result = if self.resolve_external_dependencies {
+                let probe = match self.take_prefetched() {
+                    Some(prefetched) => prefetched
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    None => probe_locked_metadata(&self.repo_root, &self.probe_env),
+                };
+                discover_contributor_workspace(&self.repo_root, probe, &self.probe_env)
+            } else {
+                discover_crates_with_env(&self.repo_root, &self.probe_env)
+                    .map(|workspace| (workspace, ContributorMetadata::Absent))
+            };
+            let (workspace, metadata) =
+                result.map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
             let workspace_roots = self
                 .repo_root
                 .join_component(CARGO_TOML)
@@ -273,10 +279,8 @@ impl RepositoryContributor for CargoContributor {
 
             if crates.is_empty() {
                 if workspace.has_packages {
-                    turborepo_rayon_compat::block_in_place(|| {
-                        validate_contributor_metadata(&self.repo_root, metadata)
-                    })
-                    .map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
+                    validate_contributor_metadata(&self.repo_root, metadata)
+                        .map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
                 }
                 return Ok(DiscoveredPackages::new(Vec::new(), workspace_roots));
             }
@@ -297,7 +301,7 @@ impl RepositoryContributor for CargoContributor {
             // package graph and let the generic resolution-domain fallback
             // hash manifests plus raw Cargo.lock bytes conservatively.
             let all_names: Vec<String> = crates.iter().map(|c| c.name.clone()).collect();
-            let resolution_result = turborepo_rayon_compat::block_in_place(|| {
+            let resolution_result = (|| {
                 let lockfile = metadata
                     .lockfile()
                     .map(str::to_string)
@@ -306,7 +310,7 @@ impl RepositoryContributor for CargoContributor {
                 let lockfile = lockfile.ok_or(Error::MissingLockfile)?;
                 let closures = external_closures_from_lockfile(&lockfile, &all_names)?;
                 Ok::<_, Error>((lockfile, closures))
-            });
+            })();
             let (lockfile, closures, resolution_incomplete) = match resolution_result {
                 Ok((lockfile, closures)) => (Ok(lockfile), closures, None),
                 Err(error) => {
@@ -336,9 +340,7 @@ impl RepositoryContributor for CargoContributor {
             )
             .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
 
-            let compiler_identity = turborepo_rayon_compat::block_in_place(|| {
-                rustc_info(&self.repo_root, &self.probe_env)
-            });
+            let compiler_identity = rustc_info(&self.repo_root, &self.probe_env);
             if let Err(reason) = &compiler_identity {
                 tracing::warn!(
                     "Cargo task caching is disabled because Turborepo could not identify the Rust \
@@ -409,8 +411,12 @@ impl RepositoryContributor for CargoContributor {
                     deliverables: cargo_crate.deliverables,
                     manifest_alters_output_layout: cargo_crate.manifest_alters_output_layout,
                 };
-                let native_tasks =
-                    package_tasks_with_tests(&details, &cargo_crate.name, cargo_crate.test_targets);
+                let native_tasks = package_tasks_with_tests(
+                    &details,
+                    &cargo_crate.name,
+                    cargo_crate.test_targets,
+                    &Default::default(),
+                );
                 let task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     details.clone(),
@@ -446,13 +452,16 @@ impl RepositoryContributor for CargoContributor {
                     &workspace_package_details,
                     &workspace_name,
                     workspace.test_targets,
+                    &workspace.test_filters,
                 );
                 let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.test_sources = workspace.test_sources;
                 task_contract.members = Some(Arc::new(workspace.member_ids));
+                task_contract.excluded_tests = workspace.test_filters.exclude;
                 crate_names.sort();
                 let relationships = crate_names
                     .into_iter()
@@ -497,7 +506,7 @@ impl RepositoryContributor for CargoContributor {
                 .with_external_resolution(resolution)
                 .with_change_observation(change_observation)
                 .with_prune_domain(Arc::new(prune_domain)))
-        })
+        }
     }
 
     /// The cheap scope inventory for lazy discovery: every workspace crate's
@@ -506,11 +515,15 @@ impl RepositoryContributor for CargoContributor {
     /// match [`RepositoryContributor::discover_packages`](turborepo_repository::toolchain::RepositoryContributor::discover_packages) exactly; facts
     /// beyond identity — tasks, relationships, external resolution, hashing,
     /// and prune — stay with full discovery, which remains authoritative.
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let inventory =
-                turborepo_rayon_compat::block_in_place(|| package_scope_inventory(&self.repo_root))
-                    .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        {
+            let inventory = package_scope_inventory(&self.repo_root)
+                .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
             let workspace_roots = self.workspace_roots();
             let Some((members, aggregate)) = inventory else {
                 return Ok(DiscoveredPackageScopes::new(Vec::new(), workspace_roots));
@@ -527,6 +540,6 @@ impl RepositoryContributor for CargoContributor {
                 .into_aggregate(),
             );
             Ok(DiscoveredPackageScopes::new(scopes, workspace_roots))
-        })
+        }
     }
 }

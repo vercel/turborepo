@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::oneshot;
 use tracing::Instrument;
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
@@ -23,6 +22,7 @@ use turborepo_log::{RunErrorScope, RunEvent, RunEventSender, TrackedErrors};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::{TaskExecutionSummary, TaskTracker};
+use turborepo_setup_engine::ManagedError;
 use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
 use turborepo_types::{ContinueMode, StopExecution};
@@ -182,7 +182,7 @@ pub enum SuccessOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum InternalError {
     #[error("managed setup validation failed: {0}")]
-    ManagedTools(String),
+    ManagedTools(ManagedError),
     #[error(transparent)]
     Io(turbopath::IoError),
     #[error("unable to determine why task exited")]
@@ -253,7 +253,7 @@ impl TaskExecutor {
     /// This is the main entry point for task execution. It:
     /// 1. Starts tracking
     /// 2. Executes the task (checking cache, running process)
-    /// 3. Reports the outcome via the callback
+    /// 3. Reports the stop result through `on_result`
     /// 4. Saves outputs to cache (off the critical path)
     /// 5. Reports the cache facts its caller records
     pub async fn execute(
@@ -261,7 +261,7 @@ impl TaskExecutor {
         parent_span_id: Option<tracing::Id>,
         tracker: TaskTracker<()>,
         mut task_handle: turborepo_log::grouping::TaskHandle,
-        callback: oneshot::Sender<Result<(), StopExecution>>,
+        on_result: impl FnOnce(Result<(), StopExecution>),
     ) -> Result<TaskOutcome, InternalError> {
         let tracker: TaskTracker<chrono::DateTime<chrono::Local>> = tracker.start().await;
         let task_start = Instant::now();
@@ -281,29 +281,23 @@ impl TaskExecutor {
         // event to sinks.
         task_handle.finish(task_result_for_outcome(&result));
 
-        // Send the callback as early as possible after output is flushed.
+        // Report the stop result as early as possible after output is flushed.
         // For cache hits, this unblocks dependent tasks before the tracker
         // bookkeeping runs, shaving latency off the critical path.
         match &result {
-            Ok(ExecOutcome::Success(_)) => {
-                callback.send(Ok(())).ok();
-            }
+            Ok(ExecOutcome::Success(_)) => on_result(Ok(())),
             Ok(ExecOutcome::Task { .. }) => {
-                callback
-                    .send(stop_execution_for_task_error(self.continue_on_error))
-                    .ok();
+                on_result(stop_execution_for_task_error(self.continue_on_error))
             }
             Ok(ExecOutcome::Shutdown | ExecOutcome::DryRun) | Err(_) => {
-                callback.send(Err(StopExecution::AllTasks)).ok();
+                on_result(Err(StopExecution::AllTasks))
             }
-            Ok(ExecOutcome::Restarted) => {
-                callback.send(Err(StopExecution::DependentTasks)).ok();
-            }
+            Ok(ExecOutcome::Restarted) => on_result(Err(StopExecution::DependentTasks)),
         }
 
         let should_save = should_save_outputs_after_execute(&result);
 
-        // Tracker bookkeeping happens after the callback so dependents can
+        // Tracker bookkeeping happens after the stop result so dependents can
         // start while we update summaries, and before cache saving so the
         // task's recorded end_time does not include waiting for Git state
         // capture or cache writes.
@@ -345,7 +339,7 @@ impl TaskExecutor {
             Err(e) => return Err(e),
         };
 
-        // Cache save runs after the callback and summary timestamp so
+        // Cache save runs after the stop result and summary timestamp so
         // dependent tasks can start and recorded durations reflect task
         // execution while we walk the filesystem and write to cache.
         if should_save
@@ -735,17 +729,27 @@ impl DryRunExecutor {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot;
+
     use super::*;
     use crate::ManagedEnvironment;
 
+    fn stop_callback(
+        callback: oneshot::Sender<Result<(), StopExecution>>,
+    ) -> impl FnOnce(Result<(), StopExecution>) {
+        move |result| {
+            callback.send(result).ok();
+        }
+    }
+
     struct FileGeneration(std::path::PathBuf);
     impl crate::ManagedEnvironment for FileGeneration {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             match std::fs::read(&self.0) {
                 Ok(bytes) if bytes == b"selected generation" => {
                     Ok(EnvironmentVariableMap::default())
                 }
-                _ => Err("setup generation changed; run turbo setup".into()),
+                _ => Err(ManagedError::GenerationChanged),
             }
         }
         fn cache_identity(&self) -> &str {
@@ -1186,7 +1190,7 @@ mod tests {
             &repo_root.join_component("package.json"),
         )
         .unwrap();
-        let graph = turborepo_repository::package_graph::PackageGraph::builder(repo_root, pkg_json)
+        let graph = turborepo_javascript::graph_builder(repo_root, pkg_json)
             .build()
             .await
             .unwrap();
@@ -1209,7 +1213,7 @@ mod tests {
             cache_max_size: None,
         };
         let async_cache =
-            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         let scm_state = turborepo_scm::LazyGitState::new();
         scm_state.resolve(None);
         let run_cache = Arc::new(turborepo_run_cache::RunCache::new(
@@ -1309,7 +1313,7 @@ mod tests {
                     None,
                     TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                     handle,
-                    cb_tx,
+                    stop_callback(cb_tx),
                 )
                 .await
                 .unwrap();
@@ -1428,7 +1432,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 grouping.task("//#build"),
-                cb_tx,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
@@ -1483,7 +1487,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 first_grouping.task("//#build"),
-                cb_tx,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
@@ -1520,7 +1524,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 second_grouping.task_with_label("//#build", "build"),
-                cb_tx,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
@@ -1609,7 +1613,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "test").into_owned()),
                 grouping.task_with_label("//#test", "test"),
-                cb_tx,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
@@ -1700,7 +1704,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
-                cb_tx,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1773,7 +1777,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "lint").into_owned()),
                 grouping.task("//#lint"),
-                cb_tx,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1838,7 +1842,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task_with_label("//#dev", "dev"),
-                cb_tx,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1921,7 +1925,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
-                cb_tx,
+                stop_callback(cb_tx),
             ),
         )
         .await

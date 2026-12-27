@@ -4,239 +4,61 @@
 
 use std::{sync::Arc, time::Instant};
 
-use miette::Diagnostic;
-use thiserror::Error;
 use turborepo_repository::toolchain::ToolchainId;
 use turborepo_setup::{
+    AdapterId, SetupSession,
     git::{Git, GitCli},
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
+pub(crate) use turborepo_setup_engine::{
+    authorization,
+    setup::{
+        CatalogError, CatalogResolver, Error, LockMode, Mode, RequestFlags, SetupRequest,
+        Unsupported, check, cleanup, dependencies, effective, lock_diagnostics, output, plan,
+        provision, root, validate,
+    },
+};
+pub(crate) mod trust;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
 
 use crate::cli::{Args, SetupArgs};
 
-#[cfg(target_os = "macos")]
-mod acl;
-pub(crate) mod authorization;
 mod catalog;
-mod check;
-mod cleanup;
-#[cfg(windows)]
-mod dacl;
-mod dependencies;
-pub(crate) mod effective;
-mod installer;
-mod lock_diagnostics;
 #[cfg(windows)]
 mod msvc;
 mod no_lock;
 mod offline;
-mod output;
-mod plan;
-mod provision;
-mod root;
 mod telemetry;
-pub(crate) mod trust;
 
-#[derive(Debug, Error, Diagnostic)]
-pub enum Error {
-    #[error("`turbo setup` requires root futureFlags.experimentalSetup to be true")]
-    #[diagnostic(
-        code(turbo::setup::disabled),
-        help(
-            "Set \"futureFlags\": {{\"experimentalSetup\": true}} in the root turbo.json or \
-             turbo.jsonc. Select the intended repository with --cwd=<root> if necessary."
-        )
-    )]
-    Disabled,
-    #[error("--update-lock cannot be used in frozen mode (inferred in CI)")]
-    #[diagnostic(help("For an intentional lock refresh in CI, pass --no-frozen --update-lock."))]
-    FrozenUpdateLock,
-    #[error(
-        "this setup mode is not implemented; use local or frozen provisioning, --plan reports or \
-         --check readiness checks"
-    )]
-    #[diagnostic(
-        code(turbo::setup::not_implemented),
-        help(
-            "Use the repository's documented toolchain and dependency installation steps for now. \
-             No tools, dependencies, or locks were changed."
-        )
-    )]
-    NotImplemented,
-    #[error("unsupported setup request: {0}")]
-    Unsupported(&'static str),
-    #[error("managed tools are not supported on musl Linux hosts such as Alpine")]
-    #[diagnostic(
-        code(turbo::setup::musl_host),
-        help("Managed setup requires a supported macOS, GNU Linux or Windows x64 host.")
-    )]
-    MuslHost,
-    #[error("cannot classify this Linux host's C library: {0}")]
-    #[diagnostic(
-        code(turbo::setup::unclassified_libc),
-        help(
-            "turbo reads the ELF interpreter of /bin/sh, then looks for libc.so.6 beside the \
-             glibc loader or in system library directories. On musl it reads the loader's \
-             embedded release. Managed setup requires a glibc host with readable system files."
-        )
-    )]
-    UnclassifiedLibc(turborepo_platform::LibcError),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    LockDiagnostics(#[from] lock_diagnostics::Error),
-    #[error(
-        "offline setup needs tools that are missing or changed in the tool store; nothing was \
-         installed:\n{0}\nRun turbo setup --tools-only without --offline to download and verify \
-         them."
-    )]
-    OfflineMissing(String),
-    #[error("--no-lock needs a Node declaration in the repository root")]
-    #[diagnostic(
-        code(turbo::setup::no_lock_node),
-        help(
-            "Declare Node in .nvmrc, .node-version, or package.json (devEngines.runtime or \
-             engines.node). --no-lock provisions only Node and an optional exact npm or pnpm. No \
-             tools, dependencies, or locks were changed."
-        )
-    )]
-    NoLockNode,
-    #[error(
-        "--no-lock provisions only Node with npm or pnpm, but the repository declares {0}; \
-         clone-local setup for it is not supported yet"
-    )]
-    #[diagnostic(
-        code(turbo::setup::no_lock_tool),
-        help("No tools, dependencies, or locks were changed.")
-    )]
-    NoLockTool(String),
-    #[error(transparent)]
-    SourcePolicy(#[from] turborepo_setup::source_policy::Error),
-    #[error(transparent)]
-    Mirror(#[from] turborepo_setup::mirror::Error),
-    #[error(transparent)]
-    Activation(#[from] turborepo_setup::activation::Error),
-    #[error(transparent)]
-    HostTools(#[from] turborepo_setup::host_tools::Error),
-    #[error(transparent)]
-    Storage(#[from] turborepo_setup::lock::StorageError),
-    #[error(transparent)]
-    Lock(#[from] turborepo_setup::lock::Error),
-    #[error(transparent)]
-    Reconcile(#[from] turborepo_setup::lock::reconcile::Error),
-    #[error(transparent)]
-    Node(#[from] turborepo_setup::node_provision::Error),
-    #[error(transparent)]
-    Registry(#[from] turborepo_setup::pnpm_provision::Error),
-    #[error(transparent)]
-    Native(#[from] turborepo_setup::native_baseline::Error),
-    #[error(transparent)]
-    Ephemeral(#[from] turborepo_setup::ephemeral_reconcile::Error),
-    #[error(transparent)]
-    Uv(#[from] turborepo_setup::uv_provision::Error),
-    #[error(transparent)]
-    UvResolution(#[from] turborepo_setup::uv_resolution::Error),
-    #[error(transparent)]
-    Rustup(#[from] turborepo_setup::rustup_provision::Error),
-    #[error(transparent)]
-    Python(#[from] turborepo_setup::python_provision::Error),
-    #[error(transparent)]
-    PythonResolution(#[from] turborepo_setup::python_resolution::Error),
-    #[error(transparent)]
-    Rust(#[from] turborepo_setup::rust_provision::Error),
-    #[error(transparent)]
-    Artifact(#[from] turborepo_setup::artifact_provision::Error),
-    #[error(
-        "setup.additionalTools changed for {0:?}; run `turbo setup` locally and commit the \
-         updated turbo.lock"
-    )]
-    AdditionalToolDrift(std::collections::BTreeSet<String>),
-    #[error(transparent)]
-    Catalog(#[from] turborepo_setup_catalog::Error),
-    #[error(
-        "--offline cannot find the downloads of setup.additionalTools {0:?}, which turbo.lock \
-         does not record yet; run `turbo setup --tools-only` without --offline and commit \
-         turbo.lock"
-    )]
-    CatalogOffline(std::collections::BTreeSet<String>),
-    #[error(transparent)]
-    Go(#[from] turborepo_setup::go_provision::Error),
-    #[error(transparent)]
-    GoResolution(#[from] turborepo_setup::go_resolution::Error),
-    #[error(transparent)]
-    Bun(#[from] turborepo_setup::bun_provision::Error),
-    #[error(transparent)]
-    Install(#[from] turborepo_tool_install::Error),
-    #[error(transparent)]
-    Dependencies(#[from] dependencies::Error),
-    #[error(transparent)]
-    Io(turbopath::IoError),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Root(#[from] root::Error),
-    #[error(transparent)]
-    Path(#[from] turbopath::PathError),
-    #[cfg(windows)]
-    #[error(transparent)]
-    Signal(#[from] turborepo_signals::listeners::Error),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Mode {
-    Provision,
-    Plan,
-    Check,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum LockMode {
-    Write,
-    Frozen,
-    NoLock,
-}
-
-/// A typed, normalized request, not task execution options.
-#[derive(Debug, PartialEq, Eq)]
-struct SetupRequest {
-    mode: Mode,
-    lock: LockMode,
-    force: bool,
-    offline: bool,
-    tools_only: bool,
-    update_lock: bool,
-}
-
-impl SetupRequest {
-    fn new(args: &SetupArgs, is_ci: bool) -> Result<Self, Error> {
-        // Explicit conflicts are enforced by the argument parser. --no-lock
-        // overrides only the inferred CI default, not explicit --frozen.
-        let lock = if args.no_lock {
-            LockMode::NoLock
-        } else if args.frozen || (is_ci && !args.no_frozen) {
-            LockMode::Frozen
-        } else {
-            LockMode::Write
-        };
-        if args.update_lock && lock == LockMode::Frozen {
-            return Err(Error::FrozenUpdateLock);
-        }
-        Ok(Self {
-            mode: if args.plan {
-                Mode::Plan
-            } else if args.check {
-                Mode::Check
-            } else {
-                Mode::Provision
-            },
-            lock,
+/// Normalizes the CLI's setup arguments into the shared request.
+pub(crate) fn setup_request(args: &SetupArgs, is_ci: bool) -> Result<SetupRequest, Error> {
+    SetupRequest::new(
+        RequestFlags {
+            plan: args.plan,
+            check: args.check,
+            no_lock: args.no_lock,
+            frozen: args.frozen,
+            no_frozen: args.no_frozen,
             force: args.force,
             offline: args.offline,
             tools_only: args.tools_only,
             update_lock: args.update_lock,
-        })
-    }
+        },
+        is_ci,
+    )
+}
+
+/// Captures setup discovery from the CLI's argument-selected root.
+pub(crate) fn discovery(args: &Args, git: Arc<dyn Git>) -> Result<root::Discovery, root::Error> {
+    root::Discovery::capture(
+        args.cwd.as_deref().map(camino::Utf8Path::as_str),
+        args.root_turbo_json
+            .as_deref()
+            .map(camino::Utf8Path::as_str),
+        git,
+    )
 }
 
 /// The CLI entry point: setup, then standard telemetry about its outcome. Only
@@ -252,32 +74,57 @@ pub(crate) fn run_with_telemetry(
         color: color_config,
     });
     let mut report = telemetry::Report::default();
-    let result = run_observed(args, setup_args, Arc::new(GitCli), &mut report, &console).and_then(
-        |completed| {
-            console
-                .final_line(&completed, started.elapsed())
-                .map_err(|source| {
-                    crate::commands::setup::Error::Io(turbopath::IoError::new(
-                        "run_with_telemetry",
-                        source,
-                    ))
-                })
-        },
-    );
-    telemetry::record(&report, &result, started.elapsed(), color_config);
+    let session = SetupSession::new();
+    let result = run_observed(
+        args,
+        setup_args,
+        Arc::new(GitCli),
+        &mut report,
+        &console,
+        &session,
+    )
+    .and_then(|completed| {
+        console
+            .final_line(&completed, started.elapsed())
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "run_with_telemetry",
+                    source,
+                ))
+            })
+    });
+    telemetry::record(&session, &report, &result, started.elapsed(), color_config);
     result
+}
+
+/// `turbo setup` before runtime and telemetry start.
+pub(crate) struct Setup<'a> {
+    pub args: &'a Args,
+    pub setup_args: &'a SetupArgs,
+    pub color_config: ColorConfig,
+}
+
+impl crate::cli::PreRuntimeCommand for Setup<'_> {
+    type Context = ();
+    type Error = Error;
+
+    fn run(self, (): ()) -> Result<i32, Error> {
+        run_with_telemetry(self.args, self.setup_args, self.color_config)
+    }
 }
 
 /// Production setup without telemetry, so tests never initialize it.
 #[cfg(test)]
 pub(crate) fn run(args: &Args, setup_args: &SetupArgs, git: Arc<dyn Git>) -> Result<i32, Error> {
     let (console, _) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     run_observed(
         args,
         setup_args,
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
     )
     .map(|completed| completed.exit_code())
 }
@@ -288,6 +135,7 @@ fn run_observed(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
 ) -> Result<output::Completed, Error> {
     #[cfg(windows)]
     exit_on_relayed_ctrl_c()?;
@@ -295,9 +143,16 @@ fn run_observed(
         Some(cwd) => turbopath::AbsoluteSystemPathBuf::from_cwd(cwd)?,
         None => turbopath::AbsoluteSystemPathBuf::cwd()?,
     };
-    run_reporting(args, setup_args, None, git, report, console, || {
-        Ok(ToolDownloadPolicy::inspect(invocation.as_std_path())?)
-    })
+    run_reporting(
+        args,
+        setup_args,
+        None,
+        git,
+        report,
+        console,
+        session,
+        || Ok(ToolDownloadPolicy::inspect(invocation.as_std_path())?),
+    )
 }
 
 /// Setup runs before turbo's signal handler and has no graceful phase, so a
@@ -337,6 +192,7 @@ fn run_with_policy(
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<i32, Error> {
     let (console, _) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     run_reporting(
         args,
         setup_args,
@@ -344,6 +200,7 @@ fn run_with_policy(
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
         preflight,
     )
     .map(|completed| completed.exit_code())
@@ -368,6 +225,7 @@ fn run_with_host_tools(
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<(i32, String), Error> {
     let (console, captured) = output::Console::capture(output::Mode::Plain);
+    let session = SetupSession::new();
     let completed = run_reporting_with_host(
         args,
         setup_args,
@@ -376,6 +234,7 @@ fn run_with_host_tools(
         git,
         &mut telemetry::Report::default(),
         &console,
+        &session,
         preflight,
     )?;
     let code = completed.exit_code();
@@ -390,10 +249,11 @@ fn run_reporting(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<output::Completed, Error> {
     run_reporting_with_host(
-        args, setup_args, transports, None, git, report, console, preflight,
+        args, setup_args, transports, None, git, report, console, session, preflight,
     )
 }
 
@@ -406,18 +266,19 @@ fn run_reporting_with_host(
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
+    session: &SetupSession,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<output::Completed, Error> {
     // Discovery reads files/Git metadata: no language-tool probes, environment
     // config pipeline, graph, package manager detection, or local CLI handoff.
-    let discovery = root::Discovery::capture(args, git)?;
+    let discovery = discovery(args, git)?;
     tracing::debug!("setup root: {}", discovery.root_path());
     if !discovery.flags().experimental_setup {
         return Err(Error::Disabled);
     }
     report.gate_passed();
 
-    let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
+    let request = setup_request(setup_args, turborepo_ci::is_ci())?;
     report.request(&request);
     // Validate TURBO_SETUP_HOST_TOOLS early across all modes so unknown tool
     // IDs fail fast before any lock, store, or network access.
@@ -462,20 +323,19 @@ fn run_reporting_with_host(
     )?;
     if snapshot.previous_lock().is_some_and(|lock| {
         lock.tools().values().any(|tool| {
-            let id = match tool.adapter.as_str() {
-                "node" | "npm" | "pnpm" | "yarn" => Some(ToolchainId::JAVASCRIPT),
-                "rust" | "rustup" => Some(ToolchainId::RUST),
-                "uv" | "python" => Some(ToolchainId::PYTHON),
-                "go" => Some(ToolchainId::GO),
+            let id = match AdapterId::parse(&tool.adapter) {
+                Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm | AdapterId::Yarn) => {
+                    Some(ToolchainId::JAVASCRIPT)
+                }
+                Some(AdapterId::Rust | AdapterId::Rustup) => Some(ToolchainId::RUST),
+                Some(AdapterId::Uv | AdapterId::Python) => Some(ToolchainId::PYTHON),
+                Some(AdapterId::Go) => Some(ToolchainId::GO),
                 _ => None,
             };
             id.is_some_and(|id| skipped(&id))
         })
     }) {
-        return Err(Error::Unsupported(
-            "turbo.lock selects tools that the setup policy skips; remove the skip or the locked \
-             tools",
-        ));
+        return Err(Error::Unsupported(Unsupported::SetupPolicySkipsLockedTools));
     }
     for line in plan.report() {
         turborepo_stdio::stdoutln!("{line}");
@@ -486,7 +346,9 @@ fn run_reporting_with_host(
     if plan
         .toolchain(&ToolchainId::RUST)
         .is_some_and(|t| t.tools.0 != ToolPolicy::Skip)
-        && snapshot.declarations().contains_key("rust")
+        && snapshot
+            .declarations()
+            .contains_key(AdapterId::Rust.as_str())
     {
         msvc::report();
     }
@@ -498,21 +360,19 @@ fn run_reporting_with_host(
                 .previous_lock()
                 .is_some_and(|lock| !lock.tools().is_empty())
             {
-                return Err(Error::Unsupported(
-                    "turbo.lock selects tools that the setup policy skips; remove the skip or the \
-                     locked tools",
-                ));
+                return Err(Error::Unsupported(Unsupported::SetupPolicySkipsLockedTools));
             }
             turborepo_stdio::stdoutln!("Nothing to prepare: every toolchain is skipped.");
             return Ok(output::Completed::Reported(0));
         }
-        if snapshot
-            .declarations()
-            .keys()
-            .any(|id| matches!(id.as_str(), "node" | "npm" | "pnpm" | "yarn"))
-        {
+        if snapshot.declarations().keys().any(|id| {
+            matches!(
+                AdapterId::parse(id),
+                Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm | AdapterId::Yarn)
+            )
+        }) {
             return Err(Error::Unsupported(
-                "JavaScript skip with declared JavaScript tools and managed native tools",
+                Unsupported::JavaScriptSkipWithNativeTools,
             ));
         }
     }
@@ -552,8 +412,10 @@ fn run_reporting_with_host(
             &host_config,
             &dependencies,
             transports,
+            &catalog::Resolver,
             preflight,
             &status,
+            session,
         )?;
         drop(spinner);
         turborepo_stdio::stdoutln!("{report}");
@@ -569,7 +431,8 @@ fn run_reporting_with_host(
     // would draw over.
     let ids: Vec<_> = declared.keys().map(String::as_str).collect();
     let preparing_message = format!("Preparing {}", ids.join(", "));
-    let preparing = (!declared.contains_key("rust")).then(|| console.spinner(&preparing_message));
+    let preparing = (!declared.contains_key(AdapterId::Rust.as_str()))
+        .then(|| console.spinner(&preparing_message));
     // Lock resolution only makes HTTP requests and runs before rustup, so it
     // gets its own spinner when the preparing spinner is off.
     let lock_spinner = std::cell::RefCell::new(None);
@@ -586,9 +449,17 @@ fn run_reporting_with_host(
             &host_config,
             transports,
             preflight,
+            session,
         )
     } else if request.lock == LockMode::NoLock {
-        no_lock::run(&discovery, snapshot, &host_config, transports, preflight)
+        no_lock::run(
+            &discovery,
+            snapshot,
+            &host_config,
+            transports,
+            preflight,
+            &SetupSession::new(),
+        )
     } else {
         provision::run(
             &discovery,
@@ -596,8 +467,10 @@ fn run_reporting_with_host(
             &request,
             &host_config,
             transports,
+            &catalog::Resolver,
             preflight,
             &lock_status,
+            session,
         )
     }?;
     let root = discovery.snapshot_root()?.as_std_path();
@@ -817,6 +690,7 @@ pub fn setup_for_tests(
         mode: output::Mode::current(turborepo_ci::is_ci(), setup_args.verbose),
         color: ColorConfig::new(true),
     });
+    let session = SetupSession::new();
     run_reporting(
         &args,
         setup_args,
@@ -824,6 +698,7 @@ pub fn setup_for_tests(
         Arc::new(GitCli),
         &mut telemetry::Report::default(),
         &console,
+        &session,
         || Ok(policy()?),
     )
     .map(|completed| completed.exit_code())
@@ -835,43 +710,13 @@ fn validate_request(request: &SetupRequest) -> Result<(), Error> {
     validate(request, request.tools_only)
 }
 
-fn validate(request: &SetupRequest, tools_only: bool) -> Result<(), Error> {
-    // Plans report locked reinstalls or proposed resolution, never both.
-    let read_only = match request.mode {
-        Mode::Check => !request.force && !request.update_lock,
-        Mode::Plan => !(request.force && request.update_lock),
-        Mode::Provision => false,
-    };
-    if read_only && request.lock != LockMode::NoLock {
-        // CI/frozen/offline never change read-only modes into resolution or repair.
-        return Ok(());
-    }
-    // Force reinstalls existing locked selections, independently of local
-    // Write normalization. Combined force/refresh remains fail-closed.
-    if request.mode != Mode::Provision
-        || (request.lock == LockMode::NoLock
-            && (request.force || request.update_lock || request.offline))
-        || (request.force && request.update_lock)
-    {
-        return Err(Error::NotImplemented);
-    }
-    // Offline installs only from the tool store; resolution needs the network.
-    if request.offline && request.update_lock {
-        return Err(Error::Unsupported(
-            "--offline cannot resolve --update-lock; run turbo setup --tools-only --no-frozen \
-             --update-lock without --offline",
-        ));
-    }
-    // Installers run with the activation that turbo.lock records. Offline,
-    // they use their native offline modes (`dependencies`).
-    if !tools_only && request.lock == LockMode::NoLock {
-        return Err(Error::Unsupported(
-            "--no-lock cannot install locked dependencies, because installers run with the \
-             managed tools that turbo.lock records; add --tools-only",
-        ));
-    }
-    Ok(())
-}
+#[cfg(all(test, unix))]
+#[path = "setup/root_owned_fixtures.rs"]
+mod root_owned_fixtures;
+
+#[cfg(all(test, windows))]
+#[path = "setup/installer_windows_tests.rs"]
+mod installer_tests;
 
 #[cfg(all(
     test,
@@ -898,7 +743,7 @@ mod tests {
         let Some(Command::Setup { setup_args }) = args.command else {
             panic!("expected setup");
         };
-        SetupRequest::new(&setup_args, ci)
+        setup_request(&setup_args, ci)
     }
 
     #[test]
@@ -1120,7 +965,7 @@ mod tests {
             let refresh = request(&["--offline", "--no-frozen", "--update-lock"], ci).unwrap();
             assert!(matches!(
                 validate_request(&refresh),
-                Err(Error::Unsupported(message)) if message.starts_with("--offline cannot resolve --update-lock")
+                Err(Error::Unsupported(Unsupported::OfflineUpdateLock))
             ));
         }
         // --no-lock (#14486) cannot install locked dependencies; with

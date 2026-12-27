@@ -111,7 +111,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use turborepo_trace_core::{Phase, RefFlags, RefKind, UncertaintyKind};
+use turborepo_trace_core::{LangTraits, Phase, RefFlags, RefKind, UncertaintyKind};
 use turborepo_trace_graph::{self as q, EdgeAttr, NodeId, NodeSet, Patch};
 
 use super::{Graph, NONE, span_of};
@@ -784,7 +784,10 @@ impl Graph {
             let Some(ex) = f.extraction.as_ref() else {
                 continue;
             };
-            let js = f.lang.as_ref().is_some_and(|l| l.as_str() == "js");
+            let js = f
+                .lang
+                .as_deref()
+                .is_some_and(|l| LangTraits::of(l).cwd_pattern_loads);
             let mut refs = Vec::new();
             let mut patterns = Vec::new();
             for r in ex.refs.iter() {

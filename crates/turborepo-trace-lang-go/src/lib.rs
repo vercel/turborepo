@@ -60,6 +60,7 @@ pub mod identity;
 pub mod lex;
 pub mod modules;
 pub mod names;
+mod options;
 pub mod package;
 mod resolve;
 pub mod stdlib;
@@ -74,10 +75,11 @@ pub use constraint::BuildContext;
 pub use extract::APIS;
 pub use identity::{ModuleIdentity, module_identity, module_identity_in};
 pub use modules::VendorMode;
+pub use options::EffectiveOptions;
 pub use resolve::GoResolver;
 use turborepo_trace_core::{
-    ExtractCx, LangId, Language, PackageBoundary, ProjectCx, RefSink, Resolver,
-    resolve_path::AssetRules,
+    ExtractCx, LangId, Language, ModuleRef, PackageBoundary, Phase, ProjectCx, RawRef, RefKind,
+    RefSink, Resolver, Span, Specifier, resolve_path::AssetRules,
 };
 
 /// `TURBO_TRACE_DEBUG_ANCHORS=0` turns following a file's location off (for A/B
@@ -89,6 +91,12 @@ fn anchors_enabled() -> bool {
     });
     *ENABLED
 }
+
+/// The synthetic file a framework adapter's module request is written as.
+const MODULE_REF_FILE: &str = "__turbotrace_framework__.go";
+
+/// What the synthetic file says before the quoted import path.
+const MODULE_REF_IMPORT: &str = "package p\n\nimport ";
 
 /// Where third-party Go packages live: the module cache and `vendor/`.
 pub const BOUNDARY: PackageBoundary = PackageBoundary::GO;
@@ -147,16 +155,29 @@ pub struct GoOptions {
 }
 
 /// The Go language.
-#[derive(Clone, Debug, Default)]
+///
+/// The options are resolved against the environment once, when the language is
+/// built ([`EffectiveOptions`]): the config key and the resolver both describe
+/// that one value.
+#[derive(Clone, Debug)]
 pub struct GoLanguage {
     opts: Arc<GoOptions>,
+    effective: Arc<EffectiveOptions>,
+}
+
+impl Default for GoLanguage {
+    fn default() -> Self {
+        Self::new(GoOptions::default())
+    }
 }
 
 impl GoLanguage {
     /// Go with the given options.
     pub fn new(opts: GoOptions) -> Self {
+        let effective = EffectiveOptions::resolve(&opts);
         GoLanguage {
             opts: Arc::new(opts),
+            effective: Arc::new(effective),
         }
     }
 
@@ -194,15 +215,70 @@ impl Language for GoLanguage {
         // The parent steps of a file without names still raise how far the climbing
         // strings of the other files of its package can climb.
         if !names.is_empty() || names.ups > 0 {
-            out.fact(names.encode());
+            out.fact(&names);
         }
     }
 
     fn config_key(&self) -> String {
-        format!("facts-{FACTS_VERSION}/{:?}", self.opts)
+        self.effective.config_key()
+    }
+
+    /// `import "<request>"`, the way the extractor reads it: the reference
+    /// spans the quoted path.
+    fn module_ref(&self, request: &str) -> Option<ModuleRef> {
+        let start = MODULE_REF_IMPORT.len() as u32;
+        Some(ModuleRef {
+            file: MODULE_REF_FILE,
+            raw: RawRef::new(
+                RefKind::Import,
+                Specifier::Literal(request.to_owned().into()),
+                Span::new(start, start + request.len() as u32 + 2),
+            )
+            .with_base(extract::IMPORT_BASE)
+            .with_phase(Phase::Build),
+        })
     }
 
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver> {
-        Box::new(GoResolver::new(project, &self.opts))
+        Box::new(GoResolver::new(project, &self.effective))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use turborepo_trace_core::{ExtractCx, Language, PathInterner, RefSink, TraceOptions};
+
+    use super::{GoLanguage, MODULE_REF_FILE, MODULE_REF_IMPORT};
+
+    /// A framework adapter's module request is the reference the extractor
+    /// writes for `import "<request>"` in a synthetic file.
+    #[test]
+    fn a_module_request_is_the_reference_import_writes() {
+        let path = Path::new(MODULE_REF_FILE);
+        let file = PathInterner::new().intern(path);
+        let options = TraceOptions::default();
+        let cx = ExtractCx {
+            file,
+            path,
+            options: &options,
+        };
+        for request in ["example.com/x", "example.com/x/internal/pkg", "fmt"] {
+            let src = format!("{MODULE_REF_IMPORT}\"{request}\"\n");
+            let mut sink = RefSink::new();
+            GoLanguage::default().extract(src.as_bytes(), &cx, &mut sink);
+            let extracted = &sink.refs()[0];
+            let m = GoLanguage::default()
+                .module_ref(request)
+                .expect("a request");
+            assert_eq!(m.file, MODULE_REF_FILE);
+            assert_eq!(m.raw.spec.to_string(), request);
+            assert_eq!(m.raw.kind, extracted.kind);
+            assert_eq!(m.raw.base, extracted.base);
+            assert_eq!(m.raw.span, extracted.span);
+            assert_eq!(m.raw.flags, extracted.flags);
+            assert_eq!(m.raw.phase, extracted.phase);
+        }
     }
 }

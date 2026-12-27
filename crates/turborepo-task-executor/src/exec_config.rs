@@ -4,7 +4,7 @@ use turborepo_types::{
     ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, TaskArgs, UIMode,
 };
 
-/// What the visitor reads while it dispatches the tasks of a graph.
+/// What the scheduler reads while it dispatches the tasks of a graph.
 ///
 /// A run builds this where it starts, so the task graph needs no view of the
 /// command line's option type.

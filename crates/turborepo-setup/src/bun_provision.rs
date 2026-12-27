@@ -12,6 +12,7 @@ use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits}
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{Artifact, Format, Installation, Lock, Platform},
     node_metadata::{Checksums, MAX_CHECKSUM_BYTES},
     node_provision::move_tree,
@@ -124,7 +125,7 @@ pub(crate) fn validate(tool: &crate::lock::Tool, declaration: &Declaration) -> R
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(Error::InvalidLock);
     };
-    if tool.adapter != "bun" || !tool.options.is_empty() {
+    if tool.adapter != AdapterId::Bun.as_str() || !tool.options.is_empty() {
         return Err(Error::InvalidLock);
     }
     for (platform, parts) in artifacts {
@@ -251,8 +252,11 @@ impl BunPlan {
         if !qualified {
             return Err(Error::UnsupportedTarget);
         }
-        let bun = lock.tools().get("bun").ok_or(Error::InvalidLock)?;
-        if bun.adapter != "bun" || !bun.options.is_empty() {
+        let bun = lock
+            .tools()
+            .get(AdapterId::Bun.as_str())
+            .ok_or(Error::InvalidLock)?;
+        if bun.adapter != AdapterId::Bun.as_str() || !bun.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let Installation::Managed { artifacts } = &bun.installation else {
@@ -269,7 +273,7 @@ impl BunPlan {
         let (_, spelling) = crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
         Ok(Self {
             tool: Tool {
-                id: "bun".into(),
+                id: AdapterId::Bun.as_str().into(),
                 version: bun.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

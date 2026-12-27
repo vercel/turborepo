@@ -22,9 +22,8 @@ use turborepo_repository::{
     relationships::{DependencyKind, Relationship},
     repo_files::RepoFiles,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_scope::{GitChangeDetector, GitRange, ScopeChangeDetector};
@@ -153,7 +152,7 @@ async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .observe(root)
         .unwrap();
     let (root_package_json, plan) = observation.into_graph_parts().unwrap();
-    let mut builder = PackageGraph::builder_optional(root, root_package_json);
+    let mut builder = turborepo_javascript::graph_builder_optional(root, root_package_json);
     for contributor in plan.contributors(ContributorOptions {
         resolve_external_dependencies: false,
         ..ContributorOptions::default()
@@ -544,98 +543,98 @@ impl RepositoryContributor for GoWithoutComparison {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package = |name: &str, module: &str, relationships: Vec<Relationship>| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(&["packages", module, "go.mod"]),
-                )
-                .with_native_relationships(relationships)
-            };
-            let go_packages = vec![
-                package(
-                    "api",
-                    "api",
-                    vec![Relationship::internal(
-                        "consumer",
-                        DependencyKind::Production,
-                    )],
-                ),
-                package("consumer", "consumer", Vec::new()),
-                package("independent", "independent", Vec::new()),
-            ];
-            let aggregate = DiscoveredPackage::aggregate(
-                "go-workspace".to_string(),
-                self.root.join_component("go.work"),
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, module: &str, relationships: Vec<Relationship>| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root.join_components(&["packages", module, "go.mod"]),
             )
-            .with_native_relationships(
-                ["api", "consumer", "independent"]
-                    .into_iter()
-                    .map(|name| Relationship::internal(name, DependencyKind::Production))
-                    .collect(),
-            );
-            let members = ["api", "consumer", "go-workspace", "independent"];
-            let packages = members
-                .iter()
-                .map(|member| {
-                    PackageResolution::new(
-                        (*member).to_string(),
-                        Vec::<ExternalPackageIdentity>::new(),
-                    )
-                })
-                .collect();
-            let resolution = ExternalResolutionDomain::new(
+            .with_native_relationships(relationships)
+        };
+        let go_packages = vec![
+            package(
+                "api",
+                "api",
+                vec![Relationship::internal(
+                    "consumer",
+                    DependencyKind::Production,
+                )],
+            ),
+            package("consumer", "consumer", Vec::new()),
+            package("independent", "independent", Vec::new()),
+        ];
+        let aggregate = DiscoveredPackage::aggregate(
+            "go-workspace".to_string(),
+            self.root.join_component("go.work"),
+        )
+        .with_native_relationships(
+            ["api", "consumer", "independent"]
+                .into_iter()
+                .map(|name| Relationship::internal(name, DependencyKind::Production))
+                .collect(),
+        );
+        let members = ["api", "consumer", "go-workspace", "independent"];
+        let packages = members
+            .iter()
+            .map(|member| {
+                PackageResolution::new((*member).to_string(), Vec::<ExternalPackageIdentity>::new())
+            })
+            .collect();
+        let resolution = ExternalResolutionDomain::new(
+            turborepo_go::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::GO,
+            turbopath::AnchoredSystemPathBuf::default(),
+            members.map(String::from),
+            [turbopath::AnchoredSystemPathBuf::try_from("go.work.sum").unwrap()],
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            },
+        );
+        let observation = ChangeObservation::new()
+            .with_resolution_file("go.work.sum", turborepo_go::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file(
+                "packages/api/go.sum",
                 turborepo_go::RESOLUTION_DOMAIN.clone(),
-                ToolchainId::GO,
-                turbopath::AnchoredSystemPathBuf::default(),
-                members.map(String::from),
-                [turbopath::AnchoredSystemPathBuf::try_from("go.work.sum").unwrap()],
-                ExternalResolutionData::Resolved {
-                    completeness: ResolutionCompleteness::Complete,
-                    packages,
-                },
+            )
+            .with_resolution_file(
+                "packages/consumer/go.sum",
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
+            )
+            .with_resolution_file(
+                "packages/independent/go.sum",
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
             );
-            let observation = ChangeObservation::new()
-                .with_resolution_file("go.work.sum", turborepo_go::RESOLUTION_DOMAIN.clone())
-                .with_resolution_file(
-                    "packages/api/go.sum",
-                    turborepo_go::RESOLUTION_DOMAIN.clone(),
-                )
-                .with_resolution_file(
-                    "packages/consumer/go.sum",
-                    turborepo_go::RESOLUTION_DOMAIN.clone(),
-                )
-                .with_resolution_file(
-                    "packages/independent/go.sum",
-                    turborepo_go::RESOLUTION_DOMAIN.clone(),
-                );
-            let mut packages = go_packages;
-            packages.push(aggregate);
-            Ok(
-                DiscoveredPackages::new(
-                    packages,
-                    vec![WorkspaceRoot::new("go", self.root.clone())],
-                )
+        let mut packages = go_packages;
+        packages.push(aggregate);
+        Ok(
+            DiscoveredPackages::new(packages, vec![WorkspaceRoot::new("go", self.root.clone())])
                 .with_external_resolution(resolution)
                 .with_change_observation(observation),
-            )
-        })
+        )
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let discovered = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                discovered.packages(),
-                discovered.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let discovered = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            discovered.packages(),
+            discovered.workspace_roots(),
+        ))
     }
 }
 
 async fn build_go_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
-    PackageGraph::builder(
+    turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )

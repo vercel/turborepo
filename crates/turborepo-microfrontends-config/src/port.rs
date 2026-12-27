@@ -137,7 +137,7 @@ mod tests {
         root.join_component("pnpm-workspace.yaml")
             .create_with_contents("packages:\n  - 'apps/*'\n  - 'apps/*/packages/*'\n")
             .unwrap();
-        PackageGraph::builder(root, package_json)
+        turborepo_javascript::graph_builder(root, package_json)
             .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
@@ -218,7 +218,7 @@ mod tests {
             "workspaces": ["apps/*"],
         }))
         .unwrap();
-        let graph = PackageGraph::builder(&root, root_manifest)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
             .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
@@ -245,9 +245,12 @@ mod tests {
             }
             fn discover_packages(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
                 let root = self.root.clone();
-                Box::pin(async move {
+                {
                     let aggregate = turborepo_repository::toolchain::DiscoveredPackage::aggregate(
                         "agg".to_string(),
                         root.join_components(&["agg", "package.json"]),
@@ -263,12 +266,15 @@ mod tests {
                             root,
                         )],
                     ))
-                })
+                }
             }
             fn discover_package_scopes(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-                Box::pin(async { Ok(Default::default()) })
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(Default::default())
             }
         }
 
@@ -279,7 +285,7 @@ mod tests {
                 r#"{"name":"root-app","packageManager":"npm@10.5.0","workspaces":[]}"#,
             )
             .unwrap();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "root-app",

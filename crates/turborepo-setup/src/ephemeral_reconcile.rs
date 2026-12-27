@@ -6,6 +6,7 @@ use std::{io, path::Path};
 use turborepo_tool_install::Tool;
 
 use crate::{
+    AdapterId,
     lock::{
         Lock, Platform, Snapshot,
         reconcile::{self, Mode, Resolution},
@@ -60,7 +61,9 @@ pub fn stage(
     })?;
     NativeRecord::preflight(snapshot)?;
     if snapshot.previous_lock().is_some()
-        || !snapshot.declarations().contains_key("node")
+        || !snapshot
+            .declarations()
+            .contains_key(AdapterId::Node.as_str())
         || !matches!(
             platform,
             Platform::MacosX64
@@ -155,7 +158,7 @@ impl Staged {
     /// Checks a freshly staged tree of this selection: the exact bundled npm
     /// for Node, the exact manager package otherwise.
     pub fn verify(&self, tool: &Tool, tree: &Path) -> io::Result<()> {
-        if tool.id == "node" {
+        if tool.id == AdapterId::Node.as_str() {
             self.node.verify_bundled_npm(tree).map_err(io::Error::other)
         } else {
             verify_manager(tree, tool)
@@ -168,8 +171,12 @@ impl Staged {
 pub(crate) fn verify_manager(tree: &Path, tool: &Tool) -> io::Result<()> {
     use std::io::Read;
     let bins: &[(&str, &str)] = match tool.id.as_str() {
-        "pnpm" => &[("pnpm", "bin/pnpm.cjs"), ("pnpx", "bin/pnpx.cjs")],
-        "npm" => &[("npm", "bin/npm-cli.js"), ("npx", "bin/npx-cli.js")],
+        id if id == AdapterId::Pnpm.as_str() => {
+            &[("pnpm", "bin/pnpm.cjs"), ("pnpx", "bin/pnpx.cjs")]
+        }
+        id if id == AdapterId::Npm.as_str() => {
+            &[("npm", "bin/npm-cli.js"), ("npx", "bin/npx-cli.js")]
+        }
         _ => return Err(io::Error::other("unsupported package manager")),
     };
     let invalid = || io::Error::other(format!("invalid {} package", tool.id));

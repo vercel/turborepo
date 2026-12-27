@@ -427,7 +427,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             cmd.env("TURBO_MFE_PORT", port.to_string());
         }
 
-        // We always open stdin and the visitor will close it depending on task
+        // We always open stdin and the scheduler will close it depending on task
         // configuration
         cmd.open_stdin();
 
@@ -765,7 +765,7 @@ mod tests {
     #[tokio::test]
     async fn pure_root_override_uses_generic_command_path() {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
-        let graph = PackageGraph::builder_optional(&repo_root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&repo_root, None)
             .build()
             .await
             .unwrap();
@@ -839,7 +839,7 @@ mod tests {
         let package_path = AbsoluteSystemPathBuf::try_from(package_dir)
             .unwrap()
             .join_component("package.json");
-        PackageGraph::builder(repo_root, PackageJson::default())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, package_json)])))
             .with_allow_no_package_manager(true)
@@ -852,7 +852,7 @@ mod tests {
         repo_root: &AbsoluteSystemPathBuf,
         root_json: PackageJson,
     ) -> PackageGraph {
-        PackageGraph::builder(repo_root, root_json)
+        turborepo_javascript::graph_builder(repo_root, root_json)
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::new()))
             .with_allow_no_package_manager(true)
@@ -890,7 +890,7 @@ mod tests {
             )
             .unwrap();
 
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
@@ -1446,7 +1446,7 @@ mod tests {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
         let environment = EnvironmentVariableMap::default();
         let config = mfe_configs("configs");
-        let pure_root = PackageGraph::builder_optional(&repo_root, None)
+        let pure_root = turborepo_javascript::graph_builder_optional(&repo_root, None)
             .build()
             .await
             .unwrap();

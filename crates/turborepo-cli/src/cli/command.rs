@@ -39,11 +39,30 @@ pub(crate) async fn dispatch<C: CliCommand>(
     command.run(context, event).await
 }
 
+/// A command that must finish before the runtime, telemetry, and version
+/// banner start.
+pub(crate) trait PreRuntimeCommand {
+    type Context;
+    type Error;
+
+    /// Runs the command and returns its process exit code.
+    fn run(self, context: Self::Context) -> Result<i32, Self::Error>;
+}
+
+/// Builds the command's context and runs it before runtime startup.
+pub(crate) fn dispatch_pre_runtime<C: PreRuntimeCommand>(
+    command: C,
+    build_context: impl FnOnce() -> Result<C::Context, C::Error>,
+) -> Result<i32, C::Error> {
+    let context = build_context()?;
+    command.run(context)
+}
+
 #[cfg(test)]
 mod tests {
     use turborepo_telemetry::events::{command::CommandEventBuilder, generic::GenericEventBuilder};
 
-    use super::{CliCommand, dispatch};
+    use super::{CliCommand, PreRuntimeCommand, dispatch, dispatch_pre_runtime};
     use crate::cli::Error;
 
     struct Exit(i32);
@@ -105,6 +124,29 @@ mod tests {
         let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result =
             futures::executor::block_on(dispatch(NeedsContext, &root, || Err(Error::NoCommand)));
+        assert!(matches!(result, Err(Error::NoCommand)));
+    }
+
+    struct Immediate(i32);
+
+    impl PreRuntimeCommand for Immediate {
+        type Context = u8;
+        type Error = Error;
+
+        fn run(self, code: u8) -> Result<i32, Error> {
+            Ok(self.0 + i32::from(code))
+        }
+    }
+
+    #[test]
+    fn dispatch_pre_runtime_passes_the_built_context_to_the_command() {
+        let result = dispatch_pre_runtime(Immediate(7), || Ok(9));
+        assert!(matches!(result, Ok(16)));
+    }
+
+    #[test]
+    fn dispatch_pre_runtime_propagates_a_context_error_without_running_the_command() {
+        let result = dispatch_pre_runtime(Immediate(7), || Err(Error::NoCommand));
         assert!(matches!(result, Err(Error::NoCommand)));
     }
 }

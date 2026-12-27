@@ -58,13 +58,13 @@ impl ResolvedJavaScript {
         self.globs.as_ref().ok()
     }
 
-    pub(crate) fn globs(&self) -> Result<&WorkspaceGlobs, &std::sync::Arc<package_manager::Error>> {
+    pub fn globs(&self) -> Result<&WorkspaceGlobs, &std::sync::Arc<package_manager::Error>> {
         self.globs.as_ref()
     }
 
     /// The parsed pnpm workspace file read with this resolution, when there
     /// was one.
-    pub(crate) fn pnpm_settings(&self) -> Option<&pnpm::PnpmWorkspaceFile> {
+    pub fn pnpm_settings(&self) -> Option<&pnpm::PnpmWorkspaceFile> {
         self.pnpm.as_ref()
     }
 }
@@ -176,7 +176,7 @@ impl JavaScriptWorkspace {
         self.metadata
     }
 
-    pub(crate) fn into_root_and_resolution(self) -> (JavaScriptRoot, Option<ResolvedJavaScript>) {
+    pub fn into_root_and_resolution(self) -> (JavaScriptRoot, Option<ResolvedJavaScript>) {
         (self.metadata, self.resolved)
     }
 }

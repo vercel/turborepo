@@ -29,11 +29,11 @@ use turbopath::{
     RelativeUnixPath, RelativeUnixPathBuf,
 };
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC};
+use turborepo_javascript::{
+    PatchPathError, resolve_patch_source_path as resolve_prune_patch_source_path,
+};
 use turborepo_repository::{
-    package_graph::{
-        self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind,
-        PatchPathError, resolve_prune_patch_source_path,
-    },
+    package_graph::{self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind},
     package_json::PackageJson,
     prune_knowledge::{
         PruneCopy, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
@@ -1495,9 +1495,8 @@ mod tests {
         task_contracts::{PrunePackageMode, ScopeTaskContract},
         test_support::StaticPackageDiscovery,
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-            WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+            ToolchainId, WorkspaceRoot,
         },
     };
     use turborepo_spanned::Spanned;
@@ -1636,49 +1635,55 @@ mod tests {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let native_contract = || {
-                    ScopeTaskContract::derived(
-                        ToolchainId::RUST,
-                        None,
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                    )
-                    .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
-                };
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(
-                            Some("cargo-app".to_string()),
-                            self.root.join_components(&["crates", "app", "Cargo.toml"]),
-                        )
-                        .with_native_relationships(Vec::new())
-                        .with_task_contract(native_contract()),
-                        DiscoveredPackage::aggregate(
-                            "cargo-workspace".to_string(),
-                            self.root.join_component("Cargo.toml"),
-                        )
-                        .with_native_relationships(vec![Relationship::internal(
-                            "cargo-app",
-                            DependencyKind::Production,
-                        )])
-                        .with_task_contract(native_contract()),
-                    ],
-                    vec![WorkspaceRoot::new("cargo", self.root.clone())],
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let native_contract = || {
+                ScopeTaskContract::derived(
+                    ToolchainId::RUST,
+                    None,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
                 )
-                .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
-            })
+                .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
+            };
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(
+                        Some("cargo-app".to_string()),
+                        self.root.join_components(&["crates", "app", "Cargo.toml"]),
+                    )
+                    .with_native_relationships(Vec::new())
+                    .with_task_contract(native_contract()),
+                    DiscoveredPackage::aggregate(
+                        "cargo-workspace".to_string(),
+                        self.root.join_component("Cargo.toml"),
+                    )
+                    .with_native_relationships(vec![Relationship::internal(
+                        "cargo-app",
+                        DependencyKind::Production,
+                    )])
+                    .with_task_contract(native_contract()),
+                ],
+                vec![WorkspaceRoot::new("cargo", self.root.clone())],
+            )
+            .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    observed.packages(),
-                    observed.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let observed = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                observed.packages(),
+                observed.workspace_roots(),
+            ))
         }
     }
 
@@ -1695,71 +1700,77 @@ mod tests {
             self.toolchain.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let (member, aggregate, manifest, root_manifest) =
-                    if self.toolchain == ToolchainId::GO {
-                        ("go-app", "go-workspace", "apps/go/go.mod", "go.work")
-                    } else {
-                        (
-                            "py-app",
-                            "python-workspace",
-                            "packages/python/pyproject.toml",
-                            "pyproject.toml",
-                        )
-                    };
-                let contract = || {
-                    ScopeTaskContract::derived(
-                        self.toolchain.clone(),
-                        None,
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                    )
-                    .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
-                };
-                let member_path = self
-                    .root
-                    .join_components(&manifest.split('/').collect::<Vec<_>>());
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(Some(member.into()), member_path)
-                            .with_native_relationships(Vec::new())
-                            .with_native_tasks(vec![NativeTask::command_task(
-                                "build",
-                                format!("{} build", self.toolchain),
-                                NativeCommandProgram::Tool(self.toolchain.as_str().into()),
-                                NativeCommandArguments::new(vec!["build".into()]),
-                                None,
-                                WorkingDirectoryPolicy::RepositoryRoot,
-                            )])
-                            .with_task_contract(contract()),
-                        DiscoveredPackage::aggregate(
-                            aggregate.into(),
-                            self.root.join_component(root_manifest),
-                        )
-                        .with_native_relationships(vec![Relationship::internal(
-                            member,
-                            DependencyKind::Production,
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let (member, aggregate, manifest, root_manifest) = if self.toolchain == ToolchainId::GO
+            {
+                ("go-app", "go-workspace", "apps/go/go.mod", "go.work")
+            } else {
+                (
+                    "py-app",
+                    "python-workspace",
+                    "packages/python/pyproject.toml",
+                    "pyproject.toml",
+                )
+            };
+            let contract = || {
+                ScopeTaskContract::derived(
+                    self.toolchain.clone(),
+                    None,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                )
+                .with_prune_package_mode(PrunePackageMode::NativeDomain(self.domain.clone()))
+            };
+            let member_path = self
+                .root
+                .join_components(&manifest.split('/').collect::<Vec<_>>());
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(Some(member.into()), member_path)
+                        .with_native_relationships(Vec::new())
+                        .with_native_tasks(vec![NativeTask::command_task(
+                            "build",
+                            format!("{} build", self.toolchain),
+                            NativeCommandProgram::Tool(self.toolchain.as_str().into()),
+                            NativeCommandArguments::new(vec!["build".into()]),
+                            None,
+                            WorkingDirectoryPolicy::RepositoryRoot,
                         )])
                         .with_task_contract(contract()),
-                    ],
-                    vec![WorkspaceRoot::new(
-                        self.toolchain.as_str(),
-                        self.root.clone(),
-                    )],
-                )
-                .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
-            })
+                    DiscoveredPackage::aggregate(
+                        aggregate.into(),
+                        self.root.join_component(root_manifest),
+                    )
+                    .with_native_relationships(vec![Relationship::internal(
+                        member,
+                        DependencyKind::Production,
+                    )])
+                    .with_task_contract(contract()),
+                ],
+                vec![WorkspaceRoot::new(
+                    self.toolchain.as_str(),
+                    self.root.clone(),
+                )],
+            )
+            .with_prune_domain(Arc::new(NativePlanDomain(self.domain.clone()))))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    observed.packages(),
-                    observed.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let observed = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                observed.packages(),
+                observed.workspace_roots(),
+            ))
         }
     }
 
@@ -1774,7 +1785,7 @@ mod tests {
             })
         };
         if include_javascript {
-            PackageGraph::builder(
+            turborepo_javascript::graph_builder(
                 root,
                 PackageJson::from_value(json!({
                     "name": "repo",
@@ -1792,7 +1803,7 @@ mod tests {
             .await
             .unwrap()
         } else {
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_contributor(native())
                 .build()
                 .await
@@ -1998,7 +2009,7 @@ mod tests {
         let domain = cargo::PRUNE_DOMAIN.clone();
         let go_domain = go::PRUNE_DOMAIN.clone();
         let python_domain = uv::PRUNE_DOMAIN.clone();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo", "packageManager": "npm@10.5.0"
@@ -2161,7 +2172,7 @@ mod tests {
             )
         })
         .collect();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo", "packageManager": "npm@10.5.0",
@@ -2328,7 +2339,7 @@ mod tests {
     async fn internal_dependencies_includes_all_cycle_members() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2399,7 +2410,7 @@ mod tests {
             .unwrap();
 
         let web = PackageName::from("web");
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2504,7 +2515,7 @@ mod tests {
     async fn internal_dependencies_excludes_dev_dependencies_with_production() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2586,7 +2597,7 @@ mod tests {
     async fn internal_dependencies_includes_non_optional_peer_workspaces() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2666,7 +2677,7 @@ mod tests {
     async fn internal_dependencies_includes_non_optional_peer_workspaces_with_production() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",

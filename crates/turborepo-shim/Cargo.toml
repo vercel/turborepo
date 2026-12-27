@@ -21,7 +21,7 @@ turborepo-ecosystems = { workspace = true }
 # Turbo workspace crates
 turbopath = { workspace = true }
 turborepo-build-info = { workspace = true }
-turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-dirs = { workspace = true }
 turborepo-platform = { workspace = true }
 turborepo-repository = { workspace = true }
 
@@ -65,6 +65,6 @@ pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-cli = { workspace = true, features = ["test-support"] }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-setup = { workspace = true }
 turborepo-testkit = { workspace = true }
 turborepo-tool-install = { workspace = true }

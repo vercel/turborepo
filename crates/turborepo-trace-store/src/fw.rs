@@ -45,8 +45,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    AnalyzedEdge, Edge, EdgeMark, FileAnalysis, FileId, Fsx, Phase, RefFlags, RefKind, Span,
-    Target, Tracer, Uncertainty, fsx,
+    AnalyzedEdge, Edge, EdgeMark, Fact, FileAnalysis, FileId, Fsx, LangTraits, Phase, RefFlags,
+    RefKind, Span, Target, Tracer, Uncertainty, fsx,
     record::{self, Observations},
 };
 use turborepo_trace_frameworks::{
@@ -994,8 +994,9 @@ impl<'a> Fw<'a> {
         links
     }
 
-    /// Resolves `request` from `from_dir` with the language resolver, as if
-    /// written in a file in that directory.
+    /// Resolves `request` from `from_dir` with the language's resolver, as the
+    /// language writes a module request in a file in that directory
+    /// ([`turborepo_trace_core::Language::module_ref`]).
     fn resolve(&self, lang: &'static str, request: &str, from_dir: &Path) -> Resolved {
         self.resolved_cell(lang, request, from_dir)
             .get()
@@ -1016,31 +1017,17 @@ impl<'a> Fw<'a> {
             &(lang, request.to_owned(), from_dir.to_path_buf()),
         );
         crate::once::init_once(&cell, || {
-            let quoted = serde_json::to_string(request).unwrap_or_default();
-            let (name, src) = match lang {
-                "js" => (
-                    "__turbotrace_framework__.js",
-                    format!("require({quoted});\n"),
-                ),
-                "python" => {
-                    let ok = !request.is_empty()
-                        && request.split('.').all(|s| {
-                            !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric())
-                        });
-                    if !ok {
-                        return Resolved::default();
-                    }
-                    ("__turbotrace_framework__.py", format!("import {request}\n"))
-                }
-                "go" => (
-                    "__turbotrace_framework__.go",
-                    format!("package p\n\nimport {quoted}\n"),
-                ),
-                _ => return Resolved::default(),
+            let Some(language) = self.tracer.languages().iter().find(|l| l.id().0 == lang) else {
+                return Resolved::default();
             };
-            let a = self
-                .tracer
-                .analyze_source(&from_dir.join(name), src.as_bytes());
+            let Some(module) = language.module_ref(request) else {
+                return Resolved::default();
+            };
+            let a = self.tracer.analyze_refs(
+                &from_dir.join(module.file),
+                language.id(),
+                vec![module.raw],
+            );
             let mut out = Resolved::default();
             for g in &a.groups {
                 match g.ref_index {
@@ -1375,7 +1362,7 @@ impl<'a> Fw<'a> {
         crate::once::init_once(&self.js_config_index, || {
             let mut out: HashMap<PathBuf, Vec<(usize, PathBuf)>> = HashMap::new();
             for (ai, (fw, lang)) in self.adapters.iter().enumerate() {
-                if *lang != "js" {
+                if !LangTraits::of(lang).rewrites_modules {
                     continue;
                 }
                 let names = fw.config_file_names();
@@ -1437,7 +1424,7 @@ impl<'a> Fw<'a> {
             let mut d = Some(dir);
             while let Some(cur) = d {
                 for (ai, (_, lang)) in self.adapters.iter().enumerate() {
-                    if *lang != "js" {
+                    if !LangTraits::of(lang).rewrites_modules {
                         continue;
                     }
                     let walk = self.config_for(ai, cur);
@@ -1708,7 +1695,7 @@ impl<'a> Fw<'a> {
 
         // 0. A runner config: its path values that the adapter models are not its
         //    reads.
-        if lang == "js" {
+        if LangTraits::of(lang).config_evaluated {
             self.drop_config_values(path, dir, a, &mut out);
         }
 
@@ -1819,9 +1806,9 @@ impl<'a> Fw<'a> {
             }
         }
 
-        // 2. Module mappers and haste mocks of the js projects whose root contains the
+        // 2. Module mappers and haste mocks of the projects whose root contains the
         //    file.
-        if lang == "js" {
+        if LangTraits::of(lang).rewrites_modules {
             // Every config that was asked whether one of its projects contains the file:
             // the answer is a function of its load, also when it is no (a `rootDir`
             // elsewhere).
@@ -1956,7 +1943,7 @@ impl<'a> Fw<'a> {
         // extraction's fact): the real loads and hazards that undo the replacements of
         // the tests that load it, and the mocks and real modules it loads or
         // registers.
-        if lang == "js"
+        if LangTraits::of(lang).mock_facts
             && out.tests.is_empty()
             && let Some(scan) = a
                 .extraction
@@ -2326,7 +2313,7 @@ fn test_cwds(
     test: &Path,
 ) -> Vec<PathBuf> {
     let mut out = fw.test_cwds(project, test);
-    if lang == "js"
+    if LangTraits::of(lang).config_dir_cwd
         && let Some(dir) = inputs.config_file.as_deref().and_then(Path::parent)
     {
         out.push(dir.to_path_buf());
@@ -2389,7 +2376,7 @@ fn marker(spec: String) -> FwEdge {
 }
 
 fn code_kind(lang: &str) -> RefKind {
-    if lang == "js" {
+    if LangTraits::of(lang).require_edges {
         RefKind::Require
     } else {
         RefKind::Import

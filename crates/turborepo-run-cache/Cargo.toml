@@ -12,21 +12,22 @@ concept = "What a task saves to the cache and how a cache hit is replayed."
 workspace = true
 
 [dependencies]
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 
 tracing = { workspace = true }
 turbopath = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-cache = { workspace = true }
 turborepo-hash = { workspace = true }
 turborepo-log = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-style = { workspace = true }
 turborepo-task-id = { workspace = true }
-turborepo-telemetry = { path = "../turborepo-telemetry" }
+turborepo-telemetry = { workspace = true }
 turborepo-types = { workspace = true }
 
 [dev-dependencies]
@@ -34,3 +35,4 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 turborepo-ecosystems = { workspace = true }
+turborepo-javascript = { workspace = true }

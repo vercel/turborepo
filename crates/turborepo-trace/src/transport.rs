@@ -245,9 +245,8 @@ pub async fn restore(
     }
     let t2 = Instant::now();
     let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
-    let installed = turborepo_rayon_compat::block_in_place(|| {
-        install(&file, root.as_std_path(), &out, &cache_dir)
-    });
+    let installed =
+        turborepo_blocking::block_in_place(|| install(&file, root.as_std_path(), &out, &cache_dir));
     let _ = std::fs::remove_file(&file);
     let r = installed.map_err(|e| format!("the fetched graph is not used ({e})"))?;
     Ok(Some(Restored {
@@ -305,7 +304,7 @@ pub async fn save(
         extra: vec![LangArgs::FILE.to_owned()],
         ..PackOptions::default()
     };
-    turborepo_rayon_compat::block_in_place(|| artifact::pack(&out, &file, &opts))
+    turborepo_blocking::block_in_place(|| artifact::pack(&out, &file, &opts))
         .map_err(|e| format!("cannot pack the graph: {e}"))?;
     let anchor = AbsoluteSystemPathBuf::try_from(out.as_path()).map_err(|e| e.to_string())?;
     let files = vec![AnchoredSystemPathBuf::try_from(FILE).map_err(|e| e.to_string())?];

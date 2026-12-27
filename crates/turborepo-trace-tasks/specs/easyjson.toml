@@ -1,0 +1,20 @@
+# `easyjson`: `easyjson [-output_filename f] files|dirs`.
+# Each positional is a `.go` file (its package directory is the parent, the
+# default output `<file>_easyjson.go`) or a directory (the default output
+# `<dir>/<name>_easyjson.go`). `-output_filename` is the output for every
+# positional when given.
+id = "easyjson"
+programs = ["easyjson"]
+toolchain = ["go:github.com/mailru/easyjson/easyjson"]
+flags = ["-output_filename", "-build_tags", "-gen_build_flags"]
+
+always = [
+  { go_module = "@cwd" },
+  { output = "named", when = ["@present=named", "@args"] },
+  { go_package = "@args", check_dir = true, when = ["@present=named"] },
+  { go_package = "@args", check_dir = true, generated = "_easyjson.go", unless = ["@present=named"] },
+  { uncertain = "parse_incomplete", detail = "easyjson without inputs", on = "@cwd", unless = ["@args"] },
+]
+
+[values]
+named = { flag = "-output_filename", one = true }

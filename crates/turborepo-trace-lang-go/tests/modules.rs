@@ -8,7 +8,9 @@
 use std::{path::Path, sync::Arc};
 
 use turborepo_trace_core::{DirCache, ProjectCx, TraceOptions};
-use turborepo_trace_lang_go::{GoOptions, GoResolver, GoRoot, VendorMode, modules::PkgLoc};
+use turborepo_trace_lang_go::{
+    EffectiveOptions, GoOptions, GoResolver, GoRoot, VendorMode, modules::PkgLoc,
+};
 
 fn write(root: &Path, files: &[(&str, &str)]) {
     for (f, c) in files {
@@ -33,12 +35,12 @@ fn resolver(base: &Path, opts: GoOptions) -> (GoResolver, Arc<DirCache>) {
             options: &options,
             fs: &fs,
         },
-        &GoOptions {
+        &EffectiveOptions::resolve(&GoOptions {
             modcache: opts.modcache.clone().or_else(|| Some(base.join("mod"))),
             goroot: GoRoot::None,
             workspace: opts.workspace.or(Some(true)),
             ..opts
-        },
+        }),
     );
     (r, fs)
 }

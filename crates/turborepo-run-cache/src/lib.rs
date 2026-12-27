@@ -791,7 +791,9 @@ impl TaskCache {
                     CacheOutcome::Hit,
                 );
             }
-            OutputLogsMode::ErrorsOnly | OutputLogsMode::None => {}
+            OutputLogsMode::ErrorsOnly | OutputLogsMode::None => {
+                self.write_status(task_handle, "", CacheOutcome::Hit);
+            }
         }
 
         Ok(cache_status)
@@ -810,22 +812,24 @@ impl TaskCache {
         let (mut user_files, followed_outputs) = if validated_inclusions.is_empty() {
             (HashSet::new(), HashSet::new())
         } else {
-            let files_to_be_cached = globwalk::globwalk(
-                &self.run_cache.repo_root,
-                &validated_inclusions,
-                &validated_exclusions,
-                globwalk::WalkType::All,
-            )?;
-            let followed_outputs = expand_symlinked_output_roots(
-                &self.run_cache.repo_root,
-                &validated_inclusions,
-                &validated_exclusions,
-            )?;
-            let merged = files_to_be_cached
-                .into_iter()
-                .chain(followed_outputs.iter().cloned())
-                .collect::<HashSet<_>>();
-            (merged, followed_outputs)
+            turborepo_blocking::block_in_place(|| {
+                let files_to_be_cached = globwalk::globwalk(
+                    &self.run_cache.repo_root,
+                    &validated_inclusions,
+                    &validated_exclusions,
+                    globwalk::WalkType::All,
+                )?;
+                let followed_outputs = expand_symlinked_output_roots(
+                    &self.run_cache.repo_root,
+                    &validated_inclusions,
+                    &validated_exclusions,
+                )?;
+                let merged = files_to_be_cached
+                    .into_iter()
+                    .chain(followed_outputs.iter().cloned())
+                    .collect::<HashSet<_>>();
+                Ok::<_, Error>((merged, followed_outputs))
+            })?
         };
 
         if !user_files.is_empty() {
@@ -1122,7 +1126,9 @@ mod test {
     use turborepo_task_id::TaskId;
     use turborepo_types::{OutputLogsMode, RunCacheOpts, TaskDefinition, TaskLogSpec, TaskOutputs};
 
-    use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
+    use super::{
+        OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext, log_output_logs,
+    };
 
     fn resolved_git_state() -> LazyGitState {
         let state = LazyGitState::new();
@@ -1162,7 +1168,7 @@ mod test {
         app_json
             .create_with_contents(serde_json::to_string(&json!({ "name": "app" })).unwrap())
             .unwrap();
-        PackageGraph::builder(repo_root, PackageJson::from_value(root_json).unwrap())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::from_value(root_json).unwrap())
             .build()
             .await
             .unwrap()
@@ -1197,7 +1203,7 @@ mod test {
                 "version = 4\n\n[[package]]\nname = \"cargo-app\"\nversion = \"0.1.0\"\n",
             )
             .unwrap();
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
@@ -1206,7 +1212,7 @@ mod test {
 
     fn run_cache(repo_root: &AbsoluteSystemPathBuf) -> Arc<RunCache> {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         Arc::new(RunCache::new(
             cache,
             repo_root,
@@ -1475,7 +1481,7 @@ mod test {
         scm_state: LazyGitState,
     ) -> TaskCache {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let ui = ColorConfig::new(true);
         let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));
@@ -2067,6 +2073,24 @@ mod test {
                 replays_cached_output,
                 "{mode:?}: {output}"
             );
+
+            let statuses = sink.cache_statuses();
+            assert_eq!(
+                statuses.len(),
+                1,
+                "{mode:?}: every cache hit reports one status: {statuses:?}"
+            );
+            let (task, status, result, reported_logs) = &statuses[0];
+            assert_eq!(task, &task_cache.task_id.to_string());
+            assert_eq!(*result, CacheOutcome::Hit);
+            assert_eq!(*reported_logs, log_output_logs(mode));
+            match expected {
+                Some(expected) => assert!(
+                    status.contains(expected),
+                    "{mode:?}: reported status {status:?} should contain {expected:?}"
+                ),
+                None => assert!(status.is_empty(), "{mode:?}: {status:?}"),
+            }
         }
     }
 
@@ -2209,6 +2233,28 @@ mod test {
         ))
         .unwrap();
 
+        assert!(task_cache.expanded_outputs().contains(&expected));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_outputs_walks_outputs_on_a_multi_thread_runtime() {
+        let temp = tempdir().unwrap();
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("dist")).unwrap();
+        std::fs::write(repo_dir.join("dist/output.txt"), b"output").unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
+        let mut task_cache = task_cache_for_outputs(&repo_root, vec!["dist/**".to_string()]);
+
+        task_cache
+            .save_outputs(Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        let expected = AnchoredSystemPathBuf::try_from(format!(
+            "dist{}output.txt",
+            std::path::MAIN_SEPARATOR_STR
+        ))
+        .unwrap();
         assert!(task_cache.expanded_outputs().contains(&expected));
     }
 

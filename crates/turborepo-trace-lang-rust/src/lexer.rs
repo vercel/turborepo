@@ -37,6 +37,16 @@ pub enum TokKind {
     Punct(u8),
 }
 
+/// Rust's bracket pairs, with depth recovery: any closer closes the innermost
+/// opener, as the token scanner has always matched groups.
+pub const BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::Punct(b'('), TokKind::Punct(b')')),
+        (TokKind::Punct(b'['), TokKind::Punct(b']')),
+        (TokKind::Punct(b'{'), TokKind::Punct(b'}')),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Depth);
+
 /// The form of a string literal.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StrForm {

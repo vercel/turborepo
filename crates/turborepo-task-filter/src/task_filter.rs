@@ -709,7 +709,7 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
-        PackageGraph::builder(repo_root, PackageJson::default())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
@@ -1033,7 +1033,7 @@ version = "0.1.0""#
                 .unwrap();
         }
         root.join_component("js").create_dir_all().unwrap();
-        let graph = PackageGraph::builder(root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["js", "package.json"]),
@@ -1200,7 +1200,7 @@ version = "0.1.0""#
     async fn native_only_matching_keeps_root_namespace_without_root_package() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let pkg_graph = PackageGraph::builder_optional(root, None)
+        let pkg_graph = turborepo_javascript::graph_builder_optional(root, None)
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .build()

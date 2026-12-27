@@ -139,9 +139,9 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
     let root = f.owned.root();
     let mut report = None;
     crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
-        let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
+        let request = setup_request(setup_args, turborepo_ci::is_ci())?;
         validate_request(&request)?;
-        let discovery = root::Discovery::capture(args, f.git.clone())?;
+        let discovery = discovery(args, f.git.clone())?;
         let eligible = discovery.source_eligibility();
         let snapshot = turborepo_setup::lock::Snapshot::capture_with(
             discovery.snapshot_root()?.as_std_path(),
@@ -151,6 +151,7 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 rust: eligible.cargo(),
             },
         )?;
+        let session = turborepo_setup::SetupSession::new();
         report = Some(plan::report(
             &discovery,
             snapshot,
@@ -169,8 +170,10 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 catalog: None,
                 artifact: None,
             }),
+            &catalog::Resolver,
             || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
             &|_| {},
+            &session,
         )?);
         Ok(0)
     })

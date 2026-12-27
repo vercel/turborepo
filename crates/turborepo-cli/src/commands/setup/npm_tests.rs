@@ -27,6 +27,7 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
             let mut report = telemetry::Report::default();
             let result = crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
                 let transports = f.transports(u.origin());
+                let session = turborepo_setup::SetupSession::new();
                 run_reporting(
                     args,
                     setup_args,
@@ -34,6 +35,7 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
                     f.git.clone(),
                     &mut report,
                     &output::Console::capture(output::Mode::Plain).0,
+                    &session,
                     || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
                 )
                 .map(|completed| completed.exit_code())
@@ -180,9 +182,9 @@ impl NpmFixture {
     fn proposed(&self, upstream: &LoopbackServer, flags: &[&str]) -> Result<String, Error> {
         let mut report = None;
         crate::cli::dispatch_setup(&self.f.args(flags), |args, setup_args| {
-            let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
+            let request = setup_request(setup_args, turborepo_ci::is_ci())?;
             validate_request(&request)?;
-            let discovery = root::Discovery::capture(args, self.f.git.clone())?;
+            let discovery = discovery(args, self.f.git.clone())?;
             let sources = self.f.sources()?;
             let transports = provision::Transports {
                 tool_store: Some(self.f.owned.home().to_owned()),
@@ -212,12 +214,14 @@ impl NpmFixture {
                 )
                 .unwrap(),
             };
+            let session = turborepo_setup::SetupSession::new();
             report = Some(plan::report(
                 &discovery,
                 sources,
                 &request,
                 &dependencies::Dependencies::tools_only(),
                 Some(transports),
+                &catalog::Resolver,
                 || {
                     Ok(self
                         .f
@@ -225,6 +229,7 @@ impl NpmFixture {
                         .policy_at(&self.f.owned.root().join("apps/web/src"))?)
                 },
                 &|_| {},
+                &session,
             )?);
             Ok(0)
         })
@@ -981,7 +986,7 @@ fn npm_no_lock_provisions_bundled_or_registry_npm_that_turbo_run_activates() {
         let repeat = Installed::open(&f.owned).current().unwrap().unwrap();
         assert_eq!(repeat.bin, current.bin);
         // Plain turbo run puts the same clone-local npm first on PATH.
-        let tools = crate::commands::managed::ManagedTools::inspect(
+        let tools = crate::commands::managed::inspect(
             root,
             &root.join("turbo.json"),
             true,

@@ -19,9 +19,8 @@ use turborepo_repository::{
     package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_scope::{
@@ -42,52 +41,57 @@ impl RepositoryContributor for GoFixtureContributor {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(
-                        &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
-                    ),
-                )
-                .with_native_relationships(relationships)
-            };
-            let packages = vec![
-                package(
-                    "api",
-                    "apps/api",
-                    vec![Relationship::internal("lib", DependencyKind::Production)],
-                ),
-                package("lib", "packages/lib", Vec::new()),
-                package("service/v2", "apps/service", Vec::new()),
-                package("independent", "tools/independent", Vec::new()),
-                DiscoveredPackage::aggregate(
-                    "go-workspace".to_string(),
-                    self.root.join_component("go.work"),
-                )
-                .with_native_relationships(
-                    ["api", "independent", "lib", "service/v2"]
-                        .into_iter()
-                        .map(|name| Relationship::internal(name, DependencyKind::Production))
-                        .collect(),
-                ),
-            ];
-            Ok(DiscoveredPackages::new(
-                packages,
-                vec![WorkspaceRoot::new("go", self.root.clone())],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root
+                    .join_components(&directory.split('/').chain(["go.mod"]).collect::<Vec<_>>()),
+            )
+            .with_native_relationships(relationships)
+        };
+        let packages = vec![
+            package(
+                "api",
+                "apps/api",
+                vec![Relationship::internal("lib", DependencyKind::Production)],
+            ),
+            package("lib", "packages/lib", Vec::new()),
+            package("service/v2", "apps/service", Vec::new()),
+            package("independent", "tools/independent", Vec::new()),
+            DiscoveredPackage::aggregate(
+                "go-workspace".to_string(),
+                self.root.join_component("go.work"),
+            )
+            .with_native_relationships(
+                ["api", "independent", "lib", "service/v2"]
+                    .into_iter()
+                    .map(|name| Relationship::internal(name, DependencyKind::Production))
+                    .collect(),
+            ),
+        ];
+        Ok(DiscoveredPackages::new(
+            packages,
+            vec![WorkspaceRoot::new("go", self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let output = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
@@ -101,7 +105,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     runtime()
         .block_on(
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(GoFixtureContributor {
                     root: root.to_owned(),
@@ -129,7 +133,7 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     )]);
     runtime()
         .block_on(
-            PackageGraph::builder(root, PackageJson::default())
+            turborepo_javascript::graph_builder(root, PackageJson::default())
                 .with_package_discovery(move || {
                     let response = response.clone();
                     async move { Ok(response) }

@@ -1,0 +1,33 @@
+[package]
+name = "turborepo-javascript"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+
+[package.metadata]
+concept = "The JavaScript ecosystem: package.json workspaces as Turborepo packages, behind the repository traits."
+
+[lints]
+workspace = true
+
+[dependencies]
+dunce = { workspace = true }
+miette = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+turbopath = { workspace = true }
+turborepo-blocking = { workspace = true }
+turborepo-lockfiles = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-spanned = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh64"] }
+
+[dev-dependencies]
+globwalk = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }

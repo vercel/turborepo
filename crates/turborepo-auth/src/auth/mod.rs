@@ -596,6 +596,65 @@ pub async fn recover_token_after_forbidden(
     }
 }
 
+/// Recovers saved Vercel credentials from Turbo's auth files when a remote
+/// endpoint rejects the current credential.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AuthCredentialProvider;
+
+impl turborepo_api_client::CredentialProvider for AuthCredentialProvider {
+    fn recover_after_forbidden<'a>(
+        &'a self,
+        rejected: &'a Credential,
+    ) -> turborepo_api_client::CredentialRecoveryFuture<'a> {
+        Box::pin(async move {
+            recover_token_after_forbidden(rejected)
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+
+    fn refresh_expired<'a>(
+        &'a self,
+        current: &'a Credential,
+    ) -> turborepo_api_client::CredentialRecoveryFuture<'a> {
+        Box::pin(async move {
+            if !current.is_saved_vercel() {
+                return Ok(None);
+            }
+            let token = get_token_with_refresh()
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(token.filter(Credential::is_saved_vercel))
+        })
+    }
+}
+
+/// The failure type used while an existing-token login attempt runs through
+/// the shared API session.
+pub(super) enum TokenAttemptError {
+    Rejected,
+    Error(Error),
+}
+
+pub(super) fn api_session_for_token(token: &Credential) -> turborepo_api_client::ApiSession {
+    turborepo_api_client::ApiSession::from_token(
+        token.clone(),
+        std::sync::Arc::new(AuthCredentialProvider),
+    )
+}
+
+pub(super) fn credential_recovery_error(
+    error: turborepo_api_client::CredentialRecoveryError,
+) -> Error {
+    match error.downcast::<Error>() {
+        Ok(error) => *error,
+        Err(error) => Error::Io(turbopath::IoError::new(
+            "recover_token_after_forbidden",
+            std::io::Error::other(error),
+        )),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -607,10 +666,10 @@ mod tests {
     use turborepo_secret::{Credential, CredentialOrigin, SecretString};
 
     use super::{
-        AuthFileState, ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
-        get_token_with_refresh, has_vercel_dpop_login_in_dir, load_auth_tokens,
-        load_legacy_auth_tokens, read_auth_file_state, recover_token_after_forbidden,
-        should_skip_existing_token_for_login,
+        AuthCredentialProvider, AuthFileState, ExistingTokenSource, can_refresh_token,
+        classify_existing_vercel_token, get_token_with_refresh, has_vercel_dpop_login_in_dir,
+        load_auth_tokens, load_legacy_auth_tokens, read_auth_file_state,
+        recover_token_after_forbidden, should_skip_existing_token_for_login,
     };
     use crate::{AuthDirs, AuthPaths, AuthTokens, Token, current_unix_time_secs};
 
@@ -1192,6 +1251,110 @@ mod tests {
                 .is_none(),
             "recovery must trust the credential origin instead of rereading stored-token"
         );
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auth_credential_provider_delegates_recovery_and_errors() {
+        use turborepo_api_client::CredentialProvider;
+
+        let _lock = ENV_LOCK.lock().await;
+        let provider = AuthCredentialProvider;
+
+        let generic = Credential::generic("stored-token".into());
+        assert!(
+            provider
+                .recover_after_forbidden(&generic)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let turbo_config_dir = create_mock_turbo_config_dir();
+        let vercel_config_dir = create_mock_vercel_config_dir();
+        let current_time = current_unix_time_secs();
+        setup_turbo_auth_file(
+            &turbo_config_dir,
+            "stored-token",
+            Some("refresh_token_123"),
+            Some(current_time + 3600),
+        );
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
+        }
+        let unclassified = Credential::saved_vercel("stored-token".into());
+        assert!(
+            provider
+                .recover_after_forbidden(&unclassified)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let broken_turbo_dir = create_mock_turbo_config_dir();
+        let broken_auth_path = turbo_token_paths(&broken_turbo_dir)
+            .turbo_auth_path()
+            .unwrap()
+            .to_owned();
+        broken_auth_path.create_dir_all().unwrap();
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", broken_turbo_dir.as_path());
+        }
+        let saved = Credential::saved_vercel("stored-token".into())
+            .with_origin(CredentialOrigin::TurboAuthFile);
+        let err = provider
+            .recover_after_forbidden(&saved)
+            .await
+            .expect_err("unreadable auth.json directory must surface as an error");
+        assert!(
+            err.downcast_ref::<crate::Error>().is_some(),
+            "provider must preserve turborepo_auth::Error: {err}"
+        );
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auth_credential_provider_refreshes_saved_token_before_request() {
+        use turborepo_api_client::CredentialProvider;
+
+        let _lock = ENV_LOCK.lock().await;
+        let provider = AuthCredentialProvider;
+
+        let generic = Credential::generic("stored-token".into());
+        assert!(provider.refresh_expired(&generic).await.unwrap().is_none());
+
+        let turbo_config_dir = create_mock_turbo_config_dir();
+        let vercel_config_dir = create_mock_vercel_config_dir();
+        let current_time = current_unix_time_secs();
+        setup_turbo_auth_file(
+            &turbo_config_dir,
+            "vca_fresh_token",
+            Some("refresh_token_123"),
+            Some(current_time + 3600),
+        );
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
+        }
+
+        let saved = Credential::saved_vercel("vca_fresh_token".into())
+            .with_origin(CredentialOrigin::TurboAuthFile);
+        let refreshed = provider
+            .refresh_expired(&saved)
+            .await
+            .unwrap()
+            .expect("a saved Vercel session is refreshed before the first request");
+        assert_eq!(refreshed.expose(), "vca_fresh_token");
+        assert!(refreshed.is_saved_vercel());
 
         unsafe {
             env::remove_var("TURBO_CONFIG_DIR_PATH");

@@ -198,12 +198,14 @@ impl RepositoryLoader {
             lockfile,
             package_jsons,
         } = options;
-        let mut builder = PackageGraphBuilder::new_optional(plan.root(), root_package_json)
-            .with_repo_files(repo_files)
-            .with_resolved_javascript(resolved_javascript)
-            .with_allow_no_package_manager(allow_no_package_manager)
-            .with_single_package_mode(single_package)
-            .with_package_jsons(package_jsons);
+        let mut builder = turborepo_javascript::register_javascript(
+            PackageGraphBuilder::new_optional(plan.root(), root_package_json),
+        )
+        .with_repo_files(repo_files)
+        .with_resolved_javascript(resolved_javascript)
+        .with_allow_no_package_manager(allow_no_package_manager)
+        .with_single_package_mode(single_package)
+        .with_package_jsons(package_jsons);
         if let Some(package_manager) = package_manager {
             builder = builder.with_package_manager(package_manager);
         }
@@ -290,13 +292,21 @@ mod tests {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             panic!("lazy construction must not invoke full discovery")
         }
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async {
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::new(
                         Vec::new(),
@@ -306,7 +316,7 @@ mod tests {
                         )],
                     ),
                 )
-            })
+            }
         }
     }
 

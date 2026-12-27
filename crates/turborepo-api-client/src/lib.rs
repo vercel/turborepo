@@ -35,12 +35,18 @@ pub use crate::error::{Error, Rejection, Result, is_auth_rejection_status};
 
 pub mod analytics;
 pub mod batching;
+mod credential_provider;
 mod error;
 mod retry;
+mod session;
 mod shared_http_client;
 pub mod telemetry;
 mod vercel_url;
 pub use bytes::Bytes;
+pub use credential_provider::{
+    CredentialProvider, CredentialRecoveryError, CredentialRecoveryFuture, StaticCredentialProvider,
+};
+pub use session::{ApiSession, Attempt, SessionOutcome};
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
 pub use vercel_url::{

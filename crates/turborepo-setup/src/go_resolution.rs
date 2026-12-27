@@ -7,6 +7,7 @@ use serde_json::Value;
 use turborepo_download::{ApprovedOrigin, DownloadClient, Limits};
 
 use crate::{
+    AdapterId,
     go_discovery::{GoDiscoveryError, GoRequirements, GoVersion},
     lock::{self, Artifact, Declaration, Document, Format, Installation, Lock, Platform, Tool},
     node_discovery::UniqueJson,
@@ -63,7 +64,10 @@ pub async fn select(
         return Ok(Some(transport.resolve(&requirements).await?));
     }
     let previous = snapshot.previous_lock().ok_or(Error::Stale)?;
-    let tool = previous.tools().get("go").ok_or(Error::Stale)?;
+    let tool = previous
+        .tools()
+        .get(AdapterId::Go.as_str())
+        .ok_or(Error::Stale)?;
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(Error::Stale);
     };
@@ -218,7 +222,7 @@ pub fn resolve(requirements: &GoRequirements, index: &[u8]) -> Result<Tool, Erro
         return Err(Error::NoArtifacts);
     }
     let tool = Tool {
-        adapter: "go".into(),
+        adapter: AdapterId::Go.as_str().into(),
         version: version.to_string(),
         declarations: requirements
             .sources()
@@ -234,7 +238,7 @@ pub fn resolve(requirements: &GoRequirements, index: &[u8]) -> Result<Tool, Erro
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("go".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Go.as_str().into(), tool.clone())]),
     })?;
     Ok(tool)
 }

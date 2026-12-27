@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use super::{
     Document, Installation, Lock, SCHEMA_VERSION, Snapshot, StorageError, Tool, WriteOutcome,
 };
+use crate::AdapterId;
 
 /// Mutually exclusive resolution/publication modes. Reinstallation/force is
 /// intentionally absent: it never authorizes version resolution.
@@ -242,13 +243,13 @@ fn coordinate(
         .filter(|id| mode == Mode::Refresh || changed.contains(*id))
         .cloned()
         .collect();
-    let ownership_ids = if current.contains_key("node")
-        && !version_ids.contains("node")
-        && ["npm", "pnpm"]
+    let ownership_ids = if current.contains_key(AdapterId::Node.as_str())
+        && !version_ids.contains(AdapterId::Node.as_str())
+        && [AdapterId::Npm.as_str(), AdapterId::Pnpm.as_str()]
             .iter()
             .any(|id| changed.contains(*id) || version_ids.contains(*id))
     {
-        BTreeSet::from(["node".into()])
+        BTreeSet::from([AdapterId::Node.as_str().into()])
     } else {
         BTreeSet::new()
     };

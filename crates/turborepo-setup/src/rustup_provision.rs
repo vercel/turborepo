@@ -15,6 +15,7 @@ use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits}
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{self, Artifact, Declaration, Format, Installation, Lock, Platform},
     rustup::{self, ORIGIN},
 };
@@ -172,7 +173,7 @@ impl RustupTransport {
             );
         }
         let tool = lock::Tool {
-            adapter: "rustup".into(),
+            adapter: AdapterId::Rustup.as_str().into(),
             version: version.to_string(),
             declarations,
             options: BTreeMap::new(),
@@ -180,7 +181,7 @@ impl RustupTransport {
         };
         let candidate = Lock::new(lock::Document {
             schema_version: lock::SCHEMA_VERSION,
-            tools: BTreeMap::from([("rustup".into(), tool.clone())]),
+            tools: BTreeMap::from([(AdapterId::Rustup.as_str().into(), tool.clone())]),
         })?;
         for platform in rustup::PLATFORMS {
             RustupPlan::from_lock(&candidate, platform)?;
@@ -199,12 +200,15 @@ impl RustupPlan {
     /// without modifying the lock.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (_, spelling) = rustup::target(platform).ok_or(Error::UnsupportedTarget)?;
-        let rustup = lock.tools().get("rustup").ok_or(Error::InvalidLock)?;
+        let rustup = lock
+            .tools()
+            .get(AdapterId::Rustup.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = rustup::canonical_release(&rustup.version).ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &rustup.installation else {
             return Err(Error::InvalidLock);
         };
-        if rustup.adapter != "rustup" || !rustup.options.is_empty() {
+        if rustup.adapter != AdapterId::Rustup.as_str() || !rustup.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -224,7 +228,7 @@ impl RustupPlan {
         }
         Ok(Self {
             tool: Tool {
-                id: "rustup".into(),
+                id: AdapterId::Rustup.as_str().into(),
                 version: version.to_string(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

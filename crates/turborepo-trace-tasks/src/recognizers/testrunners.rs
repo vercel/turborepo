@@ -25,8 +25,8 @@ use crate::{
     recognizers::{
         run::{go_module_configs, go_package_arg, package_name},
         util::{
-            Args, add_code_config, add_glob, find_config, find_up, flag, opt, opts, positionals,
-            resolve_js_file,
+            Args, WordArg, add_code_config, add_glob, find_config, find_up, flag, opt, opts,
+            positionals, resolve_js_file,
         },
     },
     registry::{MAX_DEPTH, Recognition, RecognizeCx, Recognizer, registry},
@@ -1193,24 +1193,29 @@ fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
         "--functions",
         "--statements",
     ];
-    let mut i = start + 1;
-    if program_at(cmd, start) == "istanbul" && cmd.argv.get(i).is_some_and(|w| w.text == "cover") {
-        i += 1;
-    }
-    while let Some(w) = cmd.argv.get(i).map(|w| w.text.as_str()) {
-        if w == "--" {
-            i += 1;
-            break;
+    let skip = if program_at(cmd, start) == "istanbul"
+        && cmd.argv.get(start + 1).is_some_and(|w| w.text == "cover")
+    {
+        start + 1
+    } else {
+        start
+    };
+    let mut args = Args::new(cmd, skip, VALUE);
+    while let Some(arg) = args.next_word_arg() {
+        let (at, word) = match arg {
+            WordArg::Opt { .. } => continue,
+            WordArg::Pos { at, word } => (at, word),
+        };
+        let w = word.text.as_str();
+        if w == "-" && !args.after_double_dash() {
+            continue;
         }
-        if !w.starts_with('-') {
-            break;
-        }
-        i += if VALUE.contains(&w) { 2 } else { 1 };
+        return match w {
+            "report" | "check-coverage" | "merge" | "instrument" => None,
+            _ => Some(at - start),
+        };
     }
-    match cmd.argv.get(i).map(|w| w.text.as_str()) {
-        Some("report" | "check-coverage" | "merge" | "instrument") | None => None,
-        Some(_) => Some(i - start),
-    }
+    None
 }
 
 impl Recognizer for Coverage {

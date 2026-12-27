@@ -5,19 +5,17 @@ use turborepo_signals::SignalHandler;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::*;
-use crate::commands::{
-    RunCtx,
-    managed::{self, ManagedTools},
-};
+use crate::commands::{RunCtx, managed};
 
 fn select(f: &Fixture) -> Result<Option<Arc<ManagedRun>>, String> {
-    ManagedTools::inspect(
+    managed::inspect(
         f.owned.root(),
         &f.owned.root().join("turbo.json"),
         true,
         Some(f.owned.home()),
         managed::context,
     )
+    .map_err(|error| error.to_string())
 }
 
 const NODE_RUNTIME: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$PATH\" \"$TURBO_HASH\" \"$*\" \
@@ -200,7 +198,10 @@ fn actual_task_hashes_are_location_independent_and_bind_verified_artifact_identi
 fn concrete_carrier_rejects_an_environment_for_a_different_snapshot() {
     struct Wrong;
     impl ManagedEnvironment for Wrong {
-        fn revalidate(&self) -> Result<turborepo_run::EnvironmentVariableMap, String> {
+        fn revalidate(
+            &self,
+        ) -> Result<turborepo_run::EnvironmentVariableMap, turborepo_setup_engine::ManagedError>
+        {
             panic!("mismatched carrier must not use the environment")
         }
         fn cache_identity(&self) -> &str {
@@ -250,7 +251,7 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
     let f = Fixture::new();
     let config = f.owned.root().join("turbo.json");
     assert!(
-        ManagedTools::inspect(
+        managed::inspect(
             f.owned.root(),
             &config,
             false,
@@ -262,7 +263,7 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
     );
     let nested = f.owned.root().join("apps/web");
     assert!(
-        ManagedTools::inspect(
+        managed::inspect(
             &nested,
             &nested.join("turbo.json"),
             true,
@@ -287,10 +288,10 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
             "x86_64-linux-6.1".into(),
             std::collections::BTreeSet::from(["baseline".to_owned()]),
         )
-        .map_err(|e| e.to_string())
+        .map_err(turborepo_setup_engine::ManagedError::from)
     };
-    let error = ManagedTools::inspect(f.owned.root(), &config, true, Some(f.owned.home()), musl);
-    let error = error.err().unwrap();
+    let error = managed::inspect(f.owned.root(), &config, true, Some(f.owned.home()), musl);
+    let error = error.err().unwrap().to_string();
     assert!(error.contains("not supported on musl"), "{error}");
     assert!(!error.contains("run turbo setup"), "{error}");
     // Cargo repositories are no longer refused; they need the same setup.

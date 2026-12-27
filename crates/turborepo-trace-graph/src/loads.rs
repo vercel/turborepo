@@ -136,6 +136,8 @@
 
 use std::collections::HashMap;
 
+use turborepo_trace_core::LangTraits;
+
 use crate::{
     change::{
         AffectedOptions, Change, ChangeSet, Disposition, EntryResult, Policy, UncertainSite,
@@ -1132,7 +1134,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
         let mut closures: HashMap<u32, Vec<bool>> = HashMap::new();
         for i in 0..g.node_count() {
             let n = NodeId(i);
-            if g.lang(n) != Some("js") || !is_file(n) {
+            if !g
+                .lang(n)
+                .is_some_and(|l| LangTraits::of(l).declared_packages)
+                || !is_file(n)
+            {
                 continue;
             }
             let p = g.package(n);

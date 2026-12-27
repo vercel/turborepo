@@ -27,7 +27,7 @@ dunce = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
 glob = "0.3.3"
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }
 node-semver = { workspace = true }
@@ -45,11 +45,11 @@ toml_edit = { workspace = true }
 tracing.workspace = true
 ts-rs = { workspace = true }
 turbopath = { workspace = true }
-turborepo-graph-utils = { path = "../turborepo-graph-utils" }
+turborepo-blocking = { workspace = true }
+turborepo-graph-utils = { workspace = true }
 turborepo-lockfile-hash = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-package-manager = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-types = { workspace = true }
@@ -63,9 +63,10 @@ libc = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-platform = { workspace = true }
-turborepo-repository = { path = ".", features = ["test-support"] }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-setup = { workspace = true }
 turborepo-testkit = { workspace = true }
 turborepo-tool-install = { workspace = true }
 turborepo-turbo-json = { workspace = true }

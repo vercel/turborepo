@@ -390,7 +390,7 @@ mod tests {
     };
 
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
+    use turborepo_repository::package_json::PackageJson;
     use turborepo_scm::GitBase;
     use turborepo_trace_core::repo::RepoModel;
     use turborepo_trace_store::workspace::{ListedMembers, Members};
@@ -523,7 +523,7 @@ mod tests {
             };
             let graph = match PackageJson::load(&abs.join_component("package.json")) {
                 Ok(pj) => {
-                    PackageGraph::builder(&abs, pj)
+                    turborepo_javascript::graph_builder(&abs, pj)
                         .with_allow_no_package_manager(true)
                         .build()
                         .await

@@ -50,7 +50,15 @@ pub use http::UploadMap;
 pub use path_remap::ArchivePathRemap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use turborepo_api_client::{APIClient, ApiSession};
 pub use turborepo_log::CacheSource;
+
+/// The API client and shared credential session needed to talk to a Remote
+/// Cache.
+pub struct RemoteCache {
+    pub client: APIClient,
+    pub session: ApiSession,
+}
 
 /// A cache failure, kept to the place it came from: the local store, the remote
 /// store, the archive format, the cache configuration, or the cache's own

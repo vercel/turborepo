@@ -19,7 +19,7 @@ pub mod change_mapper;
 pub mod discovery;
 pub mod external_resolution;
 pub mod global_deps;
-mod knowledge;
+pub mod knowledge;
 mod manifest_parser;
 pub mod native_tasks;
 pub mod package_graph;

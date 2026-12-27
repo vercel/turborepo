@@ -3,11 +3,10 @@ use std::sync::{Arc, Mutex};
 use futures::{StreamExt, future::join_all, stream};
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-use turborepo_api_client::{APIAuth, APIClient};
 use turborepo_log::RunEventSender;
 
 use crate::{
-    ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata, CacheOpts,
+    ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata, CacheOpts, RemoteCache,
     artifact_body::Artifact,
     fs::FSCache,
     http::{HTTPCache, UploadMap},
@@ -40,8 +39,7 @@ impl CacheMultiplexer {
     pub(crate) fn new(
         opts: &CacheOpts,
         repo_root: &AbsoluteSystemPath,
-        api_client: Option<APIClient>,
-        api_auth: Option<APIAuth>,
+        remote: Option<RemoteCache>,
         run_events: Option<RunEventSender>,
     ) -> Result<Self, CacheError> {
         let use_fs_cache = opts.cache.local.should_use();
@@ -83,15 +81,12 @@ impl CacheMultiplexer {
         }
 
         let http_cache = if use_http_cache {
-            match (api_client, api_auth) {
-                (Some(api_client), Some(api_auth)) => Some(Arc::new(HTTPCache::new(
-                    api_client,
-                    opts,
-                    api_auth,
-                    run_events.clone(),
-                )?)),
-                _ => None,
-            }
+            remote
+                .map(|remote| {
+                    HTTPCache::new(remote.client, opts, remote.session, run_events.clone())
+                        .map(Arc::new)
+                })
+                .transpose()?
         } else {
             None
         };
@@ -480,7 +475,7 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_analytics::{AnalyticsSink, start_analytics};
-    use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_api_client::{APIAuth, APIClient, ApiSession, StaticCredentialProvider};
     use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
@@ -519,8 +514,8 @@ mod tests {
         CacheMultiplexer::new(
             opts,
             repo_root,
-            Some(
-                APIClient::new(
+            Some(RemoteCache {
+                client: APIClient::new(
                     format!("http://localhost:{port}"),
                     Some(Duration::from_secs(200)),
                     None,
@@ -528,11 +523,14 @@ mod tests {
                     true,
                 )
                 .unwrap(),
-            ),
-            Some(APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("my-token".to_string()),
-                team_slug: None,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: Some("my-team".to_string()),
+                        token: Credential::from("my-token".to_string()),
+                        team_slug: None,
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )
@@ -576,17 +574,16 @@ mod tests {
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
             &root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -618,17 +615,16 @@ mod tests {
         Ok(CacheMultiplexer::new(
             opts,
             root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?)
@@ -1658,8 +1654,10 @@ mod tests {
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
             &root,
-            Some(api_client),
-            Some(api_auth),
+            Some(RemoteCache {
+                client: api_client,
+                session: ApiSession::new(api_auth, Arc::new(StaticCredentialProvider)),
+            }),
             Some(run_events),
         )?;
 

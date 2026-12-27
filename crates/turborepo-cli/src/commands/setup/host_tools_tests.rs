@@ -11,7 +11,7 @@ use turborepo_setup::{
 use super::*;
 use crate::commands::{
     exec,
-    managed::{ManagedTools, context},
+    managed::{ManagedTools, context, inspect},
     setup::authorization::{Authorization, Error as AuthorizationError},
 };
 
@@ -99,12 +99,13 @@ echo "host-node-ran:$*"
     );
 
     // --plan reports host node without touching the store or downloading.
-    let discovery = root::Discovery::capture(
+    let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
     )
     .unwrap();
     let snapshot = Snapshot::capture_with(root, Ecosystems::default()).unwrap();
+    let session = turborepo_setup::SetupSession::new();
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
@@ -119,8 +120,10 @@ echo "host-node-ran:$*"
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),
+        &catalog::Resolver,
         || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
         &|_| {},
+        &session,
     )
     .unwrap();
     assert!(
@@ -205,7 +208,7 @@ echo "host-node-ran:$*"
             .unwrap()
             .starts_with(installed.bin.to_str().unwrap())
     );
-    let managed_run = ManagedTools::inspect(
+    let managed_run = inspect(
         root,
         &root.join("turbo.json"),
         true,
@@ -246,7 +249,7 @@ echo "host-node-ran:$*"
 "#,
     );
     assert!(
-        ManagedTools::inspect(
+        inspect(
             root,
             &root.join("turbo.json"),
             true,
@@ -281,7 +284,7 @@ echo "host-node-ran:$*"
     let (code, _) = run_host_setup(&f, server.origin(), FROZEN, host_config.clone()).unwrap();
     assert_eq!(code, 0);
     assert_eq!(server.hits(), 2); // Still 0 additional downloads!
-    let managed_run_patched = ManagedTools::inspect(
+    let managed_run_patched = inspect(
         root,
         &root.join("turbo.json"),
         true,
@@ -801,7 +804,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
     assert!(!overrides.contains_key("RUSTUP_HOME"));
 
     // Verify `--plan` reports host rust and skipped rustup.
-    let discovery = root::Discovery::capture(
+    let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
     )
@@ -814,6 +817,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         },
     )
     .unwrap();
+    let session = turborepo_setup::SetupSession::new();
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
@@ -828,8 +832,10 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),
+        &catalog::Resolver,
         || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
         &|_| {},
+        &session,
     )
     .unwrap();
     assert!(

@@ -20,6 +20,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     host_tools::HostToolRecord,
     lock::{self, ArtifactDigest, Format, Installation, Lock, Platform},
     mirror::Mirror,
@@ -300,9 +301,9 @@ fn sha224_hex(bytes: &VerifiedArtifact) -> String {
 
 fn package_name(manager: Manager) -> Result<&'static str, Error> {
     match manager {
-        Manager::Npm => Ok("npm"),
-        Manager::Pnpm => Ok("pnpm"),
-        Manager::Yarn => Ok("yarn"),
+        Manager::Npm => Ok(AdapterId::Npm.as_str()),
+        Manager::Pnpm => Ok(AdapterId::Pnpm.as_str()),
+        Manager::Yarn => Ok(AdapterId::Yarn.as_str()),
         _ => Err(Error::InvalidLock),
     }
 }
@@ -642,16 +643,22 @@ impl RegistryPlan {
                 let Some(Export::File(node_binary)) = node_tool.executables.get("node") else {
                     return Err(Error::NodeBinding);
                 };
-                let program = LaunchProgram::Tree(TreeRef::new("node", node_binary.clone()));
+                let program = LaunchProgram::Tree(TreeRef::new(
+                    AdapterId::Node.as_str(),
+                    node_binary.clone(),
+                ));
                 (node_tool, program)
             }
             NodeBinding::Host(host_node) => {
-                let locked_node = lock.tools().get("node").ok_or(Error::NodeBinding)?;
-                if locked_node.adapter != "node" {
+                let locked_node = lock
+                    .tools()
+                    .get(AdapterId::Node.as_str())
+                    .ok_or(Error::NodeBinding)?;
+                if locked_node.adapter != AdapterId::Node.as_str() {
                     return Err(Error::NodeBinding);
                 }
                 let node_tool = host_node
-                    .inventory_tool("node", platform)
+                    .inventory_tool(AdapterId::Node.as_str(), platform)
                     .map_err(|_| Error::NodeBinding)?;
                 let host = host_node
                     .executable_str()

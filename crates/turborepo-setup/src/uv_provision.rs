@@ -18,6 +18,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     host_tools::HostToolRecord,
     lock::{self, Installation, Lock, Platform},
     node_provision::move_tree,
@@ -41,7 +42,7 @@ pub(crate) fn interpreter_vars(python: Option<String>) -> BTreeMap<ManagedVar, V
         ),
         (
             ManagedVar::UvPythonInstallDir,
-            VarValue::Tree(TreeRef::new("python", "")),
+            VarValue::Tree(TreeRef::new(AdapterId::Python.as_str(), "")),
         ),
     ]);
     if let Some(key) = python {
@@ -133,9 +134,12 @@ impl UvPlan {
             Platform::WindowsX64 => true,
             _ => return Err(Error::UnsupportedTarget),
         };
-        let locked = lock.tools().get("uv").ok_or(Error::InvalidLock)?;
+        let locked = lock
+            .tools()
+            .get(AdapterId::Uv.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = uv::exact_release(&locked.version).ok_or(Error::InvalidLock)?;
-        if locked.adapter != "uv" || !locked.options.is_empty() {
+        if locked.adapter != AdapterId::Uv.as_str() || !locked.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let Installation::Managed { artifacts } = &locked.installation else {
@@ -160,7 +164,8 @@ impl UvPlan {
                 .executables
                 .iter()
                 .map(|(name, path)| {
-                    let program = LaunchProgram::Tree(TreeRef::new("uv", path.clone()));
+                    let program =
+                        LaunchProgram::Tree(TreeRef::new(AdapterId::Uv.as_str(), path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),
@@ -179,7 +184,7 @@ impl UvPlan {
             None => {
                 let python = lock
                     .tools()
-                    .get("python")
+                    .get(AdapterId::Python.as_str())
                     .map(|python| {
                         crate::python_resolution::installed_key(&python.version, &spelling)
                             .ok_or(Error::InvalidLock)
@@ -190,7 +195,7 @@ impl UvPlan {
         };
         Ok(Self {
             tool: Tool {
-                id: "uv".into(),
+                id: AdapterId::Uv.as_str().into(),
                 version: locked.version.clone(),
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

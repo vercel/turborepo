@@ -46,7 +46,7 @@ pub(crate) use args::{
     NonEmptyPath, OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
-pub(crate) use command::{CliCommand, dispatch};
+pub(crate) use command::{CliCommand, PreRuntimeCommand, dispatch, dispatch_pre_runtime};
 pub(crate) use configuration::resolve_configuration_from_args_and_root;
 
 fn exit_with_heap_profile(code: i32) -> ! {
@@ -69,21 +69,21 @@ pub(crate) fn configuration_inputs(
 
 /// Returns a scaled thread count for rayon's global pool based on
 /// available CPU cores, capped at
-/// [`turborepo_rayon_compat::MAX_RAYON_THREADS`].
+/// [`turborepo_blocking::MAX_RAYON_THREADS`].
 ///
 /// See [`init_rayon_pool`] and <https://github.com/vercel/turborepo/issues/12251>
 fn rayon_pool_size() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    turborepo_rayon_compat::scale_thread_count(cpus)
+    turborepo_blocking::scale_thread_count(cpus)
 }
 
 /// Explicitly initialize rayon's global thread pool early so we control
 /// its size and initialization timing.
 ///
 /// If `RAYON_NUM_THREADS` is set, its value is still clamped to
-/// [`turborepo_rayon_compat::MAX_RAYON_THREADS`] to prevent the known
+/// [`turborepo_blocking::MAX_RAYON_THREADS`] to prevent the known
 /// deadlock on high-core-count machines.
 #[allow(clippy::disallowed_methods)]
 fn init_rayon_pool() {
@@ -92,12 +92,12 @@ fn init_rayon_pool() {
         .and_then(|v| v.parse().ok())
     {
         Some(user_val) => {
-            let clamped = turborepo_rayon_compat::scale_thread_count(user_val);
+            let clamped = turborepo_blocking::scale_thread_count(user_val);
             if clamped < user_val {
                 tracing::debug!(
                     requested = user_val,
                     clamped,
-                    max = turborepo_rayon_compat::MAX_RAYON_THREADS,
+                    max = turborepo_blocking::MAX_RAYON_THREADS,
                     "RAYON_NUM_THREADS exceeds safe limit, clamping"
                 );
             }
@@ -482,24 +482,42 @@ pub(crate) fn run(
     // clients, or worker runtimes. Help already exited during parsing. Its
     // standard telemetry starts only after the outcome is final.
     if let Some(result) = dispatch_setup(&cli_args, |args, setup_args| {
-        setup::run_with_telemetry(args, setup_args, color_config)
+        dispatch_pre_runtime(
+            setup::Setup {
+                args,
+                setup_args,
+                color_config,
+            },
+            || Ok(()),
+        )
     }) {
         return result.map_err(Into::into);
     }
     // Runs at every prompt: no telemetry, update checks, agent guidance,
     // repository-local handoff, or worker runtimes.
     if let Some(Command::Hook { shell, export }) = &cli_args.command {
-        return Ok(hook::run(*shell, *export));
+        return dispatch_pre_runtime(
+            hook::Hook {
+                shell: *shell,
+                export: *export,
+            },
+            || Ok(()),
+        );
     }
 
     // Exec leaves stdout, stderr, and the repository to the program: no
     // version banner, telemetry, agent guidance, or worker runtimes.
     if let Some(Command::Exec { print_env, command }) = &cli_args.command {
-        let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
-        if let Some(format) = print_env {
-            return exec::print_env(&repo_root, &cli_args, *format, color_config, env);
-        }
-        return exec::run(&repo_root, &cli_args, command, color_config, env);
+        return dispatch_pre_runtime(
+            exec::Exec {
+                print_env: *print_env,
+                command,
+                args: &cli_args,
+                color_config,
+                env,
+            },
+            || repo_root(repo_state.as_ref(), &cli_args),
+        );
     }
 
     // `turbo trace` is experimental: without TURBO_EXPERIMENTAL_TRACE,
@@ -535,11 +553,10 @@ pub(crate) fn run(
     // best-effort work — most notably a telemetry flush whose DNS lookup
     // (`getaddrinfo`) runs on the blocking pool and cannot be cancelled — can
     // hold the process open for seconds on a slow network after the run has
-    // already finished. Everything owed to the user is awaited inside
-    // `run_main` (telemetry and analytics handles get a bounded close there);
-    // anything still running here is strictly best-effort, so release the
-    // runtime without waiting at all. The orphaned threads die with the
-    // process.
+    // already finished. Credential recovery is the one piece of work that must
+    // finish: a token refresh can rotate the refresh token before its response
+    // arrives, so wait for that bounded pool task before releasing the runtime.
+    turborepo_analytics::wait_for_pending_recoveries();
     runtime.shutdown_background();
 
     result

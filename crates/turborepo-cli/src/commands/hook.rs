@@ -300,6 +300,21 @@ fn name(shell: HookShell) -> &'static str {
     }
 }
 
+/// `turbo hook` before runtime and telemetry start.
+pub(crate) struct Hook {
+    pub shell: HookShell,
+    pub export: bool,
+}
+
+impl crate::cli::PreRuntimeCommand for Hook {
+    type Context = ();
+    type Error = crate::cli::Error;
+
+    fn run(self, (): ()) -> Result<i32, crate::cli::Error> {
+        Ok(crate::commands::hook::run(self.shell, self.export))
+    }
+}
+
 pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
     // These shells keep a POSIX PATH that this native binary would rewrite in
     // Windows form, so on native Windows only PowerShell is supported.

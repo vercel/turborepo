@@ -140,6 +140,31 @@ impl Tracer {
         a
     }
 
+    /// Resolves `refs` as the references of a file at `path` in language
+    /// `lang`, on the calling thread: nothing is read and nothing is extracted,
+    /// and `path` need not exist. For a reference the tool writes itself, such
+    /// as a test framework's module request (`Language::module_ref`), resolved
+    /// from the directory of `path`.
+    pub fn analyze_refs(
+        &self,
+        path: &Path,
+        lang: LangId,
+        refs: Vec<RawRef<'static>>,
+    ) -> FileAnalysis {
+        let cached = CachedExtraction {
+            lang,
+            ref_lines: vec![1; refs.len()],
+            refs,
+            diagnostics: Vec::new(),
+            diagnostic_lines: Vec::new(),
+            facts: Vec::new(),
+        };
+        self.shared.analyze_one(AnalyzeInput {
+            path: path.to_path_buf(),
+            cached: Some(cached),
+        })
+    }
+
     /// The path of an interned id (from [`AnalyzedEdge`] targets).
     pub fn path_of(&self, id: FileId) -> Arc<Path> {
         self.shared.interner.path(id)

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use turborepo_platform::OperatingSystem;
 
 use crate::{
-    NodeDiscoveryError, NodeRequirements, ResolvedNode, VersionRequest,
+    AdapterId, NodeDiscoveryError, NodeRequirements, ResolvedNode, VersionRequest,
     lock::{self, Artifact, Declaration, Document, Format, Installation, Lock, Platform, Tool},
     node::lock_target,
     node_metadata::{self, Checksums, ReleaseIndex},
@@ -143,7 +143,7 @@ pub fn resolve(
         );
     }
     let tool = Tool {
-        adapter: "node".into(),
+        adapter: AdapterId::Node.as_str().into(),
         version: native.version.to_string(),
         declarations: native
             .sources
@@ -159,7 +159,7 @@ pub fn resolve(
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("node".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Node.as_str().into(), tool.clone())]),
     })?;
     Ok(ToolResolution { tool, native })
 }

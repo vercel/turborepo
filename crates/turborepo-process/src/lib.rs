@@ -27,6 +27,16 @@ use std::{
 };
 
 pub use command::Command;
+/// The shell-style exit code for a finished child process: signal deaths on
+/// Unix map to `128 + signal`, and an exited process reports its own code.
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Kill-on-close process tree containment, shared with setup's installers.
 #[cfg(windows)]
 pub use job_object::JobObject;

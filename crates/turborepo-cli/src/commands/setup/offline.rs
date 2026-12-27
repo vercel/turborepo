@@ -2,10 +2,12 @@
 //! installation is current, otherwise locked provisioning from trees already
 //! in the tool store. Repository inventory alone never authorizes reuse. No
 //! resolver or download. Only explicitly requested host tools need discovery.
-use turborepo_setup::{host_tools::HostToolConfig, source_policy::ToolDownloadPolicy};
+use turborepo_setup::{
+    SetupSession, host_tools::HostToolConfig, source_policy::ToolDownloadPolicy,
+};
 
 use super::{
-    Error as SetupError,
+    Error as SetupError, Unsupported,
     authorization::Authorization,
     check,
     output::{Note, ToolOutcome, ToolReport, ToolRow},
@@ -30,7 +32,7 @@ fn inspect(
         preflight()?;
         if !discovery.revalidate()? {
             return Err(SetupError::Unsupported(
-                "setup discovery changed during offline reuse; retry turbo setup",
+                Unsupported::DiscoveryChangedDuringOfflineReuse,
             ));
         }
         sources.ensure_current()?;
@@ -38,14 +40,12 @@ fn inspect(
     };
     inputs()?;
     let lock = sources.previous_lock().ok_or(SetupError::Unsupported(
-        "offline setup requires turbo.lock; run turbo setup --tools-only online and commit the \
-         lock",
+        Unsupported::OfflineLockMissingOnline,
     ))?;
     // Offline never resolves changed declarations, regardless of lock mode.
     if !lock.matches_native(sources.declarations())? || !sources.matches_additional(lock) {
         return Err(SetupError::Unsupported(
-            "offline setup cannot resolve changed tool declarations; run turbo setup --tools-only \
-             without --offline",
+            Unsupported::OfflineDeclarationsChanged,
         ));
     }
     // Reuse exactly the same native constraints, authored integrity and host
@@ -138,6 +138,7 @@ pub(super) fn run(
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
+    setup: &SetupSession,
 ) -> Result<ToolReport, SetupError> {
     if let Some(rows) = inspect(
         discovery,
@@ -152,7 +153,7 @@ pub(super) fn run(
     // Name every tool the store lacks before taking a lock or writing.
     let lock = sources
         .previous_lock()
-        .ok_or(SetupError::Unsupported("offline setup requires turbo.lock"))?;
+        .ok_or(SetupError::Unsupported(Unsupported::OfflineLockMissing))?;
     let root = discovery.snapshot_root()?.as_std_path();
     let fixture = transports
         .as_ref()
@@ -185,7 +186,9 @@ pub(super) fn run(
         request,
         host_config,
         transports,
+        &super::catalog::Resolver,
         preflight,
         &|_| {},
+        setup,
     )
 }

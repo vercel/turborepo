@@ -14,7 +14,6 @@ mod builder;
 mod builder_error;
 mod builder_errors;
 mod dot;
-mod execute;
 mod graph_visualizer;
 mod loader;
 mod mermaid;
@@ -34,7 +33,6 @@ pub use builder_errors::{
     CyclicExtends, InvalidTaskNameError, MissingPackageFromTaskError, MissingPackageTaskError,
     MissingRootTaskInTurboJsonError, MissingTaskError, MissingTurboJsonExtends,
 };
-pub use execute::{ExecuteError, ExecutionOptions, Message};
 pub use graph_visualizer::{
     ChildProcess, ChildSpawner, Error as GraphVisualizerError, GraphvizWarningFn, NoOpChild,
     NoOpSpawner, write_graph,

@@ -371,10 +371,13 @@ mod tests {
         app_json
             .create_with_contents(r#"{"name":"app","scripts":{"build":"echo build"}}"#)
             .unwrap();
-        let graph = PackageGraph::builder(&repo_root, PackageJson::from_value(root_json).unwrap())
-            .build()
-            .await
-            .unwrap();
+        let graph = turborepo_javascript::graph_builder(
+            &repo_root,
+            PackageJson::from_value(root_json).unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
         (tempdir, graph)
     }
 
@@ -415,7 +418,7 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -800,14 +803,19 @@ mod tests {
             ToolchainId::GO
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_go::{GoModule, native_tasks_for_module};
             use turborepo_repository::{
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let modules = [
                     (
                         "api",
@@ -842,21 +850,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("go", self.root.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let full = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let full = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         full.packages(),
                         full.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -864,7 +875,7 @@ mod tests {
     async fn injected_go_dry_run_and_run_summary_share_planned_task_facts() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(PlannedGoContributor { root: root.clone() }))
             .build()
@@ -1014,7 +1025,12 @@ mod tests {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_cargo::{
                 CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
                 native_tasks_for_package,
@@ -1024,7 +1040,7 @@ mod tests {
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let packages = [
                     ("app", CargoPackageKind::Entrypoint, "crates/app/Cargo.toml"),
                     (
@@ -1072,21 +1088,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("cargo", self.0.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let observed = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         observed.packages(),
                         observed.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -1104,7 +1123,7 @@ mod tests {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder_optional(
+        let graph = turborepo_javascript::graph_builder_optional(
             &root,
             Some(
                 PackageJson::from_value(json!({
@@ -1264,8 +1283,8 @@ mod tests {
             },
             package_manager::JsPackageManager,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, WorkspaceRoot,
             },
         };
 
@@ -1275,17 +1294,25 @@ mod tests {
                 ToolchainId::PYTHON
             }
 
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async { Ok(self.0.clone()) })
+            fn discover_packages(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(self.0.clone())
             }
 
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async {
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        self.0.packages(),
-                        self.0.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    self.0.packages(),
+                    self.0.workspace_roots(),
+                ))
             }
         }
 
@@ -1345,7 +1372,7 @@ mod tests {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_path.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }

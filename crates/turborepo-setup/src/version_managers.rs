@@ -9,7 +9,7 @@ use std::io;
 
 use serde_json::Value;
 
-use crate::lock::DeclarationMap;
+use crate::{AdapterId, lock::DeclarationMap};
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_REQUESTS: usize = 16;
@@ -175,9 +175,9 @@ fn printable(text: &str) -> String {
 
 fn native_id(tool: &str) -> Option<&'static str> {
     match tool {
-        "node" | "nodejs" => Some("node"),
-        "npm" => Some("npm"),
-        "pnpm" => Some("pnpm"),
+        "node" | "nodejs" => Some(AdapterId::Node.as_str()),
+        id if id == AdapterId::Npm.as_str() => Some(AdapterId::Npm.as_str()),
+        id if id == AdapterId::Pnpm.as_str() => Some(AdapterId::Pnpm.as_str()),
         _ => None,
     }
 }

@@ -1330,7 +1330,7 @@ mod test {
     use turborepo_filewatch::{NotifyError, OptionalWatch, WatchEventSender, WatchSource};
     use turborepo_repository::{
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
-        package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
+        package_graph::{PackageGraph, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
         toolchain::{ProbeEnv, WatchSpec},
     };
@@ -1388,7 +1388,7 @@ mod test {
             .unwrap();
 
         let root_package_json = PackageJson::load(&root_pkg_json).unwrap();
-        PackageGraphBuilder::new(repo_root, root_package_json)
+        turborepo_javascript::graph_builder(repo_root, root_package_json)
             .build()
             .await
             .unwrap()
@@ -3035,7 +3035,7 @@ mod test {
         let (_tmp, repo_root) = setup_git_repo();
 
         let root_pkg_json = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        let pkg_graph = PackageGraphBuilder::new(&repo_root, root_pkg_json)
+        let pkg_graph = turborepo_javascript::graph_builder(&repo_root, root_pkg_json)
             .build()
             .await
             .unwrap();
@@ -3661,7 +3661,7 @@ mod test {
         let (_tmp, repo_root) = setup_single_package_git_repo();
 
         let root_pkg_json = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        let pkg_graph = PackageGraphBuilder::new(&repo_root, root_pkg_json)
+        let pkg_graph = turborepo_javascript::graph_builder(&repo_root, root_pkg_json)
             .with_single_package_mode(true)
             .build()
             .await

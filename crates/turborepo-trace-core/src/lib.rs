@@ -46,6 +46,7 @@ pub mod boundary;
 pub mod debug;
 pub mod env;
 pub mod eval;
+pub mod fact;
 pub mod fs;
 pub mod fsx;
 pub mod glob;
@@ -72,12 +73,13 @@ mod trace;
 
 pub use analyze::{AnalyzeInput, AnalyzedEdge, CachedExtraction, FILE_HEAD_BYTES, FileAnalysis};
 pub use boundary::PackageBoundary;
+pub use fact::Fact;
 pub use fs::DirCache;
 pub use fsx::Fsx;
 pub use intern::PathInterner;
 pub use lang::{
-    EnvRoot, ExtraEdge, ExtractCx, LangId, Language, LanguageSet, PackageIdentity, ProjectCx,
-    RefSink, Resolution, ResolveCx, Resolver,
+    EnvRoot, ExtraEdge, ExtractCx, LangId, LangTraits, Language, LanguageSet, ModuleRef,
+    PackageIdentity, ProjectCx, RefSink, Resolution, ResolveCx, Resolver,
 };
 pub use memo::Memo;
 pub use model::*;

@@ -16,7 +16,7 @@ rustls-tls = ["turborepo-run/rustls-tls"]
 workspace = true
 
 [dependencies]
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
@@ -24,7 +24,7 @@ tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-config = { workspace = true }
 turborepo-ecosystems = { workspace = true }
-turborepo-filewatch = { path = "../turborepo-filewatch" }
+turborepo-filewatch = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-query-api = { workspace = true }
 turborepo-repository = { workspace = true }
@@ -46,4 +46,5 @@ turborepo-tui = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+turborepo-javascript = { workspace = true }
 turborepo-types = { workspace = true }

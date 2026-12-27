@@ -147,7 +147,7 @@ async fn wide_repository() -> PackageGraph {
         );
     }
 
-    PackageGraph::builder(
+    turborepo_javascript::graph_builder(
         &root,
         PackageJson::from_value(json!({ "name": "root", "dependencies": root_dependencies }))
             .unwrap(),

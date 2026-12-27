@@ -1,7 +1,7 @@
 //! Bridge between ephemeral CI setup and committed-lock authorization. No
 //! synthetic lock or ephemeral execution record is created by publication.
 use super::*;
-use crate::commands::managed::{self, ManagedTools};
+use crate::commands::managed::{self, inspect};
 
 #[test]
 fn missing_lock_publication_succeeds_and_revokes_previous_locked_authority() {
@@ -30,7 +30,7 @@ fn missing_lock_publication_succeeds_and_revokes_previous_locked_authority() {
     // The environment stays installed in the store; only the authority goes.
     assert!(f.owned.home().join("envs").join(env.as_str()).is_dir());
     assert!(
-        ManagedTools::inspect(
+        inspect(
             f.owned.root(),
             &f.owned.root().join("turbo.json"),
             true,
@@ -43,7 +43,7 @@ fn missing_lock_publication_succeeds_and_revokes_previous_locked_authority() {
     drop(writer);
     fs::write(f.owned.root().join("turbo.lock"), lock).unwrap();
     assert!(
-        ManagedTools::inspect(
+        inspect(
             f.owned.root(),
             &f.owned.root().join("turbo.json"),
             true,

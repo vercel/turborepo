@@ -191,7 +191,8 @@ fn telemetry_counts_downloaded_uv_bytes() {
                 go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(origin)
                     .unwrap(),
             };
-            run_reporting(args, setup_args, Some(transports), turborepo_setup::git::FakeGit::shared(), &mut report, &output::Console::capture(output::Mode::Plain).0, || {
+            let session = turborepo_setup::SetupSession::new();
+            run_reporting(args, setup_args, Some(transports), turborepo_setup::git::FakeGit::shared(), &mut report, &output::Console::capture(output::Mode::Plain).0, &session, || {
                 Ok(owned.policy_at(&cwd)?)
             })
             .map(|completed| completed.exit_code())
@@ -258,7 +259,9 @@ fn disabled_python_flag_ignores_uv_declarations() {
     let before = publication_guards::state(owned.root());
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
-        Err(Error::Unsupported("a native Node declaration is required"))
+        Err(Error::Unsupported(
+            Unsupported::NativeNodeDeclarationRequired
+        ))
     ));
     assert_eq!(publication_guards::state(owned.root()), before);
     assert_eq!(upstream.hits(), 0);
@@ -272,7 +275,7 @@ fn disabled_python_flag_ignores_uv_declarations() {
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
         Err(Error::Unsupported(
-            "a native Node or uv declaration is required"
+            Unsupported::NativeNodeOrUvDeclarationRequired
         ))
     ));
     assert!(locked(&owned).is_none());
