@@ -2015,6 +2015,73 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_test_inputs_follow_harnesses() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    for path in ["examples", "tests/smoke", "src/bin"] {
+        fs::create_dir_all(app.join(path)).unwrap();
+    }
+    fs::write(app.join("src/bin/helper.rs"), "fn main() {}").unwrap();
+    fs::write(app.join("tests/smoke/main.rs"), "mod cases;").unwrap();
+    fs::write(app.join("tests/shared.rs"), "#[test] fn shared() {}").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"#[cfg(test)] mod checks;
+        fn main() { let _ = include_str!("../tests/shared.rs"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {"acme#test": {"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let cases = [
+        ("tests/smoke/cases.rs", "integration"),
+        ("examples/demo.rs", "examples"),
+        ("src/checks.rs", "unit"),
+        ("tests/shared.rs", "all"),
+        ("src/main.rs", "all"),
+        ("tests/fixture.txt", "all"),
+    ];
+    for (path, _) in cases {
+        if !app.join(path).exists() {
+            fs::write(app.join(path), "fn main() {}\n").unwrap();
+        }
+    }
+    commit_changes(dir);
+    let args = [
+        "run",
+        "acme#test:unit",
+        "acme#test:integration",
+        "acme#test:examples",
+        "acme#test:doc",
+        "--dry=json",
+    ];
+    let before = dry_run_task_hashes(dir, &args);
+    for (path, owner) in cases {
+        let file = app.join(path);
+        let original = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{original}\n// edit\n")).unwrap();
+        let after = dry_run_task_hashes(dir, &args);
+        for group in ["unit", "integration", "examples", "doc"] {
+            assert_hash_change(
+                &before,
+                &after,
+                &format!("acme#test:{group}"),
+                owner == "all" || owner == group,
+                path,
+            );
+        }
+        fs::write(file, original).unwrap();
+    }
+}
+
+#[test]
 fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
     let temp = cargo_tempdir();
     let dir = temp.path();

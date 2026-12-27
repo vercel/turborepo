@@ -60,6 +60,7 @@ mod static_manifest;
 mod tasks;
 #[cfg(test)]
 mod test;
+mod test_inputs;
 
 pub use contributor::CargoContributor;
 pub use metadata::{

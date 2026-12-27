@@ -190,6 +190,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
+        variant_inputs: &mut HashMap<PackageName, std::collections::BTreeMap<String, Vec<String>>>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
         let turbo_json_chain = chains.chain(&package_name)?;
@@ -526,6 +527,20 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 wants_automatic_inputs,
                 &context,
             ) {
+                // A replacement command can read more than the inferred variant.
+                if wants_automatic_inputs
+                    && task_def.command.is_none()
+                    && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion_parent.is_some())
+                {
+                    let exclusions = variant_inputs.entry(package).or_insert_with(|| {
+                        package_context
+                            .task_contract()
+                            .variant_input_exclusions(package_context)
+                    });
+                    if let Some(globs) = exclusions.get(task_id.task()) {
+                        derived.input_globs.extend_from_slice(globs);
+                    }
+                }
                 validate_forbidden_outputs(task_id.as_inner(), &task_def, &derived)?;
                 if task_io_env_exclusion_conflict(
                     &task_def.env,

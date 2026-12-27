@@ -524,6 +524,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             self.validator.clone(),
         )
         .with_package_graph(package_graph);
+        let mut variant_inputs = HashMap::new();
         let mut task_def_memo: HashMap<definitions::TaskDefMemoKey, TaskDefinition> =
             HashMap::new();
 
@@ -617,6 +618,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
                 &mut task_def_memo,
+                &mut variant_inputs,
             )?;
 
             // Expand authored references once. Traversal, lazy loading and

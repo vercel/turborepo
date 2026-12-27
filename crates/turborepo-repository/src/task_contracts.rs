@@ -109,6 +109,15 @@ pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Source exclusions specific to inferred variants. Computed once per
+    /// scope and plan, not stored in repository knowledge across watch runs.
+    fn variant_input_exclusions(
+        &self,
+        _package: &crate::package_graph::PackageTaskContext<'_>,
+    ) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
+
     /// Derives task-specific hash wiring for `task`.
     fn derived_task_io(
         &self,
@@ -374,6 +383,16 @@ impl ScopeTaskContract {
                 .dynamic
                 .as_deref()
                 .is_some_and(|contract| contract.derives_task_io(task))
+    }
+
+    pub fn variant_input_exclusions(
+        &self,
+        package: &crate::package_graph::PackageTaskContext<'_>,
+    ) -> BTreeMap<String, Vec<String>> {
+        self.dynamic
+            .as_deref()
+            .map(|contract| contract.variant_input_exclusions(package))
+            .unwrap_or_default()
     }
 
     pub fn derived_task_io(

@@ -456,6 +456,7 @@ impl RepositoryContributor for CargoContributor {
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.test_sources = workspace.test_sources;
                 task_contract.members = Some(Arc::new(workspace.member_ids));
                 task_contract.excluded_tests = workspace.test_filters.exclude;
                 crate_names.sort();

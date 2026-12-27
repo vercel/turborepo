@@ -406,6 +406,7 @@ pub(super) fn discover_crates_from_manifests(
             member_ids: HashMap::new(),
             test_targets: Vec::new(),
             test_filters: Default::default(),
+            test_sources: Default::default(),
             internal_relationships_resolved: false,
             name: None,
             crates: Vec::new(),
