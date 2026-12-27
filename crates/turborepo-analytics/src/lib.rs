@@ -14,7 +14,7 @@ use tokio::{
 };
 use tracing::debug;
 use turborepo_api_client::{
-    APIAuth,
+    ApiSession, Attempt,
     analytics::AnalyticsClient,
     batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
 };
@@ -54,14 +54,14 @@ pub struct AnalyticsHandle {
 /// across threads (i.e. Clone + Send), while the AnalyticsHandle cannot be
 /// shared since it contains the structs necessary to shut down the worker.
 pub fn start_analytics(
-    api_auth: APIAuth,
+    session: impl Into<ApiSession>,
     client: impl AnalyticsClient + Clone + Send + Sync + 'static,
 ) -> (AnalyticsSender, AnalyticsHandle) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let sender = AnalyticsBatchSender {
         client,
-        api_auth,
+        session: session.into(),
         session_id: Uuid::new_v4(),
         requests: Mutex::new(None),
     };
@@ -146,7 +146,7 @@ impl AnalyticsHandle {
 
 struct AnalyticsBatchSender<C> {
     client: C,
-    api_auth: APIAuth,
+    session: ApiSession,
     session_id: Uuid,
     requests: Mutex<Option<JoinSet<()>>>,
 }
@@ -157,7 +157,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
     fn send_batch(&self, mut events: Vec<AnalyticsEvent>) {
         let session_id = self.session_id;
         let client = self.client.clone();
-        let api_auth = self.api_auth.clone();
+        let session = self.session.clone();
         add_session_id(session_id, &mut events);
 
         let mut guard = self
@@ -165,12 +165,38 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get_or_insert_with(JoinSet::new).spawn(async move {
+            let record = async {
+                let outcome = session
+                    .run(|auth| {
+                        let client = client.clone();
+                        let events = events.clone();
+                        async move {
+                            match client.record_analytics(&auth, events).await {
+                                Ok(()) => Attempt::Done(()),
+                                Err(err) if err.is_auth_rejection() => Attempt::Rejected(err),
+                                Err(err) => Attempt::Failed(err),
+                            }
+                        }
+                    })
+                    .await;
+                match outcome {
+                    turborepo_api_client::SessionOutcome::Done(())
+                    | turborepo_api_client::SessionOutcome::Recovered(()) => Ok(()),
+                    turborepo_api_client::SessionOutcome::Failed(err)
+                    | turborepo_api_client::SessionOutcome::Rejected(err) => Err(err),
+                    turborepo_api_client::SessionOutcome::RecoveryFailed {
+                        rejected,
+                        error,
+                        ..
+                    } => {
+                        debug!("failed to recover token for analytics: {error}");
+                        Err(rejected)
+                    }
+                }
+            };
             // We don't log an error for a timeout because
             // that's what the Go code does.
-            if let Ok(Err(err)) =
-                tokio::time::timeout(REQUEST_TIMEOUT, client.record_analytics(&api_auth, events))
-                    .await
-            {
+            if let Ok(Err(err)) = tokio::time::timeout(REQUEST_TIMEOUT, record).await {
                 debug!("failed to record cache usage analytics. error: {}", err)
             }
         });
@@ -222,6 +248,7 @@ fn add_session_id(id: Uuid, events: &mut Vec<AnalyticsEvent>) {
 mod tests {
     use std::{
         cell::RefCell,
+        future::Future,
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -230,7 +257,10 @@ mod tests {
         select,
         sync::{mpsc, mpsc::UnboundedReceiver},
     };
-    use turborepo_api_client::{APIAuth, analytics::AnalyticsClient};
+    use turborepo_api_client::{
+        APIAuth, ApiSession, CredentialProvider, CredentialRecoveryError, CredentialRecoveryFuture,
+        analytics::AnalyticsClient,
+    };
     use turborepo_secret::Credential;
     use turborepo_vercel_api::{AnalyticsEvent, CacheEvent, CacheSource};
     use uuid::Uuid;
@@ -639,6 +669,126 @@ mod tests {
         assert_eq!(events[1].hash, "remote-miss");
         assert_eq!(events[1].duration, 0);
         assert!(receiver.try_recv().is_err(), "each lookup is sent once");
+    }
+
+    #[derive(Clone)]
+    struct TokenRecordingClient {
+        tokens: Arc<Mutex<Vec<String>>>,
+        reject_old_token: bool,
+    }
+
+    impl AnalyticsClient for TokenRecordingClient {
+        async fn record_analytics(
+            &self,
+            api_auth: &APIAuth,
+            _events: Vec<AnalyticsEvent>,
+        ) -> Result<(), turborepo_api_client::Error> {
+            self.tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(api_auth.token.expose().to_string());
+            if self.reject_old_token && api_auth.token.expose() == "old" {
+                return Err(turborepo_api_client::Error::ForbiddenToken {
+                    url: "https://vercel.com/api/v8/artifacts/events".to_string(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    struct FnCredentialProvider<F>(F);
+
+    impl<F, Fut> CredentialProvider for FnCredentialProvider<F>
+    where
+        F: Fn(Credential) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<Credential>, CredentialRecoveryError>> + Send + 'static,
+    {
+        fn recover_after_forbidden<'a>(
+            &'a self,
+            rejected: &'a Credential,
+        ) -> CredentialRecoveryFuture<'a> {
+            Box::pin((self.0)(rejected.clone()))
+        }
+    }
+
+    fn analytics_event() -> AnalyticsEvent {
+        AnalyticsEvent {
+            session_id: None,
+            source: CacheSource::Local,
+            event: CacheEvent::Hit,
+            hash: "hash".to_string(),
+            duration: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn analytics_uses_the_shared_session_token() {
+        let session = ApiSession::from(Credential::from("old"));
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let client = TokenRecordingClient {
+            tokens: tokens.clone(),
+            reject_old_token: false,
+        };
+
+        let (sender, handle) = start_analytics(session.clone(), client);
+        assert!(session.set_token(Credential::from("fresh")));
+        sender.send(analytics_event()).unwrap();
+        drop(sender);
+        handle.close().await.unwrap();
+
+        assert_eq!(
+            *tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ["fresh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn analytics_recovers_a_rejected_token_through_the_shared_session() {
+        let recoveries = Arc::new(Mutex::new(Vec::new()));
+        let provider_recoveries = recoveries.clone();
+        let session = ApiSession::new(
+            APIAuth {
+                team_id: Some("team".to_string()),
+                team_slug: None,
+                token: Credential::from("old"),
+            },
+            Arc::new(FnCredentialProvider(move |rejected: Credential| {
+                let recoveries = provider_recoveries.clone();
+                async move {
+                    recoveries
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(rejected.expose().to_string());
+                    Ok(Some(Credential::from("new")))
+                }
+            })),
+        );
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let client = TokenRecordingClient {
+            tokens: tokens.clone(),
+            reject_old_token: true,
+        };
+
+        let (sender, handle) = start_analytics(session.clone(), client);
+        sender.send(analytics_event()).unwrap();
+        drop(sender);
+        handle.close().await.unwrap();
+
+        assert_eq!(
+            *tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ["old", "new"]
+        );
+        assert_eq!(
+            *recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ["old"]
+        );
+        assert_eq!(session.token().expose(), "new");
     }
 
     #[test]

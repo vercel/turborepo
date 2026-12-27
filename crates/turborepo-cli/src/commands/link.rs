@@ -1,4 +1,4 @@
-use std::io;
+use std::{future::Future, io, sync::Arc};
 
 #[cfg(not(test))]
 use console::Style;
@@ -11,7 +11,7 @@ use dirs_next::home_dir;
 use rand::Rng;
 use thiserror::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client};
+use turborepo_api_client::{APIAuth, ApiSession, Attempt, CacheClient, Client, SessionOutcome};
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
 use turborepo_secret::Credential;
@@ -87,30 +87,34 @@ pub(crate) const REMOTE_CACHING_INFO: &str =
 pub(crate) const REMOTE_CACHING_URL: &str =
     "https://turborepo.dev/docs/core-concepts/remote-caching";
 
-async fn retry_with_recovered_token<T, F, Fut>(
-    token: &mut Credential,
+async fn with_recovered_token<T, F, Fut>(
+    session: &ApiSession,
     operation: F,
 ) -> turborepo_api_client::Result<T>
 where
-    F: Fn(Credential) -> Fut,
-    Fut: std::future::Future<Output = turborepo_api_client::Result<T>>,
+    F: Fn(turborepo_secret::Credential) -> Fut,
+    Fut: Future<Output = turborepo_api_client::Result<T>>,
 {
-    match operation(token.clone()).await {
-        Ok(result) => Ok(result),
-        Err(err) if err.is_auth_rejection() => {
-            match turborepo_auth::recover_token_after_forbidden(token).await {
-                Ok(Some(recovered_token)) => {
-                    *token = recovered_token;
-                    operation(token.clone()).await
-                }
-                Ok(None) => Err(err),
-                Err(recovery_err) => {
-                    warn!("Failed to recover token for `turbo link`: {recovery_err}");
-                    Err(err)
+    let outcome = session
+        .run(|auth| {
+            let future = operation(auth.token);
+            async move {
+                match future.await {
+                    Ok(value) => Attempt::Done(value),
+                    Err(err) if err.is_auth_rejection() => Attempt::Rejected(err),
+                    Err(err) => Attempt::Failed(err),
                 }
             }
+        })
+        .await;
+
+    match outcome {
+        SessionOutcome::Done(value) | SessionOutcome::Recovered(value) => Ok(value),
+        SessionOutcome::Failed(err) | SessionOutcome::Rejected(err) => Err(err),
+        SessionOutcome::RecoveryFailed { rejected, error } => {
+            warn!("Failed to recover token for `turbo link`: {error}");
+            Err(rejected)
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -222,7 +226,7 @@ pub(crate) async fn link(
     let api_url = base.api_client_opts().api_url.clone();
     let api_client = base.api_client()?;
 
-    let mut token = base.api_client_opts().token.clone().ok_or_else(|| {
+    let token = base.api_client_opts().token.clone().ok_or_else(|| {
         let command = base.color_config.apply(BOLD.apply_to("`npx turbo login`"));
         if base.api_client_opts().vercel_dpop_login_detected {
             Error::VercelDpopLogin { command }
@@ -230,12 +234,15 @@ pub(crate) async fn link(
             Error::TokenNotFound { command }
         }
     })?;
-    if token.is_saved_vercel()
-        && let Ok(Some(refreshed)) = turborepo_auth::get_token_with_refresh().await
-        && refreshed.is_saved_vercel()
-    {
-        token = refreshed;
-    }
+    let session = ApiSession::new(
+        APIAuth {
+            team_id: None,
+            team_slug: None,
+            token,
+        },
+        Arc::new(turborepo_auth::AuthCredentialProvider),
+    );
+    let _ = session.refresh_expired().await;
 
     turborepo_stdio::stdoutln!(
         "\n{}\n\n{}\n\nFor more information, visit: {}\n",
@@ -248,14 +255,14 @@ pub(crate) async fn link(
         return Err(Error::NotLinking);
     }
 
-    retry_with_recovered_token(&mut token, |token| {
+    with_recovered_token(&session, |token| {
         let api_client = &api_client;
         async move { api_client.get_user(&token).await }
     })
     .await
     .map_err(Error::UserNotFound)?;
 
-    let teams_response = retry_with_recovered_token(&mut token, |token| {
+    let teams_response = with_recovered_token(&session, |token| {
         let api_client = &api_client;
         async move { api_client.get_teams(&token).await }
     })
@@ -278,6 +285,7 @@ pub(crate) async fn link(
         SelectedTeam::Team(team) => team.id.as_str(),
     };
 
+    let token = session.token();
     verify_caching_enabled(&api_client, team_id, &token, Some(selected_team.clone())).await?;
 
     let local_config_path = base.local_config_path();
@@ -570,11 +578,14 @@ mod test {
     /// unchanged after a single attempt.
     #[tokio::test]
     async fn test_link_returns_a_rejected_token_unchanged_without_a_replacement() {
-        let mut token = turborepo_secret::Credential::from("expired-token");
+        let session = turborepo_api_client::ApiSession::from_token(
+            turborepo_secret::Credential::from("expired-token"),
+            std::sync::Arc::new(turborepo_auth::AuthCredentialProvider),
+        );
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 
-        let error = super::retry_with_recovered_token(&mut token, move |_| {
+        let error = super::with_recovered_token(&session, move |_| {
             let operation_attempts = operation_attempts.clone();
             async move {
                 operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -586,18 +597,21 @@ mod test {
 
         assert!(error.is_auth_rejection(), "{error}");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(token.expose(), "expired-token");
+        assert_eq!(session.token().expose(), "expired-token");
     }
 
     /// A failing service is not a rejected credential, so `link` hands the
     /// failure back unchanged.
     #[tokio::test]
     async fn test_link_does_not_recover_after_an_unavailable_response() {
-        let mut token = turborepo_secret::Credential::from("expired-token");
+        let session = turborepo_api_client::ApiSession::from_token(
+            turborepo_secret::Credential::from("expired-token"),
+            std::sync::Arc::new(turborepo_auth::AuthCredentialProvider),
+        );
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 
-        let error = super::retry_with_recovered_token(&mut token, move |_| {
+        let error = super::with_recovered_token(&session, move |_| {
             let operation_attempts = operation_attempts.clone();
             async move {
                 operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -2,14 +2,12 @@ use std::{future::Future, pin::Pin};
 
 use turborepo_secret::Credential;
 
-/// Boxed future returned by [`CredentialProvider::recover_after_forbidden`].
-pub type CredentialRecoveryFuture<'a> = Pin<
-    Box<
-        dyn Future<Output = Result<Option<Credential>, Box<dyn std::error::Error + Send + Sync>>>
-            + Send
-            + 'a,
-    >,
->;
+/// The error returned when a credential provider cannot produce a replacement.
+pub type CredentialRecoveryError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Boxed future returned by [`CredentialProvider`].
+pub type CredentialRecoveryFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Credential>, CredentialRecoveryError>> + Send + 'a>>;
 
 /// Supplies replacement credentials when a remote endpoint rejects the current
 /// credential (for example with HTTP 403).
@@ -24,6 +22,12 @@ pub trait CredentialProvider: Send + Sync {
         &'a self,
         rejected: &'a Credential,
     ) -> CredentialRecoveryFuture<'a>;
+
+    /// Attempts to refresh a credential that may have expired before the first
+    /// request of a run. Providers that do not refresh return `Ok(None)`.
+    fn refresh_expired<'a>(&'a self, _current: &'a Credential) -> CredentialRecoveryFuture<'a> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 /// A provider for static credentials that cannot be refreshed or recovered.
