@@ -463,6 +463,7 @@ mod windows_tests {
 
     use serde_json::{Value, json};
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::{

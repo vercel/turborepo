@@ -112,6 +112,7 @@ fn run_overrides(f: &Fixture) -> Result<turborepo_run::EnvironmentVariableMap, S
         .map_err(|error| error.to_string())?
         .ok_or("unmanaged")?
         .revalidate()
+        .map_err(|error| error.to_string())
 }
 
 #[test]
