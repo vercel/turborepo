@@ -115,6 +115,11 @@ impl Sources {
                 continue;
             };
             let excluded = groups.entry(owner).or_insert_with(|| {
+                // Doctests can consume sources from documentation comments
+                // that the tracer does not index; keep doctest inputs broad.
+                if owner == Owner::Doc {
+                    return std::sync::Arc::from([]);
+                }
                 files
                     .iter()
                     .filter(|(_, owners)| !owners.contains(&owner))
@@ -127,6 +132,20 @@ impl Sources {
     }
 
     fn owners(&self, root: &Path, tracer: &Tracer) -> Option<BTreeMap<String, BTreeSet<Owner>>> {
+        // RUSTFLAGS can enable cfg(test) for integration builds, making
+        // test-gated modules part of their compiled library.
+        if std::env::vars().any(|(name, value)| {
+            name.contains("RUSTFLAGS")
+                && (value.contains("cfg(test)")
+                    || value.contains("cfg=test")
+                    || value
+                        .split(|c: char| c.is_whitespace() || c == '\x1f')
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+        }) {
+            return None;
+        }
         // The analyzer confines resolved edges, but initial target paths
         // come from manifests and could themselves point through symlinks.
         let canonical_root = dunce::canonicalize(root).ok()?;
@@ -181,7 +200,7 @@ impl Sources {
                     // narrowing inputs under a guess.
                     if matches!(
                         link.edge.kind,
-                        RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
+                        RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir | RefKind::Mod
                     ) && link.edge.uncertainty.as_ref().is_some_and(|uncertainty| {
                         uncertainty.kind == UncertaintyKind::PatternTooBroad
                     }) {
@@ -190,7 +209,7 @@ impl Sources {
                     if link.succ.is_empty()
                         && matches!(
                             link.edge.kind,
-                            RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
+                            RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir | RefKind::Mod
                         )
                     {
                         return None;
