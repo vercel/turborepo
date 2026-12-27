@@ -196,13 +196,22 @@ impl Sources {
                             continue;
                         }
                         if path.extension().is_none_or(|ext| ext != "rs") {
-                            // include! and runtime reads can splice a non-.rs file
-                            // that reaches Rust sources; keep default inputs
-                            // rather than narrowing under a partial traversal.
-                            if matches!(
-                                link.edge.kind,
-                                RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
-                            ) {
+                            // A #[path] module is Rust source even without a .rs
+                            // extension. include! can splice a non-.rs file that
+                            // reaches Rust sources; keep default inputs rather
+                            // than narrowing under a partial traversal. Literal
+                            // data embeds and runtime reads cannot splice Rust
+                            // modules, so ordinary fixtures keep isolation.
+                            if link.edge.kind == RefKind::Mod {
+                                return None;
+                            }
+                            if link.edge.kind == RefKind::Embed
+                                && std::fs::read_to_string(path).is_ok_and(|contents| {
+                                    contents.contains("include!")
+                                        || contents.contains("#[path")
+                                        || contents.contains(" mod ")
+                                })
+                            {
                                 return None;
                             }
                             continue;
