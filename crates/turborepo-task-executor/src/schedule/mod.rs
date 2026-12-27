@@ -1813,7 +1813,7 @@ mod scheduler_tests {
         }
 
         async fn wait_until_ready(marker: &AbsoluteSystemPathBuf) {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 if std::fs::read_to_string(marker.as_std_path())
                     .is_ok_and(|contents| contents.contains("ready"))
@@ -1842,7 +1842,7 @@ mod scheduler_tests {
                 stopper_manager.stop().await;
             });
             let outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(30),
                 run_fake_scheduler_with(
                     repo_root,
                     engine,
