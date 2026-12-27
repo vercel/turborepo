@@ -36,6 +36,28 @@ impl Owner {
     }
 }
 
+/// Cargo configuration can set rustflags, including escaped TOML values.
+/// Treat any such configuration conservatively: decode the TOML and fall back
+/// to broad crate inputs when the configuration cannot be interpreted.
+fn cargo_config_sets_rustflags(root: &Path) -> bool {
+    fn has_rustflags(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Table(table) => table.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                key.contains("rustflags") || key.contains("rustdocflags") || has_rustflags(value)
+            }),
+            _ => false,
+        }
+    }
+    [".cargo/config.toml", ".cargo/config"]
+        .into_iter()
+        .filter_map(|config| std::fs::read_to_string(root.join(config)).ok())
+        .any(|contents| match contents.parse::<toml::Value>() {
+            Ok(value) => has_rustflags(&value),
+            Err(_) => true,
+        })
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Sources {
     roots: Vec<(PathBuf, Owner)>,
@@ -143,20 +165,7 @@ impl Sources {
                         .collect::<Vec<_>>()
                         .windows(2)
                         .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
-        }) || [".cargo/config.toml", ".cargo/config"]
-            .into_iter()
-            .any(|config| {
-                std::fs::read_to_string(root.join(config)).is_ok_and(|contents| {
-                    let compact: String = contents
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '(' | ')' | '='))
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                    compact.contains("--cfgtest")
-                        || compact.contains("cfg(test)")
-                        || compact.contains("cfg=test")
-                })
-            })
+        }) || cargo_config_sets_rustflags(root)
         {
             return None;
         }
