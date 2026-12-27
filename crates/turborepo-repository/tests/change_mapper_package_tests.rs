@@ -25,8 +25,8 @@ mod tests {
     };
 
     use super::{
-        DefaultPackageChangeMapper, GlobalDepsPackageChangeMapper, PackageChangeMapper,
-        PackageMapping,
+        DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile,
+        GlobalDepsPackageChangeMapper, PackageChangeMapper, PackageMapping,
     };
 
     static GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
@@ -283,8 +283,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_package_json_stays_conservative_with_root_native_package()
-    -> Result<(), anyhow::Error> {
+    async fn root_files_stay_conservative_with_root_native_package() -> Result<(), anyhow::Error> {
         use std::sync::Arc;
 
         let repo_root = tempdir()?;
@@ -299,6 +298,7 @@ mod tests {
             &["package.json"],
             r#"{"name": "rooted-pkg", "workspaces": ["packages/*"]}"#,
         )?;
+        write(&["tsconfig.json"], "{}")?;
         write(&["packages", "web", "package.json"], r#"{"name": "web"}"#)?;
         write(&["Cargo.toml"], "[package]\nname = \"root-app\"\n")?;
         write(&["src", "lib.rs"], "")?;
@@ -321,50 +321,67 @@ mod tests {
             .build()
             .await?;
 
-        let root_manifest = AnchoredSystemPathBuf::try_from("package.json")?;
-        // The repository API's default mapper keeps the conservative fallback
-        // for the root JavaScript manifest even with a co-located root Cargo
-        // package.
-        let mapping = DefaultPackageChangeMapper::new(&graph).detect_package(&root_manifest);
-        assert!(
-            matches!(
-                mapping,
-                PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
-                    if file == &root_manifest
-            ),
-            "root package.json must stay conservatively mapped"
-        );
+        let root_source =
+            AnchoredSystemPathBuf::try_from(["src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR))?;
+        // The default mapper (both repository API modes) must keep the
+        // conservative fallback for every root-level file while the root is
+        // shared with the root JavaScript namespace.
+        let default_mapper = DefaultPackageChangeMapper::new(&graph);
+        let lockfile_mapper = DefaultPackageChangeMapperWithLockfile::new(&graph);
+        let conservative_files = [
+            AnchoredSystemPathBuf::try_from("package.json")?,
+            AnchoredSystemPathBuf::try_from("tsconfig.json")?,
+            root_source.clone(),
+        ];
+        for file in &conservative_files {
+            for (name, mapping) in [
+                ("default", default_mapper.detect_package(file)),
+                ("lockfile", lockfile_mapper.detect_package(file)),
+            ] {
+                assert!(
+                    matches!(
+                        mapping,
+                        PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged {
+                            file: ref changed
+                        }) if changed == file
+                    ),
+                    "{name} mapper must keep root file {file:?} conservative"
+                );
+            }
+        }
 
-        // Global deps handling still attributes it to the root namespace only.
+        // Global deps handling attributes root files to the root namespace and
+        // the co-located native root package.
         let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
         let mapper = ChangeMapper::new(&graph, vec![], detector);
+        for file in &conservative_files {
+            let PackageChanges::Some(packages) =
+                mapper.changed_packages([file.clone()].into(), LockfileContents::Unchanged)?
+            else {
+                panic!("expected scoped package changes");
+            };
+            assert_eq!(
+                packages
+                    .keys()
+                    .map(|package| package.name.as_str())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                std::collections::BTreeSet::from(["//", "root-app"])
+            );
+        }
         let PackageChanges::Some(packages) =
-            mapper.changed_packages([root_manifest].into(), LockfileContents::Unchanged)?
+            mapper.changed_packages([root_source.clone()].into(), LockfileContents::Unchanged)?
         else {
             panic!("expected scoped package changes");
         };
         assert_eq!(
             packages
-                .keys()
-                .map(|package| package.name.as_str())
-                .collect::<std::collections::BTreeSet<_>>(),
-            std::collections::BTreeSet::from(["//"])
-        );
-
-        // Native root source still selects the root native package.
-        let root_source =
-            AnchoredSystemPathBuf::try_from(["src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR))?;
-        let PackageMapping::Packages(mapped) =
-            DefaultPackageChangeMapper::new(&graph).detect_package(&root_source)
-        else {
-            panic!("expected the root native package to own its source");
-        };
-        assert_eq!(
-            mapped
                 .iter()
-                .map(|(package, _)| package.name.as_str())
-                .collect::<std::collections::BTreeSet<_>>(),
-            std::collections::BTreeSet::from(["root-app"])
+                .find(|(package, _)| package.name.as_str() == "root-app")
+                .map(|(package, reason)| (package.path.clone(), reason.clone())),
+            Some((
+                AnchoredSystemPathBuf::default(),
+                PackageInclusionReason::FileChanged { file: root_source }
+            ))
         );
 
         Ok(())
