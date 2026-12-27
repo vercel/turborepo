@@ -59,6 +59,10 @@ pub struct SymlinkAlias {
     /// True when the link may point at a directory whose descendant files
     /// cannot be enumerated from the changed path.
     pub descendants: bool,
+    /// True when the link lives under a path excluded from default hashing
+    /// (such as `node_modules` or a Git-ignored path). Only explicit input
+    /// patterns should match such aliases.
+    pub ignored: bool,
 }
 
 pub struct SymlinkIndex {
@@ -75,6 +79,7 @@ pub struct SymlinkIndex {
     /// their ancestor directories, mapped to logical links that traverse them.
     conservative_links: HashMap<String, Vec<String>>,
     link_paths: HashSet<String>,
+    ignored_links: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
     /// select tasks conservatively rather than silently drop an alias.
@@ -96,9 +101,38 @@ impl SymlinkIndex {
             lexical_targets: HashSet::new(),
             conservative_links: HashMap::new(),
             link_paths: HashSet::new(),
+            ignored_links: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
         };
+        let mut visible_links = HashSet::new();
+        let mut visible_builder = ignore::WalkBuilder::new(root.as_std_path());
+        visible_builder
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .parents(false)
+            .require_git(false)
+            .follow_links(false);
+        visible_builder.filter_entry(|entry| {
+            let name = entry.file_name();
+            name != OsStr::new(".git") && name != OsStr::new("node_modules")
+        });
+        for entry in visible_builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            if let Ok(relative) = entry.path().strip_prefix(root.as_std_path())
+                && let Some(link_rel) = unix_relative(relative)
+            {
+                visible_links.insert(link_rel);
+            }
+        }
         let mut builder = ignore::WalkBuilder::new(root.as_std_path());
         builder
             .hidden(false)
@@ -126,6 +160,10 @@ impl SymlinkIndex {
                 index.ambiguous = true;
                 continue;
             };
+            index.link_paths.insert(link_rel.clone());
+            if !visible_links.contains(&link_rel) {
+                index.ignored_links.insert(link_rel.clone());
+            }
             let mut intermediates = Vec::new();
             let resolved = resolve_symlink_target(
                 root.as_std_path(),
@@ -146,7 +184,6 @@ impl SymlinkIndex {
             }
             match resolved {
                 Ok(Some((target, lexical))) => {
-                    index.link_paths.insert(link_rel.clone());
                     if lexical {
                         index.lexical_targets.insert(target.clone());
                     }
@@ -187,10 +224,11 @@ impl SymlinkIndex {
                 let alias = SymlinkAlias {
                     path: link.clone(),
                     descendants: true,
+                    ignored: self.ignored_links.contains(link),
                 };
-                if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
+                if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                     aliases.push(alias.clone());
-                    if queued.insert(alias.path.clone()) {
+                    if !alias.ignored && queued.insert(alias.path.clone()) {
                         queue.push_back((alias.path, Vec::new(), true));
                     }
                 }
@@ -220,20 +258,23 @@ impl SymlinkIndex {
                 next_used.sort();
                 let lexical = self.lexical_targets.contains(&key);
                 for link in links {
+                    let ignored = self.ignored_links.contains(link);
                     let alias = if rest.is_empty() {
                         SymlinkAlias {
                             path: link.clone(),
                             descendants: true,
+                            ignored,
                         }
                     } else {
                         SymlinkAlias {
                             path: format!("{link}/{}", rest.join("/")),
                             descendants: carry_descendants || lexical,
+                            ignored,
                         }
                     };
-                    if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
+                    if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert(alias.path.clone()) {
+                        if !alias.ignored && queued.insert(alias.path.clone()) {
                             queue.push_back((alias.path, next_used.clone(), alias.descendants));
                         }
                     }
@@ -260,13 +301,15 @@ impl SymlinkIndex {
                 next_used.push(target.clone());
                 next_used.sort();
                 for link in links {
+                    let ignored = self.ignored_links.contains(link);
                     let alias = SymlinkAlias {
                         path: link.clone(),
                         descendants: true,
+                        ignored,
                     };
-                    if seen_aliases.insert((alias.path.clone(), true)) {
+                    if seen_aliases.insert((alias.path.clone(), true, alias.ignored)) {
                         aliases.push(alias.clone());
-                        if queued.insert(alias.path.clone()) {
+                        if !alias.ignored && queued.insert(alias.path.clone()) {
                             queue.push_back((alias.path, next_used.clone(), true));
                         }
                     }
@@ -396,9 +439,44 @@ impl CompiledEffectiveInputs {
                 .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
     }
 
+    /// Whether explicit declared input patterns could match some path below
+    /// `dir`. Package-default inputs are excluded, for links under paths that
+    /// default hashing ignores.
+    pub fn matches_explicit_descendants_of(&self, dir: &str) -> bool {
+        self.declared.startup.patterns_may_match_descendants_of(dir)
+            || self.declared.jit.patterns_may_match_descendants_of(dir)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
+    }
+
     /// Whether `file` matches the task's declared inputs.
     pub fn matches_declared(&self, file: &str, package: &str, package_prefix: &str) -> bool {
         file_matches_compiled_inputs(file, package, package_prefix, &self.declared)
+    }
+
+    /// Whether `file` matches explicit declared input patterns without the
+    /// package-default fallback.
+    pub fn matches_declared_explicit(
+        &self,
+        file: &str,
+        package: &str,
+        package_prefix: &str,
+    ) -> bool {
+        let location = if package.is_empty() || file.starts_with(package_prefix) {
+            Location::InPackage
+        } else {
+            Location::OutsidePackage
+        };
+        self.declared.startup.matches_explicit(file, location)
+            || self.declared.jit.matches_explicit(file, location)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.matches(file, location))
     }
 
     /// Whether `file` matches the task's independently tracked outputs.
@@ -694,7 +772,22 @@ impl ModeGlobs {
             || (any_match(&self.walked, file_path) && !any_match(&self.walk_exclusions, file_path))
     }
 
+    fn matches_explicit(&self, file_path: &str, location: Location) -> bool {
+        if location == Location::OutsidePackage && !self.reaches_outside_package {
+            return false;
+        }
+        self.walk_matches(file_path)
+    }
+
+    fn excluded_at(&self, dir: &str) -> bool {
+        any_match(&self.walk_exclusions, dir)
+            || any_match(&self.walk_exclusions, &format!("{dir}/"))
+    }
+
     fn may_match_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        if self.excluded_at(dir) {
+            return false;
+        }
         let dir_covers_package = package.is_empty()
             || dir == package
             || dir.starts_with(package_prefix)
@@ -706,6 +799,9 @@ impl ModeGlobs {
     }
 
     fn patterns_may_match_descendants_of(&self, dir: &str) -> bool {
+        if self.excluded_at(dir) {
+            return false;
+        }
         self.inclusion_patterns
             .iter()
             .any(|pattern| pattern_may_match_under(pattern, dir))
@@ -928,6 +1024,9 @@ impl ExactGlobs {
     }
 
     fn may_match_descendants_of(&self, dir: &str) -> bool {
+        if any_match(&self.exclusions, dir) || any_match(&self.exclusions, &format!("{dir}/")) {
+            return false;
+        }
         self.inclusion_patterns
             .iter()
             .any(|pattern| pattern_may_match_under(pattern, dir))

@@ -144,23 +144,34 @@ pub fn match_tasks_against_changed_files(
         for (file_unix, tracked_change, aliases) in &expanded_changed {
             let matches = compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change)
                 || aliases.iter().any(|alias| {
-                    compiled.matches_declared(&alias.path, &pkg_str, &pkg_prefix_slash)
+                    let declared = if alias.ignored {
+                        compiled.matches_declared_explicit(&alias.path, &pkg_str, &pkg_prefix_slash)
+                    } else {
+                        compiled.matches_declared(&alias.path, &pkg_str, &pkg_prefix_slash)
+                    };
+                    let descendants = alias.descendants
+                        && if alias.ignored {
+                            compiled.matches_explicit_descendants_of(&alias.path)
+                        } else {
+                            compiled.matches_descendants_of(
+                                &alias.path,
+                                &pkg_str,
+                                &pkg_prefix_slash,
+                            )
+                        };
+                    declared
                         || (*tracked_change
                             && compiled.matches_tracked_output(&alias.path)
                             && symlinks
                                 .as_ref()
                                 .is_some_and(|index| index.alias_is_tracked(&alias.path)))
                         || (alias.descendants
-                            && ((*tracked_change
-                                && compiled.matches_tracked_output_descendants_of(&alias.path)
-                                && symlinks
-                                    .as_ref()
-                                    .is_some_and(|index| index.alias_is_tracked(&alias.path)))
-                                || compiled.matches_descendants_of(
-                                    &alias.path,
-                                    &pkg_str,
-                                    &pkg_prefix_slash,
-                                )))
+                            && *tracked_change
+                            && compiled.matches_tracked_output_descendants_of(&alias.path)
+                            && symlinks
+                                .as_ref()
+                                .is_some_and(|index| index.alias_is_tracked(&alias.path)))
+                        || descendants
                 });
             if matches {
                 matched.insert(task_id.clone(), (*file_unix).to_owned());
@@ -1000,6 +1011,145 @@ mod tests {
         assert!(
             result.contains_key(&task),
             "explicit node_modules link must match its target: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_inputs_ignore_symlink_under_node_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "app", "node_modules", "data"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["shared", "schema.json"])
+                .as_std_path(),
+            "{}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../shared/schema.json",
+            root.join_components(&["packages", "app", "node_modules", "data", "schema.json"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task.clone(), TaskDefinition::default())]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["shared/schema.json"]),
+        )
+        .unwrap();
+        assert!(
+            !result.contains_key(&task),
+            "default inputs must not follow ignored node_modules links: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excluded_file_alias_does_not_select_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["shared", "config.json"])
+                .as_std_path(),
+            "{}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/config.json",
+            root.join_components(&["packages", "app", "config.json"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["**", "!config.json"], true))]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["shared/config.json"]),
+        )
+        .unwrap();
+        assert!(
+            !result.contains_key(&task),
+            "an excluded alias must not select the task: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tracked_output_link_unfollowable_retarget_keeps_identity() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["old"]).as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["old", "bundle.js"]).as_std_path(),
+            "old",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../old", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "app", "dist"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args([
+                    "-c",
+                    "user.email=task-graph-test@example.com",
+                    "-c",
+                    "user.name=Task Graph Test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let mut def = def_with_inputs(&["src/**"], false);
+        def.outputs = TaskOutputs {
+            inclusions: vec!["dist/**/*.js".to_string()],
+            exclusions: Vec::new(),
+        };
+        let engine = make_engine(&[(task.clone(), def)]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "an unfollowable tracked output link must keep its identity: {result:?}"
         );
     }
 
