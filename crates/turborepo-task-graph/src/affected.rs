@@ -143,22 +143,21 @@ pub fn match_tasks_against_changed_files(
         };
         if has_explicit_inputs {
             let patterns = compiled_inputs[compiled_idx].explicit_probe_patterns();
-            let literal_paths: Vec<String> = patterns
+            let literal_paths: Vec<(String, String)> = patterns
                 .iter()
                 .filter(|pattern| !pattern_has_glob_meta(pattern))
-                .map(|pattern| unescape_literal_path(pattern))
+                .map(|pattern| (pattern.to_string(), unescape_literal_path(pattern)))
                 .collect();
-            for literal in &literal_paths {
+            for (_, literal) in &literal_paths {
                 scan_ignored_literals.push(literal.clone());
             }
             for pattern in patterns {
                 if !pattern_has_glob_meta(pattern) {
                     continue;
                 }
-                let unescaped = unescape_literal_path(pattern);
                 if literal_paths
                     .iter()
-                    .any(|literal| unescaped == format!("{literal}/**"))
+                    .any(|(raw, _)| pattern == format!("{raw}/**"))
                 {
                     continue;
                 }
