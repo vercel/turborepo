@@ -86,6 +86,7 @@ pub fn match_tasks_against_changed_files(
     let mut glob_cache = GlobCache::default();
     let mut tasks: Vec<(TaskId<'static>, String, String, usize, bool)> = Vec::new();
     let mut scan_ignored_roots: Vec<String> = Vec::new();
+    let mut scan_ignored_literals: Vec<String> = Vec::new();
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
@@ -136,10 +137,14 @@ pub fn match_tasks_against_changed_files(
         };
         if has_explicit_inputs {
             for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
-                scan_ignored_roots.push(scan_root_for_pattern(
-                    pkg_dep_graph.repo_root().as_std_path(),
-                    pattern,
-                ));
+                if pattern.contains(['*', '?', '[', '{']) {
+                    scan_ignored_roots.push(scan_root_for_pattern(
+                        pkg_dep_graph.repo_root().as_std_path(),
+                        pattern,
+                    ));
+                } else {
+                    scan_ignored_literals.push(pattern.to_string());
+                }
             }
         }
         tasks.push((
@@ -197,7 +202,13 @@ pub fn match_tasks_against_changed_files(
     } else {
         scan_ignored_roots.sort();
         scan_ignored_roots.dedup();
-        let mut symlinks = SymlinkIndex::new(pkg_dep_graph.repo_root(), &scan_ignored_roots);
+        scan_ignored_literals.sort();
+        scan_ignored_literals.dedup();
+        let mut symlinks = SymlinkIndex::new(
+            pkg_dep_graph.repo_root(),
+            &scan_ignored_roots,
+            &scan_ignored_literals,
+        );
         symlinks.mark_relevant_links(&is_relevant, &link_suffixes);
         let mut expanded = Vec::with_capacity(changed_unix.len());
         for (file, tracked) in &changed_unix {

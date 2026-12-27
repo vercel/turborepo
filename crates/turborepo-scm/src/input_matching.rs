@@ -96,7 +96,7 @@ impl SymlinkIndex {
     /// cycles or targets outside the repository, are skipped rather than
     /// making unrelated tasks look affected. Unrepresentable or unreadable
     /// links mark the index ambiguous so callers fall back conservatively.
-    pub fn new(root: &AbsoluteSystemPath, scan_roots: &[String]) -> Self {
+    pub fn new(root: &AbsoluteSystemPath, scan_roots: &[String], literal_paths: &[String]) -> Self {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
         let mut index = Self {
@@ -159,6 +159,36 @@ impl SymlinkIndex {
                 let path = root.as_std_path().join(relative);
                 if path.is_dir() {
                     walk_roots.push(path);
+                }
+            }
+        }
+        for literal in literal_paths {
+            let full = root.as_std_path().join(literal);
+            if std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_dir()) {
+                if seen_roots.insert(literal.clone()) {
+                    walk_roots.push(full);
+                }
+            }
+            let mut current = root.as_std_path().to_path_buf();
+            let mut relative = String::new();
+            for part in literal
+                .split('/')
+                .filter(|part| !part.is_empty() && *part != ".")
+            {
+                if part == ".." {
+                    break;
+                }
+                current.push(part);
+                if relative.is_empty() {
+                    relative.push_str(part);
+                } else {
+                    relative.push('/');
+                    relative.push_str(part);
+                }
+                if std::fs::symlink_metadata(&current)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    candidate_links.insert(relative.clone());
                 }
             }
         }
