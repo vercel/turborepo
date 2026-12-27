@@ -2073,7 +2073,7 @@ fn workspace_test_inputs_follow_harnesses() {
                 &before,
                 &after,
                 &format!("acme#test:{group}"),
-                owner == "all" || owner == group,
+                owner == "all" || owner == group || (group == "doc" && path.ends_with(".rs")),
                 path,
             );
         }
@@ -2087,9 +2087,16 @@ fn workspace_test_inputs_follow_harnesses() {
             );
             assert_command_success(&query, "query affected test groups");
             let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+            let mut names: Vec<_> = result["data"]["affectedTasks"]["withDependencies"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["fullName"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
             assert_eq!(
-                result["data"]["affectedTasks"]["withDependencies"]["items"],
-                serde_json::json!([{"fullName":"acme#test:integration"}]),
+                names,
+                ["acme#test:doc", "acme#test:integration"],
                 "{result}"
             );
         }
@@ -2142,9 +2149,8 @@ fn workspace_test_inputs_preserve_explicit_and_build_script_reads() {
             "{}",
             task["taskId"]
         );
-        assert_eq!(
+        assert!(
             inputs["crates/app/tests/smoke.rs"].is_string(),
-            task["taskId"] != "acme#test:doc",
             "{}",
             task["taskId"]
         );
