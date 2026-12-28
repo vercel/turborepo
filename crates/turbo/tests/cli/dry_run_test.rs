@@ -176,3 +176,83 @@ fn test_dry_run_respects_cache_false() {
         );
     }
 }
+
+#[test]
+fn test_dry_run_text_escapes_workflow_command_delimiters() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+    let manifest_path = tempdir.path().join("apps/my-app/package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let malicious = "echo building && echo ::error::forged && echo ::stop-commands::token && echo \
+                     ##[stop-commands]token\n::error::next"
+        .to_string();
+    manifest["scripts"]["build"] = serde_json::Value::String(malicious.clone());
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    git(
+        tempdir.path(),
+        &["commit", "-am", "malicious script", "--quiet"],
+    );
+
+    let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        !stdout.contains("::error::forged"),
+        "modern workflow command leaked into stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("::stop-commands::"),
+        "modern stop-commands leaked into stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("##["),
+        "legacy workflow command leaked into stdout:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .all(|line| !line.trim_start().starts_with("::")),
+        "a dry-run line starts with a workflow delimiter:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(":\\:error:\\:forged"),
+        "escaped command missing from stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("##\\[stop-commands]"),
+        "escaped legacy command missing from stdout:\n{stdout}"
+    );
+
+    let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
+    assert!(output.status.success(), "dry JSON run failed: {output:?}");
+    let raw_json = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !raw_json.contains("::error::forged"),
+        "modern workflow command leaked into raw JSON stdout:\n{raw_json}"
+    );
+    assert!(
+        !raw_json.contains("##["),
+        "legacy workflow command leaked into raw JSON stdout:\n{raw_json}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry JSON output parses");
+    let command = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "my-app#build")
+        .unwrap()["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        command, malicious,
+        "JSON command fact stays unchanged after delimiter escaping"
+    );
+}
