@@ -2,6 +2,8 @@
 //! simple doc prose; keep tokens, runnable doctests, and macro-visible
 //! doc comments. Malformed or position-sensitive files never match.
 
+use std::collections::HashSet;
+
 use turborepo_trace_core::lexkit::brackets::Matches;
 
 use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
@@ -130,31 +132,30 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
 
 fn sensitive(src: &[u8], t: &[Tok]) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
-    let mut aliases: Vec<&[u8]> = Vec::new();
+    let mut aliases: HashSet<&[u8]> = HashSet::new();
+    let mut in_use = false;
     for i in 0..t.len() {
-        if !matches!(word(i), Some(b"line") | Some(b"column"))
-            || !word(i + 1).is_some_and(|w| w == b"as")
+        if t[i].is_punct(b';') || t[i].is_punct(b'}') {
+            in_use = false;
+            continue;
+        }
+        if word(i) == Some(b"use") {
+            in_use = true;
+            continue;
+        }
+        if in_use
+            && matches!(word(i), Some(b"line") | Some(b"column"))
+            && word(i + 1).is_some_and(|w| w == b"as")
+            && let Some(alias) = word(i + 2)
+            && alias != b"_"
         {
-            continue;
-        }
-        let Some(alias) = word(i + 2) else {
-            continue;
-        };
-        if alias == b"_" {
-            continue;
-        }
-        let in_use = (0..i)
-            .rev()
-            .take_while(|&j| !t[j].is_punct(b';') && !t[j].is_punct(b'}'))
-            .any(|j| word(j) == Some(b"use"));
-        if in_use {
-            aliases.push(alias);
+            aliases.insert(alias);
         }
     }
     t.iter().enumerate().any(|(i, _)| {
         let name = word(i);
         let positional = matches!(name, Some(b"line") | Some(b"column"))
-            || name.is_some_and(|name| aliases.contains(&name));
+            || name.is_some_and(|name| aliases.contains(name));
         name == Some(b"track_caller")
             || (positional
                 && t.get(i + 1).is_some_and(|y| y.is_punct(b'!'))
