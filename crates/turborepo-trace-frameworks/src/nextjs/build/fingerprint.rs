@@ -172,7 +172,6 @@ pub(crate) fn hash_hex(bytes: &[u8]) -> String {
     format!("{:032x}", xxh3_128(bytes))
 }
 
-/// Hash of a set of lines (sorted, deduplicated).
 pub(crate) fn hash_set<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     let set: BTreeSet<&str> = items.into_iter().collect();
     let mut buf = String::new();
@@ -183,8 +182,6 @@ pub(crate) fn hash_set<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     hash_hex(buf.as_bytes())
 }
 
-/// Files that index every route: never part of a route, never followed.
-// Invariant: a literal pattern, compiled by the unit tests.
 #[allow(clippy::expect_used)]
 fn is_global_index(rel: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -201,30 +198,21 @@ fn is_global_index(rel: &str) -> bool {
     .is_match(rel)
 }
 
-/// The hash token in the name of an output file, if it has one.
-// Invariant: a literal pattern, compiled by the unit tests.
 #[allow(clippy::expect_used)]
 fn name_token(rel: &str) -> Option<&str> {
     static RES: OnceLock<Vec<Regex>> = OnceLock::new();
     let res = RES.get_or_init(|| {
         [
-            // Turbopack static chunk, and its runtime chunk.
             r"^(?:turbopack-)?([a-z0-9_~-]{12,14})\.(?:js|css)$",
-            // Turbopack server chunk.
             r"[-_.]([a-z0-9_~-]{13})\._\.js$",
             r"_([a-z0-9_~-]{13})\.js$",
-            // webpack.
             r"(?:^|[-.])([0-9a-f]{16,20})\.(?:js|css)$",
-            // static/media.
             r"\.([0-9a-f]{8})\.[a-z0-9]+$",
         ]
         .iter()
         .map(|r| Regex::new(r).expect("regex"))
         .collect()
     });
-    // Only where bundlers put hashed names: a page file named like a hash
-    // (`server/pages/ subscriptions.js`) must not turn an ordinary word into a
-    // placeholder.
     if !["static/", "server/chunks/", "server/edge/"]
         .iter()
         .any(|p| rel.starts_with(p))
@@ -236,11 +224,9 @@ fn name_token(rel: &str) -> Option<&str> {
         .find_map(|re| re.captures(base))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
-        // A hash has a digit; `static/chunks/main-app-util.js` does not.
         .filter(|t| t.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// The stack of a thread that parses chunks (reserved, not committed).
 const SPLIT_STACK: usize = 512 << 20;
 
 /// How many times the name of a module is refined with the names of the modules
@@ -254,7 +240,6 @@ const SPLIT_STACK: usize = 512 << 20;
 /// rounds flagged the same routes.)
 pub const ROUNDS: usize = 1;
 
-/// The debug id a file ends with (`//# debugId=<uuid>`), if any.
 fn debug_id(build: &NextBuild, rel: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(build.dist.join(rel)).ok()?;
@@ -272,15 +257,12 @@ fn debug_id(build: &NextBuild, rel: &str) -> Option<Vec<u8>> {
     (id.len() >= 32).then_some(id)
 }
 
-/// Replaces everything in an output file that is not its own content.
 pub(crate) struct Normalizer {
     ac: Option<AhoCorasick>,
     replacements: Vec<Vec<u8>>,
 }
 
 impl Normalizer {
-    // Invariant: literal patterns; building fails only past size limits far above
-    // these.
     #[allow(clippy::expect_used)]
     pub(crate) fn new(build: &NextBuild, volatile: &[(String, String)]) -> Normalizer {
         let mut pats: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -290,7 +272,6 @@ impl Normalizer {
                 pats.push((p, r.as_bytes().to_vec()));
             }
         };
-        // Declared volatile values first: on equal matches the earlier pattern wins.
         for (name, value) in volatile {
             if value.len() >= 6 {
                 add(
@@ -300,7 +281,6 @@ impl Normalizer {
                 );
             }
         }
-        // The build id: raw, regex-escaped, and regex-escaped inside JSON.
         let id = &build.build_id;
         if id.len() >= 6 {
             for v in [id.clone(), id.replace('-', "\\-"), id.replace('-', "\\\\-")] {
@@ -311,9 +291,6 @@ impl Normalizer {
         if root.len() > 1 {
             add(root.as_bytes().to_vec(), "<ROOT>", &mut pats);
         }
-        // The paths the build itself recorded: the app directory where it ran (the
-        // output may have been moved since) and the tracing root above it,
-        // which traced paths of a monorepo start with.
         if let Some(v) = build
             .read("required-server-files.json")
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -336,7 +313,6 @@ impl Normalizer {
                 }
             }
         }
-        // Debug ids: one per file that has one, and the same id inside the file.
         for f in &build.files {
             if f.ends_with(".js")
                 && let Some(id) = debug_id(build, f)
@@ -368,11 +344,8 @@ impl Normalizer {
         }
     }
 
-    // Invariant: a literal pattern, compiled by the unit tests.
     #[allow(clippy::expect_used)]
     pub(crate) fn apply(&self, bytes: &[u8]) -> Vec<u8> {
-        // A source map reference names a file that is not output of a route (maps are
-        // not read), with a hash of its own.
         static MAPS: OnceLock<regex::bytes::Regex> = OnceLock::new();
         let maps = MAPS.get_or_init(|| {
             regex::bytes::Regex::new(r"(?m)^(?://[#@]|/\*#) ?sourceMappingURL=[^\n]*$")
@@ -383,16 +356,12 @@ impl Normalizer {
             Some(ac) => ac.replace_all_bytes(&bytes, &self.replacements),
             None => bytes.into_owned(),
         };
-        // A chunk that a manifest names but the output does not hold (a route's
-        // loadable manifest lists such names): a hashed name like the others,
-        // with no file to take the name from.
         static NAMES: OnceLock<regex::bytes::Regex> = OnceLock::new();
         let names = NAMES.get_or_init(|| {
             regex::bytes::Regex::new(r"(?-u)static/chunks/([a-z0-9_~-]{12,14})\.(js|css)\b")
                 .expect("regex")
         });
         let bytes = match names.replace_all(&bytes, |c: &regex::bytes::Captures<'_>| {
-            // A hash has a digit, as in `name_token`.
             if c[1].iter().any(u8::is_ascii_digit) {
                 let mut v = b"static/chunks/<F>.".to_vec();
                 v.extend_from_slice(&c[2]);
@@ -404,8 +373,6 @@ impl Normalizer {
             std::borrow::Cow::Borrowed(_) => bytes,
             std::borrow::Cow::Owned(v) => v,
         };
-        // Action ids the server reference manifest does not list (a function that is
-        // registered but not exported): 42 hex digits, salted like the others.
         static ACTIONS: OnceLock<regex::bytes::Regex> = OnceLock::new();
         let actions = ACTIONS
             .get_or_init(|| regex::bytes::Regex::new(r"(?-u)\b[0-9a-f]{42}\b").expect("regex"));
@@ -420,11 +387,7 @@ struct Ctx<'a> {
     build: &'a NextBuild,
     opts: &'a FingerprintOptions,
     norm: Normalizer,
-    /// Per file: its own-content hash and, for split chunks, its module
-    /// entries.
     hashes: HashMap<String, (String, Option<Vec<String>>)>,
-    /// The module entries of every chunk that could be split
-    /// ([`Ctx::split_chunks`]).
     entries: HashMap<String, Vec<String>>,
     refs: HashMap<String, Vec<String>>,
     notes: BTreeSet<String>,
@@ -438,16 +401,11 @@ fn is_text(rel: &str) -> bool {
     .any(|e| rel.ends_with(e))
 }
 
-/// Whether `rel` is where Turbopack writes chunks.
 fn is_chunk_path(rel: &str) -> bool {
     rel.ends_with(".js") && (rel.starts_with("static/chunks/") || rel.starts_with("server/chunks/"))
 }
 
 impl Ctx<'_> {
-    /// Splits every chunk into modules and gives each module an entry: its id
-    /// and a hash of its canonical text (see [`super::modules`]).
-    // Invariant: spawning fails only when the OS has no threads left; spawning fails only when the
-    // OS has no threads left, and a join fails only when the worker panicked, which this re-raises.
     #[allow(clippy::expect_used)]
     fn split_chunks(&mut self) {
         use super::modules::{self, Chunk};
@@ -506,14 +464,6 @@ impl Ctx<'_> {
                 }
             }
         }
-        // A module id is not content: it is derived from what identifies the module (a
-        // path, or for a generated module text that holds values of this build), and it
-        // differs between builds of one source (see `super::modules`). Where an id is
-        // referenced, a name made from the target's text stands instead: the hash of
-        // its text with every id as one placeholder, refined [`ROUNDS`] times
-        // with the names of the modules it references. (An id defined in
-        // several chunks, as a module shared by two bundles is, stands for all
-        // its definitions.)
         let mut defs: HashMap<&str, Vec<&str>> = HashMap::new();
         for (_, c) in &chunks {
             for m in &c.modules {
@@ -539,8 +489,6 @@ impl Ctx<'_> {
             let next = describe(&|id| names.get(id).cloned());
             names = next;
         }
-        // Diagnostic: TURBO_TRACE_DEBUG_FP_DUMP=<dir> writes every chunk's entries with
-        // the text each one hashes, to compare two builds module by module.
         let dump = turborepo_trace_core::debug::var_os("FP_DUMP").map(std::path::PathBuf::from);
         for (rel, c) in &chunks {
             let mut entries: Vec<String> = Vec::new();
@@ -569,8 +517,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// References to other output files in the text of `rel`.
-    // Invariant: a literal pattern, compiled by the unit tests.
     #[allow(clippy::expect_used)]
     fn refs(&mut self, rel: &str) -> Vec<String> {
         if let Some(r) = self.refs.get(rel) {
@@ -606,8 +552,6 @@ impl Ctx<'_> {
         v
     }
 
-    /// The files reachable from `seeds` through references, without the global
-    /// indexes.
     fn closure(&mut self, seeds: impl IntoIterator<Item = String>) -> BTreeSet<String> {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut stack: Vec<String> = seeds.into_iter().collect();
@@ -667,8 +611,6 @@ impl Ctx<'_> {
         for f in files {
             let hash = match &f.hash {
                 Some(h) => h.clone(),
-                // No hash in the trace (webpack): first-party files are read, library files
-                // count by path (their versions change through the lockfile).
                 None if !f.path.contains("node_modules/") => {
                     match self.build.fs.read(self.build.project.join(&f.path)) {
                         Ok(b) => hash_hex(&b),
@@ -710,7 +652,6 @@ impl Ctx<'_> {
             .collect();
         let mut client_seeds: Vec<String> = r.client_files.clone();
         if r.kind == BuildRouteKind::Page {
-            // Static files a server chunk names (asset URLs, stylesheets).
             client_seeds.extend(sclo.iter().filter(|f| f.starts_with("static/")).cloned());
         }
         let cclo = self.closure(client_seeds);
@@ -760,9 +701,7 @@ impl Ctx<'_> {
     }
 }
 
-/// [`super::modules::resolve`] with owned replacements.
 fn resolve_with(text: &str, name: &dyn Fn(&str) -> Option<String>) -> String {
-    // The replacements are short-lived strings: collect them, then borrow.
     let mut ids = super::modules::integers(text);
     if ids.is_empty() {
         return text.to_string();
@@ -776,7 +715,6 @@ fn resolve_with(text: &str, name: &dyn Fn(&str) -> Option<String>) -> String {
     super::modules::resolve(text, |id| found.get(id).map(String::as_str))
 }
 
-/// Config keys that hold paths, ids or derived data of the build, not behavior.
 const CONFIG_SKIP: &[&str] = &[
     "configFile",
     "configFileName",
@@ -802,7 +740,6 @@ fn strip_keys(v: &Value, skip: &[&str]) -> Value {
     }
 }
 
-/// The project directory relative to the nearest ancestor that has `.git`.
 fn app_dir(build: &NextBuild) -> Option<String> {
     let mut dir = build.project.as_path();
     loop {
@@ -825,8 +762,6 @@ impl Fingerprint {
     }
 }
 
-/// The files under `<project>/public` with their content hashes, and whether
-/// the walk was complete.
 fn public_files(build: &NextBuild) -> (BTreeMap<String, String>, bool) {
     let dir = build.project.join("public");
     let mut out = BTreeMap::new();
@@ -1019,7 +954,6 @@ mod tests {
         );
         assert_eq!(a, b);
         assert!(!String::from_utf8_lossy(&a).contains("sourceMappingURL"));
-        // 40 hex digits (a commit id) and 64 (a SHA-256) are content.
         for other in [
             "3fb02e6eb114885be677f1e60ee17c8da0e4c3ad",
             "130de9dbc1d647f48a41d0f7067622d1591d0de92e9efb5a3681a813c72a2b85",
@@ -1031,8 +965,6 @@ mod tests {
 
     #[test]
     fn a_chunk_name_without_a_file_is_not_content() {
-        // A loadable manifest can name a chunk that is not among the output files: no
-        // pattern comes from a file then, and the name is a hash all the same.
         let n = Normalizer {
             ac: None,
             replacements: Vec::new(),
@@ -1040,7 +972,6 @@ mod tests {
         let a = n.apply(br#"{"500001":{"id":500001,"files":["static/chunks/0ab1cdefgh2ij.js"]}}"#);
         let b = n.apply(br#"{"500001":{"id":500001,"files":["static/chunks/9zy8xwvuts7rq.js"]}}"#);
         assert_eq!(a, b);
-        // Another kind of file, another module and a name that is a word are content.
         for other in [
             r#"{"500001":{"id":500001,"files":["static/chunks/0ab1cdefgh2ij.css"]}}"#,
             r#"{"500002":{"id":500002,"files":["static/chunks/0ab1cdefgh2ij.js"]}}"#,

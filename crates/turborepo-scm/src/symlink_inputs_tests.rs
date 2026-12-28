@@ -319,7 +319,6 @@ fn workspace_links_under_node_modules_are_not_followed() {
         let mut names: Vec<_> = wildcard.keys().map(|path| path.as_str()).collect();
         names.sort();
         assert_eq!(names, ["package.json", "src/a.test.ts"], "backend {mode}");
-        // `$TURBO_DEFAULT$` alongside the glob reads the Git index as well.
         let scm = if mode == 2 {
             SCM::Manual(crate::FileHashMode::ContentOnly)
         } else {

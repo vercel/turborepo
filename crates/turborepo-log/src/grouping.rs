@@ -399,7 +399,6 @@ mod tests {
 
         handle.finish(TaskResult::Success);
 
-        // No group markers in passthrough
         assert!(sink.group_begins.lock().unwrap().is_empty());
         assert!(sink.group_ends.lock().unwrap().is_empty());
         assert_eq!(
@@ -420,17 +419,14 @@ mod tests {
         handle.task_output(OutputChannel::Stdout, b"building...\n");
         handle.task_output(OutputChannel::Stderr, b"warning: unused var\n");
 
-        // Nothing reached the sink yet
         assert!(sink.events.lock().unwrap().is_empty());
         assert!(sink.output_chunks.lock().unwrap().is_empty());
 
         handle.finish(TaskResult::Success);
 
-        // Now everything flushed
         assert_eq!(sink.events.lock().unwrap().len(), 1);
         assert_eq!(sink.output_chunks.lock().unwrap().len(), 2);
 
-        // Group markers were emitted
         let begins = sink.group_begins.lock().unwrap();
         assert_eq!(begins.len(), 1);
         assert_eq!(begins[0], ("web#build".to_string(), false));
@@ -472,8 +468,6 @@ mod tests {
             OutputLogs::Full,
         );
 
-        // The status reaches the sink before the task's output does, so a
-        // grouped run does not report a cache hit only once it finished.
         {
             let task_events = sink.task_events.lock().unwrap();
             assert_eq!(task_events.len(), 1);
@@ -628,7 +622,6 @@ mod tests {
             }
         }
 
-        // Unclaimed stdin comes back alive.
         let (_sink, layer) = setup(GroupingMode::Passthrough);
         let handle = layer.task_with_label("web#dev", "web:dev");
         let dropped = Arc::new(AtomicBool::new(false));
@@ -639,7 +632,6 @@ mod tests {
         drop(returned);
         assert!(dropped.load(Ordering::SeqCst));
 
-        // Claimed stdin records the canonical task_id, not the display label.
         struct ClaimSink(Mutex<Option<(String, Box<dyn std::io::Write + Send>)>>);
         impl LogSink for ClaimSink {
             fn emit(&self, _event: &LogEvent) {}
@@ -688,7 +680,6 @@ mod tests {
         let (sink, layer) = setup(GroupingMode::Grouped);
         let handle = layer.task("web#build");
 
-        // Finish without emitting anything
         handle.finish(TaskResult::CacheHit);
 
         assert!(sink.group_begins.lock().unwrap().is_empty());
@@ -723,7 +714,6 @@ mod tests {
 
     #[test]
     fn concurrent_grouped_flushes_do_not_interleave() {
-        // Use an ordering counter to verify serialization
         let order = Arc::new(AtomicUsize::new(0));
         let order_clone = order.clone();
 
@@ -765,19 +755,16 @@ mod tests {
         h1.task_output(OutputChannel::Stdout, b"a-output");
         h2.task_output(OutputChannel::Stdout, b"b-output");
 
-        // Finish sequentially to verify lock serialization
         h1.finish(TaskResult::Success);
         h2.finish(TaskResult::Success);
 
         let log = sink.log.lock().unwrap();
         assert_eq!(log.len(), 4);
 
-        // First task's begin/end must be adjacent (not interleaved)
         assert_eq!(log[0].2, "begin");
         assert_eq!(log[1].2, "end");
         assert_eq!(log[0].1, log[1].1);
 
-        // Second task's begin/end must be adjacent
         assert_eq!(log[2].2, "begin");
         assert_eq!(log[3].2, "end");
         assert_eq!(log[2].1, log[3].1);

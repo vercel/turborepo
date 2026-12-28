@@ -1,91 +1,3 @@
-//! Who consumes a package that a tool's configuration names.
-//!
-//! A `package.json` dependency edit selects the consumers of the dependency
-//! ([`crate::configdiff`]). Most are import edges. A config file can also name
-//! a package in a string, and what that string does depends on the field that
-//! holds it: Next.js *transpiles* the packages of `transpilePackages` when a
-//! module imports them, and jest *loads* the package of `testEnvironment` for
-//! every test. This module reads where a config names a package and says which
-//! of three answers applies.
-//!
-//! # The three answers
-//!
-//! | Answer | Meaning | What is selected |
-//! |---|---|---|
-//! | [`Named::Importers`] | the field tells the tool how to treat the package's files *when a module loads them* | nothing beyond the nodes that load the package (its importers; the tool's build task reaches them like every other task does) |
-//! | [`Named::Readers`] | the tool loads the package itself, or the role of the string is not one of the fields below | everything an edit of the config file would select: the nodes with an edge to it (a runner's tests through their `config` edge, tasks, importers) and the nodes that have it as an input (the jest tests of a `next/jest` project) |
-//! | `None` | the file is not the config of a tool whose readers the graph knows (Babel, SWC, PostCSS, ESLint, ...) | the caller keeps "consumers are not known": the manifest stays a whole-file change |
-//!
-//! [`Named::Readers`] is always sound for a config whose readers the graph
-//! knows: a string in a config file can only act through a tool that reads that
-//! file. It is the fallback for every position this module does not recognize,
-//! a config that does not parse included. [`Named::Importers`] needs an
-//! argument per field.
-//!
-//! # The fields that are decided, and why
-//!
-//! A *field* is a path of plain property keys from the outermost object literal
-//! that holds the string (`experimental.optimizePackageImports[]`), read where
-//! it is written. The exported value is not evaluated: a real config hands its
-//! object to wrappers (`withPlugin(nextConfig)`), and the meaning of a key of
-//! the tool's own schema does not depend on them. A list may be put together
-//! from array literals: `[...].concat(more)`, `[...].filter(keep)`, `cond ?
-//! [...] : [...]`, `a || [...]` and `[...other, ...[...]]` hold the strings of
-//! those literals as elements, or leave them out. One binding is followed: a
-//! list that initializes a `const` (also joined: `const names =
-//! [...].join('|')`) is in the fields in which the variable is used, as the
-//! value, spread, or inside a template that is an element of the field (``
-//! transformIgnorePatterns: [`/node_modules/(?!(${names})/)`] ``); every use of
-//! the variable must be such a use, and the variable must not be exported. A
-//! string in any other position (a call argument, a variable used elsewhere, a
-//! function body) is not a field.
-//!
-//! **`next.config.*`** (Next.js; `next/jest` reads the same file):
-//!
-//! | Field | What Next.js does with it | Answer |
-//! |---|---|---|
-//! | `transpilePackages[]` | the bundler compiles the files of these packages instead of taking them as they are; `next/jest` leaves them out of `transformIgnorePatterns`, so the SWC transform runs on their files when a test loads them ([docs](https://nextjs.org/docs/app/api-reference/config/next-config-js/transpilePackages), `next/src/build/jest/jest.ts`) | importers |
-//! | `serverExternalPackages[]`, `experimental.serverComponentsExternalPackages[]` | the server bundle leaves `require` of these packages to Node ([docs](https://nextjs.org/docs/app/api-reference/config/next-config-js/serverExternalPackages)); `next/jest` does not read it | importers |
-//! | `experimental.optimizePackageImports[]` | imports of these packages are rewritten to the modules they use ([docs](https://nextjs.org/docs/app/api-reference/config/next-config-js/optimizePackageImports)); `next/jest` does not read it | importers |
-//! | `modularizeImports.<package>` (the key) and its `transform` | import statements of that package are rewritten in the importing file; `next/jest` hands the table to the transform, which applies it to files that import the package | importers |
-//! | `experimental.swcPlugins[][]` and every other position | a plugin runs on every file the compiler handles, and `next/jest` hands the list to the transform of every test file; elsewhere the role is not known | readers |
-//!
-//! **`jest.config.*`** ([configuration](https://jestjs.io/docs/configuration)):
-//!
-//! | Field | What jest does with it | Answer |
-//! |---|---|---|
-//! | `transformIgnorePatterns[]` (also under `projects[]`) | a file whose path matches is not transformed; the pattern is consulted for a file when a test loads it | importers |
-//! | everything else (`transform`, `preset`, `testEnvironment`, `setupFiles`, `resolver`, `runner`, `snapshotSerializers`, `moduleNameMapper`, ...) | loaded for every test of the project. `moduleNameMapper` is here too: jest applies it to every module it loads, the files of dependencies included, whose requests the graph does not record | readers |
-//!
-//! **`vitest.config.*`, `vite.config.*`, `vitest.workspace.*`**
-//! ([vitest](https://vitest.dev/config/), [vite](https://vite.dev/config/)):
-//!
-//! | Field | What the tool does with it | Answer |
-//! |---|---|---|
-//! | `test.deps.inline[]`, `test.server.deps.inline[]`, `test.server.deps.external[]`, `test.deps.optimizer.{web,ssr}.{include,exclude}[]`, `optimizeDeps.{include,exclude}[]`, `ssr.noExternal[]`, `ssr.external[]` (also under `test.projects[]` / `projects[]`) | whether a dependency's files go through Vite's pipeline or are loaded natively, decided for a file when something loads it | importers |
-//! | everything else (`test.environment`, `test.setupFiles`, `resolve.alias`, `resolve.dedupe`, plugins and their options, ...) | loaded or applied for every test. `resolve.dedupe` is here: it redirects the imports of every package of the test's module graph to the project's copy, also from files of other packages | readers |
-//!
-//! Why "importers" is enough for those fields: a test can observe the version
-//! of a package only by loading one of its files. A file of the repository that
-//! loads it has an edge to it and is seeded by the manifest diff. A third-party
-//! package that loads it does so through its own dependency, which the lockfile
-//! diff reports for the importer. The field changes how the tool treats those
-//! files once they are loaded, not who loads them.
-//!
-//! An import of the package in the config (`import { withPlugin } from
-//! 'plugin'`, `require('plugin')`) is an edge of the graph: the config is one
-//! of the package's importers and is seeded as such by the caller, like any
-//! other file, and it counts as changed for the nodes that read its values
-//! without loading it ([`crate::configdiff::config_imports`]).
-//!
-//! These rules are argued from each tool's documentation and source, for jest,
-//! `next/jest` and vitest: when a package is bumped to a version that behaves
-//! differently, every test whose result changes must be selected.
-//! `crates/turborepo-trace/tests/affected_depcfg.rs` pins every field.
-//! `TURBO_TRACE_DEBUG_CONFIG_NAMES=0` turns them off: a package named by one of
-//! these configs then has unknown consumers again, except for a runner config,
-//! which is seeded whole.
-
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
@@ -100,29 +12,18 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::configdiff::{Named, mention_at};
 
-/// Whether the per-field rules are on (`TURBO_TRACE_DEBUG_CONFIG_NAMES=0` turns
-/// them off).
 pub(crate) fn enabled() -> bool {
     turborepo_trace_core::debug::var_os("CONFIG_NAMES").is_none_or(|v| v != "0")
 }
 
-/// The tools whose config readers the graph knows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tool {
-    /// `next.config.*`: a node that the app's build tasks read, and a content
-    /// input of the jest tests of a `next/jest` project.
     Next,
-    /// `jest.config.*`: every test of the project has a `jest:config` edge to
-    /// it.
     Jest,
-    /// `vitest.config.*`, `vite.config.*`, `vitest.workspace.*`: every test of
-    /// the project has a `vitest:config` edge to it.
     Vite,
 }
 
 impl Tool {
-    /// The tool that reads the config file named `file` (a base name), if it is
-    /// one whose readers the graph knows.
     pub(crate) fn of(file: &str) -> Option<Tool> {
         let code = |f: &str, stem: &str| {
             f.strip_prefix(stem).is_some_and(|ext| {
@@ -146,9 +47,6 @@ impl Tool {
         }
     }
 
-    /// The fields of this tool's config whose packages only their importers
-    /// consume (see the module docs). `[]` is an array element, `{}` a
-    /// property key.
     fn importer_fields(self) -> &'static [&'static str] {
         match self {
             Tool::Next => &[
@@ -176,7 +74,6 @@ impl Tool {
         }
     }
 
-    /// Prefixes under which the same fields are written per project.
     fn project_prefixes(self) -> &'static [&'static str] {
         match self {
             Tool::Next => &[],
@@ -185,8 +82,6 @@ impl Tool {
         }
     }
 
-    /// Whether `field` is one of [`Tool::importer_fields`], directly or per
-    /// project. A `*` segment of a field stands for any one key.
     fn importers(self, field: &str) -> bool {
         let is = |field: &str| {
             self.importer_fields().iter().any(|f| {
@@ -209,34 +104,19 @@ impl Tool {
     }
 }
 
-/// Where one string of a config module is written.
 enum Place {
-    /// The specifier of an import, a re-export, `require(...)` or
-    /// `import(...)`.
     Import,
-    /// A field: the property path from the outermost object or array literal.
     Field(String),
-    /// Anything else, with the innermost property name for display, if any.
     Other(String),
-    /// An element of the list that initializes the `const` of this name (also
-    /// through `.join(...)`, `.concat(...)`, `.filter(...)`): where the
-    /// variable is used decides.
     Binding(String),
 }
 
-/// The place of a string literal with the span `lit` below `ancestors`
-/// (outermost first; see the module docs). With `list`, `lit` is the span of an
-/// expression that stands for a list of strings (a reference to a variable that
-/// holds one).
 fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
     let mut path: Vec<&str> = if list { vec!["[]"] } else { Vec::new() };
     let mut child = lit;
     let mut broken = false;
-    // The array literal below was spread into the next one: its elements are that
-    // one's.
     let mut spread = false;
     for (i, kind) in ancestors.iter().rev().enumerate() {
-        // Some versions of the visitor enter the literal itself.
         if matches!(
             kind,
             AstKind::StringLiteral(_) | AstKind::IdentifierReference(_)
@@ -244,8 +124,6 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
         {
             continue;
         }
-        // Whether the list built so far is still a list of the same elements one level
-        // up.
         let list = path.last() == Some(&"[]");
         let _ = i;
         match kind {
@@ -257,11 +135,8 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
             | AstKind::ObjectExpression(_) => {}
             AstKind::ArrayExpression(_) if spread => spread = false,
             AstKind::ArrayExpression(_) => path.push("[]"),
-            // `[...list]`: the elements of a list, in the enclosing list. A template that
-            // holds the list (`(?!${names.join('|')})`) is one string of the enclosing list.
             AstKind::SpreadElement(_) if list && !spread => spread = true,
             AstKind::TemplateLiteral(_) if list => spread = true,
-            // `const names = [...]`: the uses of the variable decide.
             AstKind::VariableDeclarator(d)
                 if list
                     && path.len() == 1
@@ -270,8 +145,6 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
                         |k| matches!(k, AstKind::VariableDeclaration(v) if v.kind.is_const()),
                     ) =>
             {
-                // Not exported (`export const`): another module could use it. A name in an
-                // export list is a use like any other.
                 let exported = ancestors
                     .iter()
                     .rev()
@@ -282,11 +155,8 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
                     _ => Place::Other("[]".to_owned()),
                 };
             }
-            // `cond ? list : other`, `list || other`: the list or nothing of it.
             AstKind::ConditionalExpression(c) if list && c.test.span() != child => {}
             AstKind::LogicalExpression(_) if list => {}
-            // `list.concat(more)` and `list.filter(keep)` hold elements of `list`, and
-            // `other.concat(list)` holds every element of `list`.
             AstKind::StaticMemberExpression(m)
                 if list
                     && m.object.span() == child
@@ -299,7 +169,6 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
                             || (m.property.name == "concat"
                                 && c.arguments.iter().any(|a| a.span() == child))) =>
             {
-                // A joined list is one string: an element of a list, or part of a template.
                 if matches!(&c.callee, Expression::StaticMemberExpression(m)
                     if c.callee.span() == child && m.property.name == "join")
                 {
@@ -360,18 +229,12 @@ fn place(ancestors: &[AstKind<'_>], lit: Span, list: bool) -> Place {
     Place::Field(path.join("."))
 }
 
-/// Finds the place of every string literal that holds one of the offsets.
 struct Finder<'a, 'o> {
     stack: Vec<AstKind<'a>>,
-    /// The byte offsets looked for, sorted.
     offsets: &'o [usize],
-    /// Per offset found inside a string literal: its place.
     found: Vec<(usize, Place)>,
-    /// Every reference to a variable, with its place as a list of strings.
     uses: Vec<(String, Place)>,
-    /// The names variable declarators bind.
     declared: Vec<String>,
-    /// The module names `eval`.
     eval: bool,
 }
 
@@ -393,7 +256,6 @@ impl<'a> Visit<'a> for Finder<'a, '_> {
     }
 
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        // A direct `eval` can use a variable without naming it.
         self.eval |= it.name == "eval";
         self.uses
             .push((it.name.to_string(), place(&self.stack, it.span, true)));
@@ -407,11 +269,6 @@ impl<'a> Visit<'a> for Finder<'a, '_> {
     }
 }
 
-/// Who consumes the package that the config file `file` (a base name of a
-/// [`Tool`]'s config) with the text `src` names by one of `needles` (the
-/// package name, and the short names the tool accepts for it). `links`: the
-/// config has an edge to the package, so its import specifiers are accounted
-/// for by the caller.
 pub(crate) fn named(tool: Tool, file: &str, src: &[u8], needles: &[&str], links: bool) -> Named {
     let whole = |why: &str| Named::Readers(vec![why.to_owned()]);
     let Ok(text) = std::str::from_utf8(src) else {
@@ -427,7 +284,6 @@ pub(crate) fn named(tool: Tool, file: &str, src: &[u8], needles: &[&str], links:
     }
     offsets.sort_unstable();
     offsets.dedup();
-    // JSON is parsed as a parenthesized expression.
     let json = file.ends_with(".json");
     let (code, shift) = if json {
         (std::borrow::Cow::Owned(format!("({text}\n)")), 1usize)
@@ -470,15 +326,12 @@ pub(crate) fn named(tool: Tool, file: &str, src: &[u8], needles: &[&str], links:
             continue;
         }
         let Some(i) = finder.found.iter().position(|(o, _)| *o == at) else {
-            // A template, a regular expression, an identifier: not a field.
             if !readers.iter().any(|r| r == "outside a string") {
                 readers.push("outside a string".to_owned());
             }
             continue;
         };
         let found = match finder.found.swap_remove(i).1 {
-            // A list in a variable: one binding is followed. Every use of the variable
-            // must put the list into a field only importers consume.
             Place::Binding(name) => {
                 let uses: Vec<&Place> = finder
                     .uses
@@ -555,8 +408,6 @@ mod tests {
         Named::Readers(fields.iter().map(|s| (*s).to_owned()).collect())
     }
 
-    /// An app config built in steps: an object literal in a variable, handed to
-    /// wrappers of several packages before it is exported.
     const WRAPPED: &str = r#"
 import path from 'node:path';
 import { withPlugin } from 'plugin/next';
@@ -616,8 +467,6 @@ export default config;
             next(WRAPPED, "md-render"),
             importers(&["transpilePackages[]"])
         );
-        // The lists the value is put together from: a `concat` argument under a
-        // condition, a spread list inside it.
         assert_eq!(
             next(WRAPPED, "prod-only"),
             importers(&["transpilePackages[]"])
@@ -638,8 +487,6 @@ export default config;
             next(WRAPPED, "legacy-native"),
             importers(&["experimental.serverComponentsExternalPackages[]"])
         );
-        // The key of `modularizeImports`, and the rewritten specifier that names the
-        // same package.
         assert_eq!(
             next(WRAPPED, "lodash-lib"),
             importers(&[
@@ -651,22 +498,16 @@ export default config;
 
     #[test]
     fn every_other_position_is_read_by_the_tool() {
-        // A compiler plugin runs on every file.
         assert_eq!(
             next(WRAPPED, "swc-plugin-x"),
             readers(&["experimental.swcPlugins[][]"])
         );
-        // A field this module does not decide.
         assert_eq!(next(WRAPPED, "loader-pkg"), readers(&["images.loaderFile"]));
-        // The same key outside the config's own nesting (an argument of a call).
         assert_eq!(
             next(WRAPPED, "late-lib"),
             readers(&["optimizePackageImports[]"])
         );
-        // Not a field at all.
         for src in [
-            // A variable that something else uses too, that is exported, or that is
-            // declared twice.
             "const list = ['pkg'];\nconsole.log(list);\nexport default { transpilePackages: list \
              };",
             "const list = ['pkg'];\nexport default { transpilePackages: list, env: { L: \
@@ -703,7 +544,6 @@ export default config;
                 next(src, "pkg")
             );
         }
-        // Lists put together in ways that keep the elements.
         for src in [
             "export default { transpilePackages: ['pkg'].concat(more) };",
             "export default { transpilePackages: base.concat(['pkg']) };",
@@ -719,7 +559,6 @@ export default config;
                 "{src}"
             );
         }
-        // One binding is followed.
         for src in [
             "const list = ['pkg'];\nexport default { transpilePackages: list };",
             "const list = ['pkg', 'other'];\nexport default withX({ transpilePackages: [...list, \
@@ -733,7 +572,6 @@ export default config;
                 "{src}"
             );
         }
-        // A string that says `eval` is not a call of it; a call is.
         assert_eq!(
             next(
                 "const csp = \"script-src 'unsafe-eval'\";\nconst list = ['pkg'];\nexport default \
@@ -750,26 +588,22 @@ export default config;
             ),
             Named::Readers(_)
         ));
-        // Named by a variable nothing uses: no field holds it.
         assert_eq!(
             next("const list = ['pkg'];\nexport default {};", "pkg"),
             importers(&[])
         );
-        // TypeScript wrappers are transparent.
         let ts = "export default { transpilePackages: (['pkg'] as string[]).concat(more) } \
                   satisfies Config;";
         assert_eq!(
             named(Tool::Next, "next.config.ts", ts.as_bytes(), &["pkg"], false),
             importers(&["transpilePackages[]"])
         );
-        // A string of one decided field and one other use: the other use decides.
         let both = "export default { transpilePackages: ['pkg'], env: { X: 'pkg' } };";
         assert_eq!(next(both, "pkg"), readers(&["env.X"]));
     }
 
     #[test]
     fn imports_and_comments() {
-        // An import is an edge: with the edge in the graph it is the caller's business.
         let linked = |name| {
             named(
                 Tool::Next,
@@ -783,7 +617,6 @@ export default config;
         assert_eq!(linked("@acme/other"), importers(&[]));
         assert_eq!(linked("inspector-pkg"), importers(&[]));
         assert!(matches!(next(WRAPPED, "plugin"), Named::Readers(_)));
-        // A re-export is an edge too.
         let src = "export { helper } from 'pkg/helper';\nexport default {};";
         assert_eq!(
             named(
@@ -795,16 +628,13 @@ export default config;
             ),
             importers(&[])
         );
-        // `require.resolve` and other calls are not imports.
         let src = "module.exports = { x: require.resolve('pkg') };";
         assert!(matches!(
             named(Tool::Next, "next.config.js", src.as_bytes(), &["pkg"], true),
             Named::Readers(_)
         ));
-        // Only a comment names it.
         let src = "// pkg used to be transpiled\nexport default { transpilePackages: ['other'] };";
         assert_eq!(next(src, "pkg"), importers(&[]));
-        // Part of a longer name is no mention.
         assert_eq!(next(WRAPPED, "tweet"), importers(&[]));
     }
 
@@ -828,8 +658,6 @@ export default config;
             jest(src, "jest.config.json"),
             importers(&["transformIgnorePatterns[]"])
         );
-        // The usual way to write the list of packages that are let through the
-        // transform.
         for src in [
             "const esModules = ['pkg', 'other'].join('|');\nmodule.exports = { \
              transformIgnorePatterns: [`/node_modules/(?!${esModules})`] };",

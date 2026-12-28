@@ -44,7 +44,6 @@ impl CliCommand for GetMfePort {
     async fn run(self, base: RunCtx, _event: CommandEventBuilder) -> Result<i32, CliError> {
         let port = get_port_for_current_package(&base).await?;
 
-        // Output just the port number
         turborepo_stdio::stdoutln!("{}", port);
 
         Ok(0)

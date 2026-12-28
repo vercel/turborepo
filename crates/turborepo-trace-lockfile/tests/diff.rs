@@ -1,6 +1,3 @@
-//! Diff scenarios on small inline lockfiles.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_lockfile::{
@@ -207,8 +204,6 @@ fn remove_dependency() {
     assert!(lib.affected.is_empty());
 }
 
-/// The same lockfile with entries reordered, keys requoted, flow mappings
-/// expanded, 4-space indentation, comments and CRLF line endings.
 const BASE_REFORMATTED: &str = "# reformatted by hand\r
 snapshots:\r
     react@18.3.1:\r
@@ -263,7 +258,6 @@ fn reorder_and_reformat_is_stable() {
     let b = pnpm(BASE_REFORMATTED);
     assert_eq!(a, b);
     assert!(diff(&a, &b).is_empty());
-    // A real change diffs identically whichever formatting each side uses.
     let bumped = edit(BASE, &[("2.1.2", "2.1.1"), ("ms212", "ms211")]);
     let bumped_reformatted = edit(BASE_REFORMATTED, &[("2.1.2", "2.1.1"), ("ms212", "ms211")]);
     assert_eq!(
@@ -300,7 +294,6 @@ fn peer_suffix_change() {
         ["react-dom@18.3.1(react@18.3.1)", "react@18.3.1"]
     );
     let a = d.affected_packages();
-    // react-dom's own content is unchanged; only its peer moved.
     assert_eq!(set(&a.identity_changed), ["react@18.3.0"]);
     assert_eq!(
         set(&a.closure_changed),
@@ -367,7 +360,6 @@ const NPM_NESTED: &str = r#"{
 
 #[test]
 fn npm_hoisting_move_is_not_an_identity_change() {
-    // The root drops `b@2`, so npm hoists `b@1` from under `a` to the top level.
     let new = r#"{
   "lockfileVersion": 3,
   "packages": {
@@ -380,7 +372,7 @@ fn npm_hoisting_move_is_not_an_identity_change() {
     let new = parse(LockfileKind::Npm, new).unwrap();
     let d = diff(&old, &new);
     assert_eq!(d.removed, ["node_modules/a/node_modules/b"]);
-    assert_eq!(d.changed.len(), 2, "{:?}", d.changed); // a: edge target id; b: version 2 -> 1
+    assert_eq!(d.changed.len(), 2, "{:?}", d.changed);
     let a = d.affected_packages();
     assert!(a.identity_changed.is_empty(), "{a:?}");
     assert!(a.closure_changed.is_empty(), "{a:?}");
@@ -447,9 +439,6 @@ b@^1.0.0:
     assert_eq!(set(&a.closure_changed), ["a@1.0.0", "b@1.0.2"]);
 }
 
-/// Three projects share one runner version in two peer variants. `packages/c`
-/// declares no `dom` of its own, so pnpm puts it on a variant that another
-/// project needs.
 const PEER_VARIANTS: &str = "\
 lockfileVersion: '9.0'
 
@@ -520,10 +509,6 @@ snapshots:
       dom: 27.1.0
 ";
 
-/// The real case: a lockfile change elsewhere moves a project whose manifest is
-/// untouched to another, already existing peer variant of its test runner. No
-/// package is added, removed or changed, and the project now runs its tests in
-/// another DOM implementation.
 #[test]
 fn importer_moved_to_an_existing_peer_variant() {
     let new =
@@ -544,20 +529,15 @@ fn importer_moved_to_an_existing_peer_variant() {
     assert!(a.identity_changed.is_empty(), "{a:?}");
     assert!(a.closure_changed.is_empty(), "{a:?}");
     assert!(!d.is_empty());
-    // Only the project that moved is touched.
     let paths: Vec<&str> = d.importers.iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths, ["packages/c"]);
     let c = importer(&d, "packages/c");
     assert_eq!(c.status, ImporterStatus::Present);
-    // The runner is the same package (`changed` is about identity) with another
-    // closure.
     assert!(c.changed.is_empty(), "{:?}", c.changed);
     assert_eq!(c.affected, ["runner"]);
     assert!(diff(&pnpm(&new), &pnpm(&new)).is_empty());
 }
 
-/// A package that keeps its id while one of its edges moves to another existing
-/// variant has a changed closure, and so has every importer that depends on it.
 #[test]
 fn package_edge_moved_to_an_existing_peer_variant() {
     let new = edit(
@@ -579,9 +559,6 @@ fn package_edge_moved_to_an_existing_peer_variant() {
     assert_eq!(importer(&d, "packages/b").affected, ["plugin"]);
 }
 
-/// A peer suffix that only names more of the same packages is not a change: the
-/// variant a project uses got a longer id (another peer became visible in the
-/// key) and resolves to exactly the packages it resolved to before.
 #[test]
 fn renamed_peer_variant_with_the_same_closure_is_unchanged() {
     let new = PEER_VARIANTS.replace("4.1.9(dom@27.1.0)", "4.1.9(dom@27.1.0)(extra@1.0.0)");
@@ -594,8 +571,6 @@ fn renamed_peer_variant_with_the_same_closure_is_unchanged() {
     assert!(d.importers.is_empty(), "{:?}", d.importers);
 }
 
-/// Dependency cycles (pnpm records them between peers) do not hide or invent a
-/// change.
 #[test]
 fn closures_with_cycles() {
     let old = "\
@@ -653,8 +628,6 @@ snapshots:
       leaf: 2.0.0
 ";
     assert!(diff(&pnpm(old), &pnpm(old)).is_empty());
-    // Deep in the cycle, `b` moves to the other variant of `x`: `a` and `b` keep
-    // their ids and identities, and the root's `a` now unfolds to another tree.
     let new = edit(
         old,
         &[(

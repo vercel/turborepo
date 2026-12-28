@@ -34,8 +34,6 @@ pub fn matching(snapshot: &Snapshot, lock: &Lock) -> Result<(), super::Error> {
             .get(id)
             .map(|tool| tool.declarations.as_slice())
             .unwrap_or(&[]);
-        // Provenance is a set. Include both added and removed locations, so
-        // removing a declaration still names the original file/field.
         for declaration in current
             .iter()
             .filter(|d| !previous.contains(d))

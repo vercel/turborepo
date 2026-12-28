@@ -157,8 +157,6 @@ fn fixture(
                 "affectedUsingTaskInputs": task_inputs.0,
                 "filterUsingTasks": task_inputs.1
             },
-            // Neither configured exclusions nor narrow task inputs may override
-            // the managed lock's default-global status.
             "globalDependencies": ["!turbo.lock"],
             "tasks": {"build": {"inputs": ["src/**"], "outputs": []}}
         })
@@ -312,7 +310,6 @@ fn committed_setup_lock_changes_select_all_packages_in_both_modes() {
         write_lock(&dir, Some(&store), 'b');
         commit(&dir, "Update setup lock");
         assert_selection(&dir, &store, true, "HEAD~1", "HEAD");
-        // A managed repository with no changes still selects nothing.
         assert_selection(&dir, &store, false, "HEAD", "HEAD");
     }
 }
@@ -360,8 +357,6 @@ fn package_local_setup_lock_is_not_global() {
         let (_temp, dir, store) = dirs();
         fixture(&dir, Some(&store), true, task_inputs, true);
         fs::write(dir.join("packages/a/turbo.lock"), "local resolution\n").unwrap();
-        // Narrow task inputs exclude this package-local file. Package-level
-        // affectedness may select a, but must not select the unrelated b.
         let query = r#"{ affectedTasks(base: "HEAD") { items { fullName } } }"#;
         let output = run_turbo_with_env(
             &dir,

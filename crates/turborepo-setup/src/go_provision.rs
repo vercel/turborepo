@@ -108,9 +108,6 @@ impl GoPlan {
                 VarValue::Tree(TreeRef::new(AdapterId::Go.as_str(), "")),
             ),
         ]);
-        // Unix launchers set them for every invocation. A Windows `go.exe` is
-        // a hard link that relies on activation, which also gives it `GOROOT`
-        // to find its tree.
         let executables = if matches!(platform, Platform::WindowsX64 | Platform::WindowsArm64) {
             Export::files(&artifact.executables)
         } else {
@@ -165,15 +162,12 @@ impl GoPlan {
         transport: &GoTransport,
         preparation: crate::Preparation,
     ) -> Result<Option<PreparedGo>, Error> {
-        // Unix trees promote on Unix and Windows x64 trees only on native
-        // Windows; Windows arm64 stays unqualified, as for Node.
         if !crate::node_provision::promotable(&self.tool) {
             return Err(Error::UnsupportedTarget);
         }
         if !desired.contains(&self.tool) {
             return Err(Error::InventoryMismatch);
         }
-        // Fresh skips reuse, never validation of the complete desired cohort.
         let reusable = store.reusable_tree(&self.tool, desired)?.is_some();
         if preparation == crate::Preparation::IfNeeded && reusable {
             return Ok(None);
@@ -196,7 +190,6 @@ impl GoPlan {
                 turborepo_download::Limits::new(256 * 1024 * 1024, Duration::from_secs(300))?,
             )
             .await?;
-        // `from_lock` bound the format to the platform's official archive.
         let format = match self.artifact.format {
             lock::Format::TarGz => turborepo_archive::Format::TarGz,
             lock::Format::Zip => turborepo_archive::Format::Zip,

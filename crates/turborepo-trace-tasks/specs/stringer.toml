@@ -1,8 +1,3 @@
-# `stringer` / `enumer`: `stringer -type T[-output f] [-trimprefix x ...] [dir|files]`.
-# The package is the first positional directory (a `.go` file names its
-# directory), else the cwd. `-output` is the output, else `-type`'s first name
-# (lower-cased) plus the tool's suffix in the package. `enumer` has its own
-# suffix and toolchain.
 id = "stringer"
 programs = ["stringer", "enumer"]
 flags = ["-type", "-output", "-trimprefix", "-tags", "-transform", "-addprefix", "-comment"]

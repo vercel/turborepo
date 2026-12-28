@@ -1,5 +1,3 @@
-//! A tiny deterministic PRNG for input generation.
-
 /// xorshift64* generator. Deterministic for a given seed; not cryptographic.
 #[derive(Clone, Debug)]
 pub struct XorShift(u64);
@@ -54,7 +52,6 @@ impl XorShift {
     }
 }
 
-/// FNV-1a, used to derive per-language seeds.
 pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {

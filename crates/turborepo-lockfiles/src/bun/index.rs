@@ -1,5 +1,3 @@
-//! Package indexing for efficient lockfile lookups.
-
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
@@ -14,46 +12,25 @@ type StringRef = Arc<str>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PackageIndex {
-    /// Direct lookup by lockfile key (e.g., "lodash", "parent/dep")
     by_key: HashMap<StringRef, PackageEntry>,
 
-    /// Lookup by ident (e.g., "lodash@4.17.21")
-    /// Maps ident -> lockfile key
-    /// Multiple keys may map to the same ident (nested versions)
     by_ident: HashMap<StringRef, Vec<StringRef>>,
 
-    /// Workspace-scoped lookup for quick resolution
-    /// Maps (workspace_name, package_name) -> lockfile key
     workspace_scoped: HashMap<(StringRef, StringRef), StringRef>,
 
-    /// Bundled dependency lookup indexed by dependency name.
-    /// Maps dep_name -> `(parent_key, lockfile_key)` pairs sorted by
-    /// `parent_key` so `find_package()` resolves in O(1) while preserving
-    /// deterministic first-parent selection.
     bundled_by_name: HashMap<StringRef, Vec<(StringRef, StringRef)>>,
 
-    /// Nested/aliased entry lookup for version-spec fallback resolution.
-    /// Maps package name (from the entry's ident) -> lockfile keys that
-    /// contain '/' (nested or scoped top-level), excluding bundled deps and
-    /// workspace mappings. Keys within each bucket preserve the packages
-    /// map's sorted iteration order so lookups match a full scan.
     nested_by_name: HashMap<StringRef, Vec<StringRef>>,
 }
 
 impl PackageIndex {
-    /// Create a new package index from a packages map.
     pub(crate) fn new(packages: &super::Map<String, PackageEntry>) -> Self {
         use rayon::prelude::*;
 
-        /// Per-entry index inputs. Computing them (the deep entry clone,
-        /// key/ident parsing, string interning) is independent per entry, so
-        /// it runs in parallel; the maps are filled sequentially below in
-        /// `packages` order, so every bucket's order is unchanged.
         struct Prepared {
             key_ref: StringRef,
             entry: PackageEntry,
             ident_ref: StringRef,
-            // (parent, name) for keys nested under a parent.
             scoped: Option<(StringRef, StringRef)>,
             secondary: Secondary,
         }
@@ -68,14 +45,11 @@ impl PackageIndex {
             .par_iter()
             .with_min_len(64)
             .map(|&(key, entry)| {
-                // Index workspace-scoped packages
-                // Example: "workspace/package" -> ("workspace", "package")
                 let parsed_key = PackageKey::parse(key);
                 let scoped = parsed_key
                     .parent()
                     .map(|parent| (Arc::from(parent), Arc::from(parsed_key.name())));
 
-                // Index bundled dependencies and nested/aliased entries
                 let secondary = if key.contains('/') {
                     let is_bundled = entry
                         .info
@@ -86,9 +60,6 @@ impl PackageIndex {
                     if is_bundled {
                         Secondary::Bundled
                     } else {
-                        // Index non-bundled entries by their ident's package
-                        // name for find_matching_version's fallback search,
-                        // skipping workspace mappings the way that search does.
                         let ident = PackageIdent::parse(&entry.ident);
                         if ident.is_workspace() {
                             Secondary::None
@@ -151,7 +122,6 @@ impl PackageIndex {
             }
         }
 
-        // Sort by_ident vectors for deterministic selection (prefer workspace-scoped)
         for keys in by_ident.values_mut() {
             keys.sort();
         }
@@ -171,22 +141,16 @@ impl PackageIndex {
         }
     }
 
-    /// Get a package entry by lockfile key.
     #[cfg(test)]
     pub(crate) fn get_by_key(&self, key: &str) -> Option<&PackageEntry> {
         self.by_key.get(key)
     }
 
-    /// Returns the number of packages in the index.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.by_key.len()
     }
 
-    /// Get a package entry by ident (e.g., "lodash@4.17.21").
-    ///
-    /// If multiple keys map to the same ident, returns the first one
-    /// (which is typically the workspace-scoped one due to sorting).
     pub(crate) fn get_by_ident(&self, ident: &str) -> Option<(&str, &PackageEntry)> {
         let keys = self.by_ident.get(ident)?;
         let key = keys.first()?;
@@ -194,33 +158,20 @@ impl PackageIndex {
         Some((key.as_ref(), entry))
     }
 
-    /// Every lockfile key that installs `ident`, in key order.
-    ///
-    /// One ident can be installed at several keys, and the installations can
-    /// resolve their own nested dependencies differently.
     pub(crate) fn keys_for_ident(&self, ident: &str) -> &[StringRef] {
         self.by_ident.get(ident).map_or(&[], |keys| keys.as_slice())
     }
 
-    /// Get a workspace-scoped package entry.
-    ///
-    /// For example, get_workspace_scoped("web", "lodash") looks up
-    /// "web/lodash".
     pub(crate) fn get_workspace_scoped(
         &self,
         workspace: &str,
         package: &str,
     ) -> Option<&PackageEntry> {
-        // Use a temporary Arc for the lookup key
         let lookup_key = (Arc::from(workspace), Arc::from(package));
         let key = self.workspace_scoped.get(&lookup_key)?;
         self.by_key.get(key)
     }
 
-    /// Names of packages with a nested entry (`parent/name`) directly under
-    /// any of `parents`. These are the only names for which
-    /// [`Self::get_workspace_scoped`] and [`Self::find_package`] can return a
-    /// parent-specific entry when `parents` are the queried workspaces.
     pub(crate) fn names_scoped_under<'a>(
         &'a self,
         parents: &std::collections::HashSet<&str>,
@@ -232,10 +183,6 @@ impl PackageIndex {
             .collect()
     }
 
-    /// Get a bundled dependency entry.
-    ///
-    /// For example, get_bundled("parent", "dep") looks up "parent/dep" if it's
-    /// bundled.
     #[cfg(test)]
     pub(crate) fn get_bundled(&self, parent: &str, dep: &str) -> Option<&PackageEntry> {
         let entries = self.bundled_by_name.get(dep)?;
@@ -245,13 +192,6 @@ impl PackageIndex {
         self.by_key.get(&entries[idx].1)
     }
 
-    /// Iterate over nested/aliased entries whose ident's package name matches
-    /// `name`, in lockfile key order.
-    ///
-    /// Covers entries whose lockfile key contains '/' (nested or scoped
-    /// top-level), excluding bundled dependencies and workspace mappings —
-    /// the same set find_matching_version's fallback previously discovered by
-    /// scanning every package.
     pub(crate) fn nested_candidates(
         &self,
         name: &str,
@@ -263,16 +203,11 @@ impl PackageIndex {
             .filter_map(|key| self.by_key.get(key).map(|entry| (key.as_ref(), entry)))
     }
 
-    /// Find a package entry by name, searching in order:
-    /// 1. Workspace-scoped (if workspace provided)
-    /// 2. Top-level / hoisted
-    /// 3. Bundled dependencies
     pub(crate) fn find_package<'a>(
         &'a self,
         workspace: Option<&str>,
         name: &'a str,
     ) -> Option<(&'a str, &'a PackageEntry)> {
-        // Try workspace-scoped first
         if let Some(ws) = workspace {
             let lookup_key = (Arc::from(ws), Arc::from(name));
             if let Some(key) = self.workspace_scoped.get(&lookup_key)
@@ -282,12 +217,10 @@ impl PackageIndex {
             }
         }
 
-        // Try top-level
         if let Some(entry) = self.by_key.get(name) {
             return Some((name, entry));
         }
 
-        // Try bundled
         if let Some((_, key)) = self
             .bundled_by_name
             .get(name)
@@ -357,11 +290,9 @@ mod tests {
 
         let index = PackageIndex::new(&packages);
 
-        // Should find the entry
         let (_key, entry) = index.get_by_ident("lodash@4.17.21").unwrap();
         assert_eq!(entry.ident, "lodash@4.17.21");
 
-        // Should have both keys indexed
         let all_keys = index.keys_for_ident("lodash@4.17.21");
         assert_eq!(all_keys.len(), 2);
         assert!(all_keys.iter().any(|k| k.as_ref() == "lodash"));
@@ -382,14 +313,12 @@ mod tests {
 
         let index = PackageIndex::new(&packages);
 
-        // Workspace-scoped lookup
         let entry = index.get_workspace_scoped("web", "lodash").unwrap();
         assert_eq!(entry.ident, "lodash@4.17.21");
 
         let entry = index.get_workspace_scoped("@repo/ui", "react").unwrap();
         assert_eq!(entry.ident, "react@18.0.0");
 
-        // Non-existent workspace
         assert!(
             index
                 .get_workspace_scoped("nonexistent", "lodash")
@@ -408,33 +337,26 @@ mod tests {
 
         let index = PackageIndex::new(&packages);
 
-        // Bundled lookup
         let entry = index.get_bundled("parent", "bundled-dep").unwrap();
         assert_eq!(entry.ident, "bundled-dep@2.0.0");
 
-        // Non-existent bundled
         assert!(index.get_bundled("parent", "nonexistent").is_none());
     }
 
     #[test]
     fn test_package_index_nested_candidates() {
         let mut packages = Map::new();
-        // Top-level entry: not a nested candidate
         packages.insert("lodash".to_string(), create_test_entry("lodash@4.17.21"));
-        // Scoped top-level entry: key contains '/', so it is a candidate
         packages.insert("@babel/core".to_string(), create_test_entry("core@7.0.0"));
-        // Nested entries for the same name under different parents
         packages.insert(
             "web/lodash".to_string(),
             create_test_entry("lodash@4.17.20"),
         );
         packages.insert("app/lodash".to_string(), create_test_entry("lodash@3.0.0"));
-        // Bundled entry: excluded
         packages.insert(
             "parent/lodash".to_string(),
             create_bundled_entry("lodash@2.0.0"),
         );
-        // Workspace mapping: excluded
         packages.insert(
             "ws/lodash".to_string(),
             create_test_entry("lodash@workspace:packages/lodash"),
@@ -442,8 +364,6 @@ mod tests {
 
         let index = PackageIndex::new(&packages);
 
-        // Candidates come back in sorted lockfile-key order, matching a scan
-        // of the BTreeMap-backed packages section.
         let candidates: Vec<(&str, &str)> = index
             .nested_candidates("lodash")
             .map(|(key, entry)| (key, entry.ident.as_str()))
@@ -456,7 +376,6 @@ mod tests {
             ]
         );
 
-        // Scoped top-level entries are indexed by their ident's name
         let candidates: Vec<&str> = index
             .nested_candidates("core")
             .map(|(key, _)| key)
@@ -481,17 +400,14 @@ mod tests {
 
         let index = PackageIndex::new(&packages);
 
-        // Workspace-scoped takes priority
         let (key, entry) = index.find_package(Some("web"), "lodash").unwrap();
         assert_eq!(key, "web/lodash");
         assert_eq!(entry.ident, "lodash@4.17.20");
 
-        // Falls back to top-level if workspace not found
         let (key, entry) = index.find_package(Some("other"), "lodash").unwrap();
         assert_eq!(key, "lodash");
         assert_eq!(entry.ident, "lodash@4.17.21");
 
-        // Finds bundled dependencies
         let (key, entry) = index.find_package(None, "bundled").unwrap();
         assert_eq!(key, "parent/bundled");
         assert_eq!(entry.ident, "bundled@1.0.0");
@@ -500,8 +416,6 @@ mod tests {
     #[test]
     fn test_package_index_bundled_first_parent_selection() {
         let mut packages = Map::new();
-        // Full-key order places "a-b/shared" before "a/shared" ('-' < '/'),
-        // while parent order places "a" before "a-b" before "z-parent".
         packages.insert(
             "z-parent/shared".to_string(),
             create_bundled_entry("shared@3.0.0"),

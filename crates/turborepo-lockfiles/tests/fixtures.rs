@@ -1,6 +1,3 @@
-//! Every JavaScript lockfile fixture the repository keeps parses through the
-//! shared parser and normalizes into a view whose package edges resolve.
-
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},

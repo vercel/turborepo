@@ -175,8 +175,6 @@ fn exit_on_relayed_ctrl_c() -> Result<(), Error> {
     Ok(())
 }
 
-// Trusted internal fixture injection only: never a CLI flag, repo URL or env
-// override.
 #[cfg(all(
     test,
     any(
@@ -270,8 +268,6 @@ fn run_reporting(
         transports,
         host_config,
     } = services;
-    // Discovery reads files/Git metadata: no language-tool probes, environment
-    // config pipeline, graph, package manager detection, or local CLI handoff.
     let discovery = discovery(args, git)?;
     tracing::debug!("setup root: {}", discovery.root_path());
     if !discovery.flags().experimental_setup {
@@ -281,8 +277,6 @@ fn run_reporting(
 
     let request = setup_request(setup_args, turborepo_ci::is_ci())?;
     report.request(&request);
-    // Validate TURBO_SETUP_HOST_TOOLS early across all modes so unknown tool
-    // IDs fail fast before any lock, store, or network access.
     let host_config = match host_config {
         Some(config) => config,
         None => HostToolConfig::from_env()?,
@@ -304,8 +298,6 @@ fn run_reporting(
     if args.test_run {
         return Err(Error::NotImplemented);
     }
-    // Rust, Python and Go have managed setup adapters; a skip policy ignores
-    // their declarations. Managed run derives the same ecosystems.
     let ecosystems = effective::ecosystems(&discovery.flags(), discovery.policy());
     let skipped = |id: &ToolchainId| {
         plan.toolchain(id)
@@ -314,12 +306,8 @@ fn run_reporting(
     let javascript = plan
         .toolchain(&ToolchainId::JAVASCRIPT)
         .map_or(ToolPolicy::Skip, |t| t.tools.0);
-    // Preserve current workspace gating, with explicit policy skips disabling
-    // interpretation of that ecosystem's declarations.
     let snapshot = turborepo_setup::lock::Snapshot::capture_with(
         discovery.snapshot_root()?.as_std_path(),
-        // Python declarations are captured only when experimentalPythonWorkspaces
-        // is on; otherwise uv.toml/pyproject.toml are neither read nor locked.
         ecosystems,
     )?;
     if snapshot.previous_lock().is_some_and(|lock| {
@@ -341,8 +329,6 @@ fn run_reporting(
     for line in plan.report() {
         turborepo_stdio::stdoutln!("{line}");
     }
-    // Managed Rust's Windows linker is an external prerequisite: reported,
-    // never installed, and never a failure.
     #[cfg(windows)]
     if plan
         .toolchain(&ToolchainId::RUST)
@@ -354,8 +340,6 @@ fn run_reporting(
         msvc::report();
     }
     if javascript == ToolPolicy::Skip {
-        // The current snapshot has no JavaScript enable switch. Never provision
-        // JavaScript against an explicit skip while preparing a native cohort.
         if plan.all_tools_skipped() {
             if snapshot
                 .previous_lock()
@@ -377,14 +361,12 @@ fn run_reporting(
             ));
         }
     }
-    // Never silently: version-manager files are reported, not read as requests.
     if let Some(report) = turborepo_setup::version_managers::report(
         &snapshot.ignored_declarations(),
         snapshot.declarations(),
     ) {
         turborepo_stdio::stderrln!("{report}");
     }
-    // Decided before any download, so a missing ecosystem lockfile fails first.
     let dependencies = dependencies::Dependencies::select(&discovery, &plan, &snapshot, &request)?;
     let ecosystems = snapshot.ecosystems();
     let tool_store = transports
@@ -422,11 +404,6 @@ fn run_reporting(
         turborepo_stdio::stdoutln!("{report}");
         return Ok(output::Completed::Reported(0));
     }
-    // Offline setup reuses the trusted installation or trees already in the
-    // tool store; enabled dependencies then install offline from the native
-    // caches.
-    // Clone-local --no-lock runs only when every dependency is skipped
-    // (`validate`).
     let declared = snapshot.declarations();
     // `rustup toolchain install` still writes to the terminal, which a spinner
     // would draw over.
@@ -434,8 +411,6 @@ fn run_reporting(
     let preparing_message = format!("Preparing {}", ids.join(", "));
     let preparing = (!declared.contains_key(AdapterId::Rust.as_str()))
         .then(|| console.spinner(&preparing_message));
-    // Lock resolution only makes HTTP requests and runs before rustup, so it
-    // gets its own spinner when the preparing spinner is off.
     let lock_spinner = std::cell::RefCell::new(None);
     let lock_status = |message: Option<&str>| match (&preparing, message) {
         (Some(spinner), message) => spinner.set_message(message.unwrap_or(&preparing_message)),
@@ -482,8 +457,6 @@ fn run_reporting(
     console.tools(&tools).map_err(|source| {
         crate::commands::setup::Error::Io(turbopath::IoError::new("run_reporting", source))
     })?;
-    // Until turbo.lock is committed, every run repeats what the run that wrote
-    // it said. --no-lock ignores turbo.lock, so it never asks for a commit.
     let lock = tools.lock_written.or_else(|| {
         if request.lock == LockMode::NoLock {
             return None;
@@ -677,7 +650,6 @@ pub fn setup_for_tests(
         bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(origin)
             .map_err(|e| e.to_string())?,
     };
-    // Like run_with_policy, never telemetry. Binary tests run real Git.
     let console = output::Console::new(output::Style {
         mode: output::Mode::current(turborepo_ci::is_ci(), setup_args.verbose),
         color: ColorConfig::new(true),
@@ -774,7 +746,6 @@ mod tests {
                 .to_string()
                 .contains("including x64 turbo under emulation; use WSL")
         );
-        // x86, unknown, and an unanswered host query all fail closed.
         for host in [Some(0x014C), Some(0), None] {
             assert!(provision::windows_x64_platform(host).is_err(), "{host:?}");
         }
@@ -925,7 +896,6 @@ mod tests {
                 vec!["--plan"],
                 vec!["--check"],
                 vec!["--check", "--offline"],
-                // Native offline installs (`dependencies`).
                 vec!["--offline"],
                 vec!["--frozen", "--offline"],
                 vec!["--force", "--offline"],
@@ -963,8 +933,6 @@ mod tests {
                 Err(Error::Unsupported(Unsupported::OfflineUpdateLock))
             ));
         }
-        // --no-lock (#14486) cannot install locked dependencies; with
-        // dependencies skipped it still provisions.
         let no_lock = request(&["--no-lock"], false).unwrap();
         assert_eq!(no_lock.mode, Mode::Provision);
         assert!(matches!(

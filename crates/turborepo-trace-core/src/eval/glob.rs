@@ -7,9 +7,6 @@ use crate::{
     os::OsStrExt,
 };
 
-/// Visiting more than `limit * VISIT_BUDGET_FACTOR` directory entries without
-/// filling the match limit also truncates, so a pattern that matches little in
-/// a huge tree stays bounded.
 const VISIT_BUDGET_FACTOR: usize = 100;
 
 /// Suffix bytes past which the matcher is not built. Expansion reports
@@ -18,12 +15,8 @@ pub const MAX_GLOB_SUFFIX_BYTES: usize = 4_096;
 /// Suffix tokens (literal bytes and wildcards) past which the matcher is not
 /// built.
 pub const MAX_GLOB_SUFFIX_TOKS: usize = 512;
-/// Matcher work allowed per unit of the directory-visit budget. Charged for
-/// initialization, state clearing, epsilon closure and per-byte transitions,
-/// not only for visited entries.
 const WORK_PER_VISIT: usize = 256;
 
-/// Shared expansion work. `left == 0` means stop.
 struct Work {
     left: usize,
 }
@@ -69,18 +62,12 @@ pub enum Expansion {
     Refused(Refusal),
 }
 
-/// Pattern token: a literal byte or a wildcard that matches any run of bytes,
-/// including `/`.
-///
-/// Wildcards cross directory separators on purpose: an unknown expression may
-/// contain slashes, and over-approximating is the guiding principle.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Tok {
     Byte(u8),
     Star,
 }
 
-/// NFA over [`Tok`]s; states are positions `0..=toks.len()`.
 struct Matcher {
     toks: Vec<Tok>,
 }
@@ -91,7 +78,6 @@ impl Matcher {
     }
 
     fn start(&self, work: &mut Work) -> Option<Vec<bool>> {
-        // Matcher initialization: one slot per token, plus the accept state.
         if !work.charge(self.toks.len().saturating_add(1)) {
             return None;
         }
@@ -101,7 +87,6 @@ impl Matcher {
         Some(s)
     }
 
-    /// Epsilon closure: a star may match nothing.
     fn close(&self, s: &mut [bool], work: &mut Work) -> Option<()> {
         for i in 0..self.toks.len() {
             if !work.charge(1) {
@@ -115,7 +100,6 @@ impl Matcher {
     }
 
     fn step(&self, s: &[bool], input: &[u8], work: &mut Work) -> Option<Vec<bool>> {
-        // State clearing for the working copy.
         if !work.charge(s.len()) {
             return None;
         }
@@ -127,7 +111,6 @@ impl Matcher {
             }
             next.fill(false);
             for i in 0..self.toks.len() {
-                // One transition check per token per input byte.
                 if !work.charge(1) {
                     return None;
                 }
@@ -217,8 +200,6 @@ pub fn expand_with(
             Some(_) => Expansion::Refused(Refusal::LeadingWildcard),
         };
     };
-    // Split the first literal into the static directory and the start of the
-    // relative pattern.
     let (dir_part, rest_first) = match first.rfind('/') {
         Some(i) => (&first[..=i], &first[i + 1..]),
         None => ("", first.as_str()),
@@ -300,8 +281,6 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Walks `dir`, where `state` is the matcher state after the relative path
-    /// of `dir` (including its trailing `/`).
     fn dir(&mut self, dir: &Path, state: &[bool]) {
         let Some(listing) = self.fs.list(dir) else {
             return;
@@ -465,7 +444,6 @@ mod tests {
         let c = DirCache::new();
         let e = expand(&[lit("./locales/"), wild(), lit(".json")], r, &c, 1000);
         let (files, truncated) = rel(r, &e);
-        // Wildcards cross `/`, so sub/fr.json matches too (over-approximation).
         assert_eq!(
             files,
             ["locales/de.json", "locales/en.json", "locales/sub/fr.json"]
@@ -483,7 +461,6 @@ mod tests {
         let c = DirCache::new();
         let e = expand(&[lit("locales/e"), wild()], r, &c, 1000);
         assert_eq!(rel(r, &e).0, ["locales/en.json"]);
-        // No '/' in the literal: anchored at base_dir.
         let e = expand(&[lit("oth"), wild(), lit(".json")], r, &c, 1000);
         assert_eq!(rel(r, &e).0, ["other/x.json"]);
     }
@@ -549,10 +526,9 @@ mod tests {
         let c = DirCache::new();
         let e = expand(&[lit("./locales/sub/"), wild()], r, &c, 1000);
         assert_eq!(rel(r, &e).0, ["locales/sub/fr.json"]);
-        // `other/` cannot match `locales/...`, so it is never listed.
         let e = expand(&[lit("./l"), wild(), lit(".md")], r, &c, 1000);
         assert_eq!(rel(r, &e).0, ["locales/readme.md"]);
-        assert!(c.list(&r.join("other")).is_some()); // listing works when asked directly
+        assert!(c.list(&r.join("other")).is_some());
     }
 
     #[test]
@@ -607,7 +583,6 @@ mod tests {
         };
         assert!(truncated);
         assert!(matches.is_empty());
-        // A normal suffix still expands.
         let t = tree();
         let e = expand(
             &[lit("./locales/"), wild(), lit(".json")],

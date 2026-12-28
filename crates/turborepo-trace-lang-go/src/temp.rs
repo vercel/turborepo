@@ -52,31 +52,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::lex::{Kind, Tok, string_value};
 
-/// Values longer than this many tokens are not read.
 const MAX_VALUE_TOKENS: usize = 256;
 
-/// Binding checks during temp-root propagation. Past this, unresolved names
-/// stay non-temporary (a read there is still a repository read).
 const MAX_TEMP_WORK: usize = 50_000;
 
 /// The temp roots of a file (see the module docs).
 #[derive(Debug, Default)]
 pub struct TempRoots {
-    /// Per token of the file: the top-level function it is in (1-based), 0
-    /// outside.
     func_of: Vec<u32>,
     roots: HashSet<(u32, Vec<u8>)>,
     handles: HashSet<Vec<u8>>,
 }
 
-/// One `name := value` / `name = value`.
 struct Bind<'s> {
     func: u32,
     name: &'s [u8],
-    /// Significant-token range of the value.
     value: (usize, usize),
-    /// `name := value` or `var name = value`: the name is declared here, so it
-    /// is a local.
     declares: bool,
 }
 
@@ -97,7 +88,6 @@ impl TempRoots {
         let ident = |k: usize| k < sig.len() && tok(k).kind == Kind::Ident;
         let adjacent = |a: usize, b: usize| tok(a).span.end == tok(b).span.start;
 
-        // Pass 1: the function of every token.
         let mut func_of_sig = vec![0u32; sig.len()];
         let (mut depth, mut cur, mut funcs) = (0i32, 0u32, 0u32);
         for (k, slot) in func_of_sig.iter_mut().enumerate() {
@@ -121,13 +111,11 @@ impl TempRoots {
             func_of[i] = func_of_sig[k];
         }
 
-        // Pass 2: bindings, and the names that can hold something else.
         let mut other: HashSet<(u32, &[u8])> = HashSet::new();
         let mut handles: HashSet<Vec<u8>> = HashSet::new();
         let mut binds: Vec<Bind<'_>> = Vec::new();
         for (k, &f) in func_of_sig.iter().enumerate() {
             let t = tok(k);
-            // A signature: every identifier inside its parentheses is declared there.
             if t.is_ident(src, b"func") {
                 let mut j = k + 1;
                 let mut par = 0usize;
@@ -137,7 +125,6 @@ impl TempRoots {
                     } else if is(j, b')') || is(j, b']') {
                         par = par.saturating_sub(1);
                     } else if is(j, b'{') {
-                        // `interface{…}` / `struct{…}` inside the signature.
                         let ty = tok(j - 1).is_ident(src, b"interface")
                             || tok(j - 1).is_ident(src, b"struct");
                         if !ty && par == 0 {
@@ -145,7 +132,6 @@ impl TempRoots {
                         }
                     } else if ident(j) && par > 0 {
                         other.insert((f, text(j)));
-                        // `name, other *testing.T`: testing handles.
                         if text(j) == b"testing"
                             && is(j + 1, b'.')
                             && ident(j + 2)
@@ -170,15 +156,12 @@ impl TempRoots {
                         && ident(j)
                         && matches!(text(j), b"func" | b"var" | b"const" | b"type" | b"import")
                     {
-                        // A declaration without a body.
                         break;
                     }
                     j += 1;
                 }
                 continue;
             }
-            // `var name Type`, `var name Type = …`: the name can hold anything. `var name =
-            // value` is a binding like `name := value`.
             if t.is_ident(src, b"var") && ident(k + 1) && !is(k + 2, b'=') {
                 let mut j = k + 1;
                 while ident(j) {
@@ -190,7 +173,6 @@ impl TempRoots {
                     }
                 }
             }
-            // `&name` (not the binary operator).
             if is(k, b'&')
                 && ident(k + 1)
                 && !(k > 0 && (ident(k - 1) || is(k - 1, b')') || is(k - 1, b']')))
@@ -200,7 +182,6 @@ impl TempRoots {
             if !is(k, b'=') || k == 0 {
                 continue;
             }
-            // `==`, `!=`, `<=`, `>=` are comparisons; `<<=` and `>>=` assign.
             let shift = k >= 2
                 && adjacent(k - 2, k - 1)
                 && adjacent(k - 1, k)
@@ -213,7 +194,6 @@ impl TempRoots {
                 continue;
             }
             let short = is(k - 1, b':') && adjacent(k - 1, k);
-            // `+=`, `<<=`, ...: the name changes.
             let compound = !short && tok(k - 1).kind == Kind::Punct && adjacent(k - 1, k);
             let mut j = if short { k - 1 } else { k };
             if compound {
@@ -221,7 +201,6 @@ impl TempRoots {
                     j -= 1;
                 }
             }
-            // Targets: identifiers separated by commas.
             let mut targets: Vec<&[u8]> = Vec::new();
             while j > 0 && ident(j - 1) {
                 targets.push(text(j - 1));
@@ -232,7 +211,6 @@ impl TempRoots {
                     break;
                 }
             }
-            // `x.name = …` assigns a field.
             if j > 0 && is(j - 1, b'.') {
                 targets.pop();
             }
@@ -241,7 +219,6 @@ impl TempRoots {
                 continue;
             }
             let declares = short || (j > 0 && tok(j - 1).is_ident(src, b"var"));
-            // The value: to the end of the statement.
             let start = k + 1;
             let mut end = start;
             let mut nest = 0i32;
@@ -276,7 +253,6 @@ impl TempRoots {
                 if *name == b"_" {
                     continue;
                 }
-                // Only the first target of `dir, err := os.MkdirTemp(…)` is the directory.
                 if unreadable || i > 0 {
                     other.insert((f, name));
                 } else {
@@ -290,9 +266,6 @@ impl TempRoots {
             }
         }
 
-        // A name is a temp root when every binding of it in its function is a temp
-        // value. Bindings are indexed by function and name; facts move along reverse
-        // edges (a name that mentions another) instead of rescanning the file.
         let mut out = TempRoots {
             func_of,
             roots: HashSet::new(),
@@ -304,8 +277,6 @@ impl TempRoots {
             if b.func == 0 || other.contains(&(b.func, b.name)) {
                 continue;
             }
-            // Every binding of the name, including a later `name = …` that does not
-            // declare it. A candidate still needs one declaration in the function.
             by_name.entry((b.func, b.name)).or_default().push(i);
         }
         by_name.retain(|_, idxs| idxs.iter().any(|&i| binds[i].declares));
@@ -330,7 +301,6 @@ impl TempRoots {
         while let Some((f, name)) = work.pop_front() {
             steps += 1;
             if steps > MAX_TEMP_WORK {
-                // Unresolved names stay non-temporary.
                 break;
             }
             if out.root(f, name) {
@@ -343,8 +313,6 @@ impl TempRoots {
                 let (a, b) = binds[i].value;
                 out.temp_value(src, toks, &sig, a, b, f)
             };
-            // One binding must be a temp value on its own; the others may build on the
-            // name itself (`home = filepath.Join(home, "user")`).
             if !idxs.iter().any(|&i| is_temp(&out, i)) {
                 continue;
             }
@@ -388,8 +356,6 @@ impl TempRoots {
         f != 0 && self.roots.contains(&(f, name.to_vec()))
     }
 
-    /// [`TempRoots::is_temp_value`] over the significant tokens `sig[a..b]` in
-    /// function `f`.
     fn temp_value(
         &self,
         src: &[u8],
@@ -406,7 +372,6 @@ impl TempRoots {
         let tok = |k: usize| toks[sig[k]];
         let is = |k: usize, c: u8| k < b && tok(k).is_punct(src, c);
         let ident = |k: usize| k < b && tok(k).kind == Kind::Ident;
-        // No parent step anywhere in the value.
         for k in a..b {
             let t = tok(k);
             if t.is_string()
@@ -422,11 +387,9 @@ impl TempRoots {
             return false;
         }
         let first = tok(a).text(src);
-        // `name`, `name + …`.
         if self.root(f, first) && (b == a + 1 || is(a + 1, b'+')) {
             return true;
         }
-        // `recv.Func(…)` spanning the whole value.
         if !(is(a + 1, b'.') && ident(a + 2) && is(a + 3, b'(')) {
             return false;
         }
@@ -448,15 +411,12 @@ impl TempRoots {
         }
         let arg = a + 4;
         match tok(a + 2).text(src) {
-            // `t.TempDir()`, `os.TempDir()`.
             b"TempDir" if arg == b - 1 => first == b"os" || self.is_handle(first),
-            // `os.MkdirTemp(dir, pattern)`, `ioutil.TempDir(dir, pattern)`.
             b"MkdirTemp" | b"TempDir" if matches!(first, b"os" | b"ioutil") => {
                 let d = tok(arg);
                 (d.is_string() && string_value(src, &d).is_some_and(|v| v.is_empty()))
                     || (ident(arg) && self.root(f, d.text(src)) && is(arg + 1, b','))
             }
-            // `filepath.Join(<temp>, …)`.
             b"Join" if matches!(first, b"filepath" | b"path") => {
                 self.temp_first_arg(src, toks, sig, arg, b, f)
             }
@@ -464,8 +424,6 @@ impl TempRoots {
         }
     }
 
-    /// Whether the first argument starting at `sig[arg]` is a temp root name or
-    /// a direct `t.TempDir()` / `os.TempDir()` call.
     fn temp_first_arg(
         &self,
         src: &[u8],
@@ -496,7 +454,6 @@ impl TempRoots {
     /// Whether the call whose `(` is token `open` has a first argument below a
     /// temporary directory: a temp root name or a direct `TempDir()` call.
     pub fn call_below_temp(&self, src: &[u8], toks: &[Tok], open: usize) -> bool {
-        // The significant tokens of a short window after the parenthesis.
         let sig: Vec<usize> = (open + 1..toks.len().min(open + 16))
             .filter(|&i| !toks[i].is_comment())
             .collect();
@@ -510,7 +467,6 @@ mod tests {
     use super::*;
     use crate::lex::tokenize;
 
-    /// The temp roots as `function:name`, sorted.
     fn roots(src: &str) -> Vec<String> {
         let (toks, _) = tokenize(src.as_bytes());
         let r = TempRoots::of(src.as_bytes(), &toks);
@@ -599,8 +555,6 @@ func TestA(t *testing.T) {
 	shared = t.TempDir()
 }
 "#;
-        // `shared` is only assigned in TestA, never declared there: it is a
-        // package-level variable, which another file can assign too.
         assert_eq!(roots(src), ["2:ok"]);
     }
 
@@ -630,7 +584,6 @@ func TestB(t *testing.T) {
         assert!(r.contains(at("dir", 0), b"dir"));
         assert!(r.contains(at("dir", 1), b"dir"));
         assert!(r.contains(at("inner", 0), b"inner"));
-        // The same name in another function is not the temp root.
         assert!(!r.contains(at("dir", 2), b"dir"));
         assert!(r.is_handle(b"t"));
         assert!(!r.is_handle(b"dir"));

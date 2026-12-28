@@ -114,8 +114,6 @@ impl SignalHandler {
                     }
                     None => (ShutdownReason::Close, None),
                 },
-                // We don't care if a close message was sent or if all handlers are dropped.
-                // Either way start the shutdown process.
                 _ = rx.recv() => (ShutdownReason::Close, None),
             };
             worker_shutdown_reason.store(shutdown_reason as u8, Ordering::Release);
@@ -125,15 +123,12 @@ impl SignalHandler {
                 let mut state = worker_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Mark ourselves as closing to prevent any additional subscribers from being
-                // added
                 state.is_closing = true;
                 state
                     .subscribers
                     .drain(..)
                     .filter_map(|callback| {
                         let (guard, rx) = oneshot::channel();
-                        // If the subscriber is no longer around we don't wait for the callback
                         callback.send(Notification { signal, guard }).ok()?;
                         Some(rx)
                     })
@@ -186,7 +181,6 @@ impl SignalHandler {
     /// subscribers
     pub async fn close(&self) {
         if self.close.send(()).await.is_err() {
-            // watcher has already closed
             return;
         }
         self.done().await;
@@ -206,7 +200,6 @@ impl SignalHandler {
     /// Wait until handler is finished and all subscribers finish their cleanup
     /// work
     pub async fn done(&self) {
-        // Receiver is dropped once the worker task completes
         self.close.closed().await;
     }
 
@@ -231,8 +224,6 @@ impl SignalHandler {
         }
     }
 
-    // Check if the worker thread is done, only meant to be used for assertions in
-    // testing
     #[cfg(test)]
     fn is_done(&self) -> bool {
         self.close.is_closed()
@@ -278,7 +269,6 @@ mod test {
             Some(DEFAULT_SIGNAL)
         }));
         let subscriber = handler.subscribe().unwrap();
-        // Send mocked SIGINT
         tx.send(DEFAULT_SIGNAL).unwrap();
 
         let (done, mut is_done) = oneshot::channel();
@@ -334,8 +324,6 @@ mod test {
     /// two signals is the desired OS signal policy.
     #[tokio::test]
     async fn test_followup_ordered_interrupt_then_terminate_is_retained() {
-        // Gate the second signal on the test observing the first so delivery
-        // order is explicit rather than scheduler-dependent.
         let gate = Arc::new(Notify::new());
         let stream_gate = gate.clone();
         let handler = SignalHandler::new(stream::unfold(0u8, move |state| {
@@ -356,7 +344,6 @@ mod test {
         assert_eq!(guard.signal(), Some(Signal::Interrupt));
         let mut signals = handler.subscribe_signals();
 
-        // Retain the first signal before allowing the second to be delivered.
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if *signals.borrow_and_update() >= 1 {
@@ -531,9 +518,7 @@ mod test {
         }));
         let subscriber = handler.subscribe().unwrap();
 
-        // Send SIGINT
         tx.send(DEFAULT_SIGNAL).unwrap();
-        // Do a quick yield to give the worker a chance to read the sigint
         tokio::task::yield_now().await;
         assert!(
             !handler.is_done(),

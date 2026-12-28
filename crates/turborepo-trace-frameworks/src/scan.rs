@@ -74,7 +74,6 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
         environment: environment_pragma(src, pragma),
         ..Scanned::default()
     };
-    // Cheap prefilter.
     if !objects.iter().any(|o| mentions_runner(src, o)) {
         return out;
     }
@@ -143,7 +142,6 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
         let Some(kind) = classify(obj, &method) else {
             continue;
         };
-        // The first argument: a literal, or `import('x')` (vitest).
         let mut j = call + 1;
         let request = match toks.get(j) {
             Some(a) if matches!(a.kind, TokKind::Str | TokKind::Template) => {
@@ -206,8 +204,6 @@ pub fn file_snapshots(src: &[u8], dialect: Dialect) -> Vec<(Option<String>, u32)
     if !memfind(src, NAME) {
         return out;
     }
-    // One pass: the call and the three tokens after it, and the line counted
-    // on from the call before.
     let mut lx = Lexer::new(src, dialect);
     let mut window: std::collections::VecDeque<Token> =
         std::collections::VecDeque::with_capacity(4);
@@ -236,7 +232,6 @@ pub fn file_snapshots(src: &[u8], dialect: Dialect) -> Vec<(Option<String>, u32)
             line += src[counted..at].iter().filter(|b| **b == b'\n').count() as u32;
             counted = at;
         }
-        // A literal first argument that is the whole argument.
         let path = match (window.get(1), window.get(2)) {
             (Some(a), Some(end))
                 if matches!(a.kind, TokKind::Str | TokKind::Template)
@@ -257,8 +252,6 @@ fn memfind(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-/// Whether `src` has `object` followed by `.`, `[` or `?` (possibly after
-/// whitespace): the start of a dotted or computed access on it.
 fn mentions_runner(src: &[u8], object: &str) -> bool {
     let bytes = object.as_bytes();
     if bytes.is_empty() {
@@ -351,7 +344,6 @@ mod tests {
                 (None, 7),
             ]
         );
-        // Many calls on many lines: each has its own line.
         let many = "expect(x).toMatchFileSnapshot('./s.txt');\n".repeat(20_000);
         let found = file_snapshots(many.as_bytes(), Dialect::TS);
         assert_eq!(found.len(), 20_000);
@@ -427,7 +419,6 @@ jest.unstable_mockModule('esm-thing', () => ({}));
 
     #[test]
     fn bracket_access_calls() {
-        // The prefilter accepts a bracket call when no dotted call is present.
         let only = scan(
             b"jest['requireActual']('./a');\n",
             Dialect::TS,
@@ -438,7 +429,6 @@ jest.unstable_mockModule('esm-thing', () => ({}));
         assert_eq!(only.calls[0].kind, CallKind::RequireActual);
         assert_eq!(only.calls[0].request.as_deref(), Some("./a"));
 
-        // Literal runner utilities are not mock APIs, matching dotted calls.
         let utilities = scan(
             b"jest['fn']();\nvi['spyOn'](obj, 'method');\n",
             Dialect::TS,

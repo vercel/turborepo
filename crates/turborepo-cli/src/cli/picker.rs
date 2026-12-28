@@ -40,10 +40,7 @@ struct Choice {
     label: String,
     detail: String,
     parent: Option<usize>,
-    // Whether selecting this group can collapse to its bare task name (`id`)
-    // without pulling in a root `//#<task>` that was not displayed.
     collapse: bool,
-    // Package-qualified task IDs stay the same when the rows move.
     targets: Vec<String>,
 }
 
@@ -287,7 +284,6 @@ fn pick_blocking(
         let width = usize::from(width.saturating_sub(1));
         let spacious = height >= 16;
         let separate = height >= 12;
-        // Header, search, preview, hints and one line for the terminal cursor.
         let overhead = 5 + 3 * u16::from(spacious) + 2 * u16::from(separate);
         let rows = usize::from(height.saturating_sub(overhead)).clamp(1, 14);
         let mut lines = 0;
@@ -363,7 +359,6 @@ fn pick_blocking(
                 Some(parent) if visible_group == Some(&choices[parent].id) => {
                     ("    ", &row.label, &row.detail)
                 }
-                // Keep the group name when scrolling or filtering hides its parent.
                 Some(parent) => {
                     visible_group = Some(&choices[parent].id);
                     ("", &choices[parent].label, &row.label)
@@ -404,7 +399,6 @@ fn pick_blocking(
             "↑↓ move   Space toggle   Tab clear   Enter run   Esc cancel"
         };
         line(&format!("  {}", muted.apply_to(help)))?;
-        // Park the terminal's own caret in the search field while reading input.
         let offset = lines - if spacious { 3 } else { 1 };
         term.move_cursor_up(offset)?;
         term.move_cursor_right((5 + measure_text_width(&query)).min(width))?;
@@ -462,7 +456,6 @@ fn pick_blocking(
                     } else {
                         selected.extend(row.targets.iter().cloned());
                     }
-                    // Only a selection change can alter a checked command.
                     opts.run_opts.tasks = selected_tasks(&task_rows, &selected);
                 }
             }
@@ -644,7 +637,6 @@ mod input {
         }
         // SAFETY: `select` succeeded, so `readfds` is initialized.
         let readfds = unsafe { readfds.assume_init() };
-        // Check `wake_fd` first so a shutdown signal wins if both are ready.
         if unsafe { libc::FD_ISSET(wake_fd, &readfds) } {
             Ok(WaitReady::Wake)
         } else if unsafe { libc::FD_ISSET(stdin_fd, &readfds) } {
@@ -892,8 +884,6 @@ mod tests {
         let dev_group = task_rows.iter().find(|row| row.id == "dev").unwrap();
         let lint_group = task_rows.iter().find(|row| row.id == "lint").unwrap();
 
-        // `dev` has no hidden `//#dev`, so focusing or selecting all packages
-        // collapses cleanly to bare `dev`.
         assert_eq!(focused_tasks(Some(dev_group)), vec!["dev"]);
         assert_eq!(
             selected_tasks(
@@ -903,8 +893,6 @@ mod tests {
             vec!["dev"]
         );
 
-        // `lint` has a hidden `//#lint`, so focusing the group or selecting
-        // both displayed packages must keep explicit package#task targets.
         assert_eq!(
             focused_tasks(Some(lint_group)),
             vec!["admin#lint", "web#lint"]
@@ -964,7 +952,6 @@ mod tests {
             Some(Signal::Terminate)
         }));
 
-        // Idle pipe pretending to be stdin with no keyboard input arriving.
         let (_idle_stdin_tx, idle_stdin_rx) = super::input::wake_channel().unwrap();
         let (wake_tx, wake_rx) = super::input::wake_channel().unwrap();
         let watcher = tokio::spawn({

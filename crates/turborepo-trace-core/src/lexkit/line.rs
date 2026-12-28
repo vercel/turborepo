@@ -14,7 +14,6 @@ pub struct LineCol {
 /// `extract`), never on the hot path.
 #[derive(Clone, Debug)]
 pub struct LineIndex {
-    /// Byte offset of the start of each line. Always contains at least `0`.
     starts: Vec<u32>,
     len: u32,
 }
@@ -43,7 +42,6 @@ impl LineIndex {
     /// input.
     pub fn line_col(&self, offset: u32) -> LineCol {
         let offset = offset.min(self.len);
-        // `starts[0] == 0 <= offset`, so the partition point is at least 1.
         let line_idx = self.starts.partition_point(|&s| s <= offset) - 1;
         LineCol {
             line: u32::try_from(line_idx + 1).unwrap_or(u32::MAX),
@@ -75,11 +73,11 @@ mod tests {
         let idx = LineIndex::new(src);
         assert_eq!(idx.line_count(), 4);
         assert_eq!(idx.line_col(0), LineCol { line: 1, col: 1 });
-        assert_eq!(idx.line_col(2), LineCol { line: 1, col: 3 }); // the '\n'
+        assert_eq!(idx.line_col(2), LineCol { line: 1, col: 3 });
         assert_eq!(idx.line_col(3), LineCol { line: 2, col: 1 });
         assert_eq!(idx.line_col(6), LineCol { line: 3, col: 1 });
         assert_eq!(idx.line_col(9), LineCol { line: 4, col: 3 });
-        assert_eq!(idx.line_col(10), LineCol { line: 4, col: 4 }); // EOF
+        assert_eq!(idx.line_col(10), LineCol { line: 4, col: 4 });
         assert_eq!(idx.line_col(u32::MAX), LineCol { line: 4, col: 4 });
         assert_eq!(idx.line_start(2), Some(3));
         assert_eq!(idx.line_start(0), None);

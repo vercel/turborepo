@@ -1,7 +1,3 @@
-//! Configuration modules evaluated by the value-flow engine (step 1 of the
-//! config-evaluator migration): the module's exports as [`ConfigVal`] values,
-//! with local helpers loaded through [`ModuleHost`].
-
 #[cfg(test)]
 use oxc_allocator::Allocator;
 #[cfg(test)]
@@ -32,7 +28,6 @@ use crate::{
     lexer::Dialect,
 };
 
-/// What an import or `require` asks of a module.
 pub(super) enum ModuleKind<'a> {
     Require,
     Namespace,
@@ -40,18 +35,10 @@ pub(super) enum ModuleKind<'a> {
     Named(&'a str),
 }
 
-/// Loads and evaluates local modules for configuration evaluation (`require`
-/// and `import` of a relative path). The host is rooted at the directory of
-/// the module being evaluated.
 pub(crate) trait ModuleHost: Send {
-    /// Evaluates the module `spec` (a relative or absolute path request).
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String>;
 }
 
-/// Evaluates the configuration module `src` at `file` (an absolute
-/// `/`-separated path): its `module.exports`, default export and named exports
-/// as [`ConfigVal`] views. `None` when the file cannot be analyzed (it does not
-/// parse, is too large or too deep, or uses `eval` / `with`).
 #[cfg(test)]
 pub(crate) fn module_exports(
     src: &[u8],
@@ -62,7 +49,6 @@ pub(crate) fn module_exports(
     guarded_parse(src, dialect, |text| analyze(text, dialect, file, host))
 }
 
-/// A top-level export expression or symbol.
 #[cfg(test)]
 enum Export<'a> {
     Expr(&'a Expression<'a>),
@@ -70,7 +56,6 @@ enum Export<'a> {
     Symbol(SymbolId),
 }
 
-/// A named re-export from another module.
 #[cfg(test)]
 struct ReExport {
     at: u32,
@@ -355,9 +340,6 @@ fn set_named(out: &mut ConfigModule, name: String, value: ConfigVal) {
     }
 }
 
-/// Whether an assignment is in executable top-level code (`Some(false)`) or
-/// under a conditional statement (`Some(true)`). Assignments inside functions
-/// or classes are not executed when the module loads (`None`).
 #[cfg(test)]
 fn export_context(nodes: &oxc_semantic::AstNodes<'_>, start: oxc_semantic::NodeId) -> Option<bool> {
     let mut cur = start;
@@ -393,8 +375,6 @@ fn is_unbound(id: &oxc_ast::ast::IdentifierReference<'_>, scoping: &Scoping) -> 
         .is_none_or(|r| scoping.get_reference(r).symbol_id().is_none())
 }
 
-/// `Some(None)` for `module.exports = v`, `Some(Some(name))` for
-/// `module.exports.name = v` or `exports.name = v`, `None` for anything else.
 #[cfg(test)]
 fn cjs_export_target(
     a: &oxc_ast::ast::AssignmentExpression<'_>,

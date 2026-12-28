@@ -29,13 +29,7 @@ use crate::{
 /// and in the user's XDG config.
 #[derive(Clone)]
 pub struct IgnoreSnapshot {
-    /// The directory the ancestor chain stops at, and therefore the outermost
-    /// directory a matcher may live in: the worktree root for
-    /// [`IgnoreSnapshot::load`] and the git root for
-    /// [`IgnoreSnapshot::build`].
     root: PathBuf,
-    /// Per-directory `.gitignore` matchers, keyed by the directory that holds
-    /// each file. A matcher's patterns are scoped to that directory.
     matchers: HashMap<PathBuf, Arc<Gitignore>>,
     info_exclude: Option<Arc<Gitignore>>,
     global_exclude: Option<Arc<Gitignore>>,
@@ -53,7 +47,6 @@ impl IgnoreSnapshot {
     pub fn build(git: &GitCli, root: &Path, gitignore_paths: &[&str]) -> Self {
         use rayon::prelude::*;
 
-        // Building each matcher compiles globs, so spread it across threads.
         let matchers: HashMap<PathBuf, Arc<Gitignore>> = gitignore_paths
             .par_iter()
             .filter_map(|rel| gitignore_matcher(&root.join(rel)))
@@ -108,9 +101,6 @@ impl IgnoreSnapshot {
         walk_root: &Path,
         keep_global_exclude: impl Fn(&Path) -> bool,
     ) -> Self {
-        // Every matcher is keyed by the directory it lives in, so the root the
-        // walk starts from and the paths checked against the snapshot have to
-        // agree on how they spell a directory.
         let root = normalize_path(root);
         let logical_walk_root = walk_root.to_path_buf();
         let walk_root = normalize_path(walk_root);
@@ -141,9 +131,6 @@ impl IgnoreSnapshot {
             }
         };
         let global_exclude_path = global_exclude_path.filter(|path| keep_global_exclude(path));
-        // Compare the caller's logical spelling with the canonical walk root
-        // after aligning Windows' verbatim prefix, so an ordinary path does
-        // not trigger the symlink-root scans below.
         #[cfg(windows)]
         let logical_walk_root = align_windows_path_spelling(&logical_walk_root, &worktree_root);
 
@@ -157,19 +144,11 @@ impl IgnoreSnapshot {
         };
 
         let mut loaded = HashSet::new();
-        // Git consults every .gitignore from the worktree root down to the
-        // directory holding the path, which includes the ancestors of a nested
-        // Turbo root. `info/exclude` and the global excludes file take part in
-        // the walk below, so they are loaded above, before any directory is
-        // judged.
         for directory in directories_between(&worktree_root, &walk_root) {
             snapshot.add_gitignore(&directory.join(".gitignore"), &mut loaded);
         }
         snapshot.add_nested_gitignores(&walk_root, &mut loaded);
         if logical_walk_root != walk_root {
-            // A symlinked package root still walks with its logical path, so
-            // load the rules scoped to that path's ancestors and subtree as
-            // well as the physical target's.
             for directory in directories_between(&worktree_root, &logical_walk_root) {
                 snapshot.add_gitignore(&directory.join(".gitignore"), &mut loaded);
             }
@@ -204,10 +183,6 @@ impl IgnoreSnapshot {
     /// repository contents Git reports.
     pub fn walk(&self, root: impl AsRef<Path>) -> IgnoreWalk {
         let root = root.as_ref().to_path_buf();
-        // Keep the caller's spelling when it already lives under the snapshot
-        // root, as `build` does not normalize its root. Otherwise normalize so
-        // a symlinked path (such as `/var` on macOS) still matches the loaded
-        // matchers.
         let match_root = if root.starts_with(&self.root) {
             root.clone()
         } else {
@@ -297,10 +272,6 @@ impl IgnoreSnapshot {
     /// `self.root` is ignored using the full ancestor chain followed by
     /// `info/exclude` and the global excludes file.
     pub fn is_ignored_path(&self, path: &Path, is_dir: bool) -> bool {
-        // Callers may hand over a path without Windows' verbatim prefix (for
-        // example one produced by `dunce`). Align the spelling lexically so
-        // ancestor and matcher lookups match `self.root` without resolving
-        // symlinks in caller-supplied paths.
         #[cfg(windows)]
         let normalized = align_windows_path_spelling(path, &self.root);
         #[cfg(windows)]
@@ -337,9 +308,6 @@ impl IgnoreSnapshot {
         first_verdict(matchers, path, is_dir)
     }
 
-    /// The verdict of the matcher in `path`'s own directory and of every
-    /// directory above it up to [`Self::root`], deepest first, then the two
-    /// git-owned excludes files.
     fn is_ignored_by_ancestors(&self, path: &Path, is_dir: bool) -> bool {
         let mut current = path.parent();
         while let Some(directory) = current {
@@ -371,7 +339,6 @@ impl IgnoreSnapshot {
         self.is_ignored_path(match_root, is_dir)
     }
 
-    /// Add the matcher for one `.gitignore` file, once per path.
     fn add_gitignore(&mut self, path: &Path, loaded: &mut HashSet<PathBuf>) {
         if !loaded.insert(path.to_path_buf()) || !path.is_file() {
             return;
@@ -381,8 +348,6 @@ impl IgnoreSnapshot {
         }
     }
 
-    /// Discover the `.gitignore` files below `root`, skipping ignored
-    /// directories.
     fn add_nested_gitignores(&mut self, root: &Path, loaded: &mut HashSet<PathBuf>) {
         // Git never reads a .gitignore below an ignored directory, and cannot
         // re-include anything there, so skipping those subtrees keeps start-up
@@ -406,8 +371,6 @@ impl IgnoreSnapshot {
                     self.add_gitignore(&entry.path(), loaded);
                 }
             }
-            // The directory's own .gitignore is loaded above, before its
-            // children are checked against it.
             self.ancestor_chain(&directory, &mut chain);
             directories.extend(
                 children
@@ -555,8 +518,6 @@ impl IgnoreWalk {
     }
 }
 
-/// Load the `.gitignore` of a directory reached through a followed link when
-/// the snapshot did not already read it from that logical path.
 fn load_linked_gitignore(
     snapshot: &IgnoreSnapshot,
     directory: &Path,
@@ -574,10 +535,6 @@ fn load_linked_gitignore(
     }
 }
 
-/// Feeds an ignore file's lines into `builder`, reading it through a
-/// regular-file, bounded reader instead of the builder's own `add`: a
-/// `.gitignore` comes from the checkout, so a committed link to a host stream
-/// is refused rather than read until memory runs out.
 fn add_gitignore_lines(builder: &mut GitignoreBuilder, path: &Path) {
     let Ok(contents) = read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES) else {
         return;
@@ -592,7 +549,6 @@ fn add_gitignore_lines(builder: &mut GitignoreBuilder, path: &Path) {
     }
 }
 
-/// The matcher for one `.gitignore` file, with the directory that scopes it.
 fn gitignore_matcher(path: &Path) -> Option<(PathBuf, Arc<Gitignore>)> {
     let directory = path.parent()?.to_path_buf();
     let mut builder = GitignoreBuilder::new(&directory);
@@ -601,8 +557,6 @@ fn gitignore_matcher(path: &Path) -> Option<(PathBuf, Arc<Gitignore>)> {
     (!matcher.is_empty()).then(|| (directory, Arc::new(matcher)))
 }
 
-/// Build a matcher for a git-owned ignore file (`info/exclude` or the global
-/// excludes file), which lives outside the checkout and is read directly.
 fn build_matcher(base: &Path, path: &Path) -> Option<Arc<Gitignore>> {
     if !path.is_file() {
         return None;
@@ -642,8 +596,6 @@ fn align_windows_path_spelling(path: &Path, root: &Path) -> PathBuf {
     }
 }
 
-/// The first matcher with a verdict decides, and no verdict means git does not
-/// ignore the path.
 fn first_verdict<'a>(
     mut matchers: impl Iterator<Item = &'a Gitignore>,
     path: &Path,
@@ -662,17 +614,11 @@ fn verdict(matcher: &Gitignore, path: &Path, is_dir: bool) -> Option<bool> {
     }
 }
 
-/// The top of the worktree git runs in, which can be an ancestor of a nested
-/// Turbo root.
 fn worktree_root(git: &GitCli) -> Option<PathBuf> {
     let stdout = git.output(["rev-parse", "--show-toplevel"]).ok()?;
     resolve_path(git.root(), stdout.split(|byte| *byte == b'\n').next()?)
 }
 
-/// Locate the nearest `.git` directory above `root` without invoking git,
-/// returning the worktree root and the common git directory that holds
-/// `info/exclude`. Supports both a `.git` directory and a linked worktree's
-/// `.git` file with a `commondir` pointer.
 fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut current = Some(root);
     while let Some(directory) = current {
@@ -718,9 +664,6 @@ fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// The default global excludes file the ignore crate locates
-/// (`$XDG_CONFIG_HOME/git/ignore`, else `~/.config/git/ignore`, or a global
-/// config `core.excludesFile`).
 fn default_global_excludes_path(worktree_root: &Path) -> Option<PathBuf> {
     let default = ignore::gitignore::gitconfig_excludes_path()?;
     let default = if default.is_absolute() {
@@ -731,17 +674,6 @@ fn default_global_excludes_path(worktree_root: &Path) -> Option<PathBuf> {
     Some(normalize_path(&default))
 }
 
-/// Ask git for the global excludes file (`core.excludesFile`). Git resolves a
-/// relative answer against the top of the worktree.
-///
-/// When git reports the setting unset, it falls back to the default ignore file
-/// the ignore crate locates (`$XDG_CONFIG_HOME/git/ignore`, else
-/// `~/.config/git/ignore`), so this does too. That path is named whether or not
-/// the file exists, and normalized like the configured answer, so a caller can
-/// compare it with an event path and watch for the file to appear.
-///
-/// A setting git answers with an empty value is not unset: git reads no global
-/// excludes file at all, which is how a user turns the default file off.
 fn global_excludes_path(git: &GitCli, worktree_root: &Path) -> Option<PathBuf> {
     match git.output(["config", "--path", "--null", "--get", "core.excludesFile"]) {
         Ok(stdout) => resolve_path(worktree_root, stdout.split(|byte| *byte == 0).next()?),
@@ -749,7 +681,6 @@ fn global_excludes_path(git: &GitCli, worktree_root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `base` followed by each directory on the way down to `descendant`.
 fn directories_between(base: &Path, descendant: &Path) -> Vec<PathBuf> {
     let Ok(relative) = descendant.strip_prefix(base) else {
         return vec![descendant.to_path_buf()];
@@ -790,7 +721,6 @@ mod tests {
         }
         git(&root, &["init", "-q"]);
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
-        // Git never reads these, so loading them would only cost start-up.
         fs::write(root.join("ignored/.gitignore"), "!*\n").unwrap();
         fs::write(root.join("ignored/nested/.gitignore"), "!*\n").unwrap();
         fs::write(root.join("kept/.gitignore"), "*.tmp\n").unwrap();
@@ -846,8 +776,6 @@ mod tests {
         let root = worktree.join("projects/turbo");
         fs::create_dir_all(root.join("src")).unwrap();
         git(&worktree, &["init", "-q"]);
-        // Git cannot re-include anything below an ignored directory, so the
-        // Turbo root and everything under it stop counting as inputs.
         fs::write(worktree.join(".gitignore"), "projects/turbo/\n").unwrap();
 
         let root = fs::canonicalize(&root).unwrap();
@@ -936,8 +864,6 @@ mod tests {
 
     #[test]
     fn load_without_git_reads_info_exclude_and_default_global_exclude() {
-        // Isolate HOME and XDG_CONFIG_HOME in a child process so the default
-        // global ignore file is under our control.
         if let Some(root) = std::env::var_os("TURBO_NO_GIT_EXCLUDES_TEST_ROOT") {
             let root = PathBuf::from(root);
             let repo = root.join("repo");
@@ -1059,8 +985,6 @@ mod tests {
 
     #[test]
     fn empty_core_excludes_file_reads_no_global_ignore_file() {
-        // The default global ignore file needs XDG_CONFIG_HOME of its own, so
-        // assert in a child process rather than mutating this one.
         if let Some(root) = std::env::var_os("TURBO_EMPTY_EXCLUDES_TEST_ROOT") {
             let root = PathBuf::from(root);
             let default = fs::canonicalize(root.join("git/ignore")).unwrap();
@@ -1109,7 +1033,6 @@ mod tests {
 
     #[test]
     fn global_excludes_path_falls_back_to_default_ignore_file() {
-        // Isolate HOME and XDG_CONFIG_HOME without mutating the test process.
         if let Some(root) = std::env::var_os("TURBO_GLOBAL_EXCLUDES_TEST_ROOT") {
             let root = PathBuf::from(root);
             let cli = GitCli::new(&root).unwrap();
@@ -1121,8 +1044,6 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        // A temporary directory can sit behind a symlink, and the answer is
-        // normalized, so hand the child one spelling for all three variables.
         let root = fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(root.join("git")).unwrap();
         std::fs::write(root.join("git/ignore"), "fallback.txt\n").unwrap();

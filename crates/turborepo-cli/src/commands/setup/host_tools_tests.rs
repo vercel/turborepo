@@ -67,8 +67,6 @@ fn host_node_with_managed_pnpm_skips_node_download_wires_shims_and_tracks_cache_
     let f = Fixture::new();
     let root = f.owned.root();
     let host_bin = tempfile::tempdir().unwrap();
-    // Host provides a security-patched Node on the same major (24.9.1 vs locked
-    // 24.0.0).
     let host_node = write_stub(
         host_bin.path(),
         "node",
@@ -77,8 +75,6 @@ echo "host-node-ran:$*"
 "#,
     );
 
-    // Loopback server fails the test if Node is ever requested; only pnpm may be
-    // fetched.
     let server = LoopbackServer::node_pnpm(
         f.node_path.clone(),
         f.node.clone(),
@@ -98,7 +94,6 @@ echo "host-node-ran:$*"
         Some(host_bin.path().as_os_str().to_owned()),
     );
 
-    // --plan reports host node without touching the store or downloading.
     let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
@@ -137,7 +132,6 @@ echo "host-node-ran:$*"
     assert!(plan_text.contains("pnpm 10.0.0: install"), "{plan_text}");
     assert_eq!(server.hits(), 0);
 
-    // Provision: Node is NOT downloaded; pnpm IS downloaded and wired to host Node.
     let (code, stdout) = run_host_setup(&f, server.origin(), FROZEN, host_config.clone()).unwrap();
     assert_eq!(code, 0);
     assert!(
@@ -148,9 +142,8 @@ echo "host-node-ran:$*"
         stdout.contains("Installed") && stdout.contains("pnpm 10.0.0"),
         "{stdout}"
     );
-    assert_eq!(server.hits(), 2); // Only pnpm metadata + pnpm tarball; 0 Node hits!
+    assert_eq!(server.hits(), 2);
 
-    // Trust record records kind: "host", executable path, and probed version.
     let installed = recorded_installation_for_tests(root, f.owned.home())
         .unwrap()
         .unwrap();
@@ -161,12 +154,9 @@ echo "host-node-ran:$*"
         json!(host_node.to_str().unwrap())
     );
     assert_eq!(record["host_tools"]["node"]["version"], json!("24.9.1"));
-    // No store tree exists for host node; store tree DOES exist for managed pnpm.
     assert!(!installed.trees.contains_key("node"));
     assert!(installed.trees.contains_key("pnpm"));
 
-    // `.turbo/bin` exposes host node AND managed pnpm dispatching through host
-    // node!
     let node_out = Command::new(installed.bin.join("node"))
         .arg("--version")
         .output()
@@ -186,8 +176,6 @@ echo "host-node-ran:$*"
         "{pnpm_stdout}"
     );
 
-    // `turbo run` / `turbo exec` authorization succeeds, includes `host-tools`
-    // in peer capability requirements, and renders `--print-env` cleanly.
     let managed_tools = ManagedTools::inspect_tools(
         root,
         &root.join("turbo.json"),
@@ -220,7 +208,6 @@ echo "host-node-ran:$*"
     assert!(managed_run.snapshot().has_host_tools());
     let fp_24_9_1 = managed_run.cache_identity().to_owned();
 
-    // `turbo setup --check` passes both with and without host_config.
     let (code, _) = run_host_setup(
         &f,
         server.origin(),
@@ -238,9 +225,6 @@ echo "host-node-ran:$*"
     .unwrap();
     assert_eq!(code, 0);
 
-    // Container runtime patch (24.9.1 -> 24.10.0) without re-running setup:
-    // both `turbo run`/`turbo exec` authorization AND `turbo setup --check` fail
-    // closed!
     write_stub(
         host_bin.path(),
         "node",
@@ -278,12 +262,9 @@ echo "host-node-ran:$*"
         Err(Error::HostTools(host_tools::Error::RecordedDrifted { .. }))
     ));
 
-    // Re-running `turbo setup` with patched host Node 24.10.0 succeeds with 0
-    // downloads (managed pnpm is reused from TURBO_TOOL_STORE) and produces a
-    // distinct ExecutionSnapshot cache fingerprint!
     let (code, _) = run_host_setup(&f, server.origin(), FROZEN, host_config.clone()).unwrap();
     assert_eq!(code, 0);
-    assert_eq!(server.hits(), 2); // Still 0 additional downloads!
+    assert_eq!(server.hits(), 2);
     let managed_run_patched = inspect(
         root,
         &root.join("turbo.json"),
@@ -295,7 +276,6 @@ echo "host-node-ran:$*"
     .unwrap();
     assert_ne!(managed_run_patched.cache_identity(), fp_24_9_1);
 
-    // Removing the host binary fails closed on both authorization and --check.
     fs::remove_file(&host_node).unwrap();
     assert!(managed_run_patched.revalidate().is_err());
     assert!(matches!(
@@ -341,7 +321,6 @@ fn unavailable_host_node_provisions_and_authorizes_the_locked_runtime() {
             config.clone(),
         )
         .unwrap();
-        // A compatible Node appearing later must not change the installed selection.
         write_stub(bin.path(), "node", "echo v24.0.0");
         run_host_setup(
             &f,
@@ -471,7 +450,6 @@ fn host_python_with_managed_uv_wires_uv_env_without_downloading_python() {
     });
     fs::write(root.join("turbo.lock"), lock.to_string()).unwrap();
 
-    // Server ONLY serves uv; any request for python-build-standalone would 404.
     let server = LoopbackServer::new(
         vec![(
             format!(
@@ -510,10 +488,8 @@ fn host_python_with_managed_uv_wires_uv_env_without_downloading_python() {
         stdout.contains("Installed") && stdout.contains("uv 0.13.0"),
         "{stdout}"
     );
-    assert_eq!(server.hits(), 1); // Only uv archive; 0 Python downloads!
+    assert_eq!(server.hits(), 1);
 
-    // Managed activation wires UV_PYTHON -> host python, UV_PYTHON_DOWNLOADS=never,
-    // UV_PYTHON_PREFERENCE=only-system, and no UV_PYTHON_INSTALL_DIR.
     let (overrides, bin) = run_overrides(&f.owned).unwrap();
     assert_eq!(
         overrides.get("UV_PYTHON").map(String::as_str),
@@ -529,8 +505,6 @@ fn host_python_with_managed_uv_wires_uv_env_without_downloading_python() {
     );
     assert!(!overrides.contains_key("UV_PYTHON_INSTALL_DIR"));
 
-    // Executing the managed `uv` launcher itself supplies the exact host-Python env
-    // vars.
     let uv_out = Command::new(bin.join("uv")).env_clear().output().unwrap();
     assert!(uv_out.status.success());
     assert_eq!(
@@ -538,7 +512,6 @@ fn host_python_with_managed_uv_wires_uv_env_without_downloading_python() {
         format!("uv:{}|never|only-system|", host_python.display())
     );
 
-    // `--check` passes and catches drift if host Python changes version.
     assert_eq!(
         run_host_setup(
             &f,
@@ -601,7 +574,6 @@ fn host_go_sets_gotoolchain_local_without_goroot_and_validates_minimum() {
     });
     fs::write(root.join("turbo.lock"), lock.to_string()).unwrap();
 
-    // Empty loopback server: zero network calls allowed!
     let server = LoopbackServer::new(vec![], |_| {}).unwrap();
     let host_bin = tempfile::tempdir().unwrap();
     let host_go = write_stub(
@@ -641,7 +613,6 @@ echo "go:$GOTOOLCHAIN|$GOROOT"
     );
     assert!(!overrides.contains_key("GOROOT"));
 
-    // The shim itself exports GOTOOLCHAIN=local and leaves GOROOT unset.
     let go_out = Command::new(bin.join("go"))
         .arg("env")
         .env_clear()
@@ -650,7 +621,6 @@ echo "go:$GOTOOLCHAIN|$GOROOT"
     assert!(go_out.status.success());
     assert_eq!(String::from_utf8_lossy(&go_out.stdout).trim(), "go:local|");
 
-    // An explicit preference that excludes the recorded host still needs setup.
     assert!(matches!(
         Authorization::inspect_with_host_env(
             f.owned.root(),
@@ -742,7 +712,6 @@ fn host_rust_skips_rustup_does_not_set_rustup_toolchain_and_runs_cargo_fetch() {
     });
     fs::write(root.join("turbo.lock"), lock.to_string()).unwrap();
 
-    // Empty loopback server: neither rustup nor rust may be downloaded!
     let server = LoopbackServer::new(vec![], |_| {}).unwrap();
     let host_bin = tempfile::tempdir().unwrap();
     let cargo_log = host_bin.path().join("cargo-fetch.log");
@@ -775,8 +744,6 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         Some(host_bin.path().as_os_str().to_owned()),
     );
 
-    // Run full `turbo setup --frozen` (including `cargo fetch --locked` dependency
-    // step!).
     let (code, stdout) =
         run_host_setup(&f, server.origin(), &["--frozen"], host_config.clone()).unwrap();
     assert_eq!(code, 0);
@@ -784,10 +751,8 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         stdout.contains("Host") && stdout.contains("rust 1.99.1"),
         "{stdout}"
     );
-    assert_eq!(server.hits(), 0); // Neither rustup nor rust was downloaded!
+    assert_eq!(server.hits(), 0);
 
-    // Verify `cargo fetch --locked` ran with host cargo and WITHOUT pointing
-    // RUSTUP_TOOLCHAIN or RUSTUP_HOME at an uninstalled managed toolchain/store!
     let logged = fs::read_to_string(&cargo_log).unwrap();
     assert!(logged.starts_with("fetch --locked|"), "{logged}");
     assert!(!logged.contains("1.99.0"), "{logged}");
@@ -796,14 +761,11 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         "{logged}"
     );
 
-    // Verify managed activation sets CARGO_HOME and does NOT set RUSTUP_TOOLCHAIN
-    // or RUSTUP_HOME.
     let (overrides, _) = run_overrides(&f.owned).unwrap();
     assert!(overrides.contains_key("CARGO_HOME"));
     assert!(!overrides.contains_key("RUSTUP_TOOLCHAIN"));
     assert!(!overrides.contains_key("RUSTUP_HOME"));
 
-    // Verify `--plan` reports host rust and skipped rustup.
     let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
@@ -847,7 +809,6 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         "{plan_text}"
     );
 
-    // `--check --tools-only` passes without requiring managed rustup in the store.
     assert_eq!(
         run_host_setup(
             &f,

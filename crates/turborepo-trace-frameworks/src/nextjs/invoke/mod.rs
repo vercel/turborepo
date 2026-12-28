@@ -302,8 +302,6 @@ pub fn relation_of<G: turborepo_trace_graph::GraphView>(
     rel
 }
 
-/// External targets listed one by one per route in [`to_build`]; beyond it they
-/// are summed per origin.
 const EXTERNALS_LISTED: usize = 25;
 
 /// A relation in the shape the build fingerprints combine
@@ -346,7 +344,6 @@ pub fn to_build(rel: &SharedRelation) -> crate::nextjs::build::invokes::InvokeRe
         let mut list = Vec::new();
         for e in &entries {
             let i = e.first;
-            // Not a target by Next's precedence.
             if e.wide {
                 continue;
             }

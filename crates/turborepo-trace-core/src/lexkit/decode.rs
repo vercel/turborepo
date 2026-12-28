@@ -108,7 +108,6 @@ pub fn decode<'a>(raw: &'a [u8], rules: EscapeRules) -> Result<Cow<'a, str>, Dec
         }
         let esc_at = i;
         let Some(&e) = raw.get(i + 1) else {
-            // A trailing lone backslash; keep it.
             out.push('\\');
             break;
         };
@@ -170,7 +169,6 @@ pub fn decode<'a>(raw: &'a [u8], rules: EscapeRules) -> Result<Cow<'a, str>, Dec
                 let hi = hex_digits(raw, i, 4).ok_or(DecodeError::BadEscape(esc_at))?;
                 i += 4;
                 if (0xD800..0xDC00).contains(&hi) {
-                    // Try to join with a following `\uDC00..\uDFFF`.
                     if raw.get(i) == Some(&b'\\')
                         && raw.get(i + 1) == Some(&b'u')
                         && let Some(lo) = hex_digits(raw, i + 2, 4)
@@ -192,8 +190,6 @@ pub fn decode<'a>(raw: &'a [u8], rules: EscapeRules) -> Result<Cow<'a, str>, Dec
                 out.push(char::from_u32(v).ok_or(DecodeError::BadEscape(esc_at))?);
             }
             _ => {
-                // Unknown escape. Re-decode the escaped character as UTF-8 so multi-byte
-                // characters survive.
                 if rules.unknown_keeps_backslash {
                     out.push('\\');
                 }
@@ -304,8 +300,6 @@ fn push_utf8(out: &mut String, bytes: &[u8], offset: usize) -> Result<(), Decode
     Ok(())
 }
 
-/// Rust `\u{...}`: 1 to 6 hex digits, underscores allowed after the first
-/// digit. Underscores do not count toward the six-digit limit.
 fn rust_unicode_body(body: &[u8]) -> Option<u32> {
     if body.first().is_none_or(|b| !b.is_ascii_hexdigit()) {
         return None;
@@ -326,7 +320,6 @@ fn rust_unicode_body(body: &[u8]) -> Option<u32> {
     (digits > 0).then_some(v)
 }
 
-/// Parses exactly `n` hex digits at `raw[at..]`.
 fn hex_digits(raw: &[u8], at: usize, n: usize) -> Option<u32> {
     let digits = raw.get(at..at.checked_add(n)?)?;
     let mut v: u32 = 0;
@@ -336,8 +329,6 @@ fn hex_digits(raw: &[u8], at: usize, n: usize) -> Option<u32> {
     Some(v)
 }
 
-/// End offset of the UTF-8 sequence starting at `at` (best effort; clamps to
-/// `raw.len()`).
 fn utf8_char_end(raw: &[u8], at: usize) -> usize {
     let len = match raw[at] {
         0x00..=0x7f => 1,
@@ -411,7 +402,6 @@ mod tests {
         assert_eq!(js(r"\q\é".as_bytes()).unwrap(), "qé");
         assert_eq!(decode(br"\q\d", EscapeRules::PYTHON).unwrap(), r"\q\d");
         assert_eq!(decode(br"\b", EscapeRules::RUST).unwrap(), r"\b");
-        // Unicode escapes are not JS-style in Python or Rust.
         assert_eq!(
             decode(br"\u{41}", EscapeRules::PYTHON),
             Err(DecodeError::BadEscape(0))
@@ -433,7 +423,6 @@ mod tests {
             Err(DecodeError::BadEscape(0))
         );
         assert_eq!(decode(br"\u{110000}", rust), Err(DecodeError::BadEscape(0)));
-        // JS still rejects a separator. The digit count is the raw length.
         assert_eq!(js(br"\u{4_1}"), Err(DecodeError::BadEscape(0)));
         assert_eq!(js(br"\u{000041}").unwrap(), "A");
     }
@@ -443,7 +432,6 @@ mod tests {
         let py = EscapeRules::PYTHON;
         assert_eq!(decode(br"\101\0\12", py).unwrap(), "A\0\n");
         assert_eq!(decode(br"\1018", py).unwrap(), "A8");
-        // JS: `\0` is NUL, other digits are unknown escapes (dropped backslash).
         assert_eq!(js(br"\0\7").unwrap(), "\u{0}7");
     }
 
@@ -481,11 +469,9 @@ mod tests {
 
     #[test]
     fn go_hex_and_octal_are_bytes() {
-        // U+00E9 is the two bytes C3 A9, not two Unicode scalars.
         assert_eq!(decode_go(br"\xc3\xa9.txt").unwrap(), "é.txt");
         assert_eq!(decode_go(br"\303\251.txt").unwrap(), "é.txt");
         assert_eq!(decode_go(br"\u00e9").unwrap(), "é");
-        // A single high byte is a legal Go string and not a Unicode path.
         assert!(matches!(
             decode_go(br"\xff"),
             Err(DecodeError::InvalidUtf8(_))

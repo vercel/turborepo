@@ -146,7 +146,6 @@ pub(crate) fn validate(tool: &crate::lock::Tool, declaration: &Declaration) -> R
 
 pub struct BunTransport {
     client: DownloadClient,
-    // Test transport changes only the origin; lock provenance remains official.
     origin: String,
 }
 impl BunTransport {

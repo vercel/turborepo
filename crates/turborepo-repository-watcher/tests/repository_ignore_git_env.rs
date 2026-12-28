@@ -1,7 +1,3 @@
-//! `RepositoryIgnore` must answer for its own repository root even when the
-//! process inherits `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_INDEX_FILE` (for
-//! example, when `turbo` runs inside a Git hook in a linked worktree).
-//!
 //! Environment variables are process-wide, so this file holds a single test
 //! binary of its own.
 

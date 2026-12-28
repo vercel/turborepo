@@ -109,7 +109,6 @@ async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     let base_url = get_docs_base_url(&version);
     let results = search(&client, &base_url, query).await?;
 
-    // Filter to only show "page" type results with non-empty content, limit to 10
     let page_results: Vec<_> = results
         .iter()
         .filter(|r| r.result_type == "page" && !r.content.is_empty())
@@ -210,29 +209,23 @@ mod tests {
 
     #[test]
     fn test_validate_version_valid() {
-        // Exact minimum version should pass
         assert!(validate_version("2.7.5-canary.12").is_ok());
 
-        // Higher canary should pass
         assert!(validate_version("2.7.5-canary.13").is_ok());
         assert!(validate_version("2.7.5-canary.100").is_ok());
 
-        // Higher patch should pass
         assert!(validate_version("2.7.5").is_ok());
         assert!(validate_version("2.7.6").is_ok());
         assert!(validate_version("2.7.6-canary.1").is_ok());
 
-        // Higher minor should pass
         assert!(validate_version("2.8.0").is_ok());
         assert!(validate_version("2.8.0-canary.1").is_ok());
 
-        // Higher major should pass
         assert!(validate_version("3.0.0").is_ok());
     }
 
     #[test]
     fn test_validate_version_too_old() {
-        // Lower canary should fail
         assert!(matches!(
             validate_version("2.7.5-canary.11"),
             Err(Error::VersionTooOld { .. })
@@ -242,7 +235,6 @@ mod tests {
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower patch should fail
         assert!(matches!(
             validate_version("2.7.4"),
             Err(Error::VersionTooOld { .. })
@@ -252,13 +244,11 @@ mod tests {
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower minor should fail
         assert!(matches!(
             validate_version("2.6.0"),
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower major should fail
         assert!(matches!(
             validate_version("1.0.0"),
             Err(Error::VersionTooOld { .. })

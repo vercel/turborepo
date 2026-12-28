@@ -4,7 +4,7 @@ use crate::event::Direction;
 
 /// The maximum number of lines that can be scrolled per event.
 /// Increase for a higher top speed; decrease for a lower top speed.
-const MAX_VELOCITY: f32 = 12.0; // max lines per event
+const MAX_VELOCITY: f32 = 12.0;
 
 /// The minimum number of lines to scroll per event (when not accelerating).
 /// Usually leave at 1.0 for single-line scrolls.

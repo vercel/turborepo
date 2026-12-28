@@ -312,8 +312,6 @@ pub(crate) fn probe_native_with(
                     .source
                     .strip_prefix("package.json#")
                     .ok_or(StorageError::Declarations)?;
-                // Preserve manager identity, integrity, onFail, and version-field
-                // presence even for advisory alternatives of another manager.
                 let raw = value.pointer(pointer).ok_or(StorageError::Declarations)?;
                 if pointer == "/packageManager" {
                     sources.push(Declaration {
@@ -333,7 +331,6 @@ pub(crate) fn probe_native_with(
                     }
                 }
             }
-            // The lock schema bounds provenance to 64 locations per tool.
             declarations(&sources)?;
             result.insert(name.into(), sources);
         }
@@ -352,7 +349,6 @@ pub(crate) fn probe_native_with(
         }
         match present.as_slice() {
             [] => {}
-            // The private installer serves whichever channel the file names.
             [(file, bytes)] => {
                 result.insert(
                     AdapterId::Rustup.as_str().into(),

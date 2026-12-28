@@ -40,19 +40,12 @@ const fn entry(
 const R: RefKind = RefKind::FsRead;
 const D: RefKind = RefKind::FsReadDir;
 const NONE: RefFlags = RefFlags::empty();
-/// A call that tolerates a missing path and may go on to read the file
-/// (`open`), or whose result may depend on the contents (`stat`: size and
-/// timestamps; see [`is_stat`]).
 const PROBE: RefFlags = RefFlags::OPTIONAL;
-/// An existence check: it observes whether the path is there, nothing else.
 const EXISTS: RefFlags = RefFlags::OPTIONAL.union(RefFlags::NAMES);
-/// A directory listing: it observes the entries' names and kinds, not their
-/// contents.
 const LIST: RefFlags = RefFlags::NAMES;
 
 /// Every tracked API. Order does not matter; lookups are exact.
 pub const APIS: &[ApiEntry] = &[
-    // fs (callback and sync forms), fs-extra, graceful-fs.
     entry(FS_MODULES, "readFile", R, NONE),
     entry(FS_MODULES, "readFileSync", R, NONE),
     entry(FS_MODULES, "createReadStream", R, NONE),
@@ -76,9 +69,6 @@ pub const APIS: &[ApiEntry] = &[
     entry(FS_MODULES, "lstatSync", R, PROBE),
     entry(FS_MODULES, "access", R, EXISTS),
     entry(FS_MODULES, "accessSync", R, EXISTS),
-    // fs.promises.*
-    // The source of a copy is read: tests copy fixtures into a temporary directory and
-    // work on the copy, and reads below the temporary directory are not references.
     entry(FS_MODULES, "cp", R, NONE),
     entry(FS_MODULES, "cpSync", R, NONE),
     entry(FS_MODULES, "copyFile", R, NONE),
@@ -96,7 +86,6 @@ pub const APIS: &[ApiEntry] = &[
     entry(FS_MODULES, "promises.stat", R, PROBE),
     entry(FS_MODULES, "promises.lstat", R, PROBE),
     entry(FS_MODULES, "promises.access", R, EXISTS),
-    // fs/promises
     entry(FS_PROMISES_MODULES, "readFile", R, NONE),
     entry(FS_PROMISES_MODULES, "readdir", D, LIST),
     entry(FS_PROMISES_MODULES, "opendir", D, LIST),
@@ -134,14 +123,14 @@ pub const LOADER: &str = LOADERS[0].path;
 /// String registries ([`CallStyle::Property`] + [`ArgRole::ModuleString`]): in
 /// a file importing one of `modules`, the property value names a module loaded
 /// later.
-pub const REGISTRIES: &[ApiEntry] = &[
-    // pino transports run `target` in a worker thread (also through fastify's `logger`).
-    ApiEntry::new(&["pino", "fastify"], "target", RefKind::Require)
-        .base(BaseRule::Module)
-        .flags(RefFlags::OPTIONAL)
-        .style(CallStyle::Property)
-        .role(ArgRole::ModuleString),
-];
+pub const REGISTRIES: &[ApiEntry] =
+    &[
+        ApiEntry::new(&["pino", "fastify"], "target", RefKind::Require)
+            .base(BaseRule::Module)
+            .flags(RefFlags::OPTIONAL)
+            .style(CallStyle::Property)
+            .role(ArgRole::ModuleString),
+    ];
 
 /// Whether importing `spec` activates a [`REGISTRIES`] entry.
 pub fn registry_module(spec: &str) -> bool {

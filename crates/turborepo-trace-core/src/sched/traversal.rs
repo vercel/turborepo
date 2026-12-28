@@ -1,13 +1,3 @@
-//! Parallel traversal for file-following trace mode (`trace-mode` feature).
-//!
-//! One rayon task covers one visit: dedupe, then (for files followed as code)
-//! detect the language, read the file into a per-thread reused buffer, extract,
-//! resolve and spawn tasks for the successors. Rayon's scope is a work-stealing
-//! pool, so idle threads steal pending visits from busy ones.
-//!
-//! Per-file results ([`FileNode`]) are cached in the tracer, so later `trace()`
-//! calls that reach the same files do not read, extract or resolve them again.
-
 use std::{cell::RefCell, io::Read, path::Path, sync::Arc};
 
 use dashmap::DashMap;
@@ -16,22 +6,17 @@ use crate::{
     Edge, ExtractCx, FileId, RefSink, Uncertainty, UncertaintyKind, os::OsStrExt, trace::Shared,
 };
 
-/// Visit state bits.
 pub(crate) const INCLUDED: u8 = 1;
 pub(crate) const PARSED: u8 = 2;
 
-/// Read buffers above this capacity are not kept for reuse, so one huge file
-/// does not pin memory on a worker thread for the rest of the process.
 const MAX_RETAINED_BUF: usize = 16 << 20;
 
-/// Bytes passed to [`crate::Language::sniff`].
 const SNIFF_LEN: usize = 512;
 
 thread_local! {
     static READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Cached extraction plus resolution result for one file.
 #[derive(Debug, Default)]
 pub(crate) struct FileNode {
     /// Index of the detected language, if any. `None` means a leaf.
@@ -50,13 +35,11 @@ pub(crate) struct FileNode {
 }
 
 impl Shared {
-    /// Returns the cached node for `file`, computing it on first use.
     pub(crate) fn node(&self, file: FileId) -> Arc<FileNode> {
         if let Some(n) = self.nodes.get(&file) {
             return Arc::clone(&n);
         }
         let node = Arc::new(self.compute_node(file));
-        // Two concurrent `trace()` calls may compute the same node; keep the first.
         Arc::clone(&self.nodes.entry(file).or_insert(node))
     }
 
@@ -118,7 +101,6 @@ impl Shared {
         }
     }
 
-    /// Whether `file` matches an ignore glob.
     fn is_ignored(&self, file: FileId) -> bool {
         if self.ignore.is_empty() {
             return false;
@@ -146,7 +128,6 @@ fn read_into(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One traversal over the shared tracer state.
 pub(crate) struct Run<'t> {
     shared: &'t Shared,
     /// Visit state per file: [`INCLUDED`] and [`PARSED`] bits.
@@ -161,9 +142,6 @@ impl<'t> Run<'t> {
         }
     }
 
-    /// Traverses from `entries` (real paths) until no new files are found.
-    /// `entry_links` are symlinks crossed to reach the entries; they are
-    /// included unparsed.
     pub(crate) fn run(&self, entries: &[FileId], entry_links: &[FileId]) {
         self.shared.pool.scope(|s| {
             for &e in entries {
@@ -175,7 +153,6 @@ impl<'t> Run<'t> {
         });
     }
 
-    /// Whether a visit with `parse` would change anything for `file`.
     fn is_new(&self, file: FileId, parse: bool) -> bool {
         let want = if parse { INCLUDED | PARSED } else { INCLUDED };
         self.state.get(&file).is_none_or(|s| *s & want != want)

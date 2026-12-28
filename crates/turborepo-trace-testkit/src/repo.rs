@@ -1,11 +1,3 @@
-//! A test host model that reads `turbo.json` and `microfrontends.json` from a
-//! fixture directory without depending on Turborepo's loaders. Package
-//! boundaries come from the same built-in ecosystem declarations as the
-//! production host.
-//!
-//! The adapter parity test checks it against the production host over the
-//! repository fixtures.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -91,13 +83,14 @@ fn globals(root: Option<&ConfigFile>) -> TurboGlobals {
 }
 
 fn future_flags(root: Option<&ConfigFile>) -> TurboFutureFlags {
-    let f = root.and_then(|r| r.value.get("futureFlags"));
-    let on = |k: &str| f.and_then(|f| f.get(k)) == Some(&Value::Bool(true));
-    TurboFutureFlags {
-        cargo: on("experimentalCargoWorkspaces"),
-        python: on("experimentalPythonWorkspaces"),
-        go: on("experimentalGoWorkspaces"),
-    }
+    let Some(flags) = root.and_then(|r| r.value.get("futureFlags")) else {
+        return TurboFutureFlags::default();
+    };
+    TurboFutureFlags::from_toolchains(
+        turborepo_ecosystems::registry_from_flags(flags)
+            .enabled_ids()
+            .map(|id| id.as_str().to_owned()),
+    )
 }
 
 fn tasks_of(v: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -372,7 +365,6 @@ impl TestRepoModel {
             if let Some(pc) = package_cfg {
                 let extends = string_list(pc.value.get("extends"));
                 if extends.is_empty() {
-                    // A package configuration must declare `extends`.
                     if let Some(root_c) = &root_cfg {
                         chain.push(root_c.clone());
                     }
@@ -503,8 +495,6 @@ impl TestRepoModel {
                 error: None,
             };
         }
-        // Root package: unscoped tasks, `//#task` keys and a root native
-        // crate's `<crate>#task` keys.
         let mut_selectors = selectors(query, true);
         if let Some(cfg) = root_cfg {
             let mut names = BTreeSet::new();

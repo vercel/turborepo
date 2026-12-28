@@ -72,7 +72,6 @@ fn local_setup_locks_installs_reuses_and_removes_additional_tools() {
     let fixture_tree = current.tree("fixture");
     drop(store);
 
-    // Frozen repeats reuse the installation and leave tracked files alone.
     let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
     let manifest = f.manifest().unwrap();
     assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
@@ -80,8 +79,6 @@ fn local_setup_locks_installs_reuses_and_removes_additional_tools() {
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
     assert_eq!(f.manifest().unwrap(), manifest);
 
-    // Removing the declaration drops the tool from the lock and the
-    // environment. Setup never deletes its tree from the store.
     declare(&f, json!({}));
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
     assert_eq!(installed(&f), ["node"]);
@@ -103,7 +100,6 @@ fn drift_and_checksum_failures_keep_the_previous_installation() {
     let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
     let manifest = f.manifest().unwrap();
 
-    // Same version, different digest: frozen setup names the declaration.
     declare(&f, json!({"fixture": tool("0".repeat(64))}));
     let error = f.run(&u, FROZEN).unwrap_err();
     assert!(
@@ -113,7 +109,6 @@ fn drift_and_checksum_failures_keep_the_previous_installation() {
     assert_eq!(u.hits(), 2);
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
 
-    // Local setup records the new digest, which the download then fails.
     let error = f.run(&u, LOCAL).unwrap_err();
     assert!(error.to_string().contains("\"fixture\""), "{error}");
     assert_eq!(u.hits(), 3);

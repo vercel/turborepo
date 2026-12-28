@@ -189,9 +189,6 @@ mod tests {
     #[test]
     fn failures_that_are_not_rejected_credentials_stay_out_of_auth() {
         let others = [
-            // A bare 401 means the request carried no usable credential. The
-            // cache and the login flows turn a rejection into permanent
-            // disablement, so 401 is left out on purpose.
             Error::ReqwestError(response_error(StatusCode::UNAUTHORIZED)),
             Error::ReqwestError(response_error(StatusCode::NOT_FOUND)),
             Error::ReqwestError(response_error(StatusCode::TOO_MANY_REQUESTS)),

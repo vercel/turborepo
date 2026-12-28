@@ -31,8 +31,6 @@ use tracing_subscriber::{
 };
 use turborepo_style::ColorConfig;
 
-// a lot of types to make sure we record the right relationships
-
 /// Where the tracing stderr layer directs output.
 #[derive(Clone)]
 enum WriterTarget {
@@ -296,7 +294,6 @@ impl TurboSubscriber {
             ))
             .with_filter(build_env_filter(LevelFilter::WARN, level_override));
 
-        // we set this layer to None to start with, effectively disabling it
         let (logrotate, daemon_update) = reload::Layer::new(Option::<DaemonLog>::None);
         // the filter starts as `off` so the disabled layer declares no
         // callsite interest; `set_daemon_logger` swaps in a real filter
@@ -437,9 +434,7 @@ impl TurboSubscriber {
     /// fully written. This must be called before reading the trace file
     /// for post-processing (e.g., markdown generation).
     pub fn flush_chrome_tracing(&self) -> Result<(), Error> {
-        // Disable the layer by replacing it with None
         self.chrome_update.reload(None)?;
-        // Drop the flush guard to finalize the file
         self.chrome_guard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -457,7 +452,6 @@ pub fn inject_trace_metadata(trace_path: &Path, version: &str) -> std::io::Resul
     let contents = std::fs::read(trace_path)?;
 
     // The trace file is a JSON array: [\n{event},\n{event},\n...\n]
-    // Find the first newline after '[' to insert metadata events.
     let insert_pos = contents
         .iter()
         .position(|&b| b == b'\n')
@@ -488,7 +482,6 @@ pub fn inject_trace_metadata(trace_path: &Path, version: &str) -> std::io::Resul
 
 impl Drop for TurboSubscriber {
     fn drop(&mut self) {
-        // drop the guard so that the non-blocking file writer stops
         #[cfg(feature = "pprof")]
         if let Ok(report) = self.pprof_guard.report().build() {
             use std::io::Write;
@@ -559,25 +552,16 @@ where
 
         let is_ansi = self.is_ansi();
         match *level {
-            Level::ERROR => {
-                // The padding spaces are necessary to match the formatting of Go
-                write_string::<Red, Black>(writer.by_ref(), is_ansi, " ERROR ")
-                    .and_then(|_| write_message::<Red, Default>(writer, is_ansi, event))
-            }
-            Level::WARN => {
-                // The padding spaces are necessary to match the formatting of Go
-                write_string::<Yellow, Black>(writer.by_ref(), is_ansi, " WARNING ")
-                    .and_then(|_| write_message::<Yellow, Default>(writer, is_ansi, event))
-            }
+            Level::ERROR => write_string::<Red, Black>(writer.by_ref(), is_ansi, " ERROR ")
+                .and_then(|_| write_message::<Red, Default>(writer, is_ansi, event)),
+            Level::WARN => write_string::<Yellow, Black>(writer.by_ref(), is_ansi, " WARNING ")
+                .and_then(|_| write_message::<Yellow, Default>(writer, is_ansi, event)),
             Level::INFO => write_message::<Default, Default>(writer, is_ansi, event),
-            // trace and debug use the same style
             _ => {
                 let now = Local::now();
                 write!(
                     writer,
                     "{} [{}] {}: ",
-                    // build our own timestamp to match the hashicorp/go-hclog format used by the
-                    // go binary
                     now.format("%Y-%m-%dT%H:%M:%S.%3f%z"),
                     level,
                     target,
@@ -678,7 +662,6 @@ mod tests {
         let mut output = writer.make_writer();
         let result = output.write(b"should be dropped");
         assert_eq!(result.unwrap(), 17);
-        // No panic, no error — bytes are silently consumed.
     }
 
     #[test]
@@ -763,7 +746,6 @@ mod tests {
         let handle = writer.handle();
 
         let formatter = TurboFormatter::new(false, handle);
-        // Even on stderr, if default_ansi is false, no ANSI.
         assert!(!formatter.is_ansi());
     }
 
@@ -797,9 +779,7 @@ mod tests {
         let mut output = writer.make_writer();
         output.write_all(b"line one\nline two\n").unwrap();
         output.flush().unwrap();
-        // Drop to flush BufWriter
         drop(output);
-        // Switch away so the file Arc is released
         handle.restore();
 
         let content = std::fs::read_to_string(&log_path).unwrap();
@@ -814,15 +794,12 @@ mod tests {
         let buf1 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
         let buf2 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
 
-        // Start redirected to buf1
         handle.redirect_to_file(Box::new(CursorWriter(buf1.clone())), "buf1".to_string());
         writer.make_writer().write_all(b"to buf1").unwrap();
 
-        // Switch to buf2
         handle.redirect_to_file(Box::new(CursorWriter(buf2.clone())), "buf2".to_string());
         writer.make_writer().write_all(b"to buf2").unwrap();
 
-        // Suppress
         handle.suppress();
         writer.make_writer().write_all(b"dropped").unwrap();
 
@@ -830,7 +807,6 @@ mod tests {
         assert_eq!(buf2.lock().unwrap().get_ref().as_slice(), b"to buf2");
     }
 
-    // Wrapper to make Arc<Mutex<Cursor>> implement Write.
     struct CursorWriter(Arc<Mutex<Cursor<Vec<u8>>>>);
 
     impl Write for CursorWriter {

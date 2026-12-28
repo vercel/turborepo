@@ -186,8 +186,6 @@ fn damaged_plans_never_change_any_owned_bytes() {
                 f.run(&u, &["--force", "--tools-only", "--frozen"]).unwrap(),
                 0
             );
-            // Only the damaged tree is fetched again: Node's archive, or
-            // pnpm's exact metadata and tarball.
             assert_eq!(u.hits(), if case == 0 { 4 } else { 5 });
             assert_eq!(f.plan_report(false).unwrap(), f.expected_plan("reuse"));
         }
@@ -231,7 +229,6 @@ fn missing_stale_unsupported_and_denied_plans_fail_without_writes_or_traffic() {
         let u = Upstream::new(&f, false, None);
         let mut flags = PLAN.to_vec();
         match case {
-            // Local plans propose these (below); frozen ones must fail.
             0 => {
                 fs::remove_file(f.owned.root().join("turbo.lock")).unwrap();
                 flags.push("--frozen");
@@ -407,7 +404,7 @@ fn proposed_creation_drift_and_refresh_match_what_setup_then_writes() {
     fs::write(f.owned.root().join(".nvmrc"), "24.x").unwrap();
     let u = LoopbackServer::new(super::first_lock::routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
     let created = f.readonly(|| f.proposed(&u, PROPOSE).unwrap());
-    assert_eq!(u.hits(), 4); // Node index and checksums, pnpm metadata and archive.
+    assert_eq!(u.hits(), 4);
     assert_eq!(f.readonly(|| f.run(&u, PROPOSE).unwrap()), 0);
     assert!(!f.owned.root().join(".turbo").exists());
     assert_eq!(f.run(&u, SETUP).unwrap(), 0);
@@ -422,7 +419,6 @@ fn proposed_creation_drift_and_refresh_match_what_setup_then_writes() {
         )
     );
 
-    // Targeted drift: only pnpm resolves; the locked Node is reused untouched.
     fs::write(
         f.owned.root().join("package.json"),
         r#"{"packageManager":"pnpm@10.1.0"}"#,
@@ -445,7 +441,6 @@ fn proposed_creation_drift_and_refresh_match_what_setup_then_writes() {
         )
     );
 
-    // Explicit refresh proposes the newer Node; a repeat proposes nothing.
     let newer =
         LoopbackServer::new(super::first_lock::routes(&f, "24.1.0", "10.1.0"), |_| {}).unwrap();
     let mut refresh = PROPOSE.to_vec();
@@ -455,7 +450,6 @@ fn proposed_creation_drift_and_refresh_match_what_setup_then_writes() {
     let mut write = SETUP.to_vec();
     write.push("--update-lock");
     assert_eq!(f.run(&newer, &write).unwrap(), 0);
-    // Only Node is installed; pnpm's tree is reused beside any Node.
     let tools = not_reused(&f.locked_tools(), Some("node 24.1.0"), stale);
     assert_eq!(
         refreshed,
@@ -474,7 +468,6 @@ fn proposed_creation_drift_and_refresh_match_what_setup_then_writes() {
 #[test]
 fn proposed_first_lock_resolves_rust_alongside_node_and_pnpm() {
     use super::rustup::{FLAGS, TOOLCHAIN, rust_routes, triple};
-    // Node, pnpm, and Rust declarations without turbo.lock, as in this repository.
     let f = super::first_lock::fresh();
     let root = f.owned.root();
     fs::write(root.join("turbo.json"), FLAGS).unwrap();
@@ -484,7 +477,6 @@ fn proposed_first_lock_resolves_rust_alongside_node_and_pnpm() {
     let mut routes = super::first_lock::routes(&f, "24.0.0", "10.0.0");
     routes.extend(rust_routes("never run\n", &installer, "1.99.0"));
     let u = LoopbackServer::new(routes, |_| {}).unwrap();
-    // The real dispatch captures Rust declarations under the Cargo flag.
     assert_eq!(f.readonly(|| f.run(&u, PROPOSE).unwrap()), 0);
     let rust = turborepo_setup::lock::Ecosystems {
         rust: true,

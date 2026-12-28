@@ -108,8 +108,6 @@ pub(crate) fn run_in_process(
         }
 
         temp_env::with_vars(&edits, || {
-            // Acquire after `temp_env` so parallel callers always take the
-            // environment lock before the run lock.
             let _serialized = IN_PROCESS_RUN
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

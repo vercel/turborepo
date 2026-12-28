@@ -7,8 +7,6 @@
 #![allow(clippy::disallowed_macros)]
 // Clippy's needless mut lint is buggy: https://github.com/rust-lang/rust-clippy/issues/11299
 #![allow(clippy::needless_pass_by_ref_mut)]
-// Command dispatch returns shared structured errors through 63 production
-// functions; keep error layouts stable until a separate API/performance review.
 #![allow(clippy::result_large_err)]
 
 mod capabilities;
@@ -95,9 +93,7 @@ pub fn main(
     if let Some(code) = capabilities::run_query(args) {
         return Ok(code);
     }
-    // Generated shell scripts ask for candidates before normal CLI/shim parsing.
     let words = args.get(1..).unwrap_or_default();
-    // The global shim prefixes requests handed to a repository-local binary.
     let completion_words = match words {
         [flag, rest @ ..] if flag == "--skip-infer" => rest,
         _ => words,

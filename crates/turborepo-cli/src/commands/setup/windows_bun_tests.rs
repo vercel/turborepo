@@ -63,8 +63,6 @@ fn bun_with_and_without_node_installs_the_baseline_build_and_repeats_without_tra
         let u = f.upstream_with(routes(&archive()));
         assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
         let lock = lock(&f);
-        // x64 locks Bun's baseline build, as on Unix. Windows arm64 is locked
-        // for portability but never installed by an x64 host.
         let artifacts = &lock["tools"]["bun"]["installation"]["artifacts"];
         let windows = &artifacts["windows-x64"]["distribution"];
         assert_eq!(
@@ -96,7 +94,6 @@ fn bun_with_and_without_node_installs_the_baseline_build_and_repeats_without_tra
             .collect();
         names.sort();
         let expected: &[&str] = if node {
-            // With Node and its bundled npm, as on Unix.
             &["bun.exe", "bunx.exe", "node.exe", "npm.cmd", "npx.cmd"]
         } else {
             &["bun.exe", "bunx.exe"]

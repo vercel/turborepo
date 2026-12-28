@@ -148,7 +148,6 @@ pub fn native_tasks_for_workspace() -> Vec<turborepo_repository::native_tasks::N
 /// with `go env -w` participate even when they are absent from the process
 /// environment. Checkout-root paths are normalized before fingerprinting.
 pub(super) const FINGERPRINTED_GO_ENV_VARS: &[&str] = &[
-    // Tool selection and cgo compilation.
     "AR",
     "CC",
     "CGO_CFLAGS",
@@ -160,8 +159,6 @@ pub(super) const FINGERPRINTED_GO_ENV_VARS: &[&str] = &[
     "CXX",
     "GCCGO",
     "PKG_CONFIG",
-    // Module/workspace mode, command flags (including build tags), experiments,
-    // and runtime knobs that can alter tests.
     "GO111MODULE",
     "GOCACHEPROG",
     "GODEBUG",
@@ -170,7 +167,6 @@ pub(super) const FINGERPRINTED_GO_ENV_VARS: &[&str] = &[
     "GOFLAGS",
     "GOTOOLCHAIN",
     "GOWORK",
-    // Target platform and architecture feature levels.
     "GO386",
     "GOAMD64",
     "GOARCH",
@@ -240,10 +236,7 @@ impl GoTaskContract {
         let source_input_exclusions = output_name
             .iter()
             .flat_map(|name| [name.clone(), format!("{name}.exe")])
-            // Only untracked, non-source output names are artifacts. Preserve
-            // sources even when absent, embedded, or themselves executables.
             .filter(|name| !is_source(name))
-            // Never prune a same-named source directory either.
             .filter(|name| {
                 !module
                     .manifest_path
@@ -412,15 +405,10 @@ impl TaskContract for GoTaskContract {
             };
         }
         if task == "build" && self.output_overlaps_source {
-            // Restoring an inferred output must never overwrite a source input,
-            // even if the user explicitly declares that path as an output.
             io.input_safety = DerivedInputSafety::Untracked;
             io.outputs = DerivedOutputs::Unavailable;
             io.cache_reason = Some("Go binary output may overlap a source input".to_string());
         }
-        // Explicit arguments and GOFLAGS can redirect Go to files or module
-        // selections outside the discovered workspace. Output declarations do
-        // not make those additional source inputs safe to cache.
         let untracked = context
             .task_args
             .into_iter()
@@ -446,8 +434,6 @@ impl TaskContract for GoTaskContract {
 }
 
 pub(super) fn go_argument_has_untracked_inputs(argument: &str) -> bool {
-    // An allowlist is intentional: Go flags can select files, execute tools,
-    // or create side artifacts. Knowing only their spelling is insufficient.
     let flag = argument.split('=').next().unwrap_or(argument);
     !matches!(
         flag,

@@ -185,7 +185,6 @@ fn unsafe_targets_and_original_traversal_are_rejected() {
     ] {
         rejected(fixture(target), Tar, limits(), UnsafeLink);
     }
-    // Lexical normalization would hide traversal through a directory symlink.
     let bytes = tar_with_links(&[
         ("pkg/bin/tool", Regular, b"tool", ""),
         ("pkg/alias", Kind::Symlink, b"", "bin"),
@@ -274,15 +273,15 @@ fn link_metadata_limits_and_required_files_are_checked() {
     let long = "a".repeat(90);
     let bytes = tar_with_links(&[("pkg/bin/npm", Kind::Symlink, b"", &long)]);
     let small = Limits::new(32768, 32, 95, 8).unwrap();
-    rejected(bytes, Tar, small, LimitExceeded); // Resolved path, not just raw target.
+    rejected(bytes, Tar, small, LimitExceeded);
     let bytes = tar_with_links(&[
         ("pkg/bin/tool", Kind::Symlink, b"", "npm"),
         ("pkg/bin/npm", Regular, b"tool", ""),
     ]);
-    rejected(bytes, Tar, limits(), LayoutMismatch); // Required files remain regular.
+    rejected(bytes, Tar, limits(), LayoutMismatch);
     let mut bytes = fixture("tool");
     let mut header = tar::Header::from_byte_slice(&bytes[1024..1536]).clone();
-    header.as_old_mut().linkname[6] = b'x'; // Bytes after the NUL must not be erased.
+    header.as_old_mut().linkname[6] = b'x';
     header.set_cksum();
     bytes[1024..1536].copy_from_slice(header.as_bytes());
     rejected(bytes, Tar, limits(), UnsafePath);
@@ -353,8 +352,6 @@ fn materialization_is_deferred_and_io_failure_cleans_partial_links() {
     )
     .unwrap();
     assert!(fs::symlink_metadata(path.join("pkg/bin/a")).is_err());
-    // Simulate a filesystem failure at creation. This is not an attack model:
-    // same-user concurrent mutation is outside the private-staging contract.
     fs::write(path.join("pkg/bin/b"), b"occupied").unwrap();
     fs::set_permissions(path.join("pkg/bin/b"), fs::Permissions::from_mode(0o600)).unwrap();
     assert!(
@@ -378,7 +375,6 @@ fn bounded_gnu_link_paths_and_full_width_targets() {
     let name = format!("pkg/bin/{}", "n".repeat(110));
     let metadata = format!("{name}\0");
     let target_path = format!("pkg/bin/{target}");
-    // Use GNU long-name metadata for both the target file and the link path.
     let target_metadata = format!("{target_path}\0");
     let bytes = tar_with_links(&[
         ("pkg/bin/tool", Regular, b"tool", ""),

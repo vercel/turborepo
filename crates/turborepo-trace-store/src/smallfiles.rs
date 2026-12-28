@@ -22,7 +22,6 @@ use std::{
 use turborepo_trace_core::os::MetadataExt;
 
 const MAGIC: &[u8; 8] = b"DTSMALL1";
-/// Files larger than this are read but not cached.
 const MAX_FILE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,8 +81,6 @@ impl SmallFiles {
         }
     }
 
-    /// The manifest cache in `dir`. Only this directory, never an arbitrary
-    /// caller's parent directory, may have its permissions narrowed.
     pub(crate) fn for_cache_dir(dir: &Path) -> Self {
         if crate::private_cache_dir(dir).is_err() {
             return Self::in_memory();
@@ -105,7 +102,6 @@ impl SmallFiles {
                     return c;
                 }
                 if meta.mode() & 0o077 != 0 {
-                    // Rebuild old shared caches rather than trusting their contents.
                     c.path = Some(path.to_path_buf());
                     c.dirty.store(true, Ordering::Relaxed);
                     return c;
@@ -139,8 +135,6 @@ impl SmallFiles {
                     },
                     _ => {
                         let bytes: Bytes = std::fs::read(path).ok().map(Arc::from);
-                        // Re-stat: a write between the stat and the read must not be cached
-                        // under the old stamp.
                         let same = std::fs::metadata(path).is_ok_and(|m| stamp(&m) == st);
                         let persist = persist && same && bytes.is_some();
                         if persist {
@@ -211,13 +205,11 @@ impl SmallFiles {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // Unlike shared graph outputs, manifest copies must be private from creation.
         let dir = path.parent().unwrap_or(Path::new("."));
         crate::persist_bytes(tempfile::NamedTempFile::new_in(dir)?, path, &out)
     }
 }
 
-/// Stored files: stamp and contents by path.
 type Stored = HashMap<PathBuf, (Stamp, Arc<[u8]>)>;
 
 fn decode(b: &[u8]) -> Option<Stored> {
@@ -301,10 +293,8 @@ mod tests {
         assert_eq!(c.read(&gone), None);
         c.save().unwrap();
         let c = SmallFiles::open(&db);
-        // `a` is persisted (old), `b` is racy (just written) and is not.
         assert_eq!(c.prev.len(), 1);
         assert!(c.prev.contains_key(&a));
-        // Same size, different content and mtime: re-read.
         std::fs::write(&a, "uno").unwrap();
         age(&a);
         std::fs::File::options()

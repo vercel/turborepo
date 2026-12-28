@@ -72,9 +72,7 @@ impl ColorSelectorInner {
     fn insert_color(&mut self, key: String) -> &'static Style {
         let colors = get_terminal_package_colors();
         let chosen_color = &colors[self.idx % colors.len()];
-        // A color might have been chosen by the time we get to inserting
         self.cache.entry(key).or_insert_with(|| {
-            // If a color hasn't been chosen, then we increment the index
             self.idx += 1;
             chosen_color
         })
@@ -115,7 +113,6 @@ mod tests {
                 assert_ne!(color1, color2);
             });
         });
-        // We only inserted 2 keys so next index should be 2
         assert_eq!(selector.inner.read().unwrap().idx, 2);
     }
 

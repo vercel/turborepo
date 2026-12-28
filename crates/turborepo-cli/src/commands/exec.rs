@@ -111,8 +111,6 @@ pub(crate) fn run(
         return Err(Error::ManagedSetupRequired.into());
     };
     let cwd = invocation_cwd(args, |name| env::var_os(name))?;
-    // Killing `turbo exec` must kill the program it runs. That holds in a
-    // local CLI too (`--skip-infer`): global turbo hands off the same way.
     Ok(spawn(
         tools.as_ref(),
         command,
@@ -154,7 +152,6 @@ pub(crate) fn render(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    // POSIX and fish single quotes, PowerShell single quotes.
     let sh = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
     let fish = |value: &str| format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"));
     let pwsh = |value: &str| format!("'{}'", value.replace('\'', "''"));
@@ -226,7 +223,6 @@ pub(crate) fn spawn(
         unreachable!("the exec grammar requires a program");
     };
     let display = || program.to_string_lossy().into_owned();
-    // Selection-time validation is not a lease: recheck at the spawn boundary.
     let overrides = tools
         .revalidate()
         .map_err(|error| Error::Stale(error.to_string()))?;
@@ -307,7 +303,6 @@ mod tests {
         for dir in ["managed", "host", "work"] {
             fs::create_dir(temp.path().join(dir)).unwrap();
         }
-        // Managed tools shadow a host tool of the same name.
         tool(
             &temp.path().join("managed"),
             "node",
@@ -468,7 +463,6 @@ mod tests {
         };
         let dir = invocation_cwd(&args(&["--skip-infer"]), only_dir).unwrap();
         assert_eq!(dir.as_std_path(), temp.path());
-        // Without --skip-infer, inherited handoff variables are never trusted.
         assert_eq!(cwd(&[]), AbsoluteSystemPathBuf::cwd().unwrap());
     }
 }

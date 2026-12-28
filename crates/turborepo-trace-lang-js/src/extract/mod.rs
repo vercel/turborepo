@@ -241,17 +241,12 @@ pub struct Extraction<'s> {
     /// module loads with a computed argument): what
     /// [`crate::flow::anchors`] takes as consumed by a site.
     pub site_args: Vec<Span>,
-    /// The sites the value-flow pass evaluated, for cross-file facts
-    /// ([`crate::xfile`]).
     pub(crate) flow_sites: Vec<crate::flow::facts::SiteIn>,
 }
 
-/// The statement and specifier spans of one extracted reference.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RefSpans {
-    /// The whole statement or call.
     pub statement: Span,
-    /// The literal or argument that names what the reference loads.
     pub specifier: Span,
 }
 
@@ -272,8 +267,6 @@ impl Collect {
     }
 }
 
-/// The extracted references together with the spans and comments the import
-/// model needs.
 pub(crate) struct ScanCollected<'s> {
     pub extraction: Extraction<'s>,
     pub spans: Vec<RefSpans>,
@@ -285,9 +278,6 @@ pub fn scan<'s>(src: &'s [u8], dialect: Dialect, opts: ScanOptions) -> Extractio
     scan_named(src, dialect, opts, None)
 }
 
-/// Extracts references, their statement and specifier spans, and comments, for
-/// [`crate::imports::imports`]. Full lexing even when the prefilter would skip
-/// the file, because a file without references can still have comments.
 pub(crate) fn scan_imports<'s>(
     src: &'s [u8],
     dialect: Dialect,
@@ -320,12 +310,10 @@ fn scan_with<'s>(
     file_name: Option<&str>,
     collect: bool,
 ) -> (Extraction<'s>, Collect) {
-    // No trigger word: only module strings (deep pass) can be references.
     if !collect
         && !prefilter::may_contain_refs(src)
         && (dialect.dts || !deep::may_have_module_strings(src))
     {
-        // No reference, but possibly assignments of environment variables.
         let facts = if env_facts_wanted(src, opts, dialect) {
             crate::flow::evaluate(src, dialect, file_name, &[], true)
                 .map(|o| o.env)
@@ -346,7 +334,6 @@ fn scan_with<'s>(
     let collected = match run(src, dialect, opts, file_name, &mut ex, collect) {
         Some(collected) => collected,
         None => {
-            // Heuristic JSX failed: re-run once with JSX off.
             ex = Extraction::default();
             run(
                 src,
@@ -365,9 +352,6 @@ fn scan_with<'s>(
     (ex, collected)
 }
 
-/// Whether the value-flow pass should collect environment facts for `src`.
-/// `TURBO_TRACE_DEBUG_ENV=0` turns them off (for A/B measurements; graphs built
-/// either way are not interchangeable).
 fn env_facts_wanted(src: &[u8], opts: ScanOptions, dialect: Dialect) -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("ENV").is_none_or(|v| v != "0")
@@ -375,8 +359,6 @@ fn env_facts_wanted(src: &[u8], opts: ScanOptions, dialect: Dialect) -> bool {
     opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src, dialect)
 }
 
-/// One pass. Returns false if heuristic JSX failed (and `ex` must be
-/// discarded).
 fn run<'s>(
     src: &'s [u8],
     dialect: Dialect,
@@ -433,24 +415,14 @@ fn run<'s>(
     Some(collected)
 }
 
-/// The lexer plus a lookahead queue. Peeked tokens are later returned by
-/// [`Stream::next`], so every token is seen by the main loop exactly once.
-///
-/// The stream also tracks the lowest context depth among the tokens consumed
-/// since the last [`Stream::reset_low`] (including tokens the lexer skipped),
-/// so the recognizer can tell when a scope (a function body declaring a binding
-/// or shadowing `require`) has closed.
 struct Stream<'s> {
     lx: Lexer<'s>,
     buf: Vec<Token>,
     head: usize,
-    /// Lowest depth since the last reset.
     low: u32,
-    /// Depth after the last consumed token.
     cur: u32,
 }
 
-/// The context depth after `t`: openers push.
 #[inline]
 fn after_depth(t: &Token) -> u32 {
     t.depth
@@ -493,8 +465,6 @@ impl Stream<'_> {
         t
     }
 
-    /// The token `n` positions ahead (`0` = the one [`Stream::next`] returns
-    /// next).
     #[inline]
     fn peek(&mut self, n: usize) -> Token {
         while self.buf.len() - self.head <= n {
@@ -504,9 +474,6 @@ impl Stream<'_> {
         self.buf[self.head + n]
     }
 
-    /// The next token that can start a reference (see
-    /// [`Lexer::next_matching`]): buffered tokens are checked first, then
-    /// the lexer skips ahead.
     #[inline]
     fn next_trigger(&mut self, mask: u64, top_mask: u64) -> Token {
         while self.head < self.buf.len() {
@@ -526,7 +493,6 @@ impl Stream<'_> {
         t
     }
 
-    /// Peeked tokens `a..b` (call [`Stream::peek`] up to `b - 1` first).
     fn window(&self, a: usize, b: usize) -> &[Token] {
         &self.buf[self.head + a..self.head + b]
     }
@@ -548,46 +514,25 @@ const fn bit(k: Kw) -> u64 {
     1u64 << k as u8
 }
 
-/// Keywords that can start a reference anywhere.
 const TRIGGERS: u64 = bit(Kw::Import)
     | bit(Kw::Export)
     | bit(Kw::Require)
     | bit(Kw::Module)
     | bit(Kw::New)
     | bit(Kw::Eval);
-/// Keywords that matter only at depth 0: declarations (bindings and constants).
 const TOP_TRIGGERS: u64 = bit(Kw::Const) | bit(Kw::Let) | bit(Kw::Var);
 
-/// Maximum tokens scanned for a `type X = ...` alias.
 const MAX_REGION_TOKENS: usize = 2048;
-/// Maximum live bindings to tracked modules and loader names. Lookups are
-/// linear scans, so the caps keep pathological inputs linear; real files have a
-/// handful.
 const MAX_BINDINGS: usize = 256;
 const MAX_LOADERS: usize = 32;
-/// Maximum remembered top-level constants (and, separately, `let`/`var`
-/// values).
 const MAX_CONSTS: usize = 4096;
-/// Declaration lookahead a file may spend, in tokens per source byte. A
-/// declaration list is walked by [`Recognizer::on_decl`] once per
-/// `const`/`let`/`var` in it, and a malformed chain that keeps the walk going
-/// would be walked once per embedded keyword: `x = const y = z, x = const y =
-/// z, ...` costs Θ(n²) without a file-wide cap ([`Recognizer::decl_budget`]).
-/// Real files spend well under one token per byte.
 const DECL_LOOKAHEAD_PER_BYTE: usize = 4;
 
-/// The result of capturing the first argument of a call.
 struct ArgCapture {
-    /// Peek index of the first argument token.
     first: usize,
-    /// Peek index just past the first argument.
     end: usize,
-    /// Peek index of the closing `)`, if it was reached before a top-level `,`.
     close: Option<usize>,
-    /// Peek index of the token ending the call expression (the `)`, or the last
-    /// captured token).
     last: usize,
-    /// The capture hit the token cap or the end of input.
     truncated: bool,
 }
 
@@ -596,41 +541,20 @@ struct Recognizer<'s, 'e> {
     dialect: Dialect,
     ts: Stream<'s>,
     bindings_on: bool,
-    /// Collect environment assignment and helper facts in the value-flow pass.
     env_facts: bool,
-    /// Collect reference spans and comments for the import model.
     collect: Collect,
     ex: &'e mut Extraction<'s>,
-    /// The file's own name (for `__filename`).
     file_name: Option<&'e str>,
-    /// Top-level `const NAME = <evaluable>` values (and whether they read
-    /// `process.env`).
     consts: HashMap<&'s str, (JsVal, bool)>,
-    /// Top-level `let NAME = ...` / `var NAME = ...` initial values (see
-    /// [`Scope::vars`]).
     vars: HashMap<&'s str, (JsVal, bool)>,
-    /// Bindings to tracked modules, at any depth.
     apis: Vec<ApiBinding<'s>>,
-    /// Names with `require` semantics.
     loaders: Vec<Loader<'s>>,
-    /// Depths of scopes where `require` is shadowed.
     shadows: Vec<u32>,
-    /// Maximum depth among `apis`, `loaders` and `shadows` (0 when none is
-    /// scoped).
     max_scope: u32,
-    /// `import(...)` before this offset is inside a TypeScript `type X = ...`
-    /// alias.
     type_region_end: u32,
-    /// `new URL(...)` before this offset was already part of a tracked call.
     url_suppress_until: u32,
-    /// Evaluated sites, for the value-flow pass.
     sites: Vec<FlowSite>,
-    /// Declaration-lookahead tokens left, or `None` once the budget is spent
-    /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
     decl_budget: Option<usize>,
-    /// Which names ask only for the kind of a `stat` result, classified once
-    /// for the file by the first bound `stat` result it reaches
-    /// ([`statuse::Uses`]).
     stat_uses: Option<statuse::Uses<'s>>,
 }
 
@@ -663,8 +587,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Ends bindings, loaders and `require` shadows whose scope closed since
-    /// the last trigger.
     fn prune(&mut self) {
         let low = self.ts.low;
         if self.max_scope > low {
@@ -693,13 +615,10 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Evaluates `toks` with the file's scope, including top-level `let`/`var`
-    /// values.
     fn eval(&self, toks: &[Token]) -> Outcome {
         evaluator::evaluate_with(&self.scope(), Some(&self.vars), toks)
     }
 
-    /// Consumes `n` peeked tokens (known to contain no references).
     fn consume(&mut self, n: usize) {
         for _ in 0..n {
             self.ts.next();
@@ -723,8 +642,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Pushes a reference and its spans into the extraction and optional
-    /// import-model collection.
     fn push_ref(&mut self, r: RawRef<'s>, spans: RefSpans) {
         if self.collect.enabled {
             self.collect.spans.push(spans);
@@ -732,7 +649,6 @@ impl<'s> Recognizer<'s, '_> {
         self.ex.refs.push(r);
     }
 
-    /// Pushes a reference whose specifier is the literal token `lit`.
     fn emit_literal(&mut self, kind: RefKind, lit: &Token, span: Span, flags: RefFlags) {
         let flags = flags | self.base_flags();
         let r = match args::literal(self.src, lit) {
@@ -757,7 +673,6 @@ impl<'s> Recognizer<'s, '_> {
         std::str::from_utf8(self.text(t)).ok()
     }
 
-    // `&Cow` (not `&str`): cloning keeps a borrowed specifier borrowed.
     #[allow(clippy::ptr_arg)]
     fn bind(
         &mut self,
@@ -789,8 +704,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Records that `local` refers to `module` (or its export `member`) in the
-    /// scope at `depth`, if the module is tracked.
     fn add_api(
         &mut self,
         local: &'s str,
@@ -824,8 +737,6 @@ impl<'s> Recognizer<'s, '_> {
         });
     }
 
-    // ---- import ----
-
     fn on_import(&mut self, t: Token) {
         let n = self.ts.peek(0);
         match n.kind {
@@ -845,11 +756,8 @@ impl<'s> Recognizer<'s, '_> {
                 }
                 self.call(t, RefKind::DynamicImport, 0, flags, None);
             }
-            // `import.meta.resolve(x)`: finds what `import(x)` would load (ESM resolution).
             TokKind::Dot => {
                 let (m, d, r) = (self.ts.peek(1), self.ts.peek(2), self.ts.peek(3));
-                // `import.meta.glob(patterns)` (vite): the modules the patterns match,
-                // loaded lazily or (with `eager`) at once.
                 if self.text(&m) == b"meta"
                     && d.kind == TokKind::Dot
                     && matches!(self.text(&r), b"glob" | b"globEager")
@@ -862,7 +770,6 @@ impl<'s> Recognizer<'s, '_> {
                     && self.ts.peek(4).kind == TokKind::LParen
                 {
                     if self.more_args(4) {
-                        // A parent URL: where the search starts.
                         self.load_site(t, 4, RefKind::DynamicImport, RefFlags::LAZY, false);
                     } else {
                         self.call(t, RefKind::DynamicImport, 4, RefFlags::LAZY, None);
@@ -873,18 +780,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `import.meta.glob(patterns, options)`: one reference per pattern that is
-    /// a literal relative to the file (`./pages/*.ts`,
-    /// `../data/**/*.json`), with every glob operator as an unknown part (a
-    /// pattern specifier: the files it matches now are loaded, and one that
-    /// is added or removed changes the set). A pattern that excludes
-    /// (`!...`) takes nothing away here. With the option `base`, a literal
-    /// relative to the file, the patterns are relative to that directory. A
-    /// pattern that is computed, or that is not relative to the file
-    /// (`/src/*.ts` from the project root, an alias), and every pattern under
-    /// a `base` that is not such a literal, is a reference nothing bounds.
-    /// Every file a pattern matches is loaded, whatever its kind
-    /// ([`GLOB_IMPORT`]).
     fn meta_glob(&mut self, t: Token) {
         let cap = self.capture_arg(4, 0);
         if cap.end == cap.first {
@@ -906,7 +801,6 @@ impl<'s> Recognizer<'s, '_> {
                     detail,
                 ))
         };
-        // One literal, or an array of literals.
         let literals: Option<Vec<Token>> = match toks.as_slice() {
             [one] if self.is_literal(one) => Some(vec![*one]),
             [first, inner @ .., last]
@@ -976,8 +870,6 @@ impl<'s> Recognizer<'s, '_> {
                     continue;
                 }
             };
-            // Literal text between the glob operators; braces, classes and extglobs
-            // are unknown text as a whole.
             let mut parts: Vec<turborepo_trace_core::Part<'s>> = Vec::new();
             let mut text = String::new();
             let mut depth = 0u32;
@@ -993,7 +885,6 @@ impl<'s> Recognizer<'s, '_> {
                     });
                 }
             };
-            // (`**/` also stands for no directory at all.)
             for c in glob.replace("**/", "**").chars() {
                 match c {
                     '{' | '[' | '(' => {
@@ -1053,9 +944,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The `base` option of the `import.meta.glob` call whose `(` is at peek
-    /// index 4: the second argument is an object literal, and `base` a
-    /// property of it with a literal value.
     fn glob_base(&mut self) -> GlobBase {
         let cap = self.capture_arg(4, 1);
         if cap.truncated {
@@ -1069,7 +957,6 @@ impl<'s> Recognizer<'s, '_> {
             return GlobBase::Importer;
         };
         if first.kind != TokKind::LBrace || last.kind != TokKind::RBrace || toks.len() < 2 {
-            // Options that are not written here.
             return GlobBase::Open;
         }
         let inner = &toks[1..toks.len() - 1];
@@ -1079,7 +966,6 @@ impl<'s> Recognizer<'s, '_> {
             if x.depth != top {
                 continue;
             }
-            // A spread or a computed key may set `base`.
             if matches!(x.kind, TokKind::Ellipsis | TokKind::LBracket) {
                 let key = i == 0 || inner[i - 1].kind == TokKind::Comma;
                 if x.kind == TokKind::Ellipsis || key {
@@ -1123,8 +1009,6 @@ impl<'s> Recognizer<'s, '_> {
                 let is_modifier = match second.kind {
                     TokKind::LBrace | TokKind::Star => true,
                     TokKind::Ident if second.kw == Kw::From => {
-                        // `import type from 'x'` (default import named `type`) vs
-                        // `import type from from 'x'`.
                         let third = self.ts.peek(2);
                         third.kind == TokKind::Ident && third.kw == Kw::From
                     }
@@ -1245,7 +1129,6 @@ impl<'s> Recognizer<'s, '_> {
         self.consume(i + 2);
     }
 
-    /// `import a = require('x')`; `i` is the peek index of `a`.
     fn import_equals(&mut self, t: Token, i: usize, type_only: bool) {
         let name = self.ts.peek(i);
         let req = self.ts.peek(i + 2);
@@ -1278,8 +1161,6 @@ impl<'s> Recognizer<'s, '_> {
         }
         self.consume(i + 6);
     }
-
-    // ---- export ----
 
     fn on_export(&mut self, t: Token) {
         let mut i = 0;
@@ -1328,29 +1209,21 @@ impl<'s> Recognizer<'s, '_> {
         self.consume(i + 2);
     }
 
-    // ---- require ----
-
     fn on_require(&mut self, t: Token) {
         if matches!(
             t.prev_kw,
             Kw::Function | Kw::Const | Kw::Let | Kw::Var | Kw::Class
         ) {
-            // `function require(...)`, `var require = ...`: shadows `require` in the
-            // enclosing scope, unless it is `const require = createRequire(...)`.
             if t.prev_kw != Kw::Class {
                 match self.create_require_init() {
                     None => self.push_shadow(t.depth),
-                    // The file's own `require` under its usual name, for good.
                     Some(true) if t.prev_kw == Kw::Const => {}
-                    // A `require` that may search from another place.
                     Some(_) => self.add_loader("require", false, true, t.depth),
                 }
             }
             return;
         }
         let aliased = self.shadow_note();
-        // `const require = createRequire(elsewhere)`: the calls are resolved from
-        // there.
         let elsewhere = self
             .loaders
             .iter()
@@ -1360,8 +1233,6 @@ impl<'s> Recognizer<'s, '_> {
         let n = self.ts.peek(0);
         match n.kind {
             TokKind::LParen if elsewhere => {
-                // `require('fs')`: a builtin module is the same for every `require`
-                // function, and what is bound to it is tracked as usual.
                 let cap = self.capture_arg(0, 0);
                 let lit = match cap.close {
                     Some(c) if c == cap.first + 1 => {
@@ -1378,8 +1249,6 @@ impl<'s> Recognizer<'s, '_> {
                             self.after_require(t, module);
                         }
                     }
-                    // A tracked package (`fs-extra`): found from the other place, bound
-                    // as usual.
                     Some(m) if api::is_tracked_module(api::normalize_module(&m)) => {
                         self.load_site(t, 0, RefKind::Require, RefFlags::empty(), true);
                         if let Some(c) = cap.close {
@@ -1408,7 +1277,6 @@ impl<'s> Recognizer<'s, '_> {
                 self.require_param(t);
             }
             _ => {
-                // `const r = require`: an aliased loader.
                 if let Some(Target::Name(name)) = self.assigned_target(t.start) {
                     self.add_loader(name, true, elsewhere, t.depth);
                 }
@@ -1427,10 +1295,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `callee.resolve(x, ...)` of a `require` function; `lp` is the peek index
-    /// of `(`. With a second argument (`{ paths }`: where the search
-    /// starts), or for a `require` that searches from another place, the
-    /// whole call goes to the value-flow engine.
     fn resolve_call(&mut self, t: Token, lp: usize, elsewhere: bool, aliased: Option<String>) {
         if elsewhere || self.more_args(lp) {
             self.load_site(t, lp, RefKind::Require, RefFlags::empty(), false);
@@ -1439,15 +1303,11 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Whether the call whose `(` is at peek index `lp` has more than one
-    /// argument.
     fn more_args(&mut self, lp: usize) -> bool {
         let cap = self.capture_arg(lp, 0);
         cap.close.is_none() && !cap.truncated && cap.end > cap.first
     }
 
-    /// The peek index of the `)` closing the call whose `(` is at peek index
-    /// `lp`.
     fn call_close(&mut self, lp: usize) -> Option<usize> {
         let d = self.ts.peek(lp).depth;
         let mut i = lp + 1;
@@ -1466,8 +1326,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The span of the whole call `t(...)` whose `(` is at `lp`, including
-    /// arguments after the captured one and the closing parenthesis.
     fn call_statement_span(&mut self, t: Token, lp: usize, cap: &ArgCapture) -> Span {
         let close = cap.close.or_else(|| self.call_close(lp));
         let end = match close {
@@ -1477,16 +1335,6 @@ impl<'s> Recognizer<'s, '_> {
         Span::new(t.start, end.max(t.end))
     }
 
-    /// A call whose callee decides where its first argument is resolved from
-    /// ([`crate::flow::Ask::Load`]): `req(x)` / `req.resolve(x)` of a `require`
-    /// function that is not known to be the file's own,
-    /// `createRequire(a)(x)`, `require.resolve(x, { paths })`. `t` starts
-    /// the callee and `lp` is the peek index of the `(` of the call. The
-    /// token pass does not know from where such a call resolves,
-    /// so it records an unknown load; the value-flow engine evaluates the
-    /// callee and the arguments together and replaces it with the path the
-    /// call resolves. Nothing is consumed: the arguments may hold
-    /// references of their own.
     fn load_site(
         &mut self,
         t: Token,
@@ -1536,9 +1384,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// After `require('<module>')` (consumed):
-    /// `require('fs').readFileSync(...)`, `require('module').
-    /// createRequire(...)`, or a binding `x = require('fs')[.member]`.
     fn after_require(&mut self, t: Token, module: Cow<'s, str>) {
         let m = api::normalize_module(&module);
         if !api::is_tracked_module(m) {
@@ -1571,29 +1416,13 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `createRequire(a)` / `module.createRequire(a)`; `t` starts the callee
-    /// and `lp` is the peek index of its `(`. Node gives a `require`
-    /// function that resolves as a module at `a` would. When `a` is
-    /// literally the file (`import.meta.url`, `__filename`) that
-    /// is the file's own `require`: `const X = createRequire(a)` gives `X`
-    /// `require` semantics and `createRequire(a)(x)` /
-    /// `createRequire(a).resolve(x)` are calls of `require`. Any other `a`
-    /// is a value, and a name that is not a `const` can be bound again: the
-    /// calls go to the value-flow engine as a whole
-    /// ([`Recognizer::load_site`]), which knows the bindings and from where
-    /// they resolve.
     fn on_create_require(&mut self, t: Token, lp: usize) {
         let own = self.names_this_file(lp);
-        // (An argument too long to capture: no inline call is looked for, and a name
-        // bound to the result is a value.)
         if let Some(close) = self.call_close(lp) {
-            // The argument says where the function searches from: a
-            // `new URL(x, import.meta.url)` there locates no file that is read.
             let end = self.ts.peek(close).end;
             self.url_suppress_until = self.url_suppress_until.max(end);
             let next = self.ts.peek(close + 1);
             if next.kind == TokKind::LParen {
-                // `createRequire(a)(x)`
                 if own {
                     self.call(t, RefKind::Require, close + 1, RefFlags::empty(), None);
                 } else {
@@ -1605,15 +1434,12 @@ impl<'s> Recognizer<'s, '_> {
                 let p = self.ts.peek(close + 2);
                 self.text(&p) == b"resolve"
             } {
-                // `createRequire(a).resolve(x)`
                 self.resolve_call(t, close + 3, !own, None);
                 return;
             }
         }
         if let Some(Target::Name(name)) = self.assigned_target(t.start) {
             if name == "require" {
-                // Registered at its declaration ([`Recognizer::on_require`]); an
-                // assignment to the name binds it again.
                 if !self.declares(t.start, name) {
                     self.add_loader(name, false, true, t.depth);
                 }
@@ -1624,8 +1450,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Whether `<keyword> name =` precedes the expression starting at `start`,
-    /// for one of `keywords`.
     fn declared_with(&self, start: u32, name: &str, keywords: &[&[u8]]) -> bool {
         let src = self.src;
         let mut i = skip_ws_back(src, start as usize);
@@ -1639,20 +1463,14 @@ impl<'s> Recognizer<'s, '_> {
         keywords.contains(&ident_before(src, i - name.len()))
     }
 
-    /// Whether the expression starting at `start` initializes `const name`.
     fn declares_const(&self, start: u32, name: &str) -> bool {
         self.declared_with(start, name, &[b"const"])
     }
 
-    /// Whether the expression starting at `start` initializes a declaration of
-    /// `name`.
     fn declares(&self, start: u32, name: &str) -> bool {
         self.declared_with(start, name, &[b"const", b"let", b"var"])
     }
 
-    /// Whether the first argument of the call whose `(` is at peek index `lp`
-    /// is literally the file itself: `import.meta.url`,
-    /// `import.meta.filename` or `__filename`.
     fn names_this_file(&mut self, lp: usize) -> bool {
         let cap = self.capture_arg(lp, 0);
         if cap.truncated || cap.close.is_none() {
@@ -1672,9 +1490,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Whether the `require` just declared is initialized with
-    /// `createRequire(...)`, and if so, whether with the file itself
-    /// ([`Recognizer::names_this_file`]).
     fn create_require_init(&mut self) -> Option<bool> {
         if self.ts.peek(0).kind != TokKind::Assign {
             return None;
@@ -1686,9 +1501,6 @@ impl<'s> Recognizer<'s, '_> {
         Some(self.ts.peek(at + 1).kind == TokKind::LParen && self.names_this_file(at + 1))
     }
 
-    /// Registers `local` as a name with `require` semantics. `elsewhere`: it
-    /// was made by `createRequire(a)` for an `a` that is not literally the
-    /// file ([`Loader::elsewhere`]).
     fn add_loader(&mut self, local: &'s str, aliased: bool, elsewhere: bool, depth: u32) {
         if self.loaders.len() >= MAX_LOADERS {
             return;
@@ -1710,16 +1522,12 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The `AliasedLoader` detail for a `require` call in a shadowing scope.
     fn shadow_note(&self) -> Option<String> {
         (!self.shadows.is_empty())
             .then(|| "`require` is shadowed by a local declaration (bundle wrapper?)".to_owned())
     }
 
-    /// `require` as a parameter: `function (module, exports, require) {`.
-    /// Registers a shadow for the function body.
     fn require_param(&mut self, t: Token) {
-        // `if (require) {...}` is a condition, not a parameter list.
         if self.prev_byte(t.start) == Some(b'(') {
             let open = skip_ws_back(self.src, t.start as usize) - 1;
             let kw = ident_before(self.src, open);
@@ -1754,8 +1562,6 @@ impl<'s> Recognizer<'s, '_> {
         self.ts.reset_low();
     }
 
-    /// `.a.b` chain starting at peek index `i`: the names and the index after
-    /// the chain.
     fn member_chain(&mut self, mut i: usize) -> (Vec<&'s str>, usize) {
         let mut chain = Vec::new();
         while chain.len() < 4
@@ -1770,9 +1576,6 @@ impl<'s> Recognizer<'s, '_> {
         (chain, i)
     }
 
-    /// Whether the token at `start` begins a statement or an object or class
-    /// member, after optional member modifiers (`async`, `static`,
-    /// `public`, ...).
     fn at_member_start(&self, start: u32) -> bool {
         let mut at = start as usize;
         for _ in 0..4 {
@@ -1801,15 +1604,11 @@ impl<'s> Recognizer<'s, '_> {
         false
     }
 
-    /// The last non-whitespace byte before `start`.
     fn prev_byte(&self, start: u32) -> Option<u8> {
         let i = skip_ws_back(self.src, start as usize);
         i.checked_sub(1).map(|j| self.src[j])
     }
 
-    /// What `<expr starting at start>` is assigned to: `name = ` or `{a, b: c}
-    /// = `, scanning the source bytes backwards (comments in between are
-    /// not supported).
     fn assigned_target(&self, start: u32) -> Option<Target<'s>> {
         let src = self.src;
         let mut i = skip_ws_back(src, start as usize);
@@ -1832,13 +1631,11 @@ impl<'s> Recognizer<'s, '_> {
             return None;
         }
         if self.prev_byte(i as u32) == Some(b'.') {
-            return None; // `a.b = require(...)`
+            return None;
         }
         std::str::from_utf8(&src[i..end]).ok().map(Target::Name)
     }
 
-    /// Captures argument number `n` of the call whose `(` is at peek index
-    /// `lp`.
     fn capture_arg(&mut self, lp: usize, n: usize) -> ArgCapture {
         let d = self.ts.peek(lp).depth;
         let mut first = lp + 1;
@@ -1873,7 +1670,6 @@ impl<'s> Recognizer<'s, '_> {
                     first = i + 1;
                 }
                 TokKind::Comma if t.depth == d + 1 => {
-                    // Later arguments do not matter (`import('x', {with: ...})`).
                     return ArgCapture {
                         first,
                         end: i,
@@ -1892,7 +1688,6 @@ impl<'s> Recognizer<'s, '_> {
                     };
                 }
                 _ if t.depth <= d => {
-                    // Unbalanced input: the call never closes.
                     return ArgCapture {
                         first,
                         end: i,
@@ -1907,10 +1702,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// A call `callee(arg)`; `t` is the first callee token and `lp` the peek
-    /// index of `(`. `aliased`: the `AliasedLoader` detail when the callee
-    /// is not the real `require`. Returns the specifier when the argument
-    /// was a plain string literal (the call is then consumed).
     fn call(
         &mut self,
         t: Token,
@@ -1921,11 +1712,9 @@ impl<'s> Recognizer<'s, '_> {
     ) -> Option<Cow<'s, str>> {
         let cap = self.capture_arg(lp, 0);
         if cap.end == cap.first {
-            return None; // no argument
+            return None;
         }
         let a0 = self.ts.peek(cap.first);
-        // `{ require(x) { ... } }`: a method definition. A parameter is never a
-        // literal, and `require(x)\n{` is a call followed by a block (ASI).
         if let Some(c) = cap.close
             && !(c == cap.first + 1 && self.is_literal(&a0))
         {
@@ -1933,15 +1722,10 @@ impl<'s> Recognizer<'s, '_> {
             if next.kind == TokKind::LBrace && next.flags & NEWLINE_BEFORE == 0 {
                 return None;
             }
-            // `{ require({ fallback = true } = {}): T { ... } }`: a TypeScript method with
-            // a return type. A call is never followed by `:` when it starts a
-            // statement or an object or class member (`c ? require(x) : y`
-            // follows a `?`).
             if self.dialect.ts && next.kind == TokKind::Colon && self.at_member_start(t.start) {
                 return None;
             }
         }
-        // `require(id: string): any`: a TypeScript signature.
         if a0.kind == TokKind::Ident {
             let a1 = self.ts.peek(cap.first + 1);
             if a1.kind == TokKind::Colon
@@ -1951,7 +1735,6 @@ impl<'s> Recognizer<'s, '_> {
                 return None;
             }
         }
-        // AMD `require(['a', 'b'], function (a, b) {})`.
         if kind == RefKind::Require && a0.kind == TokKind::LBracket {
             return None;
         }
@@ -1993,7 +1776,6 @@ impl<'s> Recognizer<'s, '_> {
                 },
             );
         } else {
-            // `require.resolve(x)` and `req.resolve(x)` share the kind and load nothing.
             let requires = kind == RefKind::Require
                 && !(lp >= 1 && {
                     let callee = self.ts.peek(lp - 1);
@@ -2013,17 +1795,13 @@ impl<'s> Recognizer<'s, '_> {
         if literal.is_some()
             && let Some(c) = cap.close
         {
-            // `callee ( 'x' )`: nothing else to see.
             self.consume(c + 1);
         } else {
-            // Leave the argument tokens to the main loop (they may contain references).
             self.consume(lp);
         }
         literal
     }
 
-    /// Whether the TypeScript `import(...)` at `t` is a type (see the module
-    /// docs).
     fn ts_type_import(&mut self, t: Token, cap: &ArgCapture) -> bool {
         if t.prev_kw == Kw::Typeof || t.start < self.type_region_end {
             return true;
@@ -2046,14 +1824,11 @@ impl<'s> Recognizer<'s, '_> {
                 | TokKind::Assign
         );
         if !chain.is_empty() {
-            // `import('x').A.B`: a qualified type name; `.then(...)` is a call.
             return !called;
         }
         next.kind == TokKind::Lt || (type_pos && !called)
     }
 
-    /// Evaluates the captured argument and pushes the references. `requires`:
-    /// see [`Site::requires`].
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn emit_arg(
@@ -2091,12 +1866,6 @@ impl<'s> Recognizer<'s, '_> {
             flags,
             requires,
         };
-        // The value-flow engine evaluates every argument that is not one string
-        // literal: the token evaluator reads names without knowing scopes (a
-        // parameter called `path` or `dir` shadows what it thinks the name is),
-        // so even a complete token result is only checked there. A truncated
-        // argument still starts at the right place: the engine sees the whole
-        // expression.
         let literal = !cap.truncated
             && matches!(toks, [t] if matches!(t.kind, TokKind::Str | TokKind::Template));
         let wants = match (literal, cap.truncated) {
@@ -2109,7 +1878,6 @@ impl<'s> Recognizer<'s, '_> {
         self.note_site(start, site, arg_span, wants, detail, aliased);
     }
 
-    /// Remembers a site for the value-flow pass ([`Recognizer::flow_pass`]).
     fn note_site(
         &mut self,
         start: usize,
@@ -2121,7 +1889,6 @@ impl<'s> Recognizer<'s, '_> {
     ) {
         self.ex.site_args.push(expr);
         if self.sites.len() >= MAX_FLOW_SITES {
-            // Too many sites to hand to the engine: this one stays unchecked.
             if wants != Wants::Nothing {
                 for r in &mut self.ex.refs[start..] {
                     unchecked(r, site.arg_span, &detail);
@@ -2139,17 +1906,7 @@ impl<'s> Recognizer<'s, '_> {
         });
     }
 
-    /// The value-flow pass (tier 2, [`crate::flow`]): when the token evaluator
-    /// left a site unresolved, guessed, or relied on a top-level binding by
-    /// name (it does not know scopes), the file is parsed into a real AST
-    /// and those sites are evaluated again with scoped bindings,
-    /// assignments, destructuring, loops, local functions and same-file
-    /// call sites. The site's references are replaced by the engine's result.
-    /// Files the parser rejects keep the token results.
     fn flow_pass(&mut self) {
-        /// `TURBO_TRACE_DEBUG_FLOW=0` turns the pass off (for A/B measurements,
-        /// like `TURBO_TRACE_DEBUG_BARRELS`; graphs built either way
-        /// are not interchangeable).
         static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             turborepo_trace_core::debug::var_os("FLOW").is_none_or(|v| v != "0")
         });
@@ -2164,9 +1921,6 @@ impl<'s> Recognizer<'s, '_> {
         static FLOW: turborepo_trace_core::timing::Span =
             turborepo_trace_core::timing::Span::new("trace: value flow (inside extract)");
         let t = FLOW.enter();
-        // The engine is off or declines the file (it does not parse, is too large or
-        // too deep, uses `eval` or `with`): no site has a value, and the file
-        // has no environment facts.
         let flow = if *ENABLED {
             crate::flow::evaluate(
                 self.src,
@@ -2210,16 +1964,12 @@ impl<'s> Recognizer<'s, '_> {
         for s in sites {
             let asked = s.wants != Wants::Nothing;
             let v = if asked { vals.next().flatten() } else { None };
-            // References before this site (and this site's own, if it keeps them).
             let upto = if v.is_some() {
                 s.refs.start
             } else {
                 s.refs.end
             };
             while let Some((i, (mut r, spans))) = old.next_if(|(i, _)| *i < upto) {
-                // A site the engine was asked about and did not answer keeps the token
-                // result, which nothing has checked: the references stay, with an open
-                // record.
                 if v.is_none() && asked && i >= s.refs.start {
                     unchecked(&mut r, s.site.arg_span, &s.detail);
                 }
@@ -2243,22 +1993,6 @@ impl<'s> Recognizer<'s, '_> {
                 &s.detail,
                 s.aliased,
             );
-            // A load asked of its callee that stays unknown: what is not known is where the
-            // `require` function searches (or what it is asked for there), and no other
-            // file's value can be put in its place: the value-flow facts make such a site
-            // no sink (`SiteIn::load`). So its record does not say `param`, `call` or
-            // `imported`, the origins of a value that callers or a callee decide: a file
-            // would be a binding site for a record that binding cannot close, and its
-            // facts would be computed for nothing on every graph without a facts cache
-            // (after a restore). The detail keeps the text of the call.
-            //
-            // A template of origin `call` (the request is the result of an imported
-            // function, which may be an environment helper) is found by the origin of its
-            // record, so it says the origin the record ends with. When another alternative
-            // of the load has a record of the same kind at the same place (a parameter, a
-            // value nothing knows), the two cannot be told apart, and what resolves the
-            // one must not close the other: the template says that its record is shared,
-            // and the environment layer adds what it names and leaves the records alone.
             let mut shared = false;
             if asked_load {
                 shared = self.ex.refs[from..].iter().any(|r| {
@@ -2272,12 +2006,6 @@ impl<'s> Recognizer<'s, '_> {
                     }
                 }
             }
-            // The alternatives that stay open with origin `env` or `call`, as templates
-            // the graph store resolves against the repository's assignments. A load asked
-            // of its callee says where it searches from: a relative value is resolved
-            // from there, and with an unknown place it resolves nothing. Such a load has
-            // no template that could not be evaluated anyway (the place itself is the
-            // unknown): nothing would look for it.
             for (origin, value) in uses {
                 if asked_load && !evaluable(&value) {
                     continue;
@@ -2308,8 +2036,6 @@ impl<'s> Recognizer<'s, '_> {
                     shared,
                 });
             }
-            // A record whose value other files decide: callers (a parameter), a called
-            // function or an imported binding.
             let param = self.ex.refs[from..]
                 .iter()
                 .any(|r| matches!(&r.uncertainty, Some(u) if matches!(u.origin, Origin::Param | Origin::Call | Origin::Imported)));
@@ -2329,32 +2055,11 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Pushes the references for an evaluated value: one per distinct base with
-    /// its alternatives merged, plus one unknown reference per origin of
-    /// the alternatives that cannot be lowered (unknown values, leading
-    /// wildcards), each with an uncertainty record carrying that origin
-    /// ([`turborepo_trace_core::Origin`]). Alternatives that can never be a
-    /// file (the empty string) or lie outside the repository (temporary
-    /// directories) produce nothing.
     fn emit_outcome(&mut self, site: Site, out: Outcome, detail: &str, aliased: Option<String>) {
-        // A module loaded from the temporary directory was generated at runtime (a
-        // bundle, a compiled addon, a script written by the test) from files
-        // this site cannot name: the load keeps a record. A file read from
-        // there is just the program's own data.
         let generated = matches!(
             site.kind,
             RefKind::Require | RefKind::DynamicImport | RefKind::Worker | RefKind::ChildProcess
         ) && evaluator::in_tmp(&out.val);
-        // A `require` whose specifier ends with `.json` in every alternative reads a
-        // data file: Node parses a `.json` file, nothing in it runs and it
-        // loads nothing further. Where such a specifier cannot be said, the
-        // record is that of a read with a computed path, not of a module load
-        // (which would bring dependencies of its own). A specifier that can be
-        // said (a literal, a known directory prefix) is a `require` reference
-        // as before, and so is one through an alias of `require` or
-        // of `require.resolve`, which reads nothing. Only a value of the value-flow
-        // engine counts: the token evaluator reads names without scopes, so the
-        // `.json` it sees may belong to another binding of that name.
         let kind = site.kind;
         let open_kind = if site.requires
             && out.flow
@@ -2395,7 +2100,6 @@ impl<'s> Recognizer<'s, '_> {
         let uncertain = |kind, d: &str, o: Origin| {
             Some(Uncertainty::new(kind, site.arg_span, d).with_origin(o))
         };
-        // The record of an unknown alternative with origin `o`.
         let open = |o: &(Origin, String)| -> Option<Uncertainty> {
             if let Some(a) = &aliased {
                 return uncertain(UncertaintyKind::AliasedLoader, a, o.0);
@@ -2414,7 +2118,6 @@ impl<'s> Recognizer<'s, '_> {
         let mut collapsed = false;
         for (base, specs, cwd) in groups {
             let spec = merge_specs(specs);
-            // Collapsing many alternatives can produce a leading wildcard.
             if matches!(&spec, Specifier::Unknown)
                 || matches!(&spec, Specifier::Pattern(p) if matches!(p.first(), Some(turborepo_trace_core::Part::Wild { .. })))
             {
@@ -2462,8 +2165,6 @@ impl<'s> Recognizer<'s, '_> {
                 },
             );
         }
-        // One unknown reference per origin of the alternatives that could not be
-        // lowered.
         let mut origins: Vec<(Origin, String)> = Vec::new();
         for o in lowered.origins {
             if !origins.iter().any(|x| x.0 == o.0) {
@@ -2485,7 +2186,6 @@ impl<'s> Recognizer<'s, '_> {
             );
         }
         if self.ex.refs.len() == before && !out.flow {
-            // Nothing at all (`require('')`): keep the site visible.
             let mut r = RawRef::new(open_kind, Specifier::Unknown, site.span).with_flags(flags);
             r.uncertainty = open(&(Origin::Unknown, String::new()));
             self.push_ref(
@@ -2498,21 +2198,11 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    // ---- bindings ----
-
-    /// Spends `n` tokens of the file's declaration-lookahead budget (see
-    /// [`DECL_LOOKAHEAD_PER_BYTE`]). Returns false once it is gone, so the
-    /// caller stops walking declarations; the file is then reported as
-    /// incompletely parsed, because declarations past that point are not
-    /// tracked.
     fn spend_decl_lookahead(&mut self, n: usize, at: &Token) -> bool {
         let Some(left) = self.decl_budget else {
             return false;
         };
         let Some(rest) = left.checked_sub(n) else {
-            // A charge that lands exactly on zero leaves the budget spent but
-            // unreported; the next one is the first to skip declarations, and
-            // it reports.
             self.decl_budget = None;
             self.ex.diagnostics.push(Uncertainty::new(
                 UncertaintyKind::ParseIncomplete,
@@ -2526,20 +2216,11 @@ impl<'s> Recognizer<'s, '_> {
         true
     }
 
-    /// `const|let|var <pattern> = require('x') | await import('x') [.name] [,
-    /// ...]` at the top level. Only peeks; the main loop still sees every
-    /// token, so the same chain can be walked more than once: the walk is
-    /// charged to the file's declaration-lookahead budget.
     fn on_decl(&mut self, decl: Token) {
         const MAX_PROPS: usize = 64;
         let mut i = 0;
         let mut charged = 0;
         loop {
-            // `run` starts this walk again at every `const`/`let`/`var` it
-            // meets, including ones inside the chain being walked, so the
-            // file-wide budget is what keeps a malformed chain linear: charge
-            // the tokens since the last declarator, plus one for the
-            // declarator itself.
             if !self.spend_decl_lookahead(i - charged + 1, &decl) {
                 return;
             }
@@ -2584,7 +2265,6 @@ impl<'s> Recognizer<'s, '_> {
                 _ => return,
             };
             if self.dialect.ts && self.ts.peek(i).kind == TokKind::Colon {
-                // `const A: T = ...`: skip the annotation.
                 let mut j = i + 1;
                 loop {
                     let k = self.ts.peek(j);
@@ -2622,7 +2302,6 @@ impl<'s> Recognizer<'s, '_> {
                     && self.is_literal(&lit)
                     && self.ts.peek(i + 3).kind == TokKind::RParen
             }) else {
-                // Not a binding: maybe a constant (or a `let`/`var` initial value).
                 if !destructured
                     && let Some(end) = self.const_init(pat, init, decl.kw != Kw::Const)
                     && self.ts.peek(end).kind == TokKind::Comma
@@ -2642,8 +2321,6 @@ impl<'s> Recognizer<'s, '_> {
                 member = self.ident_str(&m);
                 j += 2;
             }
-            // `const x = require('url').pathToFileURL(__filename).href`: a value computed
-            // from the module, not a binding to it.
             if matches!(
                 self.ts.peek(j).kind,
                 TokKind::Dot
@@ -2691,10 +2368,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `const NAME = <expr>` at the top level, `start` the peek index of the
-    /// initializer: evaluates and remembers the value. Returns the peek
-    /// index after the initializer. `mutable`: a `let`/`var` declaration,
-    /// remembered in [`Recognizer::vars`].
     fn const_init(&mut self, name_tok: Token, start: usize, mutable: bool) -> Option<usize> {
         let first = self.ts.peek(start);
         let plausible = match first.kind {
@@ -2726,7 +2399,6 @@ impl<'s> Recognizer<'s, '_> {
             {
                 break;
             }
-            // ASI: a new line starting with a name after a complete value.
             if i > start
                 && k.depth == d
                 && k.flags & NEWLINE_BEFORE != 0
@@ -2763,10 +2435,6 @@ impl<'s> Recognizer<'s, '_> {
         Some(i)
     }
 
-    // ---- runtime APIs ----
-
-    /// `new X(...)`: `new Worker`, `new URL`, `new Function`, or a bound
-    /// constructor.
     fn on_new(&mut self, t: Token) {
         let n0 = self.ts.peek(0);
         if n0.kind != TokKind::Ident {
@@ -2805,17 +2473,11 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// A call of a tracked API whose `(` is at peek index `lp`; `t` starts the
-    /// callee.
     fn api_call(&mut self, t: Token, e: &'static ApiEntry, lp: usize) {
         let cap = self.capture_arg(lp, e.arg as usize);
         if cap.end == cap.first {
-            return; // missing argument
+            return;
         }
-        // `new Worker(code, { eval: true })`: the first argument is source text that
-        // the worker evaluates. No file is loaded, so the site is code
-        // evaluation like `eval` and `new Function`, not a load of an unknown
-        // file.
         if e.kind == RefKind::Worker && self.worker_evals(lp) {
             self.eval_like(t, lp, "new Worker", ", {eval: true}");
             return;
@@ -2824,16 +2486,11 @@ impl<'s> Recognizer<'s, '_> {
         if t.in_try() {
             flags |= RefFlags::OPTIONAL;
         }
-        // A `stat` that only asks for the kind of the entry observes names, not
-        // contents.
         if api::is_stat(e)
             && let Some(close) = cap.close
         {
             let end = self.ts.peek(close).end as usize;
             let src = self.src;
-            // One classification shared by every `stat` in the file. Holding it
-            // reads nothing, because the file is classified the first time a
-            // bound result asks about a name.
             let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
             if uses.kind_only(t.start as usize, end) {
                 flags |= RefFlags::NAMES;
@@ -2846,7 +2503,6 @@ impl<'s> Recognizer<'s, '_> {
         self.consume(lp);
     }
 
-    /// `new URL(x, import.meta.url)`: an asset next to the file.
     fn url_asset(&mut self, t: Token, lp: usize) {
         if t.start < self.url_suppress_until {
             return;
@@ -2871,12 +2527,11 @@ impl<'s> Recognizer<'s, '_> {
         let named = input.named || base.named;
         let val = match evaluator::new_url(vec![input.val, base.val], &sc) {
             Some(v) => v,
-            None if known_input => return, // `https:`, `data:`, ...
+            None if known_input => return,
             None => JsVal::Unknown(detail.clone().into()),
         };
         let last = self.ts.peek(c1.close.unwrap_or(c1.last));
         let span = Span::new(t.start, last.end.max(t.end));
-        // A located path: what reads or runs it is not seen here.
         let mut flags = RefFlags::LOCATED;
         if t.in_try() {
             flags |= RefFlags::OPTIONAL;
@@ -2906,16 +2561,10 @@ impl<'s> Recognizer<'s, '_> {
         };
         let start = self.ex.refs.len();
         self.emit_outcome(site, out, &detail, None);
-        // The value-flow engine evaluates the whole `new URL(...)` expression.
         self.note_site(start, site, span, wants, detail, None);
         self.consume(lp);
     }
 
-    /// `module.register(specifier, parentURL)` / `register(specifier, {
-    /// parentURL })`: an ESM loader hooks module, resolved against
-    /// `parentURL` (the file for `import.meta.url` /
-    /// `pathToFileURL(__filename)`, the cwd for `pathToFileURL('./')`,
-    /// the file when absent).
     fn module_register(&mut self, t: Token, lp: usize) {
         let c0 = self.capture_arg(lp, 0);
         if c0.end == c0.first || c0.truncated {
@@ -2927,7 +2576,6 @@ impl<'s> Recognizer<'s, '_> {
         if c1.end > c1.first && !c1.truncated {
             let mut toks = self.ts.window(c1.first, c1.end);
             if toks[0].kind == TokKind::LBrace {
-                // `{ parentURL: <expr>, ... }`
                 let d = toks[0].depth + 1;
                 let key = toks
                     .iter()
@@ -2967,7 +2615,6 @@ impl<'s> Recognizer<'s, '_> {
             None,
             false,
         );
-        // The references are adjusted below: not a value-flow site.
         self.sites.truncate(noted);
         for r in &mut self.ex.refs[before..] {
             if cwd {
@@ -2992,7 +2639,6 @@ impl<'s> Recognizer<'s, '_> {
         self.consume(lp);
     }
 
-    /// `eval(...)`.
     fn on_eval(&mut self, t: Token) {
         if t.prev_kw == Kw::Function
             || self.prev_byte(t.start) == Some(b'.')
@@ -3003,8 +2649,6 @@ impl<'s> Recognizer<'s, '_> {
         self.eval_like(t, 0, "eval", "");
     }
 
-    /// Records an `EvalLike` diagnostic for the call whose `(` is at peek index
-    /// `lp`; `rest` is what the detail says after the first argument.
     fn eval_like(&mut self, t: Token, lp: usize, what: &str, rest: &str) {
         let cap = self.capture_arg(lp, 0);
         let last = self.ts.peek(cap.last);
@@ -3019,12 +2663,6 @@ impl<'s> Recognizer<'s, '_> {
         self.consume(lp);
     }
 
-    /// Whether the second argument of the `new Worker(...)` whose `(` is at
-    /// peek index `lp` is an object literal that sets `eval: true`: the
-    /// last `eval` property is the literal `true`, and nothing written
-    /// after it can replace it (a spread, a computed key). Anything else (a
-    /// variable, `eval: flag`, the shorthand `eval`) is not known to
-    /// evaluate, and the site stays a load.
     fn worker_evals(&mut self, lp: usize) -> bool {
         let cap = self.capture_arg(lp, 1);
         if cap.truncated || cap.end == cap.first {
@@ -3035,17 +2673,14 @@ impl<'s> Recognizer<'s, '_> {
         if toks[0].kind != TokKind::LBrace {
             return false;
         }
-        // Tokens of the object's own level; nested values are deeper.
         let d = toks[0].depth + 1;
         let mut on = false;
         let mut i = 1;
         while i < toks.len() {
-            // `i` is at the start of a property.
             let key = toks[i];
             let named = match key.kind {
                 TokKind::Ident => key.text(src) == b"eval",
                 TokKind::Str => matches!(key.text(src), b"'eval'" | b"\"eval\""),
-                // `...rest` and `[key]: v` can set `eval` to anything.
                 TokKind::Ellipsis | TokKind::LBracket => {
                     on = false;
                     false
@@ -3065,8 +2700,6 @@ impl<'s> Recognizer<'s, '_> {
         on
     }
 
-    /// An identifier registered as a dynamic trigger: a loader alias or a
-    /// binding of a tracked module.
     fn on_dyn(&mut self, t: Token) {
         let raw = self.text(&t);
         let mut buf = [0u8; 64];
@@ -3090,7 +2723,7 @@ impl<'s> Recognizer<'s, '_> {
             name
         };
         if self.prev_byte(t.start) == Some(b'.') {
-            return; // `obj.fs`
+            return;
         }
         if let Some(l) = self.loaders.iter().rev().find(|l| l.local == name) {
             let aliased = l
@@ -3138,10 +2771,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    // ---- TypeScript type aliases ----
-
-    /// `type Name<...> = ...`: every `import(...)` up to the end of the alias
-    /// is a type.
     fn on_type(&mut self, t: Token) {
         if self.ts.peek(0).kind != TokKind::Ident {
             return;
@@ -3206,8 +2835,6 @@ impl<'s> Recognizer<'s, '_> {
         self.type_region_end = self.type_region_end.max(end);
     }
 
-    // ---- triple-slash directives ----
-
     fn on_triple_slash(&mut self, t: Token) {
         let text = self.text(&t);
         let base = t.start as usize;
@@ -3220,7 +2847,6 @@ impl<'s> Recognizer<'s, '_> {
             return;
         }
         i += b"<reference".len();
-        // Attributes: name = "value" | 'value'.
         loop {
             while text.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
                 i += 1;
@@ -3265,7 +2891,6 @@ impl<'s> Recognizer<'s, '_> {
             if v.is_empty() {
                 return;
             }
-            // `path` is always relative to the file, even without `./`.
             let spec: Cow<'s, str> = if is_path
                 && !(v.starts_with("./") || v.starts_with("../") || v.starts_with('/'))
             {
@@ -3287,51 +2912,32 @@ impl<'s> Recognizer<'s, '_> {
     }
 }
 
-/// Where a value is used: the reference kind, base rule and spans.
 #[derive(Copy, Clone)]
 struct Site {
     kind: RefKind,
     rule: BaseRule,
     span: Span,
-    /// The whole call or expression for the shared import model.
     statement_span: Span,
     arg_span: Span,
-    /// The specifier literal or argument expression for the shared import
-    /// model.
     specifier_span: Span,
     flags: RefFlags,
-    /// The site is a call of `require` itself (`require(x)`,
-    /// `module.require(x)`), which loads what `x` names.
-    /// `require.resolve(x)` only finds it.
     requires: bool,
 }
 
-/// A site the token pass evaluated, remembered for the value-flow pass.
 struct FlowSite {
-    /// The references the token pass emitted for it (indices into
-    /// `Extraction::refs`).
     refs: std::ops::Range<usize>,
     site: Site,
-    /// The expression whose value the site uses.
     expr: Span,
-    /// What the value-flow engine is asked about `expr`.
     wants: Wants,
     detail: String,
     aliased: Option<String>,
 }
 
-/// What a site asks the value-flow engine.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Wants {
-    /// Nothing: the token result stands (one string literal).
     Nothing,
-    /// The value of the expression (the token result is unresolved, guessed, or
-    /// relies on a binding by name).
     Value,
-    /// The same, where the span only marks the start of the expression (the
-    /// capture was truncated).
     ValueFrom,
-    /// The path the call at the span resolves ([`Recognizer::load_site`]).
     Load,
 }
 
@@ -3346,13 +2952,9 @@ impl Wants {
     }
 }
 
-/// Maximum sites per file remembered for the value-flow pass.
 const MAX_FLOW_SITES: usize = 4096;
-/// Maximum alternatives of one reference; larger sets collapse into a pattern.
 const MAX_SITE_ALTERNATIVES: usize = 64;
 
-/// Whether the template `value` has an alternative the environment layer can
-/// evaluate (one that is not just the text of an unknown expression).
 fn evaluable(value: &turborepo_trace_core::env::EnvValue) -> bool {
     value
         .alts
@@ -3360,13 +2962,7 @@ fn evaluable(value: &turborepo_trace_core::env::EnvValue) -> bool {
         .any(|a| matches!(a, turborepo_trace_core::env::EnvAlt::Term(_)))
 }
 
-/// Marks a reference of a site whose token result the value-flow engine did not
-/// check: it keeps its target and gets an open record, unless it has one. The
-/// token evaluator reads names without scopes and top-level `let` / `var`
-/// bindings by their initial value, so its result alone is a guess.
 fn unchecked(r: &mut RawRef<'_>, at: Span, detail: &str) {
-    // An informational record is replaced; any other (also `CwdDependent`, which
-    // the working directory of a test can resolve) stays.
     let open = r
         .uncertainty
         .as_ref()
@@ -3387,8 +2983,6 @@ fn unchecked(r: &mut RawRef<'_>, at: Span, detail: &str) {
     ));
 }
 
-/// Whether the value-flow engine can improve on, or must verify, a token
-/// result.
 fn flow_candidate(out: &Outcome) -> bool {
     fn value_known(v: &Value) -> bool {
         match v {
@@ -3409,10 +3003,6 @@ fn flow_candidate(out: &Outcome) -> bool {
     out.named || out.env || out.guess.is_some() || !out.complete || !known(&out.val)
 }
 
-/// The specifier for the alternatives of one base: merged like
-/// [`Value::alternatives`] up to its cap, kept as separate alternatives up to
-/// [`MAX_SITE_ALTERNATIVES`] (registries of known paths), collapsed into a
-/// pattern beyond.
 fn merge_specs(specs: Vec<Value>) -> Specifier<'static> {
     let mut flat: Vec<Value> = Vec::new();
     for v in specs {
@@ -3439,8 +3029,6 @@ fn merge_specs(specs: Vec<Value>) -> Specifier<'static> {
     Specifier::Alternatives(flat.iter().map(Value::to_specifier).collect())
 }
 
-/// Joins wildcard reasons without allocating an unbounded string. Nested
-/// alternatives are already capped by the collector's byte budget.
 fn bounded_reason_list(reasons: &[String]) -> String {
     const LIMIT: usize = 512;
     let mut out = String::new();
@@ -3463,8 +3051,6 @@ fn bounded_reason_list(reasons: &[String]) -> String {
     out
 }
 
-/// The wildcard reasons of a specifier. Stops once reason bytes, including
-/// nested alternatives, exceed the budget.
 fn spec_reasons(spec: &Specifier<'_>, out: &mut Vec<String>) {
     const LIMIT: usize = 4_096;
     fn rec(spec: &Specifier<'_>, out: &mut Vec<String>, bytes: &mut usize) {
@@ -3496,7 +3082,6 @@ fn spec_reasons(spec: &Specifier<'_>, out: &mut Vec<String>) {
     rec(spec, out, &mut bytes);
 }
 
-/// `v` with the origin marks removed from its wildcard reasons.
 fn strip_marks(v: Value) -> Value {
     use turborepo_trace_core::eval::PatPart;
     match v {
@@ -3517,15 +3102,11 @@ fn strip_marks(v: Value) -> Value {
     }
 }
 
-/// The target of an assignment found by [`Recognizer::assigned_target`].
 enum Target<'s> {
-    /// `name = ...`.
     Name(&'s str),
-    /// `{ key, key: local } = ...`: `(key, local)` pairs.
     Destructure(Vec<(&'s str, &'s str)>),
 }
 
-/// The literal token of a (possibly parenthesized) single-literal argument.
 fn single_literal(toks: &[Token]) -> Option<Token> {
     let mut inner = toks;
     while inner.len() >= 3
@@ -3555,7 +3136,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-/// The identifier ending right before `end` (whitespace skipped), or empty.
 fn ident_before(src: &[u8], end: usize) -> &[u8] {
     let e = skip_ws_back(src, end);
     let mut s = e;
@@ -3565,8 +3145,6 @@ fn ident_before(src: &[u8], end: usize) -> &[u8] {
     &src[s..e]
 }
 
-/// Parses `{ a, b: c, d = 1, ...rest }` backwards from the `}` at `close`.
-/// Gives up on nesting, strings and comments.
 fn destructure_back(src: &[u8], close: usize) -> Option<Vec<(&str, &str)>> {
     let lo = close.saturating_sub(1024);
     let mut open = None;
@@ -3607,20 +3185,12 @@ fn destructure_back(src: &[u8], close: usize) -> Option<Vec<(&str, &str)>> {
 /// would leave out (`README.md`, C sources, declaration files).
 pub const GLOB_IMPORT: &str = "import.meta.glob";
 
-/// What the patterns of an `import.meta.glob` are relative to.
 enum GlobBase {
-    /// The directory of the file (no `base` option).
     Importer,
-    /// A directory relative to the file (`./pages`, `../data`).
     Dir(String),
-    /// A directory that is not known here: computed, from the project root, or
-    /// set by options that are not written in the call.
     Open,
 }
 
-/// The relative pattern `pattern` (`./x`, `../x`) below the relative directory
-/// `dir`, as a pattern relative to the file: `./` or `../` first, without `.`
-/// and inner `..` steps.
 fn join_relative(dir: &str, pattern: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for seg in dir.split('/').chain(pattern.split('/')) {

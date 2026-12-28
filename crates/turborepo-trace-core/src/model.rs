@@ -376,8 +376,6 @@ impl<'src> Specifier<'src> {
     }
 }
 
-/// Displays literals as-is, patterns with `*` for each wildcard, alternatives
-/// joined by ` | `, and unknown as `<unknown>`.
 impl fmt::Display for Specifier<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

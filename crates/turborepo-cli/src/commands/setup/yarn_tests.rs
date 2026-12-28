@@ -79,7 +79,6 @@ fn provisions_checks_repeats_and_rejects_drift(version: &str, package: &str, dri
     assert_eq!(selected, [("node", "24.0.0"), ("yarn", version)]);
     let scratch = tempfile::tempdir().unwrap();
     for name in ["yarn", "yarnpkg"] {
-        // The fixture's managed Node exits 91: shims never use a host Node.
         let output = std::process::Command::new(current.bin.join(name))
             .env("PATH", scratch.path())
             .current_dir(scratch.path())
@@ -202,7 +201,6 @@ fn locked_yarn_classic_and_modern_install_immutably_and_repeat_safely() {
 
 #[test]
 fn yarn_failures_and_missing_locks_are_actionable() {
-    // Yarn's refusal of a stale lock passes its exit status through.
     let (f, u) = yarn_installing("1.22.22", "yarn", Some("[ -f stale ] && exit 1\ntrue"));
     fs::write(f.owned.root().join("yarn.lock"), YARN_LOCK).unwrap();
     fs::write(f.owned.root().join("stale"), "").unwrap();

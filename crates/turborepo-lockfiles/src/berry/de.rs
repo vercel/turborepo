@@ -9,16 +9,6 @@ pub(crate) mod fast_parse;
 
 const METADATA_KEY: &str = "__metadata";
 
-/// Union type of yarn.lock metadata entry and package entries.
-/// Only as a workaround for serde_yml behavior around parsing numbers as
-/// strings.
-// In the ideal world this would be an enum, but serde_yml currently has behavior
-// where using `#[serde(untagged)]` or `#[serde(flatten)]` affects how it handles
-// YAML numbers being parsed as Strings.
-// If these macros are present, then it will refuse to parse 1 or 1.0 as a String
-// and will instead only parse them as an int/float respectively.
-// If these macros aren't present, then it will happily parse 1 or 1.0 as
-// "1" and "1.0".
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Entry {

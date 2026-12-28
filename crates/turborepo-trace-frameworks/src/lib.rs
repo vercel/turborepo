@@ -52,7 +52,6 @@
 //! candidates, helper extension probing) and config reads are recorded like
 //! resolver probes.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 #[cfg(feature = "rust")]

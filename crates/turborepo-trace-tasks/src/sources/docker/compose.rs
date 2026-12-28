@@ -30,7 +30,6 @@ use crate::{
     spec::{TaskId, TaskRef, TaskSpec},
 };
 
-/// `KEY=VALUE` lines of a `.env` file.
 fn dotenv(src: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for l in src.lines() {
@@ -203,8 +202,6 @@ pub fn tasks(fs: &Fsx, ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
     let Some(services) = root.get("services").and_then(Value::as_mapping) else {
         return Vec::new();
     };
-    // Files of the repository the project is configured with: inputs of the whole
-    // file.
     for key in ["configs", "secrets"] {
         for def in root
             .get(key)
@@ -268,7 +265,6 @@ pub fn tasks(fs: &Fsx, ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
                             if let Some(k) = scalar(k) {
                                 let v = match scalar(v) {
                                     Some(v) => VarValue::Known(interp(&v, &mut unknown)),
-                                    // `KEY:` without a value: from the environment.
                                     None => env
                                         .get(&k)
                                         .map_or(VarValue::Unset, |s| VarValue::Known(s.clone())),
@@ -395,17 +391,10 @@ pub fn tasks(fs: &Fsx, ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         );
         out.push(t);
     }
-    // A project of third-party images only is still something a command starts
-    // (`docker compose up`): its file, env file and mounted files define the
-    // services.
     out.push(file_task);
     out
 }
 
-/// Adds the host path `raw` of a compose file in `dir` (a bind mount source, an
-/// env file, a config or secret file) to `spec`: a file is an input, a
-/// directory a membership. Named volumes, absolute and home-relative paths and
-/// paths with unknown variables are not repository files.
 fn host_path(
     fs: &Fsx,
     raw: &str,
@@ -429,9 +418,6 @@ fn host_path(
     }
 }
 
-/// The repository files one service is configured with: bind mounts (`volumes`,
-/// short `./host:/container[:ro]` and long `{type: bind, source: ./host}`
-/// syntax) and `env_file`.
 fn service_files(
     fs: &Fsx,
     svc: &Value,
@@ -447,7 +433,6 @@ fn service_files(
     {
         match v {
             Value::String(s) => {
-                // A name without a path separator is a named volume.
                 if let Some(host) = s.split(':').next() {
                     host_path(fs, host, dir, env, "compose bind mount", spec);
                 }

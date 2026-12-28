@@ -1,13 +1,3 @@
-//! Foundational change knowledge for watch and affectedness.
-//!
-//! Repository knowledge projects package ownership. Ecosystems contribute
-//! immutable observations about membership/resolution triggers and ignored
-//! byproduct prefixes. Core owns subscriptions, coalescing, and publication.
-//!
-//! JavaScript change facts are projected from repository knowledge plus the
-//! active package manager. Native ecosystems contribute observations with
-//! their package discovery result.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
@@ -39,26 +29,14 @@ impl ResolutionFile {
     }
 }
 
-/// Immutable change facts for the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeKnowledge {
-    /// Manifest file names that can change package membership wherever they
-    /// appear (e.g. `package.json` for JavaScript).
     membership_file_names: Vec<String>,
-    /// Manifest names whose changes require full package rediscovery.
     rediscovery_file_names: Vec<String>,
-    /// Repo-root-relative unix paths that can change package membership
-    /// (e.g. workspace configuration files).
     membership_paths: Vec<String>,
-    /// Native definition/resolution paths whose changes require rediscovery.
     rediscovery_paths: Vec<String>,
-    /// Repo-root-relative resolution files (e.g. lockfiles) paired with the
-    /// external-resolution domain that owns each file.
     resolution_files: Vec<ResolutionFile>,
-    /// Repo-root-relative directory prefixes containing ecosystem byproducts
-    /// that must not feed watch loops.
     ignore_prefixes: Vec<String>,
-    /// Package identity → repo-relative unix directory for ownership.
     package_directories: BTreeMap<String, String>,
 }
 
@@ -147,7 +125,6 @@ pub enum Error {
 }
 
 impl ChangeKnowledge {
-    /// Project package.json change facts and compose validated native facts.
     pub(crate) fn build(
         knowledge: &RepositoryKnowledge,
         package_manager: Option<&JsPackageManager>,
@@ -367,7 +344,7 @@ mod tests {
         assert!(change.package_directories().contains_key("web"));
         let watch = change.to_watch_spec();
         assert!(watch.definition_file_names.is_empty());
-        assert!(watch.definition_paths.is_empty()); // npm has no workspace config path
+        assert!(watch.definition_paths.is_empty());
     }
 
     #[test]

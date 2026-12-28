@@ -34,10 +34,7 @@ pub struct Wrapper<N> {
 #[derive(Clone, Debug)]
 pub struct Wrappers<N> {
     list: Vec<Wrapper<N>>,
-    /// The loader's name as written in messages (`require`,
-    /// `importlib.import_module`).
     loader: &'static str,
-    /// What the wrapper is called in messages (`require wrapper`).
     label: &'static str,
 }
 

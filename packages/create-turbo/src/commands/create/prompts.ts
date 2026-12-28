@@ -31,11 +31,8 @@ export async function packageManager({
 }: {
   manager: CreateCommandArgument;
   skipTransforms?: boolean;
-  /** Detected once by the caller, so the create flow never spawns the
-   * package-manager version checks twice. */
   availablePackageManagers: Record<PackageManager, string | undefined>;
 }) {
-  // if skip transforms is passed, we don't need to ask about the package manager (because that requires a transform)
   if (skipTransforms) {
     return undefined;
   }

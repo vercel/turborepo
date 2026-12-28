@@ -482,7 +482,6 @@ fn validate_endpoint(endpoint: &str) -> Result<(), Error> {
         return Err(Error::InsecureTransport(loggable_endpoint(endpoint)));
     }
 
-    // Extract the scheme portion for a helpful error message.
     let scheme = endpoint
         .split_once("://")
         .map(|(s, _)| s)
@@ -687,7 +686,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_unsupported_grpc_scheme() {
-        // grpc:// is not a valid URL scheme for OTLP - use https://
         let result = validate_endpoint("grpc://localhost:4317");
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -712,7 +710,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_no_scheme() {
-        // Endpoint without a scheme should be rejected
         let result = validate_endpoint("localhost:4317");
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -743,7 +740,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_case_insensitive() {
-        // Scheme validation should be case-insensitive
         assert!(matches!(
             validate_endpoint("HTTP://localhost:4318"),
             Err(Error::InsecureTransport(_))
@@ -1044,7 +1040,6 @@ mod tests {
         let run = completed_run();
 
         handle.run_event(&RunEvent::RunCompleted(run.clone()));
-        // Events other than a completed run record nothing.
         handle.run_event(&RunEvent::CacheLookup {
             hash: "hash".to_string(),
             source: turborepo_log::CacheSource::Local,

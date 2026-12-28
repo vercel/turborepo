@@ -295,8 +295,6 @@ async fn resolution_files_select_their_owning_packages() {
         Some(&(Vec::new(), vec!["crates/consumer".to_string()]))
     );
 
-    // Unchanged inputs select nothing, an ordinary file selects its owner, and
-    // a resolution file without a base ref stays conservative.
     assert!(
         affected(
             &workspace,
@@ -317,8 +315,6 @@ async fn resolution_files_select_their_owning_packages() {
         all_packages()
     );
 
-    // One range changes both lockfiles: `picocolors` moves for `shared` only
-    // and `reg-b` moves for `consumer` only.
     write_file(dir, "package-lock.json", &npm_lockfile("1.0.1"));
     write_vendored_crate(dir, "reg-b", "1.0.1");
     write_file(dir, "Cargo.lock", &cargo_lockfile("1.0.1"));
@@ -367,8 +363,6 @@ async fn resolution_files_select_their_owning_packages() {
         all_packages()
     );
 
-    // The binding and the CLI share one reader, so both select the same real
-    // packages for the same range.
     let root = AbsoluteSystemPathBuf::try_from(dir).unwrap();
     let scm = SCM::new(&root);
     let graph = changed.graph().unwrap();

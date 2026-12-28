@@ -45,9 +45,6 @@ pub fn external_dependencies(
         .into_iter()
         .map(|(identity, _)| (identity.to_string(), BTreeMap::new()))
         .collect();
-    // Only the `name`/`specifier` that actually land in `by_source` are cloned:
-    // the rule borrows them from the relationship groups rather than
-    // materializing an owned `ExternalDeclarations`.
     for group in relationships.groups() {
         let Some(dependencies) = by_source.get_mut(group.source()) else {
             continue;
@@ -213,16 +210,6 @@ fn package_resolutions(
     package_files: &[Vec<RelativeUnixPathBuf>],
     file_hashes: &ExternalFileHashes,
 ) -> Vec<PackageResolution> {
-    // Workspaces sharing an identical external closure (common when a
-    // monorepo has many packages with the same dependencies) share one
-    // materialized identity list instead of each cloning every member's
-    // strings and re-reading its lockfile display name. Closures arrive as
-    // ascending indices into one sorted, duplicate-free package table, so an
-    // identical index sequence means an identical closure.
-    //
-    // The identity lists for the *distinct* closures are built in parallel:
-    // this is the bulk of resolution assembly on large monorepos (an
-    // identity clone per closure member).
     use rayon::prelude::*;
 
     let turborepo_lockfiles::IndexedClosures {
@@ -245,10 +232,6 @@ fn package_resolutions(
     }
     drop(index_of);
 
-    // Intern one `ExternalPackageIdentity` per package in the table, in
-    // parallel (the key/version clones and lockfile `human_name` lookup), so
-    // its strings are allocated once and every closure that contains it
-    // clones one shared identity.
     let interned: Vec<ExternalPackageIdentity> = table
         .par_iter()
         .map(|package| {
@@ -264,7 +247,6 @@ fn package_resolutions(
         })
         .collect();
 
-    // Assemble the lists in parallel by cloning interned identities.
     let built: Vec<_> = distinct_closures
         .par_iter()
         .map(|indices| {
@@ -294,8 +276,6 @@ fn validate_file_input(
     repo_root: &AbsoluteSystemPath,
     path: &RelativeUnixPathBuf,
 ) -> Result<(), String> {
-    // Reject Windows prefixes and separators on every host as these inputs
-    // must retain the same repository-relative meaning across platforms.
     if path.as_str().contains('\\') || path.as_str().as_bytes().get(1) == Some(&b':') {
         return Err(format!("not a repository-relative Unix path: {path}"));
     }
@@ -492,7 +472,6 @@ fn packages_reaching_changed_overrides(
         .iter()
         .map(|package| (package.package(), package))
         .collect::<HashMap<_, _>>();
-    // Closures share identities, so parse each key once.
     let mut names = HashMap::<&str, Option<&str>>::new();
     let mut affected = HashSet::new();
     for package in current {
@@ -549,9 +528,6 @@ pub(crate) fn compare_javascript_lockfiles(
     )
     .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
     let mut changes = match changes {
-        // A global lockfile change, or a change to the root package's own
-        // resolution, invalidates every package that inherits the root's
-        // dependency inputs — the JavaScript packages the domain resolved.
         ExternalResolutionChanges::All => {
             let ExternalResolutionData::Resolved { packages, .. } = current_resolution else {
                 return Err(ChangedPackagesError::ResolutionUnavailable);
@@ -568,12 +544,6 @@ pub(crate) fn compare_javascript_lockfiles(
         ExternalResolutionChanges::Packages(changes) => changes,
     };
 
-    // Add the packages an override change reaches whose resolved package
-    // set didn't change, e.g. an override rewired to a version that was
-    // already installed elsewhere. The root package is left out: any
-    // lockfile change already marks it, and treating it like a root
-    // dependency change would invalidate every package for an override
-    // of anything the root's tooling installs.
     let already_changed = changes
         .iter()
         .map(|change| change.package.clone())
@@ -1025,8 +995,6 @@ snapshots:
             .unwrap();
             test_resolution_data(&knowledge, domain)
         };
-        // The lockfile keeps `foo`'s name and version and swaps only the
-        // checksum of the bytes it installs.
         let before = resolve("sha512-before");
         let after = resolve("sha512-after");
         let foo_version = |data: &ExternalResolutionData| {
@@ -1048,8 +1016,6 @@ snapshots:
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let knowledge = test_repository(root);
-        // The root workspace declares nothing, so only the workspaces whose own
-        // closure contains `foo` can be selected by the substitution.
         let dependencies: HashMap<String, BTreeMap<String, String>> = [
             ("direct", "foo"),
             ("transitive", "parent"),
@@ -1074,8 +1040,6 @@ snapshots:
             .unwrap();
             test_resolution_data(&knowledge, domain)
         };
-        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
-        // installs.
         let before = resolve("sha512-before");
         let after = resolve("sha512-after");
         let foo_version = |data: &ExternalResolutionData| {
@@ -1097,8 +1061,6 @@ snapshots:
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let knowledge = test_repository(root);
-        // The root workspace declares nothing, so only the workspaces whose own
-        // closure contains `foo` can be selected by the substitution.
         let dependencies: HashMap<String, BTreeMap<String, String>> = [
             ("direct", "foo"),
             ("transitive", "parent"),
@@ -1123,8 +1085,6 @@ snapshots:
             .unwrap();
             test_resolution_data(&knowledge, domain)
         };
-        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
-        // installs.
         let tarball = "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz";
         let before = resolve("sha512-before", tarball);
         let after_integrity = resolve("sha512-after", tarball);
@@ -1150,9 +1110,6 @@ snapshots:
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let knowledge = test_repository(root);
-        // `foo@1.0.0` is installed twice with the same checksum: hoisted, with
-        // `child@1.0.0`, and nested under `parent`, with the resolved child of
-        // the install `transitive` reaches.
         let lockfile_for = |nested_child: &str| -> BunLockfile {
             serde_json::json!({
                 "lockfileVersion": 1,

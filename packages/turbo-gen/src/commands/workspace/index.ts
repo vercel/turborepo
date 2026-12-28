@@ -9,18 +9,15 @@ import type {
 
 export interface TurboGeneratorCLIOptions {
   name?: string;
-  // default to true
   empty: boolean;
   copy?: string | boolean;
   destination?: string;
   type?: WorkspaceType;
   root?: string;
   examplePath?: string;
-  // defaults to false
   showAllDependencies: boolean;
 }
 
-// convert CLI options to generator options
 function parse(opts: TurboGeneratorCLIOptions): TurboGeneratorOptions {
   const { copy, ...rest } = opts;
   const method = copy === true || typeof copy === "string" ? "copy" : "empty";
@@ -40,9 +37,6 @@ function parse(opts: TurboGeneratorCLIOptions): TurboGeneratorOptions {
   };
 }
 
-/**
- * Adds a new (blank, or copied) workspace to the project
- */
 export async function workspace(
   opts: TurboGeneratorCLIOptions,
   repoDescription?: RepoDescription

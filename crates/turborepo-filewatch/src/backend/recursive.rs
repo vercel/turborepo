@@ -70,8 +70,6 @@ pub(crate) struct RecursiveStarted<W> {
 
 impl<W: WatchHandle> RecursiveStarted<W> {
     pub(crate) fn mark_ready(&self) {
-        // Keep the startup channel for pre-ready handoff, then route ordinary
-        // events directly on the backend callback thread once ready.
         self.backend_ready.store(true, Ordering::Release);
     }
 
@@ -233,9 +231,6 @@ pub(crate) fn dispatch_event(
                 .any(|path| repository_ignore.should_refresh(path))
         });
         if requires_driver {
-            // Refreshing WatchIgnore can spawn Git and walk the worktree.
-            // Backend callback threads only classify control events and hand
-            // them to the async driver; ordinary bursts remain direct.
             ordered_driver_delivery.store(true, Ordering::Release);
             let _ = startup_sender.send(event);
         } else {
@@ -246,9 +241,6 @@ pub(crate) fn dispatch_event(
             .as_ref()
             .is_ok_and(|event| is_cookie_event(event, readiness_cookie));
         if startup_sender.send(event).is_ok() && establishes_readiness {
-            // Event handlers are invoked in backend order. Publishing only
-            // after the cookie is queued keeps pre-ready events on the startup
-            // channel while allowing the next callback to route directly.
             backend_ready.store(true, Ordering::Release);
         }
     }

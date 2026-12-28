@@ -13,9 +13,7 @@ use super::{Error, Lockfile, Package};
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 
-/// Install-path nesting depth. Real lockfiles stay far below this.
 const MAX_INSTALL_DEPTH: usize = 256;
-/// Ancestor lookups across one parse or view.
 const MAX_RESOLVE_STEPS: usize = 2_000_000;
 
 fn install_depth(key: &str) -> usize {
@@ -30,10 +28,6 @@ fn charge_step(steps: &mut usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// `(directory containing the package folder, folder name)` of a
-/// `node_modules` key. Scoped names stay one folder (`@scope/name`). The
-/// directory includes the `node_modules` segment (`node_modules/a` →
-/// `("node_modules", "a")`).
 fn package_key_parts(key: &str) -> Option<(&str, &str)> {
     let prefix = match key.rfind("/node_modules/") {
         Some(index) => index + 1,
@@ -47,20 +41,13 @@ fn package_key_parts(key: &str) -> Option<(&str, &str)> {
     Some((&key[..prefix + "node_modules".len()], name))
 }
 
-/// Bound aggregate trie construction so a lockfile with many keys cannot
-/// amplify into an unbounded number of small allocations.
 const MAX_TRIE_NODES: usize = 1_000_000;
 
-/// Component trie for npm's walk-up dependency resolution. Directory ids
-/// replace rebuilt `dir/node_modules/name` strings, so a lookup hashes short
-/// path components instead of every full candidate prefix.
 #[derive(Debug)]
 struct Ancestors {
     parent: Vec<u32>,
     edge_is_node_modules: Vec<bool>,
-    /// (parent directory id, component) → child directory id.
     children: HashMap<(u32, String), u32>,
-    /// (`node_modules` directory id, package folder name) → package key.
     packages: HashMap<(u32, String), String>,
     too_large: bool,
 }
@@ -145,8 +132,6 @@ impl Ancestors {
             .map(String::as_str)
     }
 
-    /// Every ancestor directory, matching a plain directory walk from `from` up
-    /// to the root.
     fn lookup_every_ancestor<'a>(
         &'a self,
         from: &str,
@@ -170,9 +155,6 @@ impl Ancestors {
     }
 }
 
-// we change graph traversal now
-// resolve_package should only be used now for converting initial contents
-// of workspace package.json into a set of node ids
 #[derive(Debug, Default, Deserialize)]
 pub struct NpmLockfile {
     #[serde(rename = "lockfileVersion")]
@@ -181,33 +163,16 @@ pub struct NpmLockfile {
     packages: HashMap<String, NpmPackage>,
     #[serde(skip)]
     index: OnceLock<Ancestors>,
-    // npm v2 lockfiles carry a top-level legacy `dependencies` tree that
-    // duplicates `packages`. Resolution only ever uses `packages`, so instead
-    // of materializing a potentially very large redundant tree, we record only
-    // whether it has entries: `load` rejects lockfiles that have a legacy tree
-    // but no `packages`, since those cannot be resolved.
-    // Parsing it as a known field also keeps it out of 'other' so we don't
-    // need to worry about accidentally serializing it.
     #[serde(
         default,
         rename = "dependencies",
         deserialize_with = "deserialize_legacy_dependencies"
     )]
     has_legacy_dependencies: bool,
-    // We want to reserialize any additional fields, but we don't use them
-    // we keep them as raw values to avoid describing the correct schema.
     #[serde(flatten)]
     other: Map<String, Value>,
 }
 
-/// Deserializes npm's top-level legacy `dependencies` table, recording only
-/// whether it has entries. Keys and values are consumed with [`IgnoredAny`] so
-/// the (potentially very large) legacy tree is never materialized; its
-/// emptiness is all [`NpmLockfile::load`] needs in order to reject lockfiles
-/// that only have a legacy tree.
-///
-/// This must not become `#[serde(skip_deserializing)]`: skipping the field
-/// entirely would silently accept those lockfiles instead of rejecting them.
 fn deserialize_legacy_dependencies<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
@@ -218,8 +183,6 @@ where
         type Value = bool;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            // Matches serde's message for map fields so rejections of
-            // malformed lockfiles are unchanged.
             formatter.write_str("a map")
         }
 
@@ -238,16 +201,13 @@ where
 
 impl Serialize for NpmLockfile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Sort packages keys for deterministic output matching npm's sorted
-        // lockfile format.
         let mut sorted_packages: Vec<_> = self.packages.iter().collect();
         sorted_packages.sort_unstable_by_key(|(a, _)| *a);
 
-        let field_count = 2 + self.other.len(); // lockfileVersion + packages + flattened other fields
+        let field_count = 2 + self.other.len();
         let mut map = serializer.serialize_map(Some(field_count))?;
         map.serialize_entry("lockfileVersion", &self.lockfile_version)?;
 
-        // Serialize sorted packages as a JSON object
         map.serialize_entry("packages", &SortedPackages(&sorted_packages))?;
 
         for (k, v) in &self.other {
@@ -316,10 +276,6 @@ struct NpmPackage {
     optional_dependencies: Map<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<Value>,
-    // Fallback for any fields not explicitly enumerated above. Using flatten
-    // here is still correct — but the vast majority of packages will have an
-    // empty `other` because all common fields are now enumerated, so the
-    // flatten overhead is minimal.
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -336,17 +292,9 @@ impl Lockfile for NpmLockfile {
             return Err(Error::MissingWorkspace(workspace_path.to_string()));
         }
 
-        // AllDependencies will return a key to avoid choosing the incorrect transitive
-        // dep. Any other name is a package name, which must not match the key of a
-        // workspace whose directory has the same name.
         let lockfile_key = name.contains("node_modules/").then(|| name.to_string());
         let possible_keys = [
-            // If we didn't find the entry just using name, then this is an initial call to
-            // ResolvePackage based on information coming from internal packages'
-            // package.json First we check if the workspace uses a nested version of
-            // the package
             format!("{workspace_path}/node_modules/{name}"),
-            // Next we check for a top level version of the package
             format!("node_modules/{name}"),
         ];
         lockfile_key
@@ -401,15 +349,6 @@ impl Lockfile for NpmLockfile {
         if let Some(root) = self.packages.get("") {
             pruned_packages.insert("".into(), root.clone());
         }
-        // Index the entries that link to a retained workspace by their
-        // `resolved` path in one pass so each workspace below needs a single
-        // lookup instead of another scan of every lockfile entry. Scanning
-        // per workspace made link discovery O(retained workspaces × lockfile
-        // entries) in the worst case, and a workspace without a link
-        // exhausted the entire map. `or_insert` keeps the first entry
-        // encountered in iteration order, preserving the first-match-and-break
-        // behavior of the previous scan when multiple entries share a
-        // `resolved` target.
         let ws_set: std::collections::HashSet<&str> =
             workspace_packages.iter().map(|s| s.as_str()).collect();
         let mut workspace_links: HashMap<&str, (&String, &NpmPackage)> =
@@ -431,13 +370,6 @@ impl Lockfile for NpmLockfile {
             }
         }
 
-        // After pruning, a package nested under a workspace's node_modules
-        // (e.g. `apps/web/node_modules/next@15`) may exist without a
-        // corresponding hoisted version (`node_modules/next`) if the hoisted
-        // version was only needed by a now-pruned workspace and the transitive
-        // closure didn't include it. Promote the nested version to the hoisted
-        // position so npm ci sees a consistent tree.
-        // See https://github.com/vercel/turborepo/issues/10985
         let requested: std::collections::HashSet<&str> =
             packages.iter().map(|s| s.as_str()).collect();
         Self::rehoist_packages(&mut pruned_packages, &ws_set, &requested, &self.packages);
@@ -446,7 +378,6 @@ impl Lockfile for NpmLockfile {
             lockfile_version: self.lockfile_version,
             packages: pruned_packages,
             index: OnceLock::new(),
-            // The pruned lockfile never carries a legacy dependency tree.
             has_legacy_dependencies: false,
             other: self.other.clone(),
         }))
@@ -517,8 +448,6 @@ impl Lockfile for NpmLockfile {
         if resolved.is_empty() && integrity.is_empty() {
             return None;
         }
-        // Opaque and length-prefixed: `resolved` is a URL that can itself contain
-        // any separator, and no pair may read back as a different pair.
         Some(format!("{}:{resolved}{integrity}", resolved.len()))
     }
 
@@ -527,15 +456,6 @@ impl Lockfile for NpmLockfile {
     }
 }
 
-/// Proves per-edge workspace independence for the shared closure DP.
-///
-/// npm transitive edges come from `all_dependencies`, which emits fully
-/// resolved lockfile keys (`find_dep_in_lockfile` only returns keys present
-/// in the packages map). `resolve_package`'s first candidate matches such a
-/// key directly without consulting the workspace, so every workspace
-/// resolves the edge identically. A name that is not a lockfile key would
-/// fall through to the workspace-scoped candidates, so report it sensitive
-/// (defensive; unreachable via `all_dependencies` output).
 struct NpmEdgeResolver<'a> {
     lockfile: &'a NpmLockfile,
 }
@@ -547,7 +467,6 @@ impl crate::TransitiveEdgeResolver for NpmEdgeResolver<'_> {
         _version: &str,
     ) -> Result<crate::TransitiveEdgeResolution, crate::Error> {
         Ok(match self.lockfile.packages.get(name) {
-            // Mirrors the `name` candidate in `resolve_package`.
             Some(pkg) => crate::TransitiveEdgeResolution::Global(Some(Package {
                 key: name.to_string(),
                 version: pkg.version.clone().unwrap_or_default(),
@@ -585,26 +504,12 @@ impl NpmLockfile {
             .ok_or_else(|| Error::MissingPackage(pkg_str.to_string()))
     }
 
-    /// Promotes workspace-nested packages to the hoisted position when the
-    /// hoisted slot is either empty or occupied by a version that no
-    /// workspace's transitive closure actually requested.
-    ///
-    /// Only rehoists when the original (unpruned) lockfile had an entry at
-    /// the hoisted position. This preserves the install strategy: lockfiles
-    /// produced with `install-strategy=shallow` never have hoisted entries
-    /// for workspace dependencies, so we won't create them during pruning.
-    /// See https://github.com/vercel/turborepo/issues/12493
     fn rehoist_packages(
         pruned: &mut HashMap<String, NpmPackage>,
         workspace_packages: &std::collections::HashSet<&str>,
         requested: &std::collections::HashSet<&str>,
         original_packages: &HashMap<String, NpmPackage>,
     ) {
-        // Group workspace-nested entries by their target hoisted key. When
-        // multiple workspaces each have their own nested copy of the same
-        // package (common with install-strategy=shallow), promoting any one
-        // of them would silently discard the others. Only rehoist when
-        // exactly one workspace claims a given hoisted position.
         let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
 
         for key in pruned.keys() {
@@ -621,23 +526,14 @@ impl NpmLockfile {
             }
             let hoisted_key = format!("node_modules/{pkg_name}");
 
-            // If the hoisted key was explicitly requested by a workspace's
-            // transitive closure, another workspace genuinely needs that
-            // version — don't replace it.
             if requested.contains(hoisted_key.as_str()) {
                 continue;
             }
 
-            // A link here belongs to a retained workspace, which its dependents
-            // resolve through this slot.
             if pruned.get(&hoisted_key).is_some_and(|entry| entry.link) {
                 continue;
             }
 
-            // Only rehoist if the original lockfile had an entry at this
-            // hoisted position. If the original never hoisted this package
-            // (e.g. install-strategy=shallow), creating a hoisted entry
-            // would break the lockfile structure.
             if !original_packages.contains_key(&hoisted_key) {
                 continue;
             }
@@ -658,13 +554,9 @@ impl NpmLockfile {
                 }
             })
             .collect();
-        // Candidates come from HashMap iteration; sort so relocation placement
-        // decisions below don't depend on hash ordering.
-        // See https://github.com/vercel/turborepo/issues/13321
         to_rehoist.sort();
 
         for (nested_key, hoisted_key) in &to_rehoist {
-            // Remove old hoisted entry and its sub-deps.
             let old_prefix = format!("{hoisted_key}/");
             let old_sub: Vec<String> = pruned
                 .keys()
@@ -676,12 +568,10 @@ impl NpmLockfile {
             }
             pruned.remove(hoisted_key);
 
-            // Promote nested entry.
             if let Some(pkg) = pruned.remove(nested_key) {
                 pruned.insert(hoisted_key.clone(), pkg);
             }
 
-            // Relocate sub-deps from nested path to hoisted path.
             let nested_prefix = format!("{nested_key}/");
             let new_prefix = format!("{hoisted_key}/");
             let sub_keys: Vec<String> = pruned
@@ -697,18 +587,6 @@ impl NpmLockfile {
             }
         }
 
-        // Promoting a package changes its position in the tree, so any of its
-        // transitive deps that were resolved through workspace-nested siblings
-        // (e.g. `apps/app-a/node_modules/mime`) are no longer reachable from
-        // the new hoisted position. Walk each promoted package's dependency
-        // closure and relocate any stranded versions.
-        //
-        // This runs as a separate pass after all promotions: a relocation can
-        // copy a sibling to the root slot and remove its nested source, and if
-        // that sibling were itself a still-pending promotion candidate, the
-        // interleaved processing would remove the root entry and then find
-        // nothing left to promote, dropping the package entirely.
-        // See https://github.com/vercel/turborepo/issues/13321
         for (nested_key, hoisted_key) in &to_rehoist {
             let mut visited = std::collections::HashSet::new();
             Self::relocate_stranded_closure(
@@ -721,21 +599,6 @@ impl NpmLockfile {
         }
     }
 
-    /// After a workspace-nested package has been promoted to the hoisted
-    /// position, its transitive dependencies that previously resolved through
-    /// workspace-nested siblings can become unreachable: Node's resolution only
-    /// walks upward, so a package now at `node_modules/send` cannot reach
-    /// `apps/app-a/node_modules/mime`.
-    ///
-    /// This walks the promoted package's dependency closure (using the original
-    /// lockfile as the source of truth for which version each dependency must
-    /// resolve to) and, for every dependency that no longer resolves to the
-    /// correct version, copies that version from the original lockfile to a
-    /// position the promoted package can reach — hoisted to the root slot when
-    /// it's free, otherwise placed in the shallowest ancestor slot the consumer
-    /// resolves before the wrong or missing one so sibling consumers share one
-    /// copy instead of nesting a copy under every path.
-    /// See https://github.com/vercel/turborepo/issues/13109
     fn relocate_stranded_closure(
         pruned: &mut HashMap<String, NpmPackage>,
         original: &HashMap<String, NpmPackage>,
@@ -747,29 +610,22 @@ impl NpmLockfile {
             return;
         }
 
-        // The authoritative dependency list comes from the original lockfile.
         let Some(pkg) = original.get(original_key) else {
             return;
         };
         let dep_names: Vec<String> = pkg.dep_keys().cloned().collect();
 
         for dep in dep_names {
-            // The version this dependency resolved to in the original tree.
             let Some((orig_dep_key, Some(orig_version))) =
                 Self::resolve_in_map(original, original_key, &dep)
             else {
-                // No concrete resolution (missing/optional dep or a workspace
-                // link without a version) — nothing to relocate.
                 continue;
             };
 
-            // What it currently resolves to from the new (pruned) position.
             let resolution = Self::resolve_in_map(pruned, new_key, &dep);
             if let Some((pruned_dep_key, Some(pruned_version))) = &resolution
                 && *pruned_version == orig_version
             {
-                // Already reachable and correct — descend to validate the
-                // dependency's own closure.
                 Self::relocate_stranded_closure(
                     pruned,
                     original,
@@ -780,17 +636,12 @@ impl NpmLockfile {
                 continue;
             }
 
-            // Missing or wrong version. Place the correct version where the
-            // promoted package can reach it, preferring the shallowest shared
-            // ancestor slot so branches that need the same copy reuse it.
             let placement = Self::stranded_placement(
                 new_key,
                 &dep,
                 resolution.as_ref().map(|(key, _)| key.as_str()),
             );
 
-            // Copy the dependency and its nested subtree from the original
-            // lockfile to the new placement.
             if let Some(entry) = original.get(&orig_dep_key) {
                 pruned.insert(placement.clone(), entry.clone());
             }
@@ -802,9 +653,6 @@ impl NpmLockfile {
                 }
             }
 
-            // Remove the original nested location only if no remaining package
-            // still resolves to it. Sibling consumers in the same workspace can
-            // share that nested copy even after this package is promoted.
             if orig_dep_key != placement
                 && !Self::is_resolved_by_any_consumer(pruned, &orig_dep_key)
             {
@@ -820,18 +668,10 @@ impl NpmLockfile {
                 }
             }
 
-            // Descend into the relocated dependency.
             Self::relocate_stranded_closure(pruned, original, &orig_dep_key, &placement, visited);
         }
     }
 
-    /// Choose a slot for `dep` reachable from `new_key` that resolves before
-    /// `wrong_key` (the copy currently shadowing the wanted version, if any).
-    /// Walking from the consumer toward the root, the slot just below the wrong
-    /// copy is the shallowest one that still overrides it; choosing it lets
-    /// every consumer with the same ancestor share one copy, so a diamond of
-    /// shared dependencies produces one entry per dependency rather than one
-    /// per path.
     fn stranded_placement(new_key: &str, dep: &str, wrong_key: Option<&str>) -> String {
         let mut deeper = format!("{new_key}/node_modules/{dep}");
         if wrong_key == Some(deeper.as_str()) {
@@ -870,21 +710,16 @@ impl NpmLockfile {
         })
     }
 
-    /// Resolve a dependency name within an arbitrary packages map by walking up
-    /// the node_modules hierarchy from `key`, mirroring Node's resolution.
-    /// Returns the resolved key and its version (if the entry has one).
     fn resolve_in_map(
         packages: &HashMap<String, NpmPackage>,
         key: &str,
         dep: &str,
     ) -> Option<(String, Option<String>)> {
-        // First candidate: nested directly under the current package.
         let nested = format!("{key}/node_modules/{dep}");
         if let Some(entry) = packages.get(&nested) {
             return Some((nested, entry.version.clone()));
         }
 
-        // Walk up the node_modules hierarchy.
         let mut curr = Some(key);
         while let Some(k) = curr {
             let parent = Self::npm_path_parent(k);
@@ -900,8 +735,6 @@ impl NpmLockfile {
         None
     }
 
-    /// Resolve a dependency name by walking up the node_modules hierarchy,
-    /// checking each candidate key in the packages map.
     fn find_dep_in_lockfile(
         &self,
         key: &str,
@@ -913,13 +746,11 @@ impl NpmLockfile {
             return Err(Error::NpmResolveBudget);
         }
         let mut dir = index.dir_id(key);
-        // First candidate: nested directly under the current package
         charge_step(steps)?;
         if let Some(result) = self.check_package_entry(index, dir, dep)? {
             return Ok(Some(result));
         }
 
-        // Walk up the node_modules hierarchy
         loop {
             if dir == 0 {
                 return Ok(None);
@@ -1208,7 +1039,6 @@ mod test {
         assert!(package.dep_keys().any(|name| name == "encoding"));
     }
 
-    // Regression for https://github.com/vercel/turborepo/issues/14469.
     #[test_case::test_case("apps/docs", false; "optional peer only")]
     #[test_case::test_case("apps/web", true; "explicit dependency")]
     fn test_prune_optional_peer_patch(workspace: &str, retained: bool) {
@@ -1291,8 +1121,6 @@ mod test {
                 .map(|path| RelativeUnixPathBuf::new(path).unwrap())
         );
 
-        // Nested, scoped package entries carry the same patch metadata as
-        // hoisted ones, and the integrity must survive pruning unchanged.
         let pruned = lockfile
             .subgraph(
                 &["apps/web".into()],
@@ -1397,17 +1225,6 @@ mod test {
         }
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/12139
-    // When a workspace has deeply nested deps (e.g.
-    // packages/pkg1/node_modules/parent/node_modules/child), rehoist_packages
-    // must not double-process them. The parent entry's sub-dep relocation
-    // already handles moving children; individually rehoisting a child would
-    // delete the entry that was just relocated.
-    //
-    // The original lockfile includes a hoisted `node_modules/parent@1.0.0`
-    // (used by a now-pruned workspace) alongside the nested v2 under pkg1.
-    // After pruning, the hoisted v1 is no longer requested, so the nested v2
-    // should be promoted to `node_modules/parent`.
     #[test]
     fn test_subgraph_preserves_deeply_nested_workspace_deps() {
         let json = r#"{
@@ -1468,7 +1285,6 @@ mod test {
         let encoded = pruned.encode().unwrap();
         let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
 
-        // parent and all its nested children must survive rehoisting
         let expected_keys = [
             "node_modules/parent",
             "node_modules/parent/node_modules/child-a",
@@ -1483,10 +1299,6 @@ mod test {
         }
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/12139
-    // With install-strategy=shallow, each workspace has its own node_modules
-    // with potentially different versions of the same package. rehoist_packages
-    // must not collapse them into a single hoisted entry.
     #[test]
     fn test_subgraph_preserves_multiple_workspace_versions() {
         let json = r#"{
@@ -1546,8 +1358,6 @@ mod test {
         let encoded = pruned.encode().unwrap();
         let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
 
-        // Both workspace-nested versions must survive — neither should be
-        // collapsed into node_modules/chai.
         assert!(
             reparsed
                 .packages
@@ -1566,20 +1376,12 @@ mod test {
                 .contains_key("apps/app-a/node_modules/chai/node_modules/deep-eql"),
             "chai's sub-dep deep-eql was dropped"
         );
-        // There should be no hoisted chai since both workspaces have their own
         assert!(
             !reparsed.packages.contains_key("node_modules/chai"),
             "a spurious hoisted node_modules/chai was created"
         );
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/12493
-    //
-    // With install-strategy=shallow, all of a workspace's dependencies live
-    // under its own node_modules/ — there are no hoisted copies at the root.
-    // When pruning down to a single workspace, rehoist_packages() must NOT
-    // promote those nested entries to node_modules/ because that would create
-    // entries that never existed in the original lockfile, breaking npm ci.
     #[test]
     fn test_subgraph_shallow_single_workspace_no_rehoist() {
         let json = r#"{
@@ -1629,7 +1431,6 @@ mod test {
             "apps/app-a/node_modules/serverless".to_string(),
             "apps/app-a/node_modules/chalk".to_string(),
             "apps/app-a/node_modules/serverless/node_modules/json-colorizer".to_string(),
-            // Root devDep (from the root workspace's transitive closure)
             "node_modules/eslint".to_string(),
         ];
 
@@ -1637,7 +1438,6 @@ mod test {
         let encoded = pruned.encode().unwrap();
         let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
 
-        // Workspace-nested entries must stay nested
         assert!(
             reparsed
                 .packages
@@ -1657,8 +1457,6 @@ mod test {
             "nested sub-dep should remain in place"
         );
 
-        // No hoisted copies should be created — these never existed in the
-        // original lockfile (install-strategy=shallow).
         assert!(
             !reparsed.packages.contains_key("node_modules/serverless"),
             "serverless was wrongly hoisted to root"
@@ -1668,30 +1466,12 @@ mod test {
             "chalk was wrongly hoisted to root"
         );
 
-        // Root devDependencies should still be present
         assert!(
             reparsed.packages.contains_key("node_modules/eslint"),
             "root devDep eslint should be preserved"
         );
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/13109
-    //
-    // When the full monorepo has two incompatible versions of a shared
-    // transitive dep — one hoisted to root, the other workspace-nested — and
-    // the workspace-nested package gets promoted to root during pruning, its
-    // workspace-nested transitive deps (siblings under the workspace's
-    // node_modules, not under the package itself) must follow it so they remain
-    // reachable.
-    //
-    // Here app-1 forces send@1.2.1 + mime@3.0.0 (root devDep) to root, while
-    // app-2 needs send@0.17.2 which requires mime@1.6.0. mime@1.6.0 lives at
-    // `apps/app-2/node_modules/mime`. Pruning to app-2 drops send@1.2.1 and
-    // promotes send@0.17.2 to `node_modules/send`; mime@1.6.0 must move to a
-    // position where the promoted send can resolve it (here nested under send,
-    // since `node_modules/mime` is still occupied by the root devDep 3.0.0).
-    // The original nested copy must remain when another app-2 dependency still
-    // resolves to it.
     #[test]
     fn test_subgraph_relocates_stranded_promoted_deps() {
         let json = r#"{
@@ -1764,9 +1544,6 @@ mod test {
 
         let lockfile = NpmLockfile::load(json.as_bytes()).unwrap();
 
-        // Pruning to app-2: the root workspace keeps its mime@3.0.0 devDep and
-        // app-2 pulls in send@0.17.2's closure (mime@1.6.0 nested, destroy and
-        // encodeurl@1.0.2 hoisted).
         let workspace_packages = vec!["apps/app-2".to_string()];
         let packages = vec![
             "node_modules/destroy".to_string(),
@@ -1782,8 +1559,6 @@ mod test {
         let encoded = pruned.encode().unwrap();
         let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
 
-        // send@0.17.2 was promoted to the hoisted slot (the root version 1.2.1
-        // was only needed by the now-pruned app-1).
         assert_eq!(
             reparsed
                 .packages
@@ -1793,9 +1568,6 @@ mod test {
             "send@0.17.2 should be promoted to node_modules/send"
         );
 
-        // mime@1.6.0 must be reachable from the promoted send. node_modules/mime
-        // is still occupied by the root devDep (3.0.0), so it must be nested
-        // directly under send rather than stranded under apps/app-2.
         assert_eq!(
             reparsed
                 .packages
@@ -1821,7 +1593,6 @@ mod test {
             "legacy@1.0.0 should remain nested and resolve apps/app-2/node_modules/mime"
         );
 
-        // The root devDependency mime@3.0.0 must be preserved untouched.
         assert_eq!(
             reparsed
                 .packages
@@ -1831,20 +1602,17 @@ mod test {
             "root devDep mime@3.0.0 should be preserved"
         );
 
-        // Hoisted deps that already resolve correctly must stay put.
         assert!(
             reparsed.packages.contains_key("node_modules/destroy"),
             "hoisted destroy@1.0.4 should be reachable from send"
         );
 
-        // No part of the old root send@1.2.1 subtree should linger.
         assert!(
             !reparsed
                 .packages
                 .contains_key("node_modules/send/node_modules/encodeurl"),
             "old send@1.2.1's nested encodeurl@2.0.0 should be gone"
         );
-        // send@0.17.2 wants encodeurl@~1.0.2, which is the hoisted 1.0.2.
         assert_eq!(
             reparsed
                 .packages
@@ -1855,20 +1623,6 @@ mod test {
         );
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/13321
-    //
-    // The original lockfile has dev-only hoisted copies of send/http-errors/
-    // fresh at the root, and the app workspace has its own nested copies of
-    // all three (send@1.2.1 depending on the nested http-errors@2.0.1 and
-    // fresh@2.0.0). Pruning to the app makes all three nested entries rehoist
-    // candidates. Candidate processing order used to come from HashMap
-    // iteration, and relocate_stranded_closure ran interleaved with
-    // promotions: if send was promoted first, its relocation moved the nested
-    // http-errors/fresh to the root and removed the nested sources, then the
-    // still-queued http-errors/fresh candidates removed the root entries and
-    // found nothing left to promote — dropping the packages entirely.
-    //
-    // Run the prune repeatedly since the old failure depended on hash order.
     #[test]
     fn test_subgraph_rehoist_is_deterministic_and_complete() {
         let json = r#"{
@@ -1939,8 +1693,6 @@ mod test {
             let encoded = pruned.encode().unwrap();
             let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
 
-            // The promoted send@1.2.1 must always be able to resolve its
-            // production deps at their correct versions.
             for (key, version) in [
                 ("node_modules/send", "1.2.1"),
                 ("node_modules/http-errors", "2.0.1"),
@@ -1956,7 +1708,6 @@ mod test {
                 );
             }
 
-            // The pruned output must be byte-for-byte identical across runs.
             match &first_encoded {
                 None => first_encoded = Some(encoded),
                 Some(first) => assert_eq!(
@@ -1967,10 +1718,6 @@ mod test {
         }
     }
 
-    // Workspace links (`resolved` pointing at a retained workspace path) must
-    // be included alongside the workspace entry itself so `npm ci` can
-    // reinstall the workspace through its link slot. Links to workspaces that
-    // are not retained must be dropped.
     #[test]
     fn test_subgraph_includes_workspace_link_entries() {
         let json = r#"{
@@ -2038,13 +1785,10 @@ mod test {
             );
         }
 
-        // The requested registry package and the workspace entries themselves
-        // must survive.
         assert!(reparsed.packages.contains_key("node_modules/left-pad"));
         assert!(reparsed.packages.contains_key("apps/app"));
         assert!(reparsed.packages.contains_key("packages/ui"));
 
-        // The link (and entry) of a workspace that was pruned must not.
         assert!(
             !reparsed.packages.contains_key("node_modules/pruned-lib"),
             "link to a pruned workspace was retained"
@@ -2055,9 +1799,6 @@ mod test {
         );
     }
 
-    // A retained workspace can share its name with a registry package that
-    // another workspace nests. The hoisted slot then holds the workspace link,
-    // which rehoisting must not replace with the registry package.
     #[test]
     fn test_subgraph_rehoist_keeps_workspace_link() {
         let json = serde_json::json!({
@@ -2104,8 +1845,6 @@ mod test {
         );
     }
 
-    // Workspaces are keyed by directory, so a top-level directory can share its
-    // name with a registry package that another workspace depends on.
     #[test]
     fn test_resolve_package_ignores_workspace_directory_with_same_name() {
         let json = serde_json::json!({
@@ -2129,7 +1868,6 @@ mod test {
             lockfile.resolve_package("web", "is-odd", "^3.0.0").unwrap(),
             expected
         );
-        // Transitive dependencies are passed as lockfile keys.
         assert_eq!(
             lockfile
                 .resolve_package("web", "node_modules/is-odd", "3.0.0")
@@ -2138,10 +1876,6 @@ mod test {
         );
     }
 
-    // A retained workspace with no matching link entry anywhere in the
-    // lockfile must prune without error and without pulling in unrelated
-    // entries. (This is the path that previously exhausted the whole packages
-    // map once per workspace.)
     #[test]
     fn test_subgraph_workspace_without_link_entry() {
         let json = r#"{
@@ -2184,16 +1918,11 @@ mod test {
         );
         assert_eq!(
             reparsed.packages.len(),
-            3, // "" root, apps/ghost, node_modules/left-pad
+            3,
             "entries without a matching workspace link must not be retained"
         );
     }
 
-    // When multiple entries link to the same workspace path, exactly one is
-    // retained — the first in iteration order, matching the previous
-    // per-workspace scan's first-match-and-break behavior. HashMap iteration
-    // order varies across processes, so the winner is not asserted; only that
-    // a single duplicate is kept.
     #[test]
     fn test_subgraph_duplicate_resolved_targets_keep_single_link() {
         let json = r#"{
@@ -2246,8 +1975,6 @@ mod test {
 
     #[test]
     fn test_turbo_version_rejects_non_semver() {
-        // Malicious version strings that could be used for RCE via npx should be
-        // rejected
         let malicious_versions = [
             "file:./malicious.tgz",
             "https://evil.com/malicious.tgz",
@@ -2281,12 +2008,6 @@ mod test {
         }
     }
 
-    // npm v2 lockfiles duplicate the resolved tree in a top-level legacy
-    // `dependencies` table. We never materialize that table; these tests pin
-    // every behavior that depends on it: rejecting lockfiles that only have a
-    // legacy tree, accepting well-formed v2 lockfiles regardless of the
-    // table's contents, rejecting malformed tables, and never reserializing
-    // the table.
     #[test]
     fn test_load_rejects_lockfile_with_only_legacy_dependencies() {
         let json = r#"{
@@ -2305,7 +2026,6 @@ mod test {
 
     #[test]
     fn test_load_rejects_v1_lockfiles() {
-        // v1 lockfiles are rejected regardless of their contents.
         for json in [
             r#"{"lockfileVersion": 1, "dependencies": {"foo": {"version": "1.0.0"}}}"#,
             r#"{"lockfileVersion": 0, "packages": {"node_modules/foo": {"version": "1.0.0"}}}"#,
@@ -2317,8 +2037,6 @@ mod test {
 
     #[test]
     fn test_load_accepts_missing_or_empty_legacy_dependencies() {
-        // An empty or missing legacy table is not "legacy-only": with no
-        // packages to resolve there is nothing unsupported about the lockfile.
         for json in [
             r#"{"lockfileVersion": 2}"#,
             r#"{"lockfileVersion": 2, "packages": {}}"#,
@@ -2332,8 +2050,6 @@ mod test {
 
     #[test]
     fn test_load_rejects_malformed_legacy_dependencies() {
-        // The legacy table must still be validated as a map, exactly as it
-        // was when it was deserialized into a map.
         for json in [
             r#"{"lockfileVersion": 2, "dependencies": 5}"#,
             r#"{"lockfileVersion": 2, "dependencies": []}"#,
@@ -2354,8 +2070,6 @@ mod test {
 
     #[test]
     fn test_load_accepts_arbitrary_legacy_dependency_values() {
-        // Legacy tree entries are never interpreted, so any value the old
-        // `serde_json::Value` deserialization accepted must still be accepted.
         let json = r#"{
             "lockfileVersion": 2,
             "packages": {
@@ -2401,9 +2115,6 @@ mod test {
 
     #[test]
     fn test_legacy_dependencies_do_not_change_pruned_output() {
-        // The legacy tree is redundant with `packages`, so a v2 lockfile and
-        // the same lockfile without the legacy table must produce identical
-        // pruned lockfiles.
         let packages = r#""packages": {
             "": { "name": "monorepo", "workspaces": ["packages/*"] },
             "node_modules/pkg": { "resolved": "packages/pkg", "link": true },
@@ -2436,9 +2147,6 @@ mod test {
 
     #[test]
     fn test_load_handles_large_legacy_dependency_tree() {
-        // npm v2 duplicates the whole resolved tree into the legacy table, so
-        // it can be very large. Its contents must not affect loading,
-        // resolution, or pruning.
         let mut json = String::from(
             r#"{"lockfileVersion": 2, "packages": {
                 "": { "name": "monorepo", "workspaces": ["packages/*"] },
@@ -2469,14 +2177,6 @@ mod test {
         assert!(encoded["packages"].get("node_modules/foo").is_some());
     }
 
-    // Regression test for security finding 445.
-    //
-    // A workspace-nested package promoted to the root has to relocate the
-    // workspace-nested siblings it depends on when incompatible root versions
-    // occupy the hoisted slots. Each layer is two sibling packages that share
-    // the next pair, so a walk that nests a separate copy under every path
-    // turns `O(depth)` entries into `2^depth`. Copies must instead be shared at
-    // the shallowest reachable slot beneath the promoted package.
     #[test]
     fn test_subgraph_relocation_shares_layered_workspace_deps() {
         let depth = 40;
@@ -2567,8 +2267,6 @@ mod test {
                 );
             }
         }
-        // Linear growth: the original has O(depth) entries, so the pruned tree
-        // must not multiply per layer.
         assert!(
             reparsed.packages.len() < 10 * depth,
             "pruned lockfile grew to {} entries for depth {depth}",
@@ -2627,7 +2325,6 @@ mod test {
         );
     }
 
-    // Regression test for security finding 512.
     #[test]
     fn install_path_beyond_depth_limit_is_rejected() {
         let key = vec!["a"; MAX_INSTALL_DEPTH + 1].join("/");
@@ -2639,7 +2336,6 @@ mod test {
         assert!(matches!(error, Error::NpmInstallDepth));
     }
 
-    // Regression test for security finding 512.
     #[test]
     fn deep_install_path_with_many_unresolved_deps_hits_resolution_budget() {
         let key = vec!["node_modules/a"; MAX_INSTALL_DEPTH / 2].join("/");

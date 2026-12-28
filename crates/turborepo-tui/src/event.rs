@@ -106,15 +106,10 @@ pub enum TaskResult {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize, Enum)]
 pub enum OutputLogs {
-    // Entire task output is persisted after run
     Full,
-    // None of a task output is persisted after run
     None,
-    // Only the status line of a task is persisted
     HashOnly,
-    // Output is only persisted if it is a cache miss
     NewOnly,
-    // Output is only persisted if the task failed
     ErrorsOnly,
 }
 

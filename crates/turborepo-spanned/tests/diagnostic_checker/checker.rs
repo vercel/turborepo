@@ -1402,8 +1402,6 @@ impl WorkspaceIndex {
                 }
             }
 
-            // Second pass handles `use alias::Item;` where `alias` comes from another `use`
-            // in this module.
             for entry in deferred {
                 if let Some(canonical) = self.canonicalize_use_path(
                     &mod_key,
@@ -1703,8 +1701,6 @@ impl WorkspaceIndex {
             return Some(ResolvedTarget::WorkspaceType(direct_key));
         }
 
-        // Prefix splits resolve re-exported intermediate modules (e.g. `pub use
-        // inner::sub;`) as well as leaf types.
         for split in 1..candidate.len() {
             let prefix_mod = ModuleKey {
                 crate_name: candidate_crate.clone(),

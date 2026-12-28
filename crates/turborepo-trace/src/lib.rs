@@ -21,7 +21,6 @@
 //! [`Session::select`] runs it in place on the async worker, between the
 //! graph's cache transport steps.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 mod adapter;
@@ -150,16 +149,12 @@ pub mod commands {
         opened.map_err(Error::from)
     }
 
-    /// Cache writes a graph build left in the background finish before a
-    /// command returns (the process may exit right after), and
-    /// `TURBO_TRACE_DEBUG_TIMING` reports its spans.
     pub(crate) fn finish_anyhow<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
         turborepo_trace_core::timing::mark("command done (results dropped)");
         turborepo_trace_core::timing::report_spans();
         r
     }
 
-    /// [`finish_anyhow`] for a command's exit code.
     pub(crate) fn finish(r: anyhow::Result<ExitCode>) -> Result<ExitCode, Error> {
         finish_anyhow(r).map_err(Error::from)
     }

@@ -1,11 +1,3 @@
-//! `--externals follow`: traced third-party shards, one per `name@version`.
-//!
-//! Starting from the packages first-party shards link to, each package's code
-//! files (its real root, without nested `node_modules`) are analyzed as
-//! entries, and the packages its shard links to are added, until no new package
-//! appears. A `name@version` installed at several real paths (pnpm
-//! peer-dependency variants) is traced once, at the smallest path.
-
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -23,12 +15,8 @@ use crate::{
 
 type Id = (String, String);
 
-/// `(reused, traced, written, analyzed files)`.
 pub(crate) type Stats = (usize, usize, usize, usize);
 
-/// Builds every reachable third-party shard. Returns the manifest entries and
-/// `(reused, traced, written, analyzed files)`.
-// Invariant: it decodes what this function just encoded.
 #[allow(clippy::expect_used)]
 pub(crate) fn build_third_party(
     cx: &Cx,
@@ -52,7 +40,6 @@ pub(crate) fn build_third_party(
         if batch.is_empty() {
             break;
         }
-        // Validate previous shards.
         let states: Vec<(Id, PackageRec, Option<LoadedShard>)> = batch
             .into_par_iter()
             .map(|(id, root)| {
@@ -72,7 +59,6 @@ pub(crate) fn build_third_party(
                 (id, pkg, reused)
             })
             .collect();
-        // Analyze the rest.
         let mut inputs = Vec::new();
         let mut owners = Vec::new();
         let mut rels_of: Vec<Vec<String>> = Vec::new();
@@ -159,7 +145,6 @@ pub(crate) fn build_third_party(
                 }
             };
             for (lid, lroot) in links {
-                // Workspace links and lockfile-only links (nothing installed to trace).
                 if lid.1.is_empty() || lroot.is_empty() || done.contains_key(&lid) || lid == id {
                     continue;
                 }
@@ -191,8 +176,6 @@ fn cx_root(cx: &Cx, root: &str) -> PathBuf {
     }
 }
 
-/// Code files of an installed package, relative to its root, sorted; nested
-/// `node_modules` and symlinked directories are skipped.
 fn package_files(cx: &Cx, root: &Path) -> Vec<String> {
     let fs: &DirCache = cx.tracer.fs();
     let langs = cx.tracer.languages();

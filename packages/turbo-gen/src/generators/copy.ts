@@ -18,7 +18,6 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
 
   const newPackageJsonPath = path.join(location.absolute, "package.json");
 
-  // copying from a remote example
   if (opts.copy.type === "external") {
     logger.log();
     logger.warn("Some manual modifications may be required.");
@@ -73,7 +72,6 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
       }
       logger.error(message);
 
-      // rollback changes
       await fs.rm(location.absolute, { recursive: true, force: true });
       return;
     }
@@ -91,11 +89,9 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
     loader.stop();
   }
 
-  // update package.json with new name
   const packageJson = (await fs.readJSON(newPackageJsonPath)) as PackageJson;
   packageJson.name = name;
 
-  // update dependencies
   for (const group of Object.keys(dependencies)) {
     const deps = dependencies[group as keyof DependencyGroups];
     if (deps && Object.keys(deps).length > 0) {

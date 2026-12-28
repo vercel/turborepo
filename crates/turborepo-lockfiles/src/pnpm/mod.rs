@@ -31,7 +31,6 @@ pub enum Error {
     NextFormat(#[from] NextFormatError),
 }
 
-/// Mirrors pnpm's `NextFormatError` where the cause is the same.
 #[derive(Debug, thiserror::Error)]
 pub enum NextFormatError {
     #[error("Unable to parse pnpm v13 lockfile: {0}")]

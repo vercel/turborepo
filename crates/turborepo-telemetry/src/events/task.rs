@@ -5,7 +5,6 @@ use uuid::Uuid;
 use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
 use crate::{Telemetry, config::TelemetryConfig};
 
-// task names that will be passed through to the API without obfuscation
 const ALLOWLIST: [&str; 8] = [
     "build",
     "test",
@@ -78,9 +77,6 @@ impl EventBuilder for PackageTaskEventBuilder {
             return Self::new("", "", self.telemetry.clone());
         }
 
-        // `package` and `task` are already obfuscated where required by
-        // `new`; reuse them instead of re-deriving (re-hashing them would
-        // also mislabel the child with double-hashed values).
         Self {
             id: Uuid::new_v4().to_string(),
             package: self.package.clone(),
@@ -107,7 +103,6 @@ impl PackageTaskEventBuilder {
 
         let package = TelemetryConfig::one_way_hash(package);
 
-        // don't obfuscate the task if it's in the allowlist
         let task = if ALLOWLIST.contains(&task) {
             task.to_string()
         } else {
@@ -128,7 +123,6 @@ impl PackageTaskEventBuilder {
         self.telemetry.clone()
     }
 
-    // event methods
     pub fn track_framework(&self, framework: String) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -171,7 +165,6 @@ impl PackageTaskEventBuilder {
         self
     }
 
-    // errors
     pub fn track_error(&self, error: TrackedErrors) -> &Self {
         if self.telemetry.is_disabled() {
             return self;

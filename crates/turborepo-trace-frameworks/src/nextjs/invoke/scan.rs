@@ -1,26 +1,3 @@
-//! The URL site scanner: `fetch`-like calls, fetch wrappers, SWR and navigation
-//! sites.
-//!
-//! # Wrappers
-//!
-//! A site whose URL depends on a parameter of an enclosing named function
-//! (after the evaluator followed bindings, callbacks and guards) and is not a
-//! usable pattern on its own makes that function a *wrapper*: the site becomes
-//! a summary of the function, and every call of the function (found through
-//! imports and re-exports, in every scanned file) is evaluated instead, by
-//! evaluating the wrapper's inner site again with the parameters bound to the
-//! caller's argument expressions ([`Frame`]). A call that passes one of its own
-//! parameters on makes its function a wrapper in turn. Nothing is assumed about
-//! names: `fetchAPI(path)` adding an `/api` prefix behind a `startsWith` guard,
-//! a class method, and a hook that forwards its argument to `useSWR` are the
-//! same case.
-//!
-//! # Fetchers
-//!
-//! APIs with a fetcher callback (SWR) pass their key to it: an inline fetcher's
-//! first parameter is bound to the key, a fetcher that is a wrapper is applied
-//! to the key, and without a (resolvable) fetcher the key itself is the URL.
-
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -38,84 +15,50 @@ use crate::nextjs::{
     urlpat::{Part, Piece, UrlPat},
 };
 
-/// A function: `(file id, index in the file's functions)`.
 pub(crate) type FnKey = (u32, u32);
 
-/// Parameters as `(index, field path)`.
 type ParamPaths = Vec<(u8, Vec<String>)>;
 
-/// A call: file, callee token, `(` token, argument ranges.
 type CallRow = (Rc<JsFile>, usize, usize, Vec<(usize, usize)>);
 
-/// A use of a wrapper that is not a call: the wrapper and the place (`None`:
-/// its definition).
 type WrapperUse = (FnKey, Option<(Rc<JsFile>, usize)>);
 
-/// A URL-consuming call: a table API, or a call of a wrapper.
 struct Inner {
     file: Rc<JsFile>,
-    /// Token of the callee.
     at: usize,
     args: Vec<(usize, usize)>,
     target: InnerTarget,
     kind: InvokeKind,
     label: String,
-    /// Values bound directly to the callee's parameters instead of by an
-    /// argument expression (a fetcher applied to an SWR key; one
-    /// alternative of an argument): `(parameter index, field path, value)`.
     direct: Vec<(u8, Vec<String>, Vec<Tpl>)>,
-    /// Wrapper nesting: 0 for a table API, one more than the wrapper's summary
-    /// otherwise.
     level: u8,
-    /// Set when the call's fetcher argument is a parameter of the enclosing
-    /// function: the parameter's index. Callers that pass a fetcher of
-    /// their own are bound through it.
     fetcher_fwd: Option<u8>,
 }
 
-/// An API that passes a key to a fetcher callback: a table entry, or a function
-/// that forwards a key and a fetcher parameter to one (`useDeferredSWR(key,
-/// fetcher)`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum FetcherApi {
     Table(usize),
     Derived(FnKey),
 }
 
-/// A function that forwards one of its parameters as the fetcher of a fetcher
-/// API call.
 struct Derived {
-    /// The parameter that holds the fetcher.
     param: u8,
-    /// The inner fetcher API call: its file, arguments and API.
     file: Rc<JsFile>,
     args: Vec<(usize, usize)>,
     inner: FetcherApi,
 }
 
-/// How a wrapper call is evaluated ([`Engine::variants`]).
 enum Variants {
-    /// No argument value: no request.
     None,
-    /// The argument is unknown: its text and where it comes from.
     Unknown(String, Source),
-    /// As it is.
     One,
-    /// Once per alternative of the argument.
     Each(Vec<Rc<Inner>>),
 }
 
-/// The fetcher argument of a fetcher API call.
 enum Fetcher {
-    /// None, an options object, or something that cannot be resolved: the key
-    /// is the URL.
     None,
-    /// An inline function.
     Inline,
-    /// A first-party function.
     Func(FnKey),
-    /// A parameter of the enclosing named function: `(function, parameter
-    /// index)`.
     Param(u32, u8),
 }
 
@@ -123,42 +66,31 @@ const MAX_LEVEL: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InnerTarget {
-    /// Index into the API table.
     Api(usize),
-    /// A wrapper and the index of one of its summaries.
     Wrapper(FnKey, usize),
 }
 
-/// A call of a first-party function.
 struct Call {
     file: Rc<JsFile>,
     at: usize,
     open: usize,
     args: Vec<(usize, usize)>,
-    /// A JSX element (`<Comp a="x" b={y} />`): the component is called with its
-    /// props.
     jsx: Option<Rc<JsxUse>>,
 }
 
-/// A JSX element of a component.
 struct JsxUse {
-    /// The tag (`Comp`, `Ns.Comp`).
     name: String,
-    /// Byte offset of the `<`.
     off: usize,
     attrs: Vec<(String, JsxVal)>,
-    /// `{...props}` is present: attributes not listed are unknown.
     spread: bool,
 }
 
 enum JsxVal {
     Lit(String),
-    /// A token range.
     Expr(usize, usize),
     True,
 }
 
-/// The JSX elements of components (capitalized tags) in `f`.
 fn jsx_uses(f: &JsFile) -> Vec<JsxUse> {
     let src = &f.src;
     let n = src.len();
@@ -200,7 +132,6 @@ fn jsx_uses(f: &JsFile) -> Vec<JsxUse> {
                 b'>' => break,
                 b'/' if src.get(j + 1) == Some(&b'>') => break,
                 b'{' => {
-                    // `{...spread}` or a comment.
                     let mut d = 0;
                     while j < n {
                         match src[j] {
@@ -274,7 +205,6 @@ fn jsx_uses(f: &JsFile) -> Vec<JsxUse> {
                     }
                 }
                 _ => {
-                    // Not an element (`Array<Foo | Bar>`).
                     ok = attrs.is_empty() && !spread;
                     ok = !ok;
                     spread = true;
@@ -294,11 +224,9 @@ fn jsx_uses(f: &JsFile) -> Vec<JsxUse> {
     out
 }
 
-/// A fetcher API call whose fetcher is a first-party function.
 struct FetcherRef {
     file: Rc<JsFile>,
     at: usize,
-    /// Token of the fetcher argument.
     arg: usize,
     api: FetcherApi,
     args: Vec<(usize, usize)>,
@@ -312,18 +240,11 @@ struct Engine<'a, 'r> {
     summaries: HashMap<FnKey, Vec<Rc<Inner>>>,
     calls: HashMap<FnKey, Vec<Call>>,
     fetcher_refs: HashMap<FnKey, Vec<FetcherRef>>,
-    /// Per file: argument ranges of SWR / TanStack Query calls, with the kind.
     contexts: HashMap<u32, Vec<(usize, usize, InvokeKind)>>,
-    /// Per file: fetcher API calls: `(open paren, api)`.
     fetcher_calls: HashMap<u32, Vec<(usize, FetcherApi)>>,
     derived: HashMap<FnKey, Derived>,
-    /// Per summary: the parameters (index, field path) its URL depends on.
     summary_params: HashMap<(FnKey, usize), ParamPaths>,
-    /// `TURBO_TRACE_DEBUG_INVOKE_TRACE=<path substring>`: print how the calls
-    /// of matching files resolve (stderr).
     trace: Option<String>,
-    /// The SWR / TanStack Query call around the calls of the evaluation in
-    /// progress.
     ctx_kind: std::cell::Cell<Option<InvokeKind>>,
     queue: Vec<Rc<Inner>>,
     sites: Vec<Site>,
@@ -378,8 +299,6 @@ fn api_label(api: &UrlApi) -> String {
     }
 }
 
-/// The coarse class of an unevaluated expression, as a `class: text` reason;
-/// the source of a tagged text ([`Source::tag`]) stays at the end.
 pub(crate) fn reason(text: &str) -> String {
     let (t, src) = Source::split(text.trim());
     if t.starts_with("wrapper-value: ") {
@@ -424,7 +343,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             .is_some_and(|fd| fd.kind != FnKind::Anon && fd.name.is_some())
     }
 
-    /// The chain of names of a call's callee, from the token `at`.
     fn chain(f: &JsFile, at: usize) -> Vec<String> {
         use turborepo_trace_lang_js::lexer::TokKind;
         let mut v = vec![f.text(at).to_string()];
@@ -438,7 +356,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         v
     }
 
-    /// The first-party function a name chain at token `at` refers to.
     fn resolve_fn(&self, f: &Rc<JsFile>, at: usize, chain: &[String]) -> Option<FnKey> {
         use turborepo_trace_lang_js::lexer::TokKind;
         let ev = Eval::new(self.files);
@@ -455,7 +372,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             };
         }
         if root == "this" && chain.len() == 2 {
-            // A method of the enclosing class or object.
             let me = f
                 .funcs
                 .iter()
@@ -500,7 +416,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                     let fi = ev.object_fn(&g, x, path)?;
                     return Some((g.id, fi as u32));
                 }
-                // A static method of an imported class.
                 if path.len() == 1
                     && let Some(c) = g.class(&n)
                 {
@@ -512,7 +427,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             }
             _ => {}
         }
-        // `obj.method()` where `obj` is an instance of a class.
         if path.len() == 1
             && let Some(cls) = f.var_class.get(root)
             && let Some((cf, ci)) = self.files.find_class(f, cls)
@@ -538,7 +452,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             .api_index
             .get(&(cs.module.clone(), cs.path.clone(), cs.is_new))?;
         if cs.module.is_none() {
-            // A global: not a local declaration of the same name.
             let root = f.text(cs.at);
             let global_prefix = matches!(root, "window" | "globalThis" | "self" | "global");
             if !global_prefix && f.lookup(root, cs.at).is_some() {
@@ -548,14 +461,11 @@ impl<'a, 'r> Engine<'a, 'r> {
         Some(i)
     }
 
-    /// Indexes one file: API sites, calls of first-party functions, fetcher
-    /// references.
     fn index_file(&mut self, f: &Rc<JsFile>) {
         for cs in call_sites(f) {
             if let Some(ai) = self.match_api(f, &cs) {
                 let api = &self.apis[ai];
                 if api.kind == UrlUse::Build {
-                    // `new URL(x, base)` builds a URL; the site that uses it is evaluated.
                     continue;
                 }
                 let kind = api_kind(api);
@@ -611,7 +521,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 }));
                 continue;
             }
-            // TanStack Query: the calls whose arguments hold `queryFn` / `mutationFn`.
             let query = match &cs.module {
                 Some(m) => is_query_module(m) && QUERY_HOOKS.contains(&cs.method.as_str()),
                 None => cs.receiver.is_some() && QUERY_CLIENT_METHODS.contains(&cs.method.as_str()),
@@ -659,7 +568,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 });
             }
         }
-        // JSX elements call their components with the props.
         if f.src.contains(&b'<') {
             for u in jsx_uses(f) {
                 let at = f.toks.partition_point(|t| (t.start as usize) < u.off);
@@ -679,8 +587,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         }
     }
 
-    /// The props of a JSX element as direct bindings of the component's first
-    /// parameter, for the property paths `ps` a summary depends on.
     fn jsx_direct(
         &self,
         file: &Rc<JsFile>,
@@ -702,7 +608,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 Some((_, JsxVal::Expr(a, b))) => ev.eval_field(file, *a, *b, &path[1..]),
                 Some(_) => vec![vec![Piece::wild(name)]],
                 None if u.spread => vec![vec![Piece::wild(name)]],
-                // Not passed: the parameter's default applies.
                 None => continue,
             };
             out.push((0, path.clone(), v));
@@ -710,9 +615,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         out
     }
 
-    /// The value an SWR-style API passes to its fetcher for the key expression
-    /// `[a, b)`: `(field path, value)` pairs (the whole key, and the
-    /// elements of an array key).
     fn key_values(
         &self,
         ev: &Eval<'_, '_>,
@@ -721,7 +623,6 @@ impl<'a, 'r> Engine<'a, 'r> {
     ) -> Vec<(Vec<String>, Vec<Tpl>)> {
         use turborepo_trace_lang_js::lexer::TokKind;
         let mut out = Vec::new();
-        // A function key: its results; a conditional key: its branches.
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         Self::key_exprs(f, (a, b), 0, &mut ranges);
         let mut whole: Vec<Tpl> = Vec::new();
@@ -741,7 +642,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         if whole.is_empty()
             && let Some(first) = elems.first()
         {
-            // An array key with a fetcher that takes the URL as its first argument.
             whole = first.clone();
         }
         if !whole.is_empty() {
@@ -755,7 +655,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         out
     }
 
-    /// What the fetcher argument (index `j`) of a fetcher API call is.
     fn classify_fetcher(&self, f: &Rc<JsFile>, args: &[(usize, usize)], j: u8) -> Fetcher {
         use turborepo_trace_lang_js::lexer::TokKind;
         let Some(&(x, y)) = args.get(j as usize) else {
@@ -771,7 +670,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             return Fetcher::None;
         }
         let chain = Self::chain(f, x);
-        // `fetcher ?? null`.
         let mut y = y;
         if y >= x + 3
             && matches!(f.text(y - 2), "??" | "||")
@@ -797,9 +695,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         }
     }
 
-    /// Functions that forward a fetcher parameter to a fetcher API are fetcher
-    /// APIs themselves: their calls bind inline fetchers and fetcher
-    /// functions too.
     fn expand_derived(&mut self) {
         let mut work: Vec<FnKey> = self.derived.keys().copied().collect();
         let mut rounds = 0;
@@ -865,8 +760,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         }
     }
 
-    /// The key values a fetcher API call (arguments `args` in `f`) passes to
-    /// its fetcher.
     fn fetcher_key(
         &self,
         api: FetcherApi,
@@ -902,9 +795,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         }
     }
 
-    /// The expressions a key can be: the results of a function key, the
-    /// branches of `cond ? [url, id] : null`, the right side of `cond &&
-    /// key`.
     fn key_exprs(f: &JsFile, (a, b): (usize, usize), depth: u32, out: &mut Vec<(usize, usize)>) {
         use turborepo_trace_lang_js::lexer::TokKind;
         if a >= b || depth > 6 {
@@ -919,7 +809,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         if f.kind(a) == TokKind::LParen && f.closer(a) == Some(b - 1) {
             return Self::key_exprs(f, (a + 1, b - 1), depth + 1, out);
         }
-        // Top-level `?:`, `&&`.
         let mut q = None;
         let mut and = None;
         let mut k = a;
@@ -943,7 +832,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             k += 1;
         }
         if let Some(qi) = q {
-            // The matching `:`.
             let mut k = qi + 1;
             let mut nest = 0;
             while k < b {
@@ -975,9 +863,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         out.push((a, b));
     }
 
-    /// If token `at` is inside an inline fetcher of a fetcher API call: the
-    /// fetcher's function index and the key values bound to its first
-    /// parameter.
     #[allow(clippy::type_complexity)]
     fn fetcher_binding(
         &self,
@@ -1018,15 +903,12 @@ impl<'a, 'r> Engine<'a, 'r> {
         Some((fi, self.fetcher_key(api, f, &args, ev, 0)))
     }
 
-    /// The URLs, method values and wrapper chain of `inner` in the environment
-    /// of `ev`.
     fn inner_eval(
         &self,
         inner: &Inner,
         ev: &Eval<'_, '_>,
         depth: u32,
     ) -> (Vec<Tpl>, Vec<Tpl>, Vec<String>) {
-        // An SWR or TanStack Query call around this call, here or in a wrapper's body.
         if self.ctx_kind.get().is_none()
             && let Some(cx) = self.contexts.get(&inner.file.id)
             && let Some(&(_, _, k)) = cx
@@ -1036,7 +918,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         {
             self.ctx_kind.set(Some(k));
         }
-        // Inside an inline fetcher: its first parameter is the key.
         if let Some((fi, vals)) = self.fetcher_binding(ev, &inner.file, inner.at) {
             let frame = Frame {
                 file: inner.file.clone(),
@@ -1148,11 +1029,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             })
     }
 
-    /// How to evaluate a wrapper call: when the wrapper's URL depends on one
-    /// parameter, an unknown argument is the unknown (the wrapper is not
-    /// evaluated), no argument value is no request, and several
-    /// alternatives are evaluated one by one, so that the wrapper's
-    /// guards decide for each.
     fn variants(&self, inner: &Rc<Inner>, ev: &Eval<'_, '_>, forward: bool) -> Variants {
         let InnerTarget::Wrapper(key, j) = inner.target else {
             return Variants::One;
@@ -1161,7 +1037,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             return Variants::One;
         };
         let f = &inner.file;
-        // Inside an inline fetcher the argument may be the fetcher's parameter.
         let binding = self.fetcher_binding(ev, f, inner.at);
         let frame = binding.map(|(fi, vals)| Frame {
             file: f.clone(),
@@ -1188,7 +1063,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             Some((e2.eval_field(f, a, b, path), f.range_text(a, b)))
         };
         if ps.len() != 1 {
-            // Several parameters: unknown when each of them is.
             let mut text = None;
             let mut src = Source::Code;
             for (idx, path) in ps {
@@ -1221,7 +1095,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         if vals.is_empty() {
             return Variants::None;
         }
-        // The path is unknown when nothing before a query string is known.
         let opaque = |v: &[Tpl]| {
             demote(v).iter().all(|t| {
                 for p in t {
@@ -1235,9 +1108,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 true
             })
         };
-        // Parameters of callbacks have no callers to bind them: unknown values. So are
-        // all parameters in the conservative form of a wrapper (a use that is
-        // not a call).
         let bindable = forward
             && params_in(&vals).iter().any(|r| {
                 self.files
@@ -1275,10 +1145,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         )
     }
 
-    /// Evaluates one site: it becomes a summary of an enclosing function (a
-    /// wrapper), or a site. With `forward` off it is always a site (the
-    /// conservative form of a wrapper's inner call, for uses of the wrapper
-    /// that are not calls).
     fn process(&mut self, inner: Rc<Inner>, forward: bool, at: Option<(Rc<JsFile>, usize)>) {
         let f = inner.file.clone();
         let ev = Eval::symbolic(self.files);
@@ -1316,9 +1182,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 (tpls, method, via)
             }
         };
-        // The conservative form of a wrapper that takes whole URLs (some alternative is
-        // the parameter itself, after an optional origin): any URL, an unknown
-        // target. A wrapper that adds a path prefix keeps its open pattern.
         let (tpls, method, via) = if !forward
             && tpls.iter().any(|t| {
                 let mut it = t
@@ -1397,7 +1260,6 @@ impl<'a, 'r> Engine<'a, 'r> {
             && unresolved.len() > 1
             && matches!(inner.target, InnerTarget::Wrapper(..))
         {
-            // Every alternative of the wrapper is unknown: the argument is.
             let arg = inner
                 .args
                 .first()
@@ -1410,8 +1272,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 .unwrap_or_default();
             unresolved = vec![src.tag(&arg)];
         }
-        // A wrapper: the URL depends on a parameter of an enclosing named function and
-        // is not a usable pattern without it.
         if forward && inner.level < MAX_LEVEL && Self::weak(&urls, &unresolved) {
             let refs = params_in(&tpls);
             let owner = refs
@@ -1422,20 +1282,15 @@ impl<'a, 'r> Engine<'a, 'r> {
                     fd.body.1 - fd.start
                 })
                 .map(|r| r.func);
-            // A recursive call adds nothing to its own function's summaries.
             if let Some(func) = owner
                 && matches!(inner.target, InnerTarget::Wrapper(k, _) if k == (f.id, func))
             {
                 return;
             }
-            // The framework calls a route's entry functions (a page with its props, a
-            // handler with the request, a server action with its arguments): no call binds
-            // their parameters, so the site stays here, unknown from the request.
             let owner = owner.filter(|&func| {
                 !crate::nextjs::source::request_entry(self.files.fs, &f, func as usize)
             });
             if let Some(func) = owner {
-                // Would binding the parameters help? Probe with a literal path.
                 let probe: Vec<Tpl> = tpls
                     .iter()
                     .map(|t| {
@@ -1489,12 +1344,9 @@ impl<'a, 'r> Engine<'a, 'r> {
                         .name
                         .clone()
                         .unwrap_or_else(|| "wrapper".into());
-                    // Calls of the new wrapper.
                     let mut new: Vec<Rc<Inner>> = Vec::new();
                     if let Some(cs) = self.calls.get(&key) {
                         for c in cs {
-                            // A caller that passes its own fetcher is bound through the
-                            // fetcher, not through the key.
                             let mut fwd = None;
                             if let Some(idx) = inner.fetcher_fwd {
                                 match self.classify_fetcher(&c.file, &c.args, idx) {
@@ -1527,7 +1379,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                             }));
                         }
                     }
-                    // Fetcher positions: the key is the first argument.
                     if let Some(rs) = self.fetcher_refs.get(&key) {
                         let e0 = Eval::symbolic(self.files);
                         for r in rs {
@@ -1557,7 +1408,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 }
             }
         }
-        // The request's own URL (a handler reading `req.url`) adds no route.
         if urls.is_empty() && unresolved.iter().all(|r| is_self_url(r)) {
             return;
         }
@@ -1580,7 +1430,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         if targets.is_empty() {
             return;
         }
-        // The idiom: an SWR or TanStack Query call around the site wins over `fetch`.
         let mut kind = inner.kind;
         if kind == InvokeKind::Fetch
             && let Some(k) = self.ctx_kind.get()
@@ -1627,11 +1476,6 @@ impl<'a, 'r> Engine<'a, 'r> {
         });
     }
 
-    /// Uses of wrappers that are not calls: the wrapper passed or stored as a
-    /// value may be called with any URL, so its inner call is a site (in
-    /// its conservative form) at the place of the use. A wrapper that is a
-    /// method or an object property, with no resolved call at all, is a
-    /// site at its definition.
     fn escapes(&mut self, paths: &[PathBuf]) {
         use turborepo_trace_lang_js::lexer::{Kw, TokKind};
         let keys: HashSet<FnKey> = self.summaries.keys().copied().collect();
@@ -1657,8 +1501,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 fetcher_args.insert((r.file.id, r.arg));
             }
         }
-        // The names a wrapper can be imported under: an import of another name is not
-        // one.
         let mut wrapper_names: HashSet<String> = HashSet::new();
         for &k in &keys {
             if let Some(f) = self.files.by_id(k.0)
@@ -1711,8 +1553,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 };
                 let prev = if t > 0 { f.kind(t - 1) } else { TokKind::Eof };
                 let next = f.kind(t + 1);
-                // Not a reference: a member name, a call, a declaration, a type query, a
-                // property key, an import or export specifier.
                 if matches!(prev, TokKind::Dot | TokKind::OptChain)
                     || matches!(next, TokKind::LParen | TokKind::Lt | TokKind::Colon)
                     || (t > 0
@@ -1731,7 +1571,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 {
                     continue;
                 }
-                // `window.name = name`: a global installed for debugging is not followed.
                 if prev == TokKind::Assign
                     && (t.saturating_sub(9)..t)
                         .rev()
@@ -1757,7 +1596,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 {
                     continue;
                 }
-                // The same declaration, not a shadowing one.
                 let same = match f.lookup(text, t) {
                     Some(Decl::Func(fi)) => (f.id, fi as u32) == key,
                     Some(Decl::Import(_)) => key.0 != f.id || !keys.contains(&(f.id, key.1)),
@@ -1768,7 +1606,6 @@ impl<'a, 'r> Engine<'a, 'r> {
                 }
             }
         }
-        // A wrapper's conservative form is the same at every use: evaluated once.
         let mut forms: HashMap<(FnKey, usize), Vec<Site>> = HashMap::new();
         for (key, at) in uses {
             let Some(list) = self.summaries.get(&key).cloned() else {
@@ -1796,16 +1633,12 @@ impl<'a, 'r> Engine<'a, 'r> {
     }
 }
 
-/// The result of the URL scan.
 pub(crate) struct UrlScan {
     pub sites: Vec<Site>,
     pub strings: Vec<UrlString>,
     pub wrappers: usize,
 }
 
-/// The URL-like strings of `f`: string literals and templates that start with
-/// `/` (template holes are evaluated; unknown holes are unknown segment parts).
-/// A literal that ends in `/` is a prefix.
 fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
     use turborepo_trace_lang_js::lexer::TokKind;
     let mut seen: HashSet<UrlPat> = HashSet::new();
@@ -1814,7 +1647,6 @@ fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
             Some(Piece::Lit(l)) if l.starts_with('/') && !l.starts_with("//") && l.len() > 1 => {}
             _ => return,
         }
-        // A prefix: `'/api/teams/' + id`.
         if let Some(Piece::Lit(l)) = tpl.last()
             && l.ends_with('/')
             && !l.contains('?')
@@ -1860,8 +1692,6 @@ fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
             TokKind::TemplateHead => {
                 if let Some(c) = f.closer(t) {
                     let raw = f.toks[t].text(&f.src);
-                    // Only templates that start with `/`, or with a name followed by `/`
-                    // (a constant base: `${TEAMS_PATH}/${id}`).
                     let base_hole = raw.len() >= 2 && raw[1] == b'$' && {
                         let mut k = t + 1;
                         while f.kind(k) == TokKind::Ident
@@ -1879,8 +1709,6 @@ fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
                     };
                     if raw.len() >= 2 && (raw[1] == b'/' || base_hole) {
                         let v = ev.eval(f, t, c + 1);
-                        // A hole that is a parameter of a named function is the caller's
-                        // string: the caller's closure has it (or a site evaluates it).
                         let caller_supplied = params_in(&v).iter().any(|r| {
                             r.file == f.id
                                 && f.funcs
@@ -1902,7 +1730,6 @@ fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
     }
 }
 
-/// Scans `files` for URL sites.
 pub(crate) fn scan_urls(files: &Files<'_>, paths: &[PathBuf], apis: &[UrlApi]) -> UrlScan {
     let mut api_index = HashMap::new();
     for (i, a) in apis.iter().enumerate() {
@@ -1962,7 +1789,6 @@ pub(crate) fn scan_urls(files: &Files<'_>, paths: &[PathBuf], apis: &[UrlApi]) -
     }
     let t1 = std::time::Instant::now();
     e.expand_derived();
-    // Sites and wrappers to a fixpoint: a new wrapper queues its calls.
     let mut steps = 0usize;
     while let Some(inner) = e.queue.pop() {
         steps += 1;
@@ -1990,8 +1816,6 @@ pub(crate) fn scan_urls(files: &Files<'_>, paths: &[PathBuf], apis: &[UrlApi]) -
             UrlUse::Navigation | UrlUse::Build => InvokeKind::Navigation,
         };
         let mut targets: Vec<SiteTarget> = s.urls.into_iter().map(SiteTarget::Url).collect();
-        // `href="#top"`, `href="?tab=usage"`: the page the visitor is on, no other
-        // route.
         targets.extend(
             s.unresolved
                 .iter()

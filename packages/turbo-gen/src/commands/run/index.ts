@@ -9,9 +9,6 @@ export interface CustomGeneratorCLIOptions {
   args?: Array<string>;
 }
 
-/**
- * Runs a custom generator (optionally specified by "generator")
- */
 export async function run(
   generator: string | undefined,
   opts: CustomGeneratorCLIOptions,

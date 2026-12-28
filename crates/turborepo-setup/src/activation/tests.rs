@@ -212,8 +212,6 @@ fn assert_runs_tree_trap(export: &Path) {
     assert!(cwd.path().join("activation-was-probed").exists());
 }
 
-// Readiness fixtures only, not executable authorization or vendor verification.
-// Every export is a trap: any probe would fail and leave an observable marker.
 fn stage(tool: &Tool, root: &Path) -> Result<(), turborepo_tool_install::Error> {
     for path in tool.tree_files() {
         let path = root.join(path);
@@ -513,9 +511,7 @@ fn authored_integrity_is_part_of_the_installed_node_binding() {
     for manifest in [
         json!({"packageManager":format!("pnpm@{version}")}),
         json!({"devEngines":{"packageManager":{"name":"pnpm","version":version}}}),
-        // The top-level version does not erase an applicable devEngines digest.
         json!({"packageManager":"pnpm@10.0.0","devEngines":{"packageManager":{"name":"pnpm","version":version}}}),
-        // Both digests apply; SHA-256 must match the lock and SHA-512 binds reuse.
         json!({"packageManager":format!("pnpm@10.0.0+sha256.{}", "22".repeat(32)),
             "devEngines":{"packageManager":{"name":"pnpm","version":version}}}),
         json!({"packageManager":format!("pnpm@{version}"),
@@ -549,7 +545,6 @@ fn authored_integrity_errors_precede_inventory_reads_without_mutation() {
         json!({"packageManager":format!("pnpm@{wrong}")}),
         json!({"packageManager":"pnpm@10.0.0","devEngines":{"packageManager":dev(&wrong)}}),
         json!({"packageManager":"pnpm@10.0.0","devEngines":{"packageManager":dev(&weak)}}),
-        // Discovery permits an advisory conflict, but applicable pins still bind.
         json!({"packageManager":format!("pnpm@{strong}"),"devEngines":{"packageManager":{
             "name":"pnpm","version":other,"onFail":"warn"}}}),
         json!({"devEngines":{"packageManager":[dev(&strong),dev("10.x")]}}),
@@ -602,7 +597,6 @@ fn unsupported_adapters_platforms_and_invalid_lock_metadata_are_distinct() {
         inspect(repo.path(), windows_arm64),
         Err(Error::UnsupportedPlatform)
     ));
-    // musl hosts never activate managed artifacts or clone-local generations.
     assert!(matches!(
         inspect(repo.path(), musl("1.2.5")),
         Err(Error::MuslHost)
@@ -708,8 +702,6 @@ fn node_only_selection_uses_the_same_readiness_and_snapshot_contract() {
     value["tools"]["node"]["options"]["bundled-npm"] = json!(["12.0.0"]);
     fs::write(repo.path().join("turbo.lock"), value.to_string()).unwrap();
     let before = state(repo.path());
-    // Setup verifies the bundled npm against the tree it installs; the lock
-    // digest in the repository's record binds the option for run.
     let changed = inspect(repo.path(), context()).unwrap();
     assert_eq!(changed.selection().key(), plan.selection().key());
     assert_eq!(state(repo.path()), before);
@@ -813,7 +805,6 @@ fn python_only_uv_mirrors_its_launchers_without_selecting_an_interpreter() {
         installed.vars()["UV_PYTHON_DOWNLOADS"],
         OsString::from("never")
     );
-    // Never the user's own uv-managed interpreters: a path that never exists.
     let none = installed.tree("UV_PYTHON_INSTALL_DIR");
     assert!(none.starts_with(installed.store.root().join("envs")));
     assert!(!none.exists());
@@ -824,7 +815,6 @@ fn uv_and_python_fail_closed_when_disabled_or_drifted() {
     for change in 0..3 {
         let (repo, _) = python_installed(with_python(fixture(), true));
         match change {
-            // experimentalPythonWorkspaces off: selections are not activated.
             0 => {}
             1 => fs::write(repo.path().join(".python-version"), "3.13\n").unwrap(),
             _ => fs::write(
@@ -866,7 +856,6 @@ fn yarn_and_bun_contribute_exports_through_the_node_and_pnpm_plan_shape() {
         assert_eq!(plan.tools(), tools, "{request}");
         assert_eq!(plan.snapshot().tools().len(), 2);
         assert_eq!(state(repo.path()), before);
-        // Same representation as Node/pnpm: one managed bin, no runtime values.
         let installed = activate(repo.path(), &plan);
         assert!(installed.vars().is_empty());
         for name in ["node", "npm", "npx"].into_iter().chain(exports) {
@@ -947,7 +936,6 @@ fn rust_selection_adds_toolchain_exports_and_private_runtime_env() {
     write_sources(repo.path(), &fixture());
     let value = with_rust(repo.path(), fixture());
     let before = state(repo.path());
-    // Without the Cargo flag the Rust selections are drift, never ignored.
     assert!(matches!(
         inspect(repo.path(), context()),
         Err(Error::DeclarationDrift)
@@ -974,7 +962,6 @@ fn rust_selection_adds_toolchain_exports_and_private_runtime_env() {
     for name in ["cargo", "rustc", "rustdoc"] {
         assert_runs_tree_trap(&installed.bin().join(name));
     }
-    // Cargo creates its home on first use; activation never does.
     assert!(!root.join(".turbo/cargo-home").exists());
     assert!(!cargo_home.exists());
 }
@@ -991,7 +978,6 @@ fn rust_only_plans_bind_the_toolchain_file_and_cargo_home() {
     let home = installed.store.cargo_home(&root);
     let activate = || installed.store.activate(&root, plan.selection().key());
 
-    // An existing private home is used; a redirected or non-directory one is not.
     fs::create_dir_all(&home).unwrap();
     assert!(activate().is_ok());
     fs::remove_dir(&home).unwrap();
@@ -1009,7 +995,6 @@ fn rust_only_plans_bind_the_toolchain_file_and_cargo_home() {
     ));
     fs::remove_file(&home).unwrap();
 
-    // Toolchain edits are drift.
     let file = repo.path().join("rust-toolchain.toml");
     for edit in [
         TOOLCHAIN.replace("1.99", "1.98"),
@@ -1032,7 +1017,6 @@ fn switched_or_missing_manager_installations_never_activate() {
     let installed = desired(&yarn, None);
     let yarn_env = turborepo_tool_install::Selection::new(installed.clone()).unwrap();
     let node_env = turborepo_tool_install::Selection::new(installed[..1].to_vec()).unwrap();
-    // The declaration moved to Bun after setup; the lock still selects Yarn.
     let repo = tempfile::tempdir().unwrap();
     manager_sources(repo.path(), &yarn, &bun_request);
     let before = state(repo.path());
@@ -1041,8 +1025,6 @@ fn switched_or_missing_manager_installations_never_activate() {
         Err(Error::DeclarationDrift)
     ));
     assert_eq!(state(repo.path()), before);
-    // Lock and declaration select Bun: neither the Yarn environment setup
-    // installed nor a Node-only one.
     manager_sources(repo.path(), &bun, &bun_request);
     let plan = inspect(repo.path(), context()).unwrap();
     for other in [&yarn_env, &node_env] {
@@ -1101,7 +1083,6 @@ fn bun_only_selection_activates_without_managed_node() {
     for name in ["node", "npm", "npx"] {
         assert!(!installed.bin().join(name).exists());
     }
-    // A later Node declaration is drift until setup locks it.
     fs::write(repo.path().join(".nvmrc"), "24.0.0\n").unwrap();
     assert!(matches!(
         inspect(repo.path(), context()),
@@ -1197,7 +1178,6 @@ fn go_selection_contributes_its_bin_and_locked_runtime_env() {
             assert_runs_tree_trap(&installed.bin().join(name));
         }
     }
-    // A compatible relocation keeps the selected identity.
     let (repo, _) = go_installed(false);
     let before = inspect_with(repo.path(), context(), GO).unwrap();
     let relocated = tempfile::tempdir().unwrap();
@@ -1213,8 +1193,6 @@ fn go_selection_contributes_its_bin_and_locked_runtime_env() {
 
 #[test]
 fn go_drift_and_a_disabled_flag_fail_closed() {
-    // Matching provenance cannot admit 1.22.3 under a newer minimum or a
-    // different exact toolchain.
     for go_work in ["go 1.23\n", "go 1.22\ntoolchain go1.22.4\n"] {
         let (repo, mut value) = go_installed(false);
         fs::write(repo.path().join("go.work"), go_work).unwrap();
@@ -1232,8 +1210,6 @@ fn go_drift_and_a_disabled_flag_fail_closed() {
         );
         assert_eq!(state(repo.path()), before);
     }
-    // Without experimentalGoWorkspaces go.work is unread, so the locked Go
-    // selection is drift, as in setup.
     let (repo, _) = go_installed(true);
     let before = state(repo.path());
     assert!(matches!(
@@ -1266,9 +1242,6 @@ fn clone_local_selection_plans_like_its_lock_under_a_distinct_identity() {
         Err(Error::MissingLock)
     ));
     assert_eq!(state(repo.path()), before);
-    // Committed, the same selection is the lock's: same tools and shared
-    // environment, other identity, and the clone-local record no longer
-    // applies.
     let lock = Lock::parse(fixture().to_string().as_bytes()).unwrap();
     fs::write(
         repo.path().join("turbo.lock"),

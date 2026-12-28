@@ -1,15 +1,9 @@
-//! End-to-end tests of references next to a located module
-//! ([`super::located`]): real sources, the real extractor and resolver, and
-//! `node_modules` trees in which resolving from the wrong place gives another
-//! file.
-
 use std::{collections::BTreeSet, path::Path};
 
 use turborepo_trace_core::{Externals, Tracer, UncertaintyKind};
 
 use crate::JsLanguage;
 
-/// Writes `files` (path, content) below `root`.
 fn tree(root: &Path, files: &[(&str, &str)]) {
     for (p, text) in files {
         let path = root.join(p);
@@ -18,9 +12,6 @@ fn tree(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// A project with three copies of `dep`: next to `pkg` (the referencing
-/// package), next to `other` (a sibling directory) and inside `eve` (a
-/// dependency).
 fn project(root: &Path, eve: bool) {
     tree(
         root,
@@ -78,9 +69,7 @@ fn project(root: &Path, eve: bool) {
 
 struct Run {
     files: BTreeSet<String>,
-    /// The third-party packages the trace stopped at.
     externals: Vec<String>,
-    /// `(kind, spec of the edge)` of every uncertainty.
     open: Vec<(UncertaintyKind, String)>,
 }
 
@@ -88,12 +77,10 @@ fn run(eve: bool, name: &str, source: &str) -> Run {
     run_with(eve, &[], name, source)
 }
 
-/// [`run`] in a project with the files `extra` added.
 fn run_with(eve: bool, extra: &[(&str, &str)], name: &str, source: &str) -> Run {
     run_as(Externals::Follow, eve, extra, name, source)
 }
 
-/// [`run_with`] under an externals policy.
 fn run_as(
     externals: Externals,
     eve: bool,
@@ -167,7 +154,6 @@ const CJS: &str = "const { createRequire } = require('node:module');\nconst { pa
 
 #[test]
 fn import_of_a_url_next_to_import_meta_resolve() {
-    // `import.meta.resolve` finds the `import` entry: the directory is `dist`.
     let r = run(
         true,
         "a.mjs",
@@ -190,8 +176,6 @@ fn import_of_a_url_next_to_import_meta_resolve() {
 
 #[test]
 fn import_of_a_path_next_to_require_resolve() {
-    // `require.resolve` finds the `require` entry: the directory is `cjs`. A
-    // package root comes from its `package.json`.
     let r = run(
         true,
         "a.mjs",
@@ -218,8 +202,6 @@ fn import_of_a_path_next_to_require_resolve() {
 
 #[test]
 fn import_of_exactly_the_resolved_file() {
-    // `import(pathToFileURL(require.resolve(m)))` loads the `require` entry, not
-    // what `import(m)` would.
     let r = run(
         true,
         "a.mjs",
@@ -316,7 +298,6 @@ fn require_resolve_with_paths_joins_a_relative_request() {
 
 #[test]
 fn options_that_are_not_understood_stay_open() {
-    // An unknown entry or options from elsewhere: no reference from the file.
     for call in [
         "require.resolve('dep', { paths: [dir] })",
         "require.resolve('dep', opts)",
@@ -336,7 +317,6 @@ fn options_that_are_not_understood_stay_open() {
             r.open
         );
     }
-    // A spread may or may not bring `paths`: from the file, or unknown.
     let r = run(
         true,
         "c.cjs",
@@ -352,7 +332,6 @@ fn options_that_are_not_understood_stay_open() {
         "{:?}",
         r.open
     );
-    // No options, or none that matter: from the file.
     for call in [
         "require.resolve('dep', undefined)",
         "require.resolve('dep', {})",
@@ -381,7 +360,6 @@ fn create_require_searches_from_its_anchor() {
             "other/node_modules/dep/index.js",
             "other/node_modules/dep/package.json",
         ],
-        // Not from the file.
         &[
             "pkg/node_modules/dep/index.js",
             "pkg/node_modules/dep/package.json",
@@ -392,8 +370,6 @@ fn create_require_searches_from_its_anchor() {
 
 #[test]
 fn a_third_party_target_is_its_package_unless_externals_are_followed() {
-    // A file next to a module, a module searched from a dependency, a glob below a
-    // module: each is the package the file lies in, as for a bare import of it.
     let r = run_as(
         Externals::Stop,
         true,
@@ -476,7 +452,6 @@ fn create_require_with_an_unknown_anchor_stays_open() {
             r.open
         );
     }
-    // A name declared again in an inner scope is its own `require`.
     let r = run(
         true,
         "c.cjs",
@@ -490,8 +465,6 @@ fn create_require_with_an_unknown_anchor_stays_open() {
     assert_eq!(r.open, vec![]);
 }
 
-/// One record: the load of `eve/x` searched from `other/`, whose edge names the
-/// package and the directory of the package whose lockfile entry decides.
 fn searched_from_other(open: &[(UncertaintyKind, String)]) -> bool {
     matches!(open, [(UncertaintyKind::UnresolvedSpecifier, s)]
         if s.starts_with("require.resolve('eve/x', from '../../other') (not installed: eve from /")
@@ -500,8 +473,6 @@ fn searched_from_other(open: &[(UncertaintyKind, String)]) -> bool {
 
 #[test]
 fn a_module_that_is_not_installed() {
-    // The load is exactly the module: an unresolved edge with the bare specifier
-    // (which a lockfile can link), nothing open.
     let r = run(
         false,
         "a.mjs",
@@ -515,9 +486,6 @@ fn a_module_that_is_not_installed() {
         r.open
     );
     assert!(r.open.iter().any(|(_, s)| s == "eve"), "{:?}", r.open);
-    // A path next to it, in a package that can only come from the registry: the
-    // load is taken to stay in that package (not counted by default, open under
-    // `--strict`).
     let next = format!(
         "{ESM}export const m = await import(new URL('./inner.js', \
          import.meta.resolve('eve')).href);\n"
@@ -539,8 +507,6 @@ fn a_module_that_is_not_installed() {
         r.open
     );
     assert!(r.open.iter().any(|(_, s)| s == "eve"), "{:?}", r.open);
-    // Several values, one module: the reference of `import.meta.resolve`, one edge
-    // for the module and one for the load; no record of the reference itself.
     let r = run(
         false,
         "a.mjs",
@@ -561,7 +527,6 @@ fn a_module_that_is_not_installed() {
             ),
         ]
     );
-    // The same for a module searched from a package that is not installed.
     let r = run(
         false,
         "c.cjs",
@@ -575,11 +540,6 @@ fn a_module_that_is_not_installed() {
         r.open
     );
     r.loads(&[], &["pkg/node_modules/dep/index.js"]);
-    // A package of that name in the repository changes nothing here: whether the
-    // module is a package of the registry or of the repository is the
-    // lockfile's answer for the importer, which the graph store gives (it makes
-    // the record open for a workspace link). The edge says which package's
-    // entry decides.
     let r = run_with(
         false,
         &[("packages/eve/package.json", r#"{"name":"eve"}"#)],
@@ -594,9 +554,6 @@ fn a_module_that_is_not_installed() {
         "{:?}",
         r.open
     );
-    // A registry package searched from another package of the repository is decided
-    // by that package's lockfile entry: the reference depends on that package's
-    // manifest and on the lockfile (here a missing one: a probe).
     let r = run(
         false,
         "c.cjs",
@@ -606,7 +563,6 @@ fn a_module_that_is_not_installed() {
     );
     assert!(searched_from_other(&r.open), "{:?}", r.open);
     r.loads(&["other/package.json"], &[]);
-    // The same with a package of that name in the repository (the store decides).
     let r = run_with(
         false,
         &[("packages/eve/package.json", r#"{"name":"eve"}"#)],
@@ -616,7 +572,6 @@ fn a_module_that_is_not_installed() {
         ),
     );
     assert!(searched_from_other(&r.open), "{:?}", r.open);
-    // With a lockfile the reference reads it.
     let r = run_with(
         false,
         &[("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")],
@@ -627,7 +582,6 @@ fn a_module_that_is_not_installed() {
     );
     assert!(searched_from_other(&r.open), "{:?}", r.open);
     r.loads(&["pnpm-lock.yaml", "other/package.json"], &[]);
-    // From the file's own package the lockfile entry is the answer: nothing open.
     let r = run(
         false,
         "c.cjs",

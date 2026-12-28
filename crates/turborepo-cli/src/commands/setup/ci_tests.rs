@@ -108,8 +108,6 @@ fn fixture_process() {
             untouched(&f);
         }
         "stale" => {
-            // Added, changed and removed provenance; declaration values remain
-            // syntactically valid so the frozen lock, not discovery, rejects it.
             for change in ["node", "manager", "removed", "added"] {
                 let f = Fixture::new();
                 let (file, field) = match change {
@@ -158,7 +156,7 @@ fn fixture_process() {
             let bytes = fs::read(&lock).unwrap();
             let modified = fs::metadata(&lock).unwrap().modified().unwrap();
             assert_eq!(f.run(&u, &["--tools-only"]).unwrap(), 0);
-            assert_eq!(u.hits(), 3); // Node artifact + exact pnpm metadata/artifact; no resolution.
+            assert_eq!(u.hits(), 3);
             assert!(f.manifest().is_some());
             assert_eq!(fs::read(&lock).unwrap(), bytes);
             assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), modified);

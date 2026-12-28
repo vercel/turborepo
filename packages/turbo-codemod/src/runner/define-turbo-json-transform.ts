@@ -171,9 +171,6 @@ export function defineTurboJsonTransform<T = Schema>(
       }
 
       const resolvedRootConfigPath = path.resolve(rootConfigPath);
-      // `getTurboConfigs` skips workspace configs it cannot parse with only a
-      // warning. Walk the workspace manifests too so a malformed workspace
-      // config aborts the transform before the root is written.
       let workspaceEntries: ReturnType<typeof getWorkspaceConfigs>;
       try {
         workspaceEntries = getWorkspaceConfigs(resolvedRoot, { cache: false });

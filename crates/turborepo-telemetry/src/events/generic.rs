@@ -7,14 +7,12 @@ use uuid::Uuid;
 use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
 use crate::{Telemetry, config::TelemetryConfig};
 
-// Remote cache URL's that will be passed through to the API without obfuscation
 const RC_URL_ALLOWLIST: [&str; 2] = [
     turborepo_api_client::DEFAULT_API_URL,
     "https://vercel.com/api",
 ];
 
 pub enum DaemonInitStatus {
-    // skipped due to context (running in CI etc)
     Skipped,
     /// daemon was started
     Started,
@@ -82,7 +80,6 @@ impl Default for GenericEventBuilder {
     }
 }
 
-// events
 impl GenericEventBuilder {
     pub fn new(telemetry: Telemetry) -> Self {
         if telemetry.is_disabled() {
@@ -171,7 +168,6 @@ impl GenericEventBuilder {
         self
     }
 
-    // args
     pub fn track_arg_usage(&self, arg: &str, is_set: bool) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -198,7 +194,6 @@ impl GenericEventBuilder {
         self
     }
 
-    // run data
     pub fn track_is_linked(&self, is_linked: bool) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -238,7 +233,6 @@ impl GenericEventBuilder {
                 key: "ci".to_string(),
                 value: ci.to_string(),
                 is_sensitive: EventType::NonSensitive,
-                // yo dawg
                 send_in_ci: true,
             });
         }
@@ -291,7 +285,6 @@ impl GenericEventBuilder {
         self
     }
 
-    // errors
     pub fn track_error(&self, error: TrackedErrors) -> &Self {
         if self.telemetry.is_disabled() {
             return self;

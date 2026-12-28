@@ -18,12 +18,10 @@ describe("stabilize-ui", () => {
   });
 
   it("adds no config where there was none", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "no-config"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -51,12 +49,10 @@ describe("stabilize-ui", () => {
   });
 
   it("removes config if it was already enabled", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "enabled"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -84,12 +80,10 @@ describe("stabilize-ui", () => {
   });
 
   it("renames config if disabled", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "disabled"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -440,14 +434,12 @@ describe("stabilize-ui", () => {
   });
 
   it("errors if no turbo.json can be found", () => {
-    // load the fixture for the test
     const { root, readOptional } = useFixture({
       fixture: "no-turbo-json"
     });
 
     expect(readOptional("turbo.json")).toBeUndefined();
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }

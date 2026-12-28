@@ -1,7 +1,3 @@
-//! Extraction tests: every recognized construct, cfg handling, and the lexer
-//! edge cases that must not produce references.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -16,7 +12,6 @@ fn options() -> TraceOptions {
     }
 }
 
-/// `kind base spec [flags] phase uncertainty` per reference.
 fn refs_at(path: &str, src: &str) -> Vec<String> {
     let options = options();
     let interner = PathInterner::new();
@@ -64,9 +59,6 @@ fn refs(src: &str) -> Vec<String> {
     refs_at("/p/src/lib.rs", src)
 }
 
-/// An inner-attribute embed followed by an item whose outer `cfg` is false for
-/// the target (cpufeatures' `lib.rs`): the embed belongs to the crate, not to
-/// the item.
 #[test]
 fn inner_doc_embed_before_cfg_item() {
     assert_eq!(
@@ -486,8 +478,6 @@ fn reads_fixture() {
         ["fs_read crate_root fixtures/fallback.txt [] runtime"]
     );
 
-    // When the predicate is unknown (e.g. a Cargo feature), neither branch may
-    // collapse the constant to only the last branch's literal.
     let unknown_branch = r#"
 cfg_if::cfg_if! {
     if #[cfg(feature = "alt")] {
@@ -506,8 +496,6 @@ fn reads_fixture() {
         ["fs_read crate_root <unknown> [] runtime !computed_specifier"]
     );
 
-    // An unknown `cfg_if!` branch shadowing an outer constant must invalidate
-    // the outer literal in the enclosing scope instead of restoring it.
     let shadowed_unknown = r#"
 const FILE: &str = "unused.txt";
 #[test]
@@ -551,9 +539,6 @@ fn copies_fixture() {
         "{got:?}"
     );
 
-    // Unmodeled helpers, constructors, macros, aliased symlink calls, and
-    // subprocess invocations handed a temporary path invalidate temporary
-    // provenance so subsequent reads keep uncertainty.
     for helper in [
         r#"
 #[test]
@@ -630,8 +615,6 @@ fn reads_outer() {
         ]
     );
 
-    // Glob imports hide outer constants in O(1) via scope generation floors so
-    // many constants combined with many sibling glob-import blocks stay linear.
     let mut stress = String::from("mod empty {}\n");
     for i in 0..1_000 {
         stress.push_str(&format!("const C{i}: &str = \"f{i}.txt\";\n"));
@@ -649,8 +632,6 @@ fn reads_outer() {
         ]
     );
 
-    // `use super::*;` and `use super::FIXTURE;` in an inline `mod tests`
-    // re-import the parent module's constants and must preserve them.
     let super_import = r#"
 const FIXTURE: &str = "fixtures/data.txt";
 #[cfg(test)]
@@ -678,10 +659,6 @@ mod tests_named {
         ]
     );
 
-    // When a child module defines its own same-named constant, a function-local
-    // `use super::FIXTURE;` or `use super::*;` imports the parent's constant
-    // rather than the child's decoy, so extraction must drop the decoy literal
-    // and retain computed-path uncertainty.
     let shadowed_super = r#"
 const FIXTURE: &str = "fixtures/real.txt";
 mod child {
@@ -833,8 +810,6 @@ fn tests_and_build_scripts_run_in_the_crate_root() {
     );
 }
 
-/// The references of `src` that only a test build has (`RefFlags::TEST`), and
-/// the others.
 fn by_build(src: &str) -> (Vec<String>, Vec<String>) {
     let options = options();
     let interner = PathInterner::new();
@@ -886,7 +861,6 @@ mod unix_tests;
         ]
     );
     assert_eq!(always, ["parse", "schema.json"]);
-    // A predicate that holds without `test` is not one of a test build alone.
     let (tests, always) = by_build(
         r#"
 #[cfg(not(test))]
@@ -899,7 +873,6 @@ mod extra;
     );
     assert_eq!(tests, [] as [&str; 0]);
     assert_eq!(always, ["real", "support", "extra"]);
-    // `#![cfg(test)]`: the whole file.
     let (tests, always) = by_build("#![cfg(test)]\nmod cases;\n");
     assert_eq!((tests, always), (vec!["cases".to_owned()], vec![]));
 }
@@ -930,7 +903,6 @@ fn main() {
             "fs_read crate_root version.txt [] runtime",
         ]
     );
-    // `.file()` outside build scripts is not cc.
     assert!(refs(r#"fn f() { b.file("x"); }"#).is_empty());
 }
 

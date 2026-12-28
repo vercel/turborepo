@@ -203,7 +203,6 @@ pub const MAX_NESTING: usize = 256;
 /// open chain can be one more level of the syntax tree (`a => b => (c => d =>
 /// (...))`), so the sum bounds its depth.
 pub const MAX_CHAIN: usize = 3000;
-/// Stack of the analysis thread.
 const STACK_BYTES: usize = 256 << 20;
 
 /// What a site asks about the expression at its span.
@@ -253,14 +252,10 @@ pub struct FlowOutput {
     pub anchors: Option<anchors::Anchors>,
 }
 
-/// What [`follow_anchors`] is asked about: the anchor uses of the file
-/// ([`crate::names::scan_parts`]) and the argument spans of the sites the
-/// recognizer evaluates.
 #[derive(Copy, Clone, Debug)]
 struct AnchorRequest<'r> {
     uses: &'r [crate::names::AnchorUse],
     sites: &'r [Span],
-    /// Byte offsets of the templates whose leading hole is asked for.
     templates: &'r [u32],
 }
 
@@ -340,8 +335,6 @@ fn run(
         analyze(text, dialect, file_name, sites, env_facts, anchors)
     });
     if let (Some(t), Some(g)) = (timing, guard) {
-        // Debug aid: `flow <total µs> <guard µs> <sites> <bytes> <ok>` per analyzed
-        // file.
         turborepo_stdio::stderrln!(
             "flow {} {} {} {} {}",
             t.elapsed().as_micros(),
@@ -354,9 +347,6 @@ fn run(
     out
 }
 
-/// Bounds, converts, and parses `src` on a dedicated stack. Shared by the flow,
-/// module, facts, and declarative-config parses so recursive syntax cannot
-/// overflow the caller's stack.
 pub(crate) fn guarded_parse<T: Send>(
     src: &[u8],
     dialect: Dialect,
@@ -366,8 +356,6 @@ pub(crate) fn guarded_parse<T: Send>(
     parse_on_stack(text, parse)
 }
 
-/// Rejects files too large, declaration files, and syntax too deep to parse
-/// recursively, returning the source text.
 fn guard_source(src: &[u8], dialect: Dialect) -> Option<&str> {
     if src.len() > MAX_BYTES || dialect.dts {
         return None;
@@ -376,9 +364,6 @@ fn guard_source(src: &[u8], dialect: Dialect) -> Option<&str> {
     shallow_enough(src, dialect).then_some(text)
 }
 
-/// Runs `parse` on the analysis stack: the parser and scope analysis recurse
-/// over the syntax tree, and a panic inside (a parser bug on unusual input) is
-/// contained by the join.
 fn parse_on_stack<T: Send>(text: &str, parse: impl FnOnce(&str) -> Option<T> + Send) -> Option<T> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -391,18 +376,9 @@ fn parse_on_stack<T: Send>(text: &str, parse: impl FnOnce(&str) -> Option<T> + S
     })
 }
 
-/// Whether the syntax tree of `src` is certainly shallow enough to parse
-/// recursively: the bracket nesting and the number of tokens since the last
-/// separator (`;`, `,`, a statement start), summed over the open bracket
-/// levels, bound the depth of every tree the parser can build. (Bounding each
-/// level alone is not enough: 250 levels of 1,500 curried arrows are
-/// 375,000 nested functions, which overflowed the analysis thread's stack.)
 pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
     let mut lx = Lexer::new(src, dialect);
-    // Per open bracket: tokens since the last separator, and whether it is the head
-    // of an `if (...)`-like statement (its `)` does not end a value).
     let mut levels: Vec<(u32, bool)> = vec![(0, false)];
-    // Tokens of the open chains of all levels.
     let mut total: usize = 0;
     let mut prev_kind = TokKind::Eof;
     let mut prev_kw = Kw::None;
@@ -412,7 +388,6 @@ pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
         if t.kind == TokKind::Eof {
             break;
         }
-        // Closers pop first (the lexer's depth is the truth; the stack follows it).
         let depth = t.depth as usize + 1;
         let mut closed_header = false;
         while levels.len() > depth {
@@ -484,7 +459,6 @@ pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
         } else {
             let mut add: u32 = 1;
             if t.kind == TokKind::Jsx {
-                // One token for a whole element tree: its nesting is at most its tags.
                 let tags = t.text(src).iter().filter(|&&b| b == b'<').count();
                 add = add.saturating_add(tags.min(u32::MAX as usize - 1) as u32);
             }
@@ -519,7 +493,6 @@ pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
     !lx.jsx_failed()
 }
 
-/// The identifier right before the token `t` (whitespace skipped), or empty.
 fn lx_prev_text<'s>(src: &'s [u8], t: &crate::lexer::Token) -> &'s [u8] {
     let mut e = t.start as usize;
     while e > 0 && src[e - 1].is_ascii_whitespace() {
@@ -533,7 +506,6 @@ fn lx_prev_text<'s>(src: &'s [u8], t: &crate::lexer::Token) -> &'s [u8] {
     &src[s..e]
 }
 
-/// The source types to try, most likely first.
 fn source_types(dialect: Dialect) -> Vec<SourceType> {
     if dialect.ts {
         let st = if dialect.jsx == Jsx::Off {
@@ -543,8 +515,6 @@ fn source_types(dialect: Dialect) -> Vec<SourceType> {
         };
         return vec![st];
     }
-    // Plain JS: JSX is harmless there; an ES module first, then a sloppy script
-    // (`with`, octal literals, top-level `return`).
     let base = SourceType::unambiguous().with_jsx(true);
     vec![base, SourceType::script().with_jsx(true)]
 }
@@ -578,13 +548,7 @@ fn analyze(
             .semantic;
         let t_sem = std::time::Instant::now();
         let nodes = sem.nodes();
-        // Expressions by the offset where they start: call and `new` arguments,
-        // `import()` sources, and `new` expressions themselves (`new URL(...)`
-        // sites). Several can start at one offset (`f(new URL(a, b).href)`: the
-        // argument and the `new` expression), so a site picks the one that also
-        // ends where it does.
         let mut index: HashMap<u32, Vec<Target<'_>>> = HashMap::new();
-        // The calls asked about as loads ([`Ask::Load`]), by where they start.
         let loads: Vec<u32> = sites
             .iter()
             .filter(|s| s.1 == Ask::Load)
@@ -633,7 +597,6 @@ fn analyze(
             }
         }
         if dynamic {
-            // `eval` and `with` can rebind anything.
             return None;
         }
         let mut engine = Engine::new(nodes, sem.scoping(), text, file_name);
@@ -647,9 +610,6 @@ fn analyze(
             };
             let load = *ask == Ask::Load;
             let found = index.get(&span.start).and_then(|ts| {
-                // The one that ends where the site does; for a truncated capture, the
-                // outermost (the argument itself comes before what it starts with). A load
-                // is a call, and only a load is.
                 let mut ts = ts.iter().filter(|t| matches!(t, Target::Call(_)) == load);
                 ts.clone()
                     .find(|t| end_of(t) == span.end)
@@ -686,7 +646,6 @@ fn analyze(
         let anchors =
             anchors.map(|a| anchors::follow(&mut engine, text, a.uses, a.sites, a.templates));
         if turborepo_trace_core::debug::var_os("FLOW_TIMING").is_some() {
-            // Debug aid: `flowparts <semantic µs> <index + evaluation µs> <steps>`.
             turborepo_stdio::stderrln!(
                 "flowparts {} {} {}",
                 (t_sem - t_parse).as_micros(),
@@ -707,18 +666,13 @@ enum Target<'a> {
     Arg(&'a Argument<'a>),
     Expr(&'a Expression<'a>),
     New(&'a oxc_ast::ast::NewExpression<'a>),
-    /// A call asked about as a load ([`Ask::Load`]).
     Call(&'a oxc_ast::ast::CallExpression<'a>),
 }
 
-/// The value of a site in the token evaluator's domain: the leaves that are
-/// strings or paths; leaves that can never be a path are left out, and
-/// containers and functions are unknown.
 fn to_js(v: V<'_>) -> JsVal {
     let mut leaves: Vec<JsVal> = Vec::new();
     for l in v.into_leaves() {
         let j = match l {
-            // A number or a boolean is no path.
             V::Bool(_) | V::Num(_) => continue,
             l if l.is_scalar() => continue,
             V::Regex(..) | V::NextJestFactory | V::NextJestValue(_) => {
@@ -753,7 +707,6 @@ fn to_js(v: V<'_>) -> JsVal {
         }
     }
     match leaves.len() {
-        // Never a path: an empty string lowers to nothing.
         0 => JsVal::Str(turborepo_trace_core::eval::Value::str("")),
         1 => leaves.pop().unwrap_or(JsVal::Alts(Vec::new())),
         _ => JsVal::Alts(leaves),

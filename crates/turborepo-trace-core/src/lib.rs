@@ -33,11 +33,7 @@
 //!
 //! Platforms: macOS and Linux only. Paths are raw bytes and need not be UTF-8.
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
-
-// Unix only at run time: on other platforms the crate compiles (`os` has the
-// fallbacks) and `turbo trace` refuses to run.
 
 mod analyze;
 pub mod api;

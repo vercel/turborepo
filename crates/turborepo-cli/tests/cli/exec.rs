@@ -102,7 +102,6 @@ fn managed_exec_never_reaches_an_unvalidated_local_cli() {
     }
     fs::write(package.join("package.json"), r#"{"version":"2.9.0"}"#).expect("package");
     let pin = package.join("bin").join(TurboState::binary_name());
-    // Reaching the pin leaves a marker on Unix and fails to start on Windows.
     fs::write(&pin, "#!/bin/sh\n: > pin-ran\n").expect("pin");
     #[cfg(unix)]
     {
@@ -117,7 +116,6 @@ fn managed_exec_never_reaches_an_unvalidated_local_cli() {
     )
     .expect("pkg");
     fs::write(repo.join("turbo.json"), ENABLED).expect("turbo.json");
-    // A root lock makes the repository managed; setup never prepared it.
     fs::write(repo.join("turbo.lock"), "{}").expect("turbo.lock");
     failure(
         root,
@@ -151,7 +149,6 @@ fn exec_is_gated_and_never_runs_the_program_without_activation() {
 
     for words in [
         &["exec", "--", "probe"][..],
-        // Words after the separator are the program's, never turbo's.
         &["exec", "--", "probe", "--help"],
         &["exec", "--", "probe", "--version"],
         &[
@@ -166,7 +163,6 @@ fn exec_is_gated_and_never_runs_the_program_without_activation() {
     ] {
         failure(root, "enabled", words, REQUIRED);
     }
-    // Existing global options select the gated root.
     for words in [
         &["--cwd", "../enabled", "exec", "--", "probe"][..],
         &["exec", "--root-turbo-json=../custom.json", "--", "probe"],
@@ -188,7 +184,6 @@ fn exec_is_gated_and_never_runs_the_program_without_activation() {
         failure(root, "enabled", words, expected);
     }
 
-    // A lock alone is not prepared setup: validation fails before any spawn.
     fs::write(root.join("enabled/turbo.lock"), "{}").expect("turbo.lock");
     failure(
         root,

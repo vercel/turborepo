@@ -138,7 +138,6 @@ fn nom_parse_status(i: &[u8]) -> nom::IResult<&[u8], StatusEntry<'_>> {
     let (i, y) = nom::bytes::complete::take(1usize)(i)?;
     let (i, _) = nom::character::complete::space1(i)?;
     let (i, filename) = nom::bytes::complete::is_not("\0")(i)?;
-    // We explicitly support a missing terminator
     let (i, _) = nom::combinator::opt(nom::bytes::complete::tag(b"\0"))(i)?;
     Ok((
         i,
@@ -165,7 +164,6 @@ mod tests {
         let tests: &[(&str, &str, (&str, bool))] = &[
             ("AD my-pkg/package.json\0", "my-pkg", ("package.json", true)),
             (
-                // no trailing NUL
                 "AD some-pkg/package.json",
                 "some-pkg",
                 ("package.json", true),

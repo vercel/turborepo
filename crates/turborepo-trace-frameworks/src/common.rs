@@ -136,8 +136,6 @@ impl<'a> Reader<'a> {
 
     /// Records an uncertainty for `field`.
     pub fn report(&mut self, field: &str, kind: UncertaintyKind, detail: String) {
-        // One record per construct: an unknown spread makes every field unknown for the
-        // same reason; list the fields on one record.
         if let Some(u) = self
             .unc
             .iter_mut()
@@ -283,9 +281,6 @@ pub fn config_values(
         match v {
             ConfigVal::Str(Value::Str(s)) if s.starts_with('/') => {
                 out.push(fsx::normalize(Path::new(s)));
-                // A mapper or alias replacement with group references (`<dir>/$1`, written
-                // `${path.resolve(__dirname, 'services')}/$1`): the directory before the
-                // first reference is the path the config names.
                 if let Some(i) = s.find('$')
                     && let Some(j) = s[..i].rfind('/')
                     && j > 0
@@ -322,9 +317,6 @@ pub fn config_values(
         }
     }
     let mut consumed = Vec::new();
-    // Everything else the file exports: for an inline project this includes the
-    // project objects themselves (`projects` is not a modelled field of the
-    // file), so nothing qualifies there.
     let mut rest = loaded.value.clone().unwrap_or(ConfigVal::Null);
     for field in modelled {
         let parts: Vec<&str> = field.split('.').collect();
@@ -349,8 +341,6 @@ pub fn config_values(
     consumed.retain(|p| !other.contains(p));
     consumed.sort();
     consumed.dedup();
-    // Reporter references: the values of the reporter fields, and the imports whose
-    // bindings are used only there.
     let mut runner: Vec<(u32, u32)> = loaded
         .properties
         .iter()
@@ -367,9 +357,6 @@ pub fn config_values(
                     .all(|&u| runner.iter().any(|&(a, b)| a <= u && u < b))
         })
         .collect();
-    // Helper modules the evaluator loaded only for such an import (the specifier is
-    // written once in the file), with what they loaded in turn, unless another
-    // load reaches them.
     let quoted = |spec: &str| {
         ['\'', '"', '`']
             .iter()
@@ -455,7 +442,6 @@ impl MockCx<'_> {
     pub fn mocked(&self, request: &str, why: &str, out: &mut TestInputs) {
         let pol: &MockPolicy = &self.project.mocks;
         let mut found = false;
-        // jest haste mocks: `__mocks__/<request>` anywhere in the roots.
         if let Some((_, p)) = pol.haste_mocks.iter().find(|(k, _)| k == request) {
             push_edge(out, EdgeKind::ManualMock, p.clone(), why);
             found = true;
@@ -477,7 +463,6 @@ impl MockCx<'_> {
                 }
             }
         } else if let Some(f) = &resolved {
-            // Adjacent `__mocks__/<basename>`.
             if let (Some(dir), Some(name)) = (f.parent(), f.file_name()) {
                 let p = dir.join("__mocks__").join(name);
                 if self.fs.is_file(&p) {
@@ -488,7 +473,6 @@ impl MockCx<'_> {
                 }
             }
         } else {
-            // Unresolved path request: every extension is a candidate.
             let base = fsx::join(self.test_dir, request);
             if let (Some(dir), Some(name)) = (base.parent(), base.file_name()) {
                 let name = name.to_string_lossy();
@@ -589,7 +573,6 @@ pub fn common_test_inputs(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Snapshots.
     match &project.snapshots {
         SnapshotPolicy::Default => {
             let snap_dir = dir.join("__snapshots__");
@@ -620,7 +603,6 @@ pub fn common_test_inputs(
             });
         }
     }
-    // Environment pragma.
     if let Some(env) = &scanned.environment
         && let Some(req) = env_entry(env)
     {

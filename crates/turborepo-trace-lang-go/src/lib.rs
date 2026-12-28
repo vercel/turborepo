@@ -48,7 +48,6 @@
 //! an identity: its imports are edges to the module
 //! version ([`modules::PkgLoc::NotDownloaded`]).
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
 
 pub mod anchors;
@@ -82,9 +81,6 @@ use turborepo_trace_core::{
     RefSink, Resolver, Span, Specifier, resolve_path::AssetRules,
 };
 
-/// `TURBO_TRACE_DEBUG_ANCHORS=0` turns following a file's location off (for A/B
-/// measurements, as for JS; graphs built either way are not interchangeable): a
-/// file that uses `runtime.Caller` then names everything below its location.
 fn anchors_enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("ANCHORS").is_none_or(|v| v != "0")
@@ -92,10 +88,8 @@ fn anchors_enabled() -> bool {
     *ENABLED
 }
 
-/// The synthetic file a framework adapter's module request is written as.
 const MODULE_REF_FILE: &str = "__turbotrace_framework__.go";
 
-/// What the synthetic file says before the quoted import path.
 const MODULE_REF_IMPORT: &str = "package p\n\nimport ";
 
 /// Where third-party Go packages live: the module cache and `vendor/`.
@@ -118,13 +112,6 @@ pub enum GoRoot {
     None,
 }
 
-/// Version of what the Go extractor records about a file beyond its references
-/// (the names fact, `names::names`). Part of [`Language::config_key`], so a
-/// change to it extracts every file again. (2: a string that climbs from the
-/// working directory is marked with how far it climbs; 3: also with the other
-/// parent steps of the file, and a file that can move the base of its package
-/// is marked; 4: a call that changes the working directory is a record, and
-/// its file is marked.)
 const FACTS_VERSION: u32 = 4;
 
 /// Go-specific options (the `go` command's flags and environment). Including
@@ -202,18 +189,12 @@ impl Language for GoLanguage {
 
     fn extract<'s>(&self, src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         extract::extract(src, Some(cx.path), out);
-        // The file's path names, for reads of other files whose path cannot be
-        // evaluated (`turborepo_trace_core::names`).
         let test_file = cx
             .path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with("_test.go"));
-        // Name scanning and anchor following share a byte budget (`names::names_with`,
-        // `anchors::follow`). A file past it names every path instead of scanning.
         let names = names::names_with(src, test_file, anchors_enabled());
-        // The parent steps of a file without names still raise how far the climbing
-        // strings of the other files of its package can climb.
         if !names.is_empty() || names.ups > 0 {
             out.fact(&names);
         }
@@ -223,8 +204,6 @@ impl Language for GoLanguage {
         self.effective.config_key()
     }
 
-    /// `import "<request>"`, the way the extractor reads it: the reference
-    /// spans the quoted path.
     fn module_ref(&self, request: &str) -> Option<ModuleRef> {
         let start = MODULE_REF_IMPORT.len() as u32;
         Some(ModuleRef {
@@ -252,8 +231,6 @@ mod tests {
 
     use super::{GoLanguage, MODULE_REF_FILE, MODULE_REF_IMPORT};
 
-    /// A framework adapter's module request is the reference the extractor
-    /// writes for `import "<request>"` in a synthetic file.
     #[test]
     fn a_module_request_is_the_reference_import_writes() {
         let path = Path::new(MODULE_REF_FILE);

@@ -1,56 +1,3 @@
-//! What loading a module runs: its code outside function bodies.
-//!
-//! When a module is loaded, its top level runs. The bodies of the functions it
-//! defines run only if something calls them. [`scan`] separates the two for one
-//! module, and says whether the top level is *inert*: it calls nothing of the
-//! repository, so no function body of the module runs while it loads, and it
-//! does nothing but define its bindings and load the modules it names.
-//!
-//! This is what `crate::nextconfigdiff` needs for a module that a Next.js
-//! config imports and only its route functions use: such a module is loaded
-//! when the config loads, and if every module loaded that way is inert, a
-//! change inside a function body (or to a file that only a function body reads)
-//! cannot change what the load does.
-//!
-//! # Inert
-//!
-//! Outside function bodies the module may only have:
-//!
-//! - `import` and `export` declarations (the loads are reported in
-//!   [`LoadCode::loads`]) and `require('<literal>')`;
-//! - declarations of functions, classes (no static blocks, static fields with a
-//!   value or decorators) and variables;
-//! - values: literals, templates, arrays, objects (no accessors: reading a
-//!   property of a value the module defines then runs nothing), function and
-//!   class expressions, references, member reads, operators, conditionals;
-//! - calls of a few built-ins that call nothing back, with plain arguments:
-//!   `new URL(...)`, `fileURLToPath(...)`, `createRequire(...)`, the functions
-//!   of `node:path`, `String(...)`, `Number(...)`, `Boolean(...)`. An argument
-//!   is plain when it is a literal, a template or a `+` of plain values,
-//!   `import.meta.url` / `dirname` / `filename`, `__dirname` / `__filename`, or
-//!   a variable (an object with its own `toString` is not ruled out, see
-//!   below);
-//! - `module.exports = ...` and `exports.name = ...`.
-//!
-//! Not allowed, each of which makes the module not inert: any other call or
-//! `new`, a tagged template, an assignment to anything else, `++` / `--`,
-//! `delete`, `await`, `yield`, `import()`, a decorator, and a reference to a
-//! binding imported from a package (a value of a package can have accessors,
-//! and a package's exports are not in the repository).
-//!
-//! The check is deliberately incomplete on the side of "not inert". Two things
-//! it does not rule out, both of which would need the module to be written
-//! against the check: a built-in call that converts an object with a
-//! user-defined `toString` or `valueOf`, and an implicit conversion in an
-//! operator or a template of such an object.
-//!
-//! # Comparing two revisions
-//!
-//! [`same_load`] says whether two revisions of an inert module run the same
-//! code when they load: with every function body blanked they have the same
-//! runtime JavaScript ([`crate::erase::erased_equal`]: types, comments and
-//! formatting don't count).
-
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AccessorProperty, Argument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
@@ -63,7 +10,6 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-/// The load-time code of one module.
 #[derive(Clone, Debug)]
 pub(crate) struct LoadCode {
     /// Why the top level is not inert, if it is not.
@@ -80,11 +26,8 @@ struct Scan<'s> {
     src: &'s str,
     bodies: Vec<(u32, u32)>,
     loads: Vec<String>,
-    /// Local names bound by imports of packages.
     package_locals: Vec<String>,
-    /// Local names bound to the namespace or default export of `node:path`.
     path_locals: Vec<String>,
-    /// Local names of built-in functions that call nothing back (imported).
     safe_fns: Vec<String>,
     not_inert: Option<String>,
 }
@@ -101,7 +44,6 @@ impl Scan<'_> {
         }
     }
 
-    /// Whether `e` is a plain argument (module docs).
     fn plain(&self, e: &Expression<'_>) -> bool {
         match e {
             Expression::StringLiteral(_)
@@ -116,7 +58,6 @@ impl Scan<'_> {
                 matches!(&m.object, Expression::ImportMeta(_))
                     && matches!(m.property.name.as_str(), "url" | "dirname" | "filename")
             }
-            // A nested call of the same kind (`path.dirname(fileURLToPath(import.meta.url))`).
             Expression::CallExpression(c) => self.safe_call(&c.callee, &c.arguments),
             Expression::NewExpression(n) => self.safe_new(&n.callee, &n.arguments),
             _ => false,
@@ -150,7 +91,6 @@ impl Scan<'_> {
 
 impl<'a> Visit<'a> for Scan<'_> {
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        // Not walked: it runs only when the function is called.
         self.bodies.push((it.span.start, it.span.end));
     }
 
@@ -160,7 +100,6 @@ impl<'a> Visit<'a> for Scan<'_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        // `require('<literal>')` loads a module.
         if let Expression::Identifier(i) = &it.callee
             && i.name == "require"
             && let [Argument::StringLiteral(s)] = it.arguments.as_slice()
@@ -173,8 +112,6 @@ impl<'a> Visit<'a> for Scan<'_> {
         if !self.safe_call(&it.callee, &it.arguments) {
             self.no("a call at the top level", it.span.start);
         }
-        // Not walked further: the callee and the arguments were checked as a
-        // whole.
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
@@ -238,15 +175,9 @@ impl<'a> Visit<'a> for Scan<'_> {
         if it.r#static && it.value.is_some() {
             self.no("a static field with a value", it.span.start);
         }
-        // An instance field's value runs when the class is constructed, which
-        // nothing allowed here does.
     }
 
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
-        // A getter or setter runs when the property is read or written. A static
-        // getter runs at the top level of a module that reads it, including a
-        // module that only a route function imports. Proving no load-time read
-        // reaches it needs the whole closure, so a class accessor is not inert.
         if matches!(
             it.kind,
             MethodDefinitionKind::Get | MethodDefinitionKind::Set
@@ -281,7 +212,6 @@ impl<'a> Visit<'a> for Scan<'_> {
     }
 }
 
-/// Whether `spec` names a Node built-in module.
 pub(crate) fn is_builtin(spec: &str) -> bool {
     const BUILTINS: &[&str] = &[
         "assert",
@@ -301,8 +231,6 @@ pub(crate) fn is_builtin(spec: &str) -> bool {
     spec.starts_with("node:") || BUILTINS.contains(&spec.split('/').next().unwrap_or(spec))
 }
 
-/// Scans the module `src` at `path` (the extension says how to parse it).
-/// `None` when it does not parse.
 pub(crate) fn scan(path: &str, src: &str) -> Option<LoadCode> {
     let st = SourceType::from_path(path).ok()?;
     let alloc = Allocator::default();
@@ -319,7 +247,6 @@ pub(crate) fn scan(path: &str, src: &str) -> Option<LoadCode> {
         safe_fns: Vec::new(),
         not_inert: None,
     };
-    // What the imports bind.
     for s in &ret.program.body {
         let Statement::ImportDeclaration(d) = s else {
             continue;
@@ -391,8 +318,6 @@ pub(crate) fn scan(path: &str, src: &str) -> Option<LoadCode> {
     })
 }
 
-/// Whether the revisions `base` and `head` of the module at `path` run the same
-/// code when they load (module docs). `false` when it cannot be shown.
 pub(crate) fn same_load(path: &str, base: &str, head: &str) -> bool {
     let (Some(b), Some(h)) = (scan(path, base), scan(path, head)) else {
         return false;
@@ -412,9 +337,6 @@ mod tests {
         }
     }
 
-    /// A helper with a file-relative location, a function that reads files and
-    /// lists directories, a package whose values only the
-    /// function uses.
     const HELPER: &str = r#"import fs from 'node:fs';
 import { Config } from '@acme/sitemap/config';
 
@@ -532,7 +454,6 @@ function segments(dir) {
 
     #[test]
     fn two_revisions_that_run_the_same_code_when_they_load() {
-        // One more line in a function, a changed call, a comment.
         let head = HELPER
             .replace(
                 "out.push(entry.name);",
@@ -540,7 +461,6 @@ function segments(dir) {
             )
             .replace("/** The paths that another app serves. */", "// paths");
         assert!(same_load("m.mjs", HELPER, &head));
-        // The top level changes: another location, another import, a new statement.
         for head in [
             HELPER.replace(
                 "new URL('./', import.meta.url)",
