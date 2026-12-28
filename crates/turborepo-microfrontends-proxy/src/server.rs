@@ -526,7 +526,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_connection_limit_rejects_excess_and_recovers() {
-        let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream = (3000..=9999)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
         let upstream_port = upstream.local_addr().unwrap().port();
         std::thread::spawn(move || {
             use std::io::Write as _;
