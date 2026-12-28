@@ -99,8 +99,6 @@ pub const DEFAULT_EXCLUDE: &[&str] = &[
      config.*",
 ];
 
-/// The fields whose path values this adapter turns into inputs itself
-/// ([`crate::inputs::ConfigValues`]).
 const MODELLED_FIELDS: &[&str] = &[
     "root",
     "test.root",
@@ -113,8 +111,6 @@ const MODELLED_FIELDS: &[&str] = &[
     "test.exclude",
 ];
 
-/// Properties whose values name modules that only report results
-/// ([`crate::inputs::ConfigValues::runner`]): `test.reporters`.
 const REPORTER_FIELDS: &[&str] = &["reporters"];
 
 /// Vite's default `resolve.extensions`.
@@ -124,7 +120,6 @@ pub const DEFAULT_EXTENSIONS: &[&str] = &["mjs", "js", "mts", "ts", "jsx", "tsx"
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Vitest;
 
-/// Known values from `vitest/config` / `vitest/node`.
 fn externals(module: &str, path: &[String]) -> Option<ConfigVal> {
     if !matches!(module, "vitest/config" | "vitest/node" | "vitest") {
         return None;
@@ -241,9 +236,6 @@ impl Framework for Vitest {
     }
 }
 
-/// `expect(x).toMatchFileSnapshot(path)`: the file at `path`, relative to the
-/// test file, is compared with the value (and written when it is missing). A
-/// path that is not a literal names any file.
 fn file_snapshot_inputs(fs: &Fsx, test: &Path, src: &[u8], dialect: Dialect, out: &mut TestInputs) {
     let dir = test.parent().unwrap_or(Path::new("/"));
     for (path, line) in scan::file_snapshots(src, dialect) {
@@ -283,10 +275,7 @@ pub fn env_request(e: &str) -> Option<String> {
     })
 }
 
-/// Loads of one top-level [`load_config`], shared by the recursive project
-/// walk.
 struct LoadSession {
-    /// Configs whose expansion finished, including a cycle or a budget stop.
     done: std::collections::HashMap<PathBuf, FrameworkInputs>,
     loads: usize,
     projects: usize,
@@ -397,7 +386,6 @@ fn load_config_memo(fs: &Fsx, path: &Path) -> FrameworkInputs {
     inputs
 }
 
-/// [`load_config`]; `lists`: whether the config's list of projects is followed.
 fn load_with(fs: &Fsx, path: &Path, lists: bool) -> FrameworkInputs {
     let loaded = jsconfig::load(fs, path, opts());
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -426,7 +414,6 @@ fn load_with(fs: &Fsx, path: &Path, lists: bool) -> FrameworkInputs {
             && !list.is_null()
         {
             let list = match list {
-                // `test.workspace: './vitest.workspace.ts'`.
                 ConfigVal::Str(v) if v.is_known() => {
                     let wp = fsx::join(&dir, v.as_str().unwrap_or(""));
                     let mut fi = load_config(fs, &wp);
@@ -464,7 +451,6 @@ fn add_parent_files(p: &mut Project, parent: &Loaded) {
     }
 }
 
-/// Projects of a workspace list (`defineWorkspace([...])`, `test.projects`).
 fn workspace_projects(
     fs: &Fsx,
     r: &mut Reader<'_>,
@@ -563,7 +549,6 @@ fn workspace_projects(
                 }
             }
             ConfigVal::Obj(_) => {
-                // Inline project, possibly extending a config.
                 let mut cfg = it.clone();
                 let mut extra = Loaded::default();
                 match it.field("extends") {
@@ -644,9 +629,6 @@ fn workspace_projects(
     out
 }
 
-/// Drops a later project with the same config file and root. An inline project
-/// keeps the listing file as its config, so two inline projects in one file
-/// stay.
 fn push_projects(
     out: &mut Vec<Project>,
     projects: Vec<Project>,
@@ -670,8 +652,6 @@ fn is_config_like(p: &Path) -> bool {
     CONFIG_NAMES.contains(&n) || n.contains(".config.") || n.contains("vitest.")
 }
 
-/// Reads an alias value (object or array form) into `out`. `modelled` receives
-/// the byte ranges of the `customResolver` functions that are modelled.
 fn read_aliases(
     r: &mut Reader<'_>,
     field: &str,
@@ -777,8 +757,6 @@ fn strings(r: &mut Reader<'_>, field: &str, v: &ConfigVal) -> Vec<String> {
         .collect()
 }
 
-/// vitest `resolvePath(file, root)`: module resolution from the root, falling
-/// back to a path relative to the root (`setupFiles: 'src/setup.ts'`).
 fn vitest_target(fs: &Fsx, it: &Item, root: &Path) -> Option<crate::inputs::Target> {
     if let Item::Str(s) = it
         && !is_path_request(s)
@@ -789,12 +767,6 @@ fn vitest_target(fs: &Fsx, it: &Item, root: &Path) -> Option<crate::inputs::Targ
     module_target(fs, it, root, root)
 }
 
-/// The env files vite loads when the config is resolved, for `import.meta.env`
-/// (and, with the prefix, `process.env`) of every test: `.env`, `.env.local`,
-/// `.env.test` and `.env.test.local` in `envDir` (the root by default;
-/// `false`: none). The mode of a test run is `test` whatever `mode` the config
-/// sets (vitest 3, 4 and 5); a `--mode` on the command line, which loads the
-/// files of that mode instead, is not seen here.
 fn env_file_inputs(fs: &Fsx, r: &mut Reader<'_>, root: &Path, global: &mut GlobalInputs) {
     let dir = match r.get("envDir") {
         Some(ConfigVal::Bool(false)) => return,
@@ -805,7 +777,6 @@ fn env_file_inputs(fs: &Fsx, r: &mut Reader<'_>, root: &Path, global: &mut Globa
         }
         _ => root.to_path_buf(),
     };
-    // (A `mode` in the config does not change which files a test run loads.)
     let names = [".env", ".env.local", ".env.test", ".env.test.local"];
     for n in names {
         let p = dir.join(n);
@@ -874,7 +845,6 @@ fn build_project(
             from_dir: root.clone(),
         },
     });
-    // Resolution.
     let mut resolution = ResolutionOverrides {
         roots: vec![test_dir.clone()],
         module_directories: vec!["node_modules".into()],
@@ -892,7 +862,6 @@ fn build_project(
             &mut modelled_spans,
         );
     }
-    // Paths the config only hands to the fields read here ([`ConfigValues`]).
     if let Some(cf) = config_file {
         global.values = config_values(
             &r.cfg,
@@ -912,7 +881,6 @@ fn build_project(
             })
             .collect();
     }
-    // Plugins that may redirect imports or serve modules ([`crate::viteplugins`]).
     if let Some(p) = r.get("plugins") {
         let unmodelled = crate::viteplugins::unmodelled(&p);
         if !unmodelled.is_empty() {
@@ -925,10 +893,8 @@ fn build_project(
                 ),
             );
         }
-        // Loader plugins make only the importers of the modules they compile uncertain.
         resolution.loaders = crate::viteplugins::loaders(&p);
     }
-    // Discovery.
     let globs = |r: &mut Reader<'_>, field: &str, default: &[&str]| -> Vec<TestPattern> {
         let gs: Vec<String> = match r.items(field) {
             Some(items) => items
@@ -963,11 +929,6 @@ fn build_project(
         choice: None,
         spec: None,
     };
-    // Whether a module a test replaces with a mock stays unloaded
-    // ([`crate::mocks`]): not when test files share a module registry, when the
-    // tests run in a browser, or when first-party code may be loaded by Node
-    // itself instead of vitest's module runner (externalized dependencies,
-    // preserved symlinks).
     let set = |r: &Reader, field: &str, safe: bool| {
         r.get(field)
             .is_some_and(|v| !matches!(&v, ConfigVal::Null) && v != ConfigVal::Bool(safe))

@@ -204,7 +204,6 @@ pub struct Prerender {
 /// A loaded build output.
 #[derive(Clone, Debug)]
 pub struct NextBuild {
-    /// File access.
     pub(crate) fs: turborepo_trace_core::Fsx,
     /// The dist dir (`.next`).
     pub dist: PathBuf,
@@ -242,7 +241,6 @@ pub struct NextBuild {
     pub warnings: Vec<String>,
 }
 
-/// Top-level directories of the dist dir that are not build output of routes.
 const SKIP_TOP: &[&str] = &[
     "cache",
     "types",
@@ -302,8 +300,6 @@ fn walk(
     }
 }
 
-/// Percent-decodes `%XX` sequences (manifest paths of route groups and dynamic
-/// segments).
 pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -332,19 +328,13 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
-/// A manifest path of a static file as a dist-relative path:
-/// `/_next/static/x.js`, `static/x.js` and (webpack client modules) `x.js`
-/// under `static/chunks`.
 fn static_path(s: &str) -> String {
     let s = s.strip_prefix('/').unwrap_or(s);
     let s = s.strip_prefix("_next/").unwrap_or(s);
     percent_decode(s)
 }
 
-/// The JSON value assigned in a `globalThis.X["key"] = {...};` manifest script.
 pub(crate) fn assigned_json(src: &str) -> Option<Value> {
-    // The last assignment is the manifest; an earlier one initializes the
-    // container.
     let at = src
         .rfind("] = ")
         .map(|i| i + 4)
@@ -509,7 +499,6 @@ impl NextBuild {
         };
         let app_build = self.json_opt("app-build-manifest.json");
 
-        // App Router.
         let app_paths = self.json_opt("server/app-paths-manifest.json");
         let pathnames = self
             .json_opt("app-path-routes-manifest.json")
@@ -634,7 +623,6 @@ impl NextBuild {
             });
         }
 
-        // Pages Router.
         let pages = self.json_opt("server/pages-manifest.json");
         for (pathname, file) in pages
             .as_ref()
@@ -815,8 +803,6 @@ impl NextBuild {
         let fcm = self
             .json_opt("server/functions-config-manifest.json")
             .unwrap_or(Value::Null);
-        // Middleware: an edge entry of the middleware manifest, or a Node entry
-        // (`server/middleware.js`) whose matchers are in the functions config.
         let mut files: Vec<String> = Vec::new();
         let mut matchers: Vec<Value> = Vec::new();
         for (_, m) in edge
@@ -859,7 +845,6 @@ impl NextBuild {
                 fs.extend(t.inside);
                 external = t.external;
             }
-            // Edge instrumentation and middleware chunks.
             let prefix = format!("server/edge-{name}");
             fs.extend(
                 self.files
@@ -939,7 +924,6 @@ impl NextBuild {
     }
 }
 
-/// `to` relative to `from` (both absolute, normalized), with `..` segments.
 fn rel_from(from: &Path, to: &Path) -> String {
     let a: Vec<_> = from.components().collect();
     let b: Vec<_> = to.components().collect();

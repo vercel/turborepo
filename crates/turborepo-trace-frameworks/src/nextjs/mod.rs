@@ -120,7 +120,6 @@ pub struct LoadOptions {
 /// A loaded Next.js app.
 #[derive(Clone, Debug, Serialize)]
 pub struct NextApp {
-    /// File access.
     #[serde(skip)]
     fs: turborepo_trace_core::Fsx,
     /// App root (the directory of `next.config.*` / `package.json`).
@@ -336,7 +335,6 @@ impl NextApp {
                 add(p, why, code, false);
             }
         }
-        // Probes: files whose creation changes every route.
         let mut probes: Vec<PathBuf> = mfe::MIDDLEWARE_NAMES.iter().map(|n| root.join(n)).collect();
         for base in ["instrumentation", "instrumentation-client"] {
             probes.extend(with_exts(root, base));
