@@ -1,8 +1,9 @@
 import semver from "semver";
 import { getNativePackageName } from "./native";
 import {
+  mainReleasePackage,
   nativePackagePrefix,
-  releasePackages,
+  supportingReleasePackages,
   supportedPlatforms
 } from "./config";
 import {
@@ -12,9 +13,6 @@ import {
   type NpmSpawn
 } from "./npm";
 
-// Skipping gets one stopped release out of the way. Several in a row mean
-// publishing keeps failing, and each further attempt would strand another
-// version on npm.
 const MAX_SKIPPED_VERSIONS = 3;
 
 export interface ReleaseStateDependencies {
@@ -22,15 +20,28 @@ export interface ReleaseStateDependencies {
   tagExists: (tag: string) => boolean;
 }
 
-// Every package a release publishes, in publish order. `turbo` is last so an
-// interrupted release never exposes itself through the main package.
-export function releasePackageNames(): Array<string> {
-  return [
-    ...supportedPlatforms.map((platform) =>
+export interface PublishOrder {
+  readonly native: ReadonlyArray<string>;
+  readonly supporting: ReadonlyArray<string>;
+  readonly main: typeof mainReleasePackage.name;
+}
+
+export function publishOrder(): PublishOrder {
+  return {
+    native: supportedPlatforms.map((platform) =>
       getNativePackageName(nativePackagePrefix, platform)
     ),
-    ...releasePackages.map(({ name }) => name)
-  ];
+    supporting: supportingReleasePackages.map(({ name }) => name),
+    main: mainReleasePackage.name
+  };
+}
+
+export function releasePackageNames(): readonly [
+  ...Array<string>,
+  typeof mainReleasePackage.name
+] {
+  const order = publishOrder();
+  return [...order.native, ...order.supporting, order.main];
 }
 
 // Returns undefined when the package has never been published.

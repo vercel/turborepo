@@ -1255,12 +1255,50 @@ done
             Hangup,
         }
 
+        struct PtyRun {
+            group: Option<TaskTreeGuard>,
+            child: Option<PtyTurbo>,
+        }
+
+        impl PtyRun {
+            fn new(child: PtyTurbo) -> Self {
+                let group = TaskTreeGuard::new(pty_pid(&child));
+                Self {
+                    group: Some(group),
+                    child: Some(child),
+                }
+            }
+
+            fn child(&self) -> &PtyTurbo {
+                self.child.as_ref().expect("pty child already finished")
+            }
+
+            fn child_mut(&mut self) -> &mut PtyTurbo {
+                self.child.as_mut().expect("pty child already finished")
+            }
+
+            fn finish_with_status(
+                mut self,
+                timeout: Duration,
+            ) -> (portable_pty::ExitStatus, String) {
+                let child = self.child.take().expect("pty child already finished");
+                let mut group = self.group.take().expect("pty guard already finished");
+                let (status, output) = child.finish_with_status(timeout);
+                group.disarm();
+                (status, output)
+            }
+        }
+
+        impl Drop for PtyRun {
+            fn drop(&mut self) {
+                drop(self.group.take());
+                drop(self.child.take());
+            }
+        }
+
         enum Run {
             Pipes(Option<CapturedProcess>),
-            Pty {
-                group: TaskTreeGuard,
-                child: PtyTurbo,
-            },
+            Pty(PtyRun),
         }
 
         struct Outcome {
@@ -1289,16 +1327,13 @@ done
                     }
                 }
                 let child = spawn_pty_command(builder);
-                Self::Pty {
-                    group: TaskTreeGuard::new(pty_pid(&child)),
-                    child,
-                }
+                Self::Pty(PtyRun::new(child))
             }
 
             fn pid(&self) -> i32 {
                 match self {
                     Self::Pipes(process) => process.as_ref().unwrap().child.id() as i32,
-                    Self::Pty { child, .. } => pty_pid(child),
+                    Self::Pty(pty) => pty_pid(pty.child()),
                 }
             }
 
@@ -1312,7 +1347,7 @@ done
                         );
                         combined_output(&process.finish(EXIT_TIMEOUT))
                     }
-                    Self::Pty { child, .. } => child.transcript(),
+                    Self::Pty(pty) => pty.child().transcript(),
                 };
                 panic!("{message}\n{output}");
             }
@@ -1326,9 +1361,14 @@ done
                         .try_wait()
                         .unwrap()
                         .is_some(),
-                    Self::Pty { child, .. } => {
-                        child.child.as_mut().unwrap().try_wait().unwrap().is_some()
-                    }
+                    Self::Pty(pty) => pty
+                        .child_mut()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .try_wait()
+                        .unwrap()
+                        .is_some(),
                 }
             }
 
@@ -1353,7 +1393,7 @@ done
                 match (stop, self) {
                     (Stop::Term, run) => send_signal(run.pid(), Signal::SIGTERM),
                     (Stop::Hangup, run) => send_signal(run.pid(), Signal::SIGHUP),
-                    (Stop::CtrlC, Self::Pty { child, .. }) => child.send_ctrl_c(),
+                    (Stop::CtrlC, Self::Pty(pty)) => pty.child_mut().send_ctrl_c(),
                     (Stop::CtrlC, run) => send_signal_to_process_group(run.pid(), Signal::SIGINT),
                 }
             }
@@ -1390,9 +1430,8 @@ done
                             streams,
                         }
                     }
-                    Self::Pty { mut group, child } => {
-                        let (status, output) = child.finish_with_status(timeout);
-                        group.disarm();
+                    Self::Pty(pty) => {
+                        let (status, output) = pty.finish_with_status(timeout);
                         assert_eq!(status.signal(), None, "{output}");
                         Outcome {
                             code: status.exit_code() as i32,
