@@ -136,6 +136,7 @@ fn lock_store(root: &Path) -> io::Result<turborepo_tool_install::UserStore> {
     #[cfg(not(test))]
     {
         lock_store_from_candidates(root, &lock_root_candidates())
+            .or_else(|_| turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other))
     }
 }
 
@@ -159,6 +160,11 @@ pub(crate) fn existing_lock_anchor(root: &Path) -> io::Result<Option<std::path::
             {
                 return Ok(Some(store.repo(&root)));
             }
+        }
+        if let Ok(default) = turborepo_tool_install::UserStore::default_root()
+            && let Ok(Some(store)) = turborepo_tool_install::UserStore::existing(&default, &root)
+        {
+            return Ok(Some(store.repo(&root)));
         }
         Ok(None)
     }
