@@ -3,8 +3,8 @@
 //! [`super::discover_workspace`] — the authoritative path — delegates module
 //! membership, module paths, replacements, and internal edges to the `go`
 //! command (`go work edit -json`, `go mod edit -json`, `go mod graph`,
-//! `go list -m all`). That is the only path that produces tasks, edges,
-//! contracts, external resolution, and prune facts.
+//! `go list -e -json=... ./...`, `go list -m all`). That is the only path that
+//! produces tasks, edges, contracts, external resolution, and prune facts.
 //!
 //! Lazy core discovery needs far less to route a selection: *which* Go scopes
 //! exist — their identities, their manifests, the `go-workspace` aggregate,
