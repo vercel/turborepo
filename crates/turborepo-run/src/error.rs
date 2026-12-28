@@ -121,9 +121,17 @@ pub enum Error {
     /// A filter that matched no package in a repository that defines an
     /// ecosystem's workspace root without enabling that ecosystem. `help` is
     /// the ecosystem's own opt-in diagnostic.
-    #[error("No package found with name '{name}' in workspace")]
-    #[diagnostic(help("{help}"))]
-    PackageInDisabledEcosystem { name: String, help: String },
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    PackageInDisabledEcosystem(Box<PackageInDisabledEcosystem>),
+}
+
+#[derive(Debug, Error, Diagnostic)]
+#[error("No package found with name '{name}' in workspace")]
+#[diagnostic(help("{help}"))]
+pub struct PackageInDisabledEcosystem {
+    pub name: String,
+    pub help: String,
 }
 
 impl From<turborepo_config::Error> for Error {
@@ -285,7 +293,7 @@ mod tests {
     #[test]
     fn grouped_error_is_small() {
         assert!(
-            std::mem::size_of::<Error>() <= 128,
+            std::mem::size_of::<Error>() <= 32,
             "run error is {} bytes",
             std::mem::size_of::<Error>()
         );

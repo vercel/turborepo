@@ -430,7 +430,10 @@ impl From<SelectionError> for Error {
         match error {
             SelectionError::Resolution(error) => Error::from(*error),
             SelectionError::PackageInDisabledEcosystem { name, help } => {
-                Error::PackageInDisabledEcosystem { name, help }
+                Error::PackageInDisabledEcosystem(Box::new(crate::PackageInDisabledEcosystem {
+                    name,
+                    help,
+                }))
             }
         }
     }

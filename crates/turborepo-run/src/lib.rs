@@ -76,7 +76,8 @@ use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::TerminalSink;
 
 pub use crate::error::{
-    CacheError, ConfigurationError, Error, ExecutionError, GraphError, IoError, RepositoryError,
+    CacheError, ConfigurationError, Error, ExecutionError, GraphError, IoError,
+    PackageInDisabledEcosystem, RepositoryError,
 };
 use crate::opts::{Opts, RemoteCacheDisabledReason};
 

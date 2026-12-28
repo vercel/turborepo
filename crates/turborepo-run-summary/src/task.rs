@@ -52,14 +52,24 @@ pub struct TaskCacheSummary {
     dirty_hash: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct TaskSummary {
     pub task_id: TaskId<'static>,
     pub task: String,
     pub package: String,
-    #[serde(flatten)]
     pub shared: SharedTaskSummary<TaskId<'static>>,
+}
+
+impl Serialize for TaskSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("TaskSummary", 23)?;
+        state.serialize_field("taskId", &self.task_id)?;
+        state.serialize_field("task", &self.task)?;
+        state.serialize_field("package", &self.package)?;
+        self.shared.serialize_fields(&mut state)?;
+        state.end()
+    }
 }
 
 impl TaskSummaryInfo for TaskSummary {
@@ -68,22 +78,29 @@ impl TaskSummaryInfo for TaskSummary {
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SinglePackageTaskSummary {
     pub task_id: String,
     pub task: String,
-    #[serde(flatten)]
     pub shared: SharedTaskSummary<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for SinglePackageTaskSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SinglePackageTaskSummary", 22)?;
+        state.serialize_field("taskId", &self.task_id)?;
+        state.serialize_field("task", &self.task)?;
+        self.shared.serialize_fields(&mut state)?;
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SharedTaskSummary<T> {
     /// The computed task hash. This is `null` in dry-run output when hashing
     /// is deferred until execution; `hashReason` explains why.
     pub hash: Option<Arc<str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_reason: Option<String>,
     pub inputs: BTreeMap<RelativeUnixPathBuf, String>,
     pub hash_of_external_dependencies: String,
@@ -92,9 +109,7 @@ pub struct SharedTaskSummary<T> {
     pub cli_arguments: Vec<String>,
     pub outputs: Option<Vec<String>>,
     pub excluded_outputs: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     pub dependencies: Vec<T>,
     pub dependents: Vec<T>,
@@ -104,8 +119,56 @@ pub struct SharedTaskSummary<T> {
     pub framework: String,
     pub env_mode: EnvMode,
     pub environment_variables: TaskEnvVarSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<TaskExecutionSummary>,
+}
+
+impl<T: Serialize> SharedTaskSummary<T> {
+    fn serialize_fields<S: serde::ser::SerializeStruct>(
+        &self,
+        state: &mut S,
+    ) -> Result<(), S::Error> {
+        state.serialize_field("hash", &self.hash)?;
+        if let Some(hash_reason) = &self.hash_reason {
+            state.serialize_field("hashReason", hash_reason)?;
+        }
+        state.serialize_field("inputs", &self.inputs)?;
+        state.serialize_field(
+            "hashOfExternalDependencies",
+            &self.hash_of_external_dependencies,
+        )?;
+        state.serialize_field("cache", &self.cache)?;
+        state.serialize_field("command", &self.command)?;
+        state.serialize_field("cliArguments", &self.cli_arguments)?;
+        state.serialize_field("outputs", &self.outputs)?;
+        state.serialize_field("excludedOutputs", &self.excluded_outputs)?;
+        if let Some(log_file) = &self.log_file {
+            state.serialize_field("logFile", log_file)?;
+        }
+        if let Some(directory) = &self.directory {
+            state.serialize_field("directory", directory)?;
+        }
+        state.serialize_field("dependencies", &self.dependencies)?;
+        state.serialize_field("dependents", &self.dependents)?;
+        state.serialize_field("with", &self.with)?;
+        state.serialize_field("resolvedTaskDefinition", &self.resolved_task_definition)?;
+        state.serialize_field("expandedOutputs", &self.expanded_outputs)?;
+        state.serialize_field("framework", &self.framework)?;
+        state.serialize_field("envMode", &self.env_mode)?;
+        state.serialize_field("environmentVariables", &self.environment_variables)?;
+        if let Some(execution) = &self.execution {
+            state.serialize_field("execution", execution)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Serialize> Serialize for SharedTaskSummary<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SharedTaskSummary", 20)?;
+        self.serialize_fields(&mut state)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
