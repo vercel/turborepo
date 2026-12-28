@@ -518,8 +518,8 @@ mod tests {
             facts: vec!["env:{}".to_owned()],
         };
         let rec = extraction_rec(&ex);
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec).unwrap();
-        let archived = rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&bytes).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec).unwrap();
+        let archived = rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&bytes).unwrap();
         let tracer = Tracer::builder()
             .language(turborepo_trace_lang_js::JsLanguage)
             .build()
@@ -600,9 +600,9 @@ mod tests {
         ];
         for (name, spec) in cases {
             let rec = extraction_with_spec(spec.clone());
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec).unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec).unwrap();
             let archived =
-                rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&bytes).unwrap();
+                rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&bytes).unwrap();
             assert!(
                 cached_extraction(archived, &tracer).is_none(),
                 "{name}: expected invalid cache to be rejected"
@@ -622,33 +622,33 @@ mod tests {
             toks.push(SpecTok::Unknown);
             extraction_with_spec(toks)
         };
-        let at_depth = rkyv::to_bytes::<rkyv::rancor::Error>(&nested(MAX_SPEC_DEPTH)).unwrap();
+        let at_depth = rkyv::to_bytes::<rkyv::rancor::Failure>(&nested(MAX_SPEC_DEPTH)).unwrap();
         let archived =
-            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&at_depth).unwrap();
+            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&at_depth).unwrap();
         assert!(cached_extraction(archived, &tracer).is_some());
 
         let past_depth =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&nested(MAX_SPEC_DEPTH + 1)).unwrap();
+            rkyv::to_bytes::<rkyv::rancor::Failure>(&nested(MAX_SPEC_DEPTH + 1)).unwrap();
         let archived =
-            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&past_depth).unwrap();
+            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&past_depth).unwrap();
         assert!(cached_extraction(archived, &tracer).is_none());
 
         let mut at_wide = Vec::with_capacity(MAX_SPEC_TOKENS);
         at_wide.push(SpecTok::Alt((MAX_SPEC_TOKENS - 1) as u32));
         at_wide.resize(MAX_SPEC_TOKENS, SpecTok::Unknown);
         let at_tokens =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&extraction_with_spec(at_wide)).unwrap();
+            rkyv::to_bytes::<rkyv::rancor::Failure>(&extraction_with_spec(at_wide)).unwrap();
         let archived =
-            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&at_tokens).unwrap();
+            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&at_tokens).unwrap();
         assert!(cached_extraction(archived, &tracer).is_some());
 
         let mut wide = Vec::with_capacity(MAX_SPEC_TOKENS + 1);
         wide.push(SpecTok::Alt(MAX_SPEC_TOKENS as u32));
         wide.resize(MAX_SPEC_TOKENS + 1, SpecTok::Unknown);
         let past_tokens =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&extraction_with_spec(wide)).unwrap();
+            rkyv::to_bytes::<rkyv::rancor::Failure>(&extraction_with_spec(wide)).unwrap();
         let archived =
-            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&past_tokens).unwrap();
+            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&past_tokens).unwrap();
         assert!(cached_extraction(archived, &tracer).is_none());
 
         let chunk = MAX_SPEC_TOKENS - 1;
@@ -673,9 +673,9 @@ mod tests {
             diagnostics: Vec::new(),
             facts: Vec::new(),
         };
-        let past_aggregate = rkyv::to_bytes::<rkyv::rancor::Error>(&many).unwrap();
+        let past_aggregate = rkyv::to_bytes::<rkyv::rancor::Failure>(&many).unwrap();
         let archived =
-            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Error>(&past_aggregate).unwrap();
+            rkyv::access::<ArchivedExtractionRec, rkyv::rancor::Failure>(&past_aggregate).unwrap();
         assert!(cached_extraction(archived, &tracer).is_none());
     }
 }

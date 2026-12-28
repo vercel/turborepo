@@ -694,7 +694,7 @@ pub enum ShardError {
 // Invariant: serializing our own types into memory cannot fail.
 #[allow(clippy::expect_used)]
 pub fn encode(shard: &Shard) -> Vec<u8> {
-    let archive = rkyv::to_bytes::<rkyv::rancor::Error>(shard).expect("shard serialization");
+    let archive = rkyv::to_bytes::<rkyv::rancor::Failure>(shard).expect("shard serialization");
     let mut out = Vec::with_capacity(HEADER + archive.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -756,7 +756,7 @@ impl LoadedShard {
     // Invariant: the archive was validated when the shard was opened.
     #[allow(clippy::expect_used)]
     pub fn to_owned(&self) -> Shard {
-        rkyv::deserialize::<Shard, rkyv::rancor::Error>(self.get()).expect("validated shard")
+        rkyv::deserialize::<Shard, rkyv::rancor::Failure>(self.get()).expect("validated shard")
     }
 
     /// Archive size in bytes.
@@ -809,7 +809,7 @@ fn check(bytes: &[u8], name: &str) -> Result<std::ops::Range<usize>, ShardError>
 /// for it: it only detects damage, and anyone who can write a store file (a
 /// commit that adds `.turbo/trace`, a cache entry) can recompute it.
 fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
-    let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
+    let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Failure>(&s.buf[s.start..s.end])
         .map_err(|e| ShardError::Archive(name.into(), e.to_string()))?;
     check_refs(shard).map_err(|e| ShardError::Archive(name.into(), e))?;
     Ok(s)

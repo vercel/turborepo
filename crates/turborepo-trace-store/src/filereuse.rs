@@ -719,10 +719,10 @@ pub(crate) fn plan(
 #[allow(clippy::expect_used)]
 pub(crate) fn pending(old: &ArchivedShard, fi: u32, file_ix: &HashMap<&str, u32>) -> PendingFile {
     let mut rec: FileRec =
-        rkyv::deserialize::<FileRec, rkyv::rancor::Error>(&old.files[fi as usize])
+        rkyv::deserialize::<FileRec, rkyv::rancor::Failure>(&old.files[fi as usize])
             .expect("validated shard");
     let own = |a: &crate::shard::ArchivedProbeRec| -> ProbeRec {
-        rkyv::deserialize::<ProbeRec, rkyv::rancor::Error>(a).expect("validated shard")
+        rkyv::deserialize::<ProbeRec, rkyv::rancor::Failure>(a).expect("validated shard")
     };
     let refs = std::mem::take(&mut rec.refs)
         .into_iter()
@@ -788,7 +788,7 @@ pub(crate) fn pending(old: &ArchivedShard, fi: u32, file_ix: &HashMap<&str, u32>
         .links
         .iter()
         .map(|&i| {
-            rkyv::deserialize::<LinkRec, rkyv::rancor::Error>(&old.obs.links[i as usize])
+            rkyv::deserialize::<LinkRec, rkyv::rancor::Failure>(&old.obs.links[i as usize])
                 .expect("validated shard")
         })
         .collect();
@@ -825,7 +825,7 @@ pub(crate) fn key_set(old: &ArchivedShard, i: u32) -> crate::build::KeyRecords {
         g.probes
             .iter()
             .map(|i| {
-                rkyv::deserialize::<ProbeRec, rkyv::rancor::Error>(
+                rkyv::deserialize::<ProbeRec, rkyv::rancor::Failure>(
                     &old.probes[i.to_native() as usize],
                 )
                 .expect("validated shard")
@@ -850,7 +850,7 @@ pub(crate) fn key_set(old: &ArchivedShard, i: u32) -> crate::build::KeyRecords {
         .links
         .iter()
         .map(|i| {
-            rkyv::deserialize::<LinkRec, rkyv::rancor::Error>(
+            rkyv::deserialize::<LinkRec, rkyv::rancor::Failure>(
                 &old.obs.links[i.to_native() as usize],
             )
             .expect("validated shard")

@@ -144,7 +144,7 @@ impl HashCache {
         {
             let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len() - 8);
             buf.extend_from_slice(&bytes[8..]);
-            if let Ok(t) = rkyv::access::<ArchivedTable, rkyv::rancor::Error>(&buf) {
+            if let Ok(t) = rkyv::access::<ArchivedTable, rkyv::rancor::Failure>(&buf) {
                 let entries = t.entries.as_slice();
                 let shard: Vec<u8> = entries
                     .par_iter()
@@ -283,7 +283,7 @@ impl HashCache {
             .map(|(p, s, h)| (p.to_string_lossy().into_owned(), s, split(h)))
             .collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&Table { entries })
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&Table { entries })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;

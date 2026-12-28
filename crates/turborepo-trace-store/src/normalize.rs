@@ -1276,9 +1276,9 @@ mod tests {
         assert_eq!(t.probes.len(), 3);
 
         // Expansion covers every collapsed path.
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&t.probes).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&t.probes).unwrap();
         let arch =
-            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
         let mut all = Vec::new();
         for p in arch.iter() {
             expand_probe(p, &mut all);
@@ -1353,9 +1353,9 @@ mod tests {
                 name: "@s/n".into(),
                 suffixes: Vec::new(),
             })];
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec).unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec).unwrap();
             let arch =
-                rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+                rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
             let mut out = Vec::new();
             expand_above(&arch[0], &mut out);
             out
@@ -1379,9 +1379,9 @@ mod tests {
             name: "@types/absent".into(),
             suffixes: Vec::new(),
         })];
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec).unwrap();
         let arch =
-            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
         let mut guards = Vec::new();
         expand_guards(&arch[0], &mut guards);
         assert_eq!(
@@ -1480,17 +1480,17 @@ mod tests {
         };
         // Package `p`: `src` has three ancestors inside the repository (`src`, the
         // package, the root).
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec(3)).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec(3)).unwrap();
         let ok =
-            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
         assert!(walkups_ok("p", ok));
         let mut paths = vec!["kept".into()];
         expand_probe(&ok[0], &mut paths);
         assert_eq!(paths[0], "kept");
         assert!(paths.iter().any(|p| p == "src/node_modules/react.js"));
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec(4)).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&rec(4)).unwrap();
         let deep =
-            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
         assert!(!walkups_ok("p", deep));
         let mut kept = vec!["kept".into()];
         expand_probe(&deep[0], &mut kept);
@@ -1504,9 +1504,9 @@ mod tests {
             name: "react".into(),
             suffixes: Vec::new(),
         })];
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad).unwrap();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Failure>(&bad).unwrap();
         let bad =
-            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Failure>(&bytes).unwrap();
         assert!(!walkups_ok("p", bad));
         let mut kept = vec!["kept".into()];
         expand_probe(&bad[0], &mut kept);
