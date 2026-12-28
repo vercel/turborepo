@@ -523,7 +523,7 @@ pub(crate) fn effects(
                 (true, false, true) => "the old contents do not parse",
                 (true, true, true) => "changed",
             };
-            if eco == "npm" && (old.is_none() || new.is_none()) {
+            if eco == "npm" && (new.is_none() || (git.is_some() && old.is_none())) {
                 n += all_first.len();
                 fx.unscoped_packages.extend_from_slice(&all_first);
             }
