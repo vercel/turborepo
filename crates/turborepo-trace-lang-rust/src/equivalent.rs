@@ -1,0 +1,305 @@
+//! Runtime equivalence for Rust files: ignore formatting, comments, and
+//! simple doc prose; keep tokens, runnable doctests, and macro-visible
+//! doc comments. Malformed or position-sensitive files never match.
+
+use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
+
+/// Compare compiler inputs, not raw file contents. Readers that consume bytes
+/// (including `include_str!`) must still be invalidated separately.
+pub fn runtime_equivalent(before: &str, after: &str) -> bool {
+    let Some(old) = analyze(before) else {
+        return false;
+    };
+    analyze(after).is_some_and(|new| old == new)
+}
+
+#[derive(PartialEq)]
+struct Source<'a> {
+    tokens: Vec<(&'a [u8], bool)>,
+    docs: Vec<(usize, &'a str)>,
+}
+
+fn analyze(src: &str) -> Option<Source<'_>> {
+    let bytes = src.as_bytes();
+    let (mut tokens, mut issues, mut docs) = (Vec::new(), Vec::new(), Vec::new());
+    tokenize_with_comments(bytes, &mut tokens, &mut issues, |next, span| {
+        let comment = &src[span];
+        if comment.starts_with("//!")
+            || comment.starts_with("/*!")
+            || (comment.starts_with("///") && !comment.starts_with("////"))
+            || (comment.starts_with("/**") && !comment.starts_with("/***") && comment != "/**/")
+        {
+            docs.push((next, comment));
+        }
+    });
+    if !issues.is_empty() || !balanced(&tokens) || sensitive(bytes, &tokens) {
+        return None;
+    }
+    // Rustdoc joins attributes across comments and other attributes. Avoid
+    // guessing which item a derive, proc macro or code block belongs to.
+    if !docs.is_empty()
+        && !docs.iter().any(|(_, comment)| possible_code(comment))
+        && !macro_attrs(bytes, &tokens)
+    {
+        let calls = macro_calls(&tokens);
+        docs.retain(|(next, _)| {
+            calls
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(next))
+        });
+    }
+    let code = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, token)| {
+            // Joining punctuation can change the operator, even when the lexer
+            // emits the same single-byte tokens. Preserve literal suffixes too.
+            let joint = tokens.get(i + 1).is_some_and(|next| {
+                if next.start != token.end {
+                    return false;
+                }
+                match (token.kind, next.kind) {
+                    (TokKind::Punct(a), TokKind::Punct(b)) => {
+                        let delimiters = b"()[]{};,";
+                        !delimiters.contains(&a) && !delimiters.contains(&b)
+                    }
+                    (TokKind::Num | TokKind::Str(_) | TokKind::Char, TokKind::Ident)
+                    | (TokKind::Num, TokKind::Punct(b'.'))
+                    | (TokKind::Punct(b'.'), TokKind::Num) => true,
+                    _ => false,
+                }
+            });
+            (&bytes[token.start as usize..token.end as usize], joint)
+        })
+        .collect();
+    Some(Source { tokens: code, docs })
+}
+
+fn possible_code(comment: &str) -> bool {
+    let body = &comment[3..];
+    body.lines().any(|line| {
+        line.contains("```")
+            || line.contains("~~~")
+            || line.starts_with("    ")
+            || line.trim_start_matches(' ').starts_with('\t')
+    })
+}
+
+fn balanced(t: &[Tok]) -> bool {
+    let mut st = Vec::new();
+    for x in t {
+        match x.kind {
+            TokKind::Punct(b'(') => st.push(b')'),
+            TokKind::Punct(b'[') => st.push(b']'),
+            TokKind::Punct(b'{') => st.push(b'}'),
+            TokKind::Punct(b @ (b')' | b']' | b'}')) if st.pop() != Some(b) => return false,
+            _ => {}
+        }
+    }
+    st.is_empty()
+}
+
+fn sensitive(src: &[u8], t: &[Tok]) -> bool {
+    let w = |i: usize| {
+        t.get(i)
+            .filter(|x| x.kind == TokKind::Ident)
+            .map(|x| x.bytes(src))
+    };
+    t.iter().enumerate().any(|(i, x)| {
+        (x.kind == TokKind::Ident && x.bytes(src) == b"track_caller")
+            || (matches!(w(i), Some(b"line") | Some(b"column"))
+                && t.get(i + 1).is_some_and(|y| y.is_punct(b'!'))
+                && !t
+                    .get(i + 2)
+                    .is_some_and(|y| y.is_punct(b'=') && t[i + 1].end == y.start))
+            || (w(i) == Some(b"Location")
+                && t.get(i + 1).is_some_and(|y| y.is_punct(b':'))
+                && t.get(i + 2).is_some_and(|y| y.is_punct(b':'))
+                && w(i + 3) == Some(b"caller"))
+    })
+}
+
+fn macro_calls(t: &[Tok]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut end = 0;
+    for i in 1..t.len().saturating_sub(1) {
+        if i <= end {
+            continue;
+        }
+        if t[i].is_punct(b'!') && matches!(t[i - 1].kind, TokKind::Ident | TokKind::RawIdent) {
+            let open =
+                i + 1 + usize::from(matches!(t[i + 1].kind, TokKind::Ident | TokKind::RawIdent));
+            if !matches!(
+                t.get(open).map(|t| t.kind),
+                Some(TokKind::Punct(b'(' | b'[' | b'{'))
+            ) {
+                continue;
+            }
+            let c = BRACKETS
+                .close_from(open, t.len(), |k| t[k].kind)
+                .unwrap_or(t.len() - 1);
+            out.push((i + 2, c));
+            end = c;
+        }
+    }
+    out
+}
+
+const BUILTINS: &str = concat!(
+    "allow warn deny forbid expect cfg repr inline cold track_caller must_use deprecated ",
+    "non_exhaustive test bench ignore should_panic path macro_export macro_use no_mangle ",
+    "export_name link_section used link link_name global_allocator panic_handler ",
+    "proc_macro proc_macro_derive proc_macro_attribute feature no_std no_main crate_name ",
+    "crate_type windows_subsystem target_feature automatically_derived coverage naked optimize ",
+    "start lang unsafe",
+);
+const DERIVES: &str = "Clone Copy Debug Default Eq Hash Ord PartialEq PartialOrd std core alloc";
+
+fn has_word(s: &str, w: &str) -> bool {
+    s.split_whitespace().any(|x| x == w)
+}
+
+fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize) -> bool {
+    let mut i = start;
+    if t.get(i).is_some_and(|x| x.is_punct(b':')) {
+        i += 2;
+    }
+    let Some(x) = t.get(i).filter(|_| i < end) else {
+        return false;
+    };
+    if !matches!(x.kind, TokKind::Ident | TokKind::RawIdent) {
+        return false;
+    }
+    let n = std::str::from_utf8(x.bytes(src)).unwrap_or("");
+    if matches!(n, "clippy" | "rustfmt" | "diagnostic" | "rustdoc") {
+        return false;
+    }
+    if n == "derive" {
+        if !t.get(i + 1).is_some_and(|x| x.is_punct(b'(')) {
+            return false;
+        }
+        let close = BRACKETS
+            .close_from(i + 1, end, |k| t[k].kind)
+            .unwrap_or(end);
+        return (i + 2..close).any(|k| {
+            matches!(t[k].kind, TokKind::Ident | TokKind::RawIdent)
+                && !has_word(DERIVES, std::str::from_utf8(t[k].bytes(src)).unwrap_or(""))
+        });
+    }
+    if n == "cfg_attr" {
+        return true;
+    }
+    !(has_word(BUILTINS, n) || n.starts_with("rustc_"))
+}
+
+fn macro_attrs(src: &[u8], t: &[Tok]) -> bool {
+    for i in 0..t.len() {
+        if !t[i].is_punct(b'#') {
+            continue;
+        }
+        let inner = t.get(i + 1).is_some_and(|x| x.is_punct(b'!'));
+        let open = i + 1 + usize::from(inner);
+        if !t.get(open).is_some_and(|x| x.is_punct(b'[')) {
+            continue;
+        }
+        let close = BRACKETS
+            .close_from(open, t.len(), |k| t[k].kind)
+            .unwrap_or(t.len() - 1);
+        if attr_visible(src, t, open + 1, close) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_equivalent;
+
+    #[test]
+    fn comments_formatting_and_removed_prose_are_inert() {
+        let before =
+            "//! Module prose.\nfn f( ) { // hi\n let x = 1; /* there */ x + 2 }\n//\n/**/\n";
+        let after = "fn f() {\n    let x = 1;\n    x + 2\n}\n";
+        assert!(runtime_equivalent(before, after));
+        assert!(runtime_equivalent("fn f(){}", "fn f() {}\n"));
+        assert!(runtime_equivalent(
+            "/* a /* b */ c */ fn f() {}",
+            "fn f() {}"
+        ));
+    }
+
+    #[test]
+    fn tokens_strings_and_joint_punctuation_are_preserved() {
+        assert!(!runtime_equivalent(
+            "const S: &str = \"a b\";",
+            "const S: &str = \"ab\";"
+        ));
+        assert!(!runtime_equivalent(
+            "const S: &str = \"// x\";",
+            "const S: &str = \"\";"
+        ));
+        assert!(!runtime_equivalent("fn f(){a::b();}", "fn f(){a : : b();}"));
+        assert!(!runtime_equivalent("fn f(){a->b;}", "fn f(){a - > b;}"));
+        assert!(!runtime_equivalent("fn f(){a&&b;}", "fn f(){a & & b;}"));
+        assert!(runtime_equivalent(
+            "fn f(){ let s = r#\"a\"#; let c = '\\''; }",
+            "fn f(){let s=r#\"a\"#;let c='\\'';}"
+        ));
+    }
+
+    #[test]
+    fn runnable_doctests_and_macro_visible_docs_are_preserved() {
+        assert!(!runtime_equivalent(
+            "/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\nfn f() {}\n",
+            "fn f() {}\n"
+        ));
+        assert!(!runtime_equivalent(
+            "/// ```ignore\n/// x\n/// ```\nfn f() {}\n",
+            "fn f() {}\n"
+        ));
+        assert!(!runtime_equivalent(
+            "/// Example:\n///\n///     panic!();\nfn f() {}",
+            "fn f() {}"
+        ));
+        assert!(!runtime_equivalent("m!{/// old\nfn f(){}}", "m!{fn f(){}}"));
+        assert!(!runtime_equivalent(
+            "#[derive(MyDerive)]\n/// old\nstruct S;\n",
+            "#[derive(MyDerive)]\n/// new\nstruct S;\n"
+        ));
+        assert!(!runtime_equivalent(
+            "#[my_attr]\n/// old\nfn f() {}\n",
+            "#[my_attr]\n/// new\nfn f() {}\n"
+        ));
+        assert!(runtime_equivalent(
+            "#[derive(Debug)]\n/// old\nstruct S;\n",
+            "#[derive(Debug)]\n/// new\nstruct S;\n"
+        ));
+        assert!(!runtime_equivalent(
+            "m! { /// old\n fn f() {} }",
+            "m! { /// new\n fn f() {} }"
+        ));
+    }
+
+    #[test]
+    fn malformed_and_position_sensitive_sources_are_rejected() {
+        assert!(!runtime_equivalent("fn f() {}", "fn f() {"));
+        assert!(!runtime_equivalent("/* x", "/* x"));
+        assert!(!runtime_equivalent(
+            "const S: &str = \"x;",
+            "const S: &str = \"x;"
+        ));
+        assert!(!runtime_equivalent(
+            "fn f() { let x = line!(); }",
+            "fn f() {\n    let x = line!();\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "fn f() { let x = Location::caller(); }",
+            "fn f() { let x = Location::caller(); }"
+        ));
+        assert!(!runtime_equivalent(
+            "#[track_caller]\nfn f() {}",
+            "#[track_caller]\nfn f() {}"
+        ));
+    }
+}

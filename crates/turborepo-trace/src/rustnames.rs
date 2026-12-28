@@ -4,20 +4,21 @@ use turborepo_trace_graph::{Engine, GraphView, NodeId, NodeSet, RefKind};
 use turborepo_trace_store::Graph;
 
 #[cfg(feature = "rust")]
-pub(crate) fn scope_test_edits<V: GraphView>(
+pub(crate) fn scope_source_edits<V: GraphView>(
     root: &std::path::Path,
     engine: &Engine<'_, V>,
     base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
-    use turborepo_trace_graph::ChangeKind;
-    use turborepo_trace_lang_rust::names::only_test_module_changed;
+    use turborepo_trace_graph::{ChangeKind, SourceEdit};
+    use turborepo_trace_lang_rust::names::{only_test_module_changed, runtime_equivalent};
 
     let g = engine.graph();
     let Some(read_base) = base.reader() else {
         return;
     };
+    let links = base.links_at_base();
     let mut remaining = MAX_CONFIG_FILE_BYTES;
     let mut candidates = Vec::new();
     for c in &changes.files {
@@ -28,15 +29,16 @@ pub(crate) fn scope_test_edits<V: GraphView>(
         let Some(n) = g.node_by_path(path) else {
             continue;
         };
+        if links.iter().any(|link| link == path) {
+            continue;
+        }
         let Ok(text) = read_regular_file_bounded(root.join(path), remaining) else {
             continue;
         };
         remaining -= text.len() as u64;
-        if text.contains("#[cfg(test)]") {
-            candidates.push((path, n, text));
-            if candidates.len() == 64 {
-                break;
-            }
+        candidates.push((path, n, text));
+        if candidates.len() == 512 {
+            break;
         }
     }
     let paths: Vec<_> = candidates.iter().map(|(path, _, _)| *path).collect();
@@ -48,13 +50,21 @@ pub(crate) fn scope_test_edits<V: GraphView>(
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
         };
-        if old.len() as u64 > MAX_CONFIG_FILE_BYTES || !only_test_module_changed(&old, &text) {
+        if old.len() as u64 > MAX_CONFIG_FILE_BYTES {
             continue;
         }
+        let effect = if old != text && runtime_equivalent(&old, &text) {
+            SourceEdit::Text
+        } else if only_test_module_changed(&old, &text) {
+            SourceEdit::Tests
+        } else {
+            continue;
+        };
+        changes.source_edits.insert(n, effect);
         changes.spared.push((path.to_owned(), vec![n]));
         let (readers, attrs) = engine.reverse().neighbors(n);
         for (&reader, attr) in readers.iter().zip(attrs) {
-            if attr.kind() == RefKind::Embed && attr.is_test() {
+            if effect == SourceEdit::Tests && attr.kind() == RefKind::Embed && attr.is_test() {
                 continue;
             }
             if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
@@ -66,7 +76,6 @@ pub(crate) fn scope_test_edits<V: GraphView>(
                 ));
             }
         }
-        changes.test_only.insert(n);
     }
 }
 

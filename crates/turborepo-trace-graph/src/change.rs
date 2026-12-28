@@ -141,9 +141,18 @@ pub struct ChangeSet {
     /// node, probes, scopes, memberships, its other readers) is seeded as
     /// without this.
     pub spared: Vec<(String, Vec<NodeId>)>,
-    /// Modified Rust files whose edits are restricted to their own test
-    /// build. Other causes reaching the same nodes still propagate normally.
-    pub test_only: std::collections::BTreeSet<NodeId>,
+    /// Narrow the initial cause only. Other changes reaching the same node
+    /// still propagate through it normally.
+    pub source_edits: std::collections::BTreeMap<NodeId, SourceEdit>,
+}
+
+/// What changed after the language plugin compared both revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceEdit {
+    /// Only readers of the original bytes can observe the difference.
+    Text,
+    /// The test build also observes the difference, but production does not.
+    Tests,
 }
 
 /// A package changed for some importers only (see [`ChangeSet::scoped`]).
@@ -205,6 +214,7 @@ impl ChangeSet {
         self.scoped.extend(other.scoped);
         self.seeds.extend(other.seeds);
         self.type_seeds.extend(other.type_seeds);
+        self.source_edits.extend(other.source_edits);
     }
 
     /// Parses `git diff --name-status` output (tab- or space-separated). `A`,

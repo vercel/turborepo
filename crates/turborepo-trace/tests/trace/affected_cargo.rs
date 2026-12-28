@@ -311,6 +311,41 @@ fn changing_a_members_features_also_selects_other_consumers() {
 }
 
 #[test]
+fn source_text_edits_reach_byte_readers_but_not_linkers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let lib = "crates/lib-a/src/lib.rs";
+    let app = "crates/app/src/main.rs";
+    write(&root, lib, "pub fn greeting() -> u32 { 1 }\n");
+    commit(&root, "base");
+    change(&root, lib, "// prose\n");
+    assert_eq!(selected(&root), Some(BTreeMap::new()));
+    change(
+        &root,
+        app,
+        "#[test] fn value() { assert_eq!(lib_a::greeting(), 1); }\n",
+    );
+    let app_only = Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)]));
+    assert_eq!(selected(&root), app_only);
+    change(
+        &root,
+        app,
+        r#"const INPUT: &str = include_str!("../../lib-a/src/lib.rs");"#,
+    );
+    commit(&root, "read the source as data");
+    change(&root, lib, "// more prose\n");
+    assert_eq!(selected(&root), app_only);
+    write(&root, lib, "pub fn greeting() -> u32 { 2 }\n");
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "lib-a"]
+    );
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(
@@ -324,7 +359,7 @@ fn an_example_does_not_disable_narrowing() {
     );
     write(&root, "crates/lib-a/examples/demo.rs", "fn main() {}\n");
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -472,7 +507,7 @@ fn a_library_without_a_test_harness_still_narrows_its_doctests() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -497,7 +532,7 @@ fn a_non_doctestable_library_is_not_a_test_root() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)])),
@@ -519,7 +554,7 @@ fn a_proc_macro_library_keeps_its_doctests() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -596,7 +631,7 @@ fn a_sibling_lib_root_runs_the_whole_workspace_test() {
             commit(&root, "base");
             for (rel, text) in [
                 (".config/nextest.toml", "# changed\n"),
-                ("crates/shared/src/helper.rs", "// changed\n"),
+                ("crates/shared/src/helper.rs", "const _: () = ();\n"),
             ] {
                 change(&root, rel, text);
                 assert_eq!(
@@ -642,8 +677,8 @@ fn a_sibling_test_root_runs_the_whole_workspace_test() {
         commit(&root, "base");
         for (rel, text) in [
             (".config/nextest.toml", "# changed\n"),
-            ("crates/shared/tests/common/mod.rs", "// changed\n"),
-            ("crates/lib-a/src/lib.rs", "// changed\n"),
+            ("crates/shared/tests/common/mod.rs", "const _: () = ();\n"),
+            ("crates/lib-a/src/lib.rs", "const _: () = ();\n"),
         ] {
             change(&root, rel, text);
             assert_eq!(

@@ -156,6 +156,15 @@ fn utf8_len(b: u8) -> usize {
 /// Tokenizes `src` into `out` (cleared first) and reports unterminated
 /// constructs.
 pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
+    tokenize_with_comments(src, out, issues, |_, _| {});
+}
+
+pub(crate) fn tokenize_with_comments(
+    src: &[u8],
+    out: &mut Vec<Tok>,
+    issues: &mut Vec<LexIssue>,
+    mut comment: impl FnMut(usize, std::ops::Range<usize>),
+) {
     out.clear();
     let n = src.len();
     let mut i = 0usize;
@@ -188,7 +197,9 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
         }
         match b {
             b'/' if src.get(i + 1) == Some(&b'/') => {
+                let start = i;
                 i = memchr(b'\n', &src[i..]).map_or(n, |p| i + p);
+                comment(out.len(), start..i);
             }
             b'/' if src.get(i + 1) == Some(&b'*') => {
                 let start = i;
@@ -210,6 +221,7 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
                                 depth -= 1;
                                 i = j + 2;
                                 if depth == 0 {
+                                    comment(out.len(), start..i);
                                     break;
                                 }
                             } else if src[j] == b'/' && src.get(j + 1) == Some(&b'*') {
