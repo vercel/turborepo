@@ -3858,21 +3858,18 @@ mod test {
                 Settings::default().follow_links(),
             );
 
-            match result {
-                Ok(paths) => {
-                    let found: Vec<String> = paths
-                        .into_iter()
-                        .map(|p: AbsoluteSystemPathBuf| root.anchor(p).unwrap().to_string())
-                        .collect();
-                    assert!(
-                        found.contains(
-                            &"packages/real-pkg/package.json"
-                                .replace('/', std::path::MAIN_SEPARATOR_STR)
-                        ),
-                        "should still find the real package despite cycle, got: {found:?}"
-                    );
-                }
-                Err(_) => {}
+            if let Ok(paths) = result {
+                let found: Vec<String> = paths
+                    .into_iter()
+                    .map(|p: AbsoluteSystemPathBuf| root.anchor(p).unwrap().to_string())
+                    .collect();
+                assert!(
+                    found.contains(
+                        &"packages/real-pkg/package.json"
+                            .replace('/', std::path::MAIN_SEPARATOR_STR)
+                    ),
+                    "should still find the real package despite cycle, got: {found:?}"
+                );
             }
         }
 
