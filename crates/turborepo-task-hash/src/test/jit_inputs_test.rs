@@ -111,6 +111,8 @@ async fn jit_inputs_are_hashed_after_dependency_files_are_materialized() {
     let first =
         calculate_deferred_task_hash(&first_hasher, &repo_root, &graph, &task_id, &definition);
 
+    // This file represents output produced by a dependency before the task's
+    // deferred JIT inputs are hashed.
     write_file(&repo_root, "app", "src/generated/schema.txt", "schema-v2\n");
     let second_hasher = task_hasher_with_file_inputs(
         &repo_root,
@@ -203,6 +205,7 @@ async fn descendants_hash_with_resolved_jit_dependency_and_pre_dependency_startu
     )
     .unwrap();
 
+    // Simulate the dependency finishing after startup inputs were snapshotted.
     write_file(&repo_root, "app", ".generated/done.txt", "done\n");
     write_file(&repo_root, "app", "marker.txt", "after\n");
     let first = hash_jit_dependency_and_startup_descendant(
@@ -215,6 +218,9 @@ async fn descendants_hash_with_resolved_jit_dependency_and_pre_dependency_startu
         first_build_inputs,
     );
 
+    // A later run observes the same startup marker before the dependency
+    // executes. The dependency may rewrite it again, but the descendant's
+    // hash uses the startup snapshot and the resolved JIT dependency hash.
     write_file(&repo_root, "app", "marker.txt", "before\n");
     let second_build_inputs = file_hashes_for_inputs(
         &SCM::new(&repo_root),

@@ -8,8 +8,12 @@ use turborepo_types::{TaskCommandOverride, TaskDefinition, UIMode};
 
 use crate::{Built, TaskGraph, TaskNode};
 
+/// Maximum number of individual validation errors retained by
+/// [`TaskGraph::validate`].
 const MAX_VALIDATION_ERRORS: usize = 50;
 
+/// Maximum aggregate byte size of owned string fields retained across
+/// validation errors before truncating.
 const MAX_VALIDATION_ERROR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, Diagnostic, PartialEq, PartialOrd, Eq, Ord)]
@@ -188,7 +192,14 @@ impl TaskGraph<Built, TaskDefinition> {
                 TaskNode::Root => None,
                 TaskNode::Task(task) => Some(task),
             })
-            .filter(|task| task_has_command(self, package_graph, task))
+            .filter(|task| {
+                // Ask the native-task catalog whether the task resolves to a
+                // runnable command — the same authority execution uses. A
+                // resolved `command` override is authoritative in both
+                // directions: an argv executes even where the catalog defines
+                // nothing, and an opt-out never executes even where it does.
+                task_has_command(self, package_graph, task)
+            })
             .map(ToString::to_string)
             .collect()
     }
@@ -235,6 +246,8 @@ impl TaskGraph<Built, TaskDefinition> {
             }
         }
 
+        // there must always be at least one concurrency 'slot' available for
+        // non-persistent tasks otherwise we get race conditions
         if !validation_errors.is_truncated()
             && will_execute_tasks
             && persistent_count >= concurrency
@@ -263,6 +276,7 @@ impl TaskGraph<Built, TaskDefinition> {
             .node_weight(node_index)
             .expect("graph should contain weight for node index");
         let TaskNode::Task(task_id) = task_node else {
+            // No need to check the root node if that's where we are.
             return Ok(false);
         };
 
@@ -275,6 +289,7 @@ impl TaskGraph<Built, TaskDefinition> {
                 .node_weight(dep_index)
                 .expect("index comes from iterating the graph and must be present");
             let TaskNode::Task(dep_id) = dep_node else {
+                // No need to check the root node
                 continue;
             };
 
@@ -307,6 +322,7 @@ impl TaskGraph<Built, TaskDefinition> {
             }
         }
 
+        // check if the package for the task defines an executable native task
         let package_name = PackageName::from(task_id.package().to_string());
         let Some(_context) = package_graph.package_task_context(&package_name) else {
             return Err(ValidateError::MissingPackageJson {
@@ -324,11 +340,14 @@ impl TaskGraph<Built, TaskDefinition> {
     }
 }
 
+// Validates that UI is setup if any interactive tasks will be executed
 fn validate_interactive(
     engine: &TaskGraph<Built, TaskDefinition>,
     ui_mode: UIMode,
     validation_errors: &mut ValidationErrors,
 ) {
+    // If experimental_ui is being used, then we don't need check for interactive
+    // tasks
     if matches!(ui_mode, UIMode::Tui) {
         return;
     }
@@ -344,6 +363,8 @@ fn validate_interactive(
         return;
     }
 
+    // Retain the lexicographically smallest interactive task IDs so capped
+    // diagnostics do not depend on HashMap iteration order.
     let mut smallest = BinaryHeap::with_capacity(remaining.min(engine.task_definitions().len()));
     let mut overflowed = false;
     for (task, definition) in engine.task_definitions() {
@@ -427,9 +448,14 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_tasks_with_command_asks_toolchains() {
+        // The TUI task list must come from the same authority execution
+        // uses: the package's toolchain. JS packages resolve via
+        // package.json scripts; Cargo packages resolve via the toolchain's
+        // verb tables — no scripts anywhere.
         let tmp = tempfile::TempDir::with_prefix("tasks_with_command").unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
 
+        // A minimal Cargo workspace with one binary crate.
         root.join_component("Cargo.toml")
             .create_with_contents(
                 "[workspace]\nmembers = [\"crates/*\"]\nresolver = \
@@ -456,9 +482,13 @@ mod test {
 
         let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
         for (package, task) in [
+            // JS package with a build script (the fixture gives "a" one).
             ("a", "build"),
+            // JS package without any scripts.
             ("c", "build"),
+            // The synthetic Cargo workspace package.
             ("acme", "test"),
+            // A binary crate.
             ("my-crate", "build"),
         ] {
             let task_id = TaskId::new(package, task);
@@ -476,6 +506,8 @@ mod test {
 
         let mut tasks = engine.tasks_with_command(&graph);
         tasks.sort();
+        // "c#build" is absent: no script defines it. Both Cargo tasks are
+        // present without any package.json involvement.
         assert_eq!(tasks, vec!["a#build", "acme#test", "my-crate#build"]);
     }
 
@@ -522,10 +554,17 @@ mod test {
 
     #[tokio::test]
     async fn issue_4291() {
+        // we had an issue where our engine validation would reject running persistent
+        // tasks if the number of _total packages_ exceeded the concurrency limit,
+        // rather than the number of package that had that task. in this test, we
+        // set up a workspace with three packages, two of which have a persistent build
+        // task. we expect concurrency limit 1 to fail, but 2 and 3 to pass.
+
         let tmp = tempfile::TempDir::with_prefix("issue_4291").unwrap();
 
         let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
+        // add two packages with a persistent build task
         for package in ["a", "b"] {
             let task_id = TaskId::new(package, "build");
             engine.get_index(&task_id);
@@ -548,18 +587,23 @@ mod test {
 
         let graph = graph_builder.build().await.unwrap();
 
+        // if our limit is less than, it should fail
         engine
             .validate(&graph, 1, UIMode::Stream, true)
             .expect_err("not enough");
 
+        // if our limit is less than, it should fail
         engine
             .validate(&graph, 2, UIMode::Stream, true)
             .expect_err("not enough");
 
+        // we have two persistent tasks, and a slot for all other tasks, so this should
+        // pass
         engine
             .validate(&graph, 3, UIMode::Stream, true)
             .expect("ok");
 
+        // if our limit is greater, then it should pass
         engine
             .validate(&graph, 4, UIMode::Stream, true)
             .expect("ok");
@@ -571,6 +615,7 @@ mod test {
 
         let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
+        // add two packages with a persistent build task
         for package in ["a", "b"] {
             let task_id = TaskId::new(package, "build");
             engine.get_index(&task_id);
@@ -604,6 +649,7 @@ mod test {
 
         let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
+        // add two packages with a persistent build task
         for package in ["a", "b"] {
             let task_id = TaskId::new(package, "build");
             engine.get_index(&task_id);
@@ -867,6 +913,9 @@ mod test {
         .await
         .unwrap();
 
+        // Each error owns "a#dev" (5) + "a#task_N" (8) + "turbo.json" (10) = 23
+        // bytes, so a 32-byte budget retains the first error and omits the
+        // rest.
         let errors = engine
             .validate_with_limits(&graph, 10, UIMode::Stream, false, 10, 32)
             .expect_err("persistent dependencies should be rejected");

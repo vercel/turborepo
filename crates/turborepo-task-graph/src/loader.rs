@@ -1,3 +1,8 @@
+//! Trait abstraction for TurboJson loading.
+//!
+//! This trait allows the engine to be decoupled from the concrete
+//! TurboJsonLoader implementation in turborepo-run.
+
 use turborepo_repository::package_graph::PackageName;
 use turborepo_turbo_json::TurboJson;
 
@@ -15,6 +20,7 @@ pub trait TurboJsonLoader {
     fn load(&self, package: &PackageName) -> Result<Option<&TurboJson>, BuilderError>;
 }
 
+/// Adapts the engine loader to the chain resolver's missing-config boundary.
 pub(crate) struct ChainLoaderAdapter<'a, L: TurboJsonLoader>(pub(crate) &'a L);
 
 impl<'a, L: TurboJsonLoader> turborepo_turbo_json::ChainLoader<'a> for ChainLoaderAdapter<'a, L> {

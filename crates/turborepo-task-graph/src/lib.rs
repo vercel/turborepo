@@ -4,6 +4,9 @@
 //! monorepo. It handles task graph construction, dependency resolution, and
 //! parallel execution.
 #![allow(clippy::disallowed_macros)]
+// Engine builder errors retain rich diagnostics across 29 production functions.
+// Keep the shared error shape rather than adding a separate allocation at each
+// failure or scattering per-function lint attributes across the builder.
 #![allow(clippy::result_large_err)]
 
 pub mod affected;
@@ -94,6 +97,10 @@ impl From<TaskId<'static>> for TaskNode {
     }
 }
 
+/// Dense membership for graph node indices.
+///
+/// A graph can have sparse node indices after removals, so this is sized with
+/// `Graph::node_bound()` rather than its live node count.
 #[derive(Debug)]
 struct NodeMembership {
     members: Vec<bool>,
@@ -247,6 +254,8 @@ impl<T: TaskDefinitionInfo + Default + Clone> TaskGraph<Building, T> {
     }
 
     pub fn add_task_location(&mut self, task_id: TaskId<'static>, location: Spanned<()>) {
+        // If we don't have the location stored,
+        // or if the location stored is empty, we add it to the map.
         let has_location = self
             .task_locations
             .get(&task_id)
@@ -257,6 +266,7 @@ impl<T: TaskDefinitionInfo + Default + Clone> TaskGraph<Building, T> {
         }
     }
 
+    // Seals the task graph from being mutated
     pub fn seal(self) -> TaskGraph<Built, T> {
         let TaskGraph {
             task_graph,
@@ -327,6 +337,12 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
         self.matching_dependency_output_producers(task_id, [selector], &dependencies)
     }
 
+    /// Returns the tasks in `dependencies` that any of `selectors` matches,
+    /// each one once and sorted.
+    ///
+    /// Selectors are deduplicated and matches accumulate into a set, so a
+    /// selector repeated in the configuration cannot multiply the work or the
+    /// memory resolution takes.
     pub(crate) fn matching_dependency_output_producers<'a>(
         &self,
         task_id: &TaskId<'static>,
@@ -526,6 +542,7 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
 
         let original_task_count = self.task_graph.node_count().saturating_sub(1);
 
+        // Forward DFS only: find the filtered tasks + transitive dependencies.
         let mut reachable = NodeMembership::for_graph(&self.task_graph);
         reachable.insert(self.root_index);
         depth_first_search(&self.task_graph, entrypoint_indices, |event| {
@@ -561,7 +578,11 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
         self.prune_to_reachable(&retained, false)
     }
 
+    /// Computes the full reachable set from seed nodes: reverse DFS for
+    /// transitive dependents, then forward DFS for transitive dependencies.
+    /// Root is always included so `prune_to_reachable` can recover it.
     fn reachable_closure(&self, entrypoint_indices: Vec<NodeIndex>) -> NodeMembership {
+        // Reverse DFS: find transitive dependents (downstream consumers).
         let mut reachable = NodeMembership::for_graph(&self.task_graph);
         reachable.insert(self.root_index);
         depth_first_search(Reversed(&self.task_graph), entrypoint_indices, |event| {
@@ -570,6 +591,9 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
             }
         });
 
+        // Forward DFS: find transitive dependencies (upstream tasks needed as
+        // cache hits). Root is excluded as a seed since it has no outgoing
+        // edges in the forward direction.
         let forward_seeds: Vec<_> = reachable.iter().filter(|&n| n != self.root_index).collect();
         depth_first_search(&self.task_graph, forward_seeds, |event| {
             if let DfsEvent::Discover(n, _) = event {
@@ -580,7 +604,11 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
         reachable
     }
 
+    /// Computes the watch-mode reachable set from changed package task nodes:
+    /// reverse DFS for transitive dependents, then forward traversal for only
+    /// cacheable transitive dependencies.
     fn watch_reachable_closure(&self, entrypoint_indices: Vec<NodeIndex>) -> NodeMembership {
+        // Reverse DFS: find transitive dependents (downstream consumers).
         let mut reachable = NodeMembership::for_graph(&self.task_graph);
         reachable.insert(self.root_index);
         depth_first_search(Reversed(&self.task_graph), entrypoint_indices, |event| {
@@ -619,6 +647,13 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
             .is_some_and(|def| def.cache())
     }
 
+    /// Prunes the engine graph to only nodes in `reachable` and rebuilds all
+    /// metadata (`task_lookup`, `root_index`, `task_definitions`,
+    /// `task_locations`, `package_tasks`, `has_non_interruptible_tasks`).
+    ///
+    /// When `exclude_non_interruptible_persistent` is true, persistent
+    /// non-interruptible tasks are also filtered out even if reachable (used
+    /// by watch mode).
     fn prune_to_reachable(
         mut self,
         reachable: &NodeMembership,
@@ -643,6 +678,8 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
             |_, _| Some(()),
         );
 
+        // Rebuild all metadata from the pruned graph. root_index is recovered
+        // during the task_lookup rebuild to avoid a separate linear scan.
         let mut new_root_index = None;
         let task_lookup = pruned_graph
             .node_indices()
@@ -718,12 +755,14 @@ impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
         &self,
         packages: &HashSet<PackageName>,
     ) -> HashSet<&TaskNode> {
+        // Collect all task indices belonging to the changed packages
         let starting_indices = packages
             .iter()
             .filter_map(|pkg| self.package_tasks.get(pkg))
             .flatten()
             .copied();
 
+        // Single batched DFS traversal to find all transitive dependents
         turborepo_graph_utils::transitive_closure(
             &self.task_graph,
             starting_indices,
@@ -864,6 +903,9 @@ fn dependency_output_selector_matches(
     }
 }
 
+// Implement EngineInfo for TaskGraph<Built, TaskDefinition> to allow use with
+// turborepo-run-summary. This implementation provides access to task
+// definitions and dependency information needed for run summaries.
 impl EngineInfo for TaskGraph<Built, TaskDefinition> {
     type TaskIter<'a> = std::iter::FilterMap<
         std::vec::IntoIter<&'a TaskNode>,
@@ -906,12 +948,14 @@ impl fmt::Display for TaskNode {
     }
 }
 
+// Warning that comes from the execution of the task
 #[derive(Debug, Clone)]
 pub struct TaskWarning {
     task_id: String,
     missing_platform_env: Vec<String>,
 }
 
+// Error that comes from the execution of the task
 #[derive(Debug, Error, Clone)]
 #[error("{task_id}: {cause}")]
 pub struct TaskError {
@@ -922,6 +966,7 @@ pub struct TaskError {
 #[derive(Debug, Error, Clone)]
 pub enum TaskErrorCause {
     #[error("unable to spawn child process: {msg}")]
+    // We eagerly serialize this in order to allow us to implement clone
     Spawn { msg: String },
     #[error("command {command} exited ({exit_code})")]
     Exit { command: String, exit_code: i32 },
@@ -1014,6 +1059,8 @@ mod affected_tasks_tests {
 
     use super::*;
 
+    /// Builds a linear chain: a#build ← b#build ← c#build
+    /// (b depends on a, c depends on b)
     fn build_linear_engine() -> TaskGraph {
         let mut engine: TaskGraph<Building> = TaskGraph::new();
 
@@ -1029,6 +1076,7 @@ mod affected_tasks_tests {
         engine.add_definition(b.clone(), TaskInfo::default());
         engine.add_definition(c.clone(), TaskInfo::default());
 
+        // b depends on a, c depends on b
         engine.task_graph_mut().add_edge(b_idx, a_idx, ());
         engine.task_graph_mut().add_edge(c_idx, b_idx, ());
 
@@ -1074,6 +1122,8 @@ mod affected_tasks_tests {
         assert_eq!(closure, pruned_ids);
     }
 
+    /// Builds the issue #13347 shape: app#dev depends on pkg#dev, where the
+    /// package task is non-cacheable and the app task is persistent.
     fn build_watch_dev_engine() -> TaskGraph<Built, TaskDefinition> {
         let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let pkg = TaskId::new("pkg", "dev");
@@ -1165,6 +1215,9 @@ mod affected_tasks_tests {
         let affected: HashSet<_> = [TaskId::new("c", "build")].into_iter().collect();
         let engine = engine.retain_affected_tasks(&affected);
 
+        // c is affected, but c depends on b which depends on a.
+        // All three must survive so the executor can run the full
+        // dependency chain (a and b will be cache hits).
         let ids = task_ids_set(&engine);
         assert_eq!(
             ids.len(),
@@ -1182,6 +1235,8 @@ mod affected_tasks_tests {
         let affected: HashSet<_> = [TaskId::new("b", "build")].into_iter().collect();
         let engine = engine.retain_affected_tasks(&affected);
 
+        // b is affected. c depends on b (dependent, needs re-run).
+        // b depends on a (dependency, needed for execution as a cache hit).
         let ids = task_ids_set(&engine);
         assert_eq!(ids.len(), 3, "deps + dependents should survive: {ids:?}");
         assert!(ids.contains(&TaskId::new("a", "build")));
@@ -1213,6 +1268,7 @@ mod affected_tasks_tests {
         let affected: HashSet<_> = [TaskId::new("a", "build")].into_iter().collect();
         let engine = engine.retain_affected_tasks(&affected);
 
+        // a and b survive (a affected, b depends on a). x is unrelated and pruned.
         assert!(engine.task_definition(&TaskId::new("a", "build")).is_some());
         assert!(engine.task_definition(&TaskId::new("b", "build")).is_some());
         assert!(
@@ -1298,6 +1354,8 @@ mod affected_tasks_tests {
         );
     }
 
+    /// Diamond graph: a → b, a → c, b → d, c → d
+    /// Tests that multi-path reachability is handled correctly.
     #[test]
     fn diamond_graph_affected_at_root() {
         let mut engine: TaskGraph<Building> = TaskGraph::new();
@@ -1317,6 +1375,7 @@ mod affected_tasks_tests {
         engine.add_definition(c.clone(), TaskInfo::default());
         engine.add_definition(d.clone(), TaskInfo::default());
 
+        // b depends on a, c depends on a, d depends on b and c
         engine.task_graph_mut().add_edge(b_idx, a_idx, ());
         engine.task_graph_mut().add_edge(c_idx, a_idx, ());
         engine.task_graph_mut().add_edge(d_idx, b_idx, ());
@@ -1361,6 +1420,9 @@ mod affected_tasks_tests {
         engine.connect_to_root(&a);
 
         let engine = engine.seal();
+        // b is affected. d depends on b (dependent). b depends on a (dependency).
+        // d also depends on c which depends on a. All four must survive so d's
+        // full dependency diamond can execute.
         let affected: HashSet<_> = [TaskId::new("b", "build")].into_iter().collect();
         let engine = engine.retain_affected_tasks(&affected);
 
@@ -1379,12 +1441,19 @@ mod affected_tasks_tests {
         let engine = engine.retain_affected_tasks(&affected);
         let ids_first = task_ids_set(&engine);
 
+        // Second call with same affected set should be idempotent.
         let engine = engine.retain_affected_tasks(&affected);
         let ids_second = task_ids_set(&engine);
 
         assert_eq!(ids_first, ids_second, "retain should be idempotent");
     }
 
+    /// Regression test for https://github.com/vercel/turborepo/issues/12512
+    ///
+    /// When an app's source changes and it has a ^build dependency on a lib,
+    /// the lib's build task must remain in the graph even though the lib's
+    /// inputs didn't change. Without it, the executor can't restore the
+    /// lib's cached output before the app tries to consume it.
     #[test]
     fn affected_app_retains_lib_dependency() {
         let mut engine: TaskGraph<Building> = TaskGraph::new();
@@ -1398,11 +1467,13 @@ mod affected_tasks_tests {
         engine.add_definition(lib_build.clone(), TaskInfo::default());
         engine.add_definition(app_build.clone(), TaskInfo::default());
 
+        // web#build depends on common#build (^build)
         engine.task_graph_mut().add_edge(app_idx, lib_idx, ());
         engine.connect_to_root(&lib_build);
 
         let engine = engine.seal();
 
+        // Only web's source changed — common is not directly affected.
         let affected: HashSet<_> = [TaskId::new("web", "build")].into_iter().collect();
         let engine = engine.retain_affected_tasks(&affected);
 
@@ -1471,6 +1542,9 @@ mod affected_tasks_tests {
 
     #[test]
     fn tasks_impacted_by_packages_batches_transitive_dependents() {
+        // Graph structure:
+        //   a:build  <--  b:build  <--  c:build
+        //   a:test       b:test        c:test
         let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
 
         let a_build = TaskId::new("a", "build");

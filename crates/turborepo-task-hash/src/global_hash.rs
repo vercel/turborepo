@@ -92,6 +92,10 @@ pub struct GlobalFileHashInputs {
     pub global_hashable_env_vars: DetailedMap,
 }
 
+/// Collects global file hash inputs (globwalk, file hashing, env vars).
+/// This is the expensive I/O-bound portion of global hash computation and
+/// can be run concurrently with package file hashing and internal deps
+/// hashing since it has no dependencies on those results.
 #[expect(clippy::too_many_arguments)]
 #[expect(
     clippy::result_large_err,
@@ -99,7 +103,12 @@ pub struct GlobalFileHashInputs {
 )]
 pub fn collect_global_file_hash_inputs(
     root_path: &AbsoluteSystemPath,
+    // Absent for a pure Cargo workspace: there is no JavaScript package
+    // manager to enumerate workspace exclusions for `globalDependencies`.
     package_manager: Option<&JsPackageManager>,
+    // When JavaScript resolution is unavailable, hash the resolution
+    // definition sources (typically the lockfile path) and root package.json
+    // instead of folding lockfile contents into the external fingerprint.
     resolution_file_fallback: &[AbsoluteSystemPathBuf],
     global_file_dependencies: &[String],
     env_at_execution_start: &EnvironmentVariableMap,
@@ -167,9 +176,15 @@ fn collect_global_deps(
     if global_file_dependencies.is_empty() {
         return Ok(HashSet::new());
     }
+    // Workspace globs exclude nested packages' files from root-level global
+    // dependency globs. A pure Cargo workspace has no JavaScript package
+    // manager to enumerate them, so the user's globalDependencies globs apply
+    // as written.
     let workspace_exclusions = match package_manager {
         Some(package_manager) => match package_manager.get_workspace_globs(root_path, repo_files) {
             Ok(globs) => globs.raw_exclusions,
+            // If we hit a missing workspaces error, we could be in single package mode
+            // so we should just use the default globs
             Err(package_manager::Error::Workspace(_)) => {
                 package_manager.get_default_exclusions().collect()
             }
@@ -198,6 +213,14 @@ fn collect_global_deps(
         .iter()
         .map(|i| ValidatedGlob::from_str(i))
         .collect::<Result<Vec<_>, _>>()?;
+    // This is a bit of a hack to ensure that we don't crash
+    // when given an absolute path on Windows. We don't support
+    // absolute paths, but the ':' from the drive letter will also
+    // fail to compile to a glob. We already know we aren't going to
+    // get anything good, and we've already logged a warning, but we
+    // can modify the glob so it compiles. This is similar to the old
+    // behavior, which tacked it on to the end of the base path unmodified,
+    // and then would produce no files.
     #[cfg(windows)]
     let inclusions: Vec<ValidatedGlob> = global_file_dependencies
         .iter()
@@ -243,6 +266,7 @@ impl GlobalInputs {
         global_cache_key: String,
         config: GlobalConfig<'_>,
     ) -> Self {
+        // Loose mode removes the pass-throughs from hash consideration.
         let pass_through_env = match config.env_mode {
             EnvMode::Loose => None,
             EnvMode::Strict => config.pass_through_env.map(|env| env.to_vec()),
@@ -332,11 +356,15 @@ mod tests {
 
     #[test]
     fn test_absolute_path() {
+        // We don't technically support absolute paths in global deps,
+        // but we shouldn't crash. We already print out a warning.
+        // Send an absolute path through and verify that we don't crash.
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path())
             .unwrap()
             .to_realpath()
             .unwrap();
+        // Always default included, so it has to exist
         root.join_component("package.json")
             .create_with_contents("{}")
             .unwrap();
@@ -360,9 +388,18 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Global dependency collection should not yield any folders when walking
+    /// since turbo does not consider changes to folders when evaluating
+    /// hashes, only to files
     #[test]
     fn test_collect_only_yields_files() {
         let tmp = tempfile::tempdir().unwrap();
+
+        // add some files
+        //   - package.json
+        //   - src/index.js
+        //   - src/index.test.js
+        //   - empty-folder/
 
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let src = root.join_component("src");
@@ -391,6 +428,7 @@ mod tests {
         )
         .unwrap();
 
+        // should not yield the root folder itself, src, or empty-folder
         assert_eq!(results.len(), 3, "{:?}", results);
     }
 
@@ -429,6 +467,8 @@ mod tests {
         )
     }
 
+    /// The hash and the environment tasks inherit read one collected value, so
+    /// a loose run drops the pass-throughs from both.
     #[test]
     fn loose_mode_drops_pass_through_env_from_the_hash_and_the_task_env() {
         let root_engines = root_engines();
@@ -464,6 +504,8 @@ mod tests {
             Some(&"1".to_string()),
             "strict mode passes SECRET through to tasks"
         );
+        // Compared against a strict run that declares no pass-throughs, so the
+        // env mode is the same in both and only the declaration differs.
         assert_ne!(
             strict.calculate_global_hashes(),
             global_inputs(EnvMode::Strict, None, &root_engines).calculate_global_hashes(),
@@ -471,6 +513,8 @@ mod tests {
         );
     }
 
+    /// Root engines reach the hash from the one collection the run makes, so a
+    /// root that declares none hashes without them.
     #[test]
     fn root_engines_change_the_global_hash() {
         let declared = global_inputs(EnvMode::Strict, None, &root_engines());

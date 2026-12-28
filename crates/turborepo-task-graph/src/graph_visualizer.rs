@@ -1,3 +1,14 @@
+//! Graph visualization output for task graphs.
+//!
+//! This module provides functionality to render task graphs in various formats:
+//! - DOT format (Graphviz)
+//! - SVG (rendered natively via layout-rs)
+//! - Mermaid format
+//! - HTML with embedded Viz.js
+//!
+//! The `write_graph` function orchestrates graph output based on `GraphOpts`,
+//! supporting stdout, file output, and graphviz binary execution.
+
 use std::{
     fs::OpenOptions,
     io::{self, Write},
@@ -248,6 +259,7 @@ fn render_svg<T: TaskDefinitionInfo + Clone>(
 
     let default_look = StyleAttr::simple();
 
+    // Build nodes, mapping petgraph NodeIndex -> layout-rs NodeHandle
     let mut handle_map = std::collections::HashMap::new();
     for idx in task_graph.node_indices() {
         let node = &task_graph[idx];
@@ -263,6 +275,7 @@ fn render_svg<T: TaskDefinitionInfo + Clone>(
         handle_map.insert(idx, handle);
     }
 
+    // Build edges
     for edge in task_graph.edge_references() {
         let src = handle_map[&edge.source()];
         let dst = handle_map[&edge.target()];
@@ -270,6 +283,7 @@ fn render_svg<T: TaskDefinitionInfo + Clone>(
         vg.add_edge(arrow, src, dst);
     }
 
+    // Compute layout and render to SVG
     let mut backend = SVGWriter::new();
     vg.do_it(false, false, false, &mut backend);
     let svg_content = backend.finalize();

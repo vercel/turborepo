@@ -34,6 +34,7 @@ fn render_graph<N>(
             .ok_or_else(|| io::Error::other("node index should exist in graph"))
     };
 
+    // These are hardcoded writes from the Go side that we just copy
     writer.write_all(GRAPH_PRELUDE.as_bytes())?;
 
     let mut edges = graph
