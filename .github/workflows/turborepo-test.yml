@@ -140,7 +140,7 @@ jobs:
 
   js_tests:
     needs: release-pr
-    if: github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-tests == 'true'
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-tests == 'true' }}
     permissions:
       contents: read
       id-token: write
@@ -180,7 +180,7 @@ jobs:
       # For the OIDC token exchanged for a Remote Cache access token.
       id-token: write
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true'
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true' }}
     env:
       TURBO_CACHE: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'remote:rw' || 'local:rw' }}
     steps:
@@ -421,7 +421,7 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true'
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -461,7 +461,7 @@ jobs:
   js_native_packages:
     name: "@turbo/repository (${{ matrix.os.name }}, Node 22/24/26)"
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true'
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true' }}
     timeout-minutes: 25
     runs-on: ${{ matrix.os.runner }}
     strategy:
