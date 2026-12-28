@@ -99,8 +99,6 @@ pub fn spelled_prefixes<'a>(sites: impl IntoIterator<Item = &'a Site>) -> Vec<Pr
     prefixes
 }
 
-/// What the scan knows of an app's middleware, for mapping the targets of links
-/// and redirects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MiddlewareFacts {
     /// The prefixes its rewrites spell ([`spelled_prefixes`]).
@@ -112,7 +110,6 @@ pub(crate) struct MiddlewareFacts {
 }
 
 impl MiddlewareFacts {
-    /// From the sites the middleware's module closure reaches.
     pub(crate) fn of(sites: &[&Site]) -> MiddlewareFacts {
         MiddlewareFacts {
             prefixes: spelled_prefixes(sites.iter().copied()),
@@ -130,14 +127,6 @@ pub(crate) fn rel_path(root: &Path, p: &Path) -> String {
         .into_owned()
 }
 
-/// Maps one URL pattern to targets: `(targets, wide)` ([`MappedSite::wide`]).
-///
-/// The target of a link or a redirect is requested like a URL a spec names, so
-/// the app's middleware runs for it too. When it does, the routes behind a
-/// prefix are targets as well: behind the prefixes its rewrites spell, and
-/// behind up to [`MAX_PREFIX`] leading dynamic segments
-/// ([`Matcher::behind_prefix`]); not for a path that names a static route as it
-/// is.
 fn map_url(
     app: &NextApp,
     m: &Matcher<'_>,
@@ -177,14 +166,10 @@ fn map_url(
             };
             return (vec![t], Vec::new());
         }
-        // A static asset: no code runs.
         Outcome::Public(_) => return (Vec::new(), Vec::new()),
         Outcome::Routes | Outcome::NotFound => {}
     }
     let mut ids: Vec<&String> = mm.candidates.iter().chain(&mm.routes).collect();
-    // Same refinements as `select::resolve_sites`: a literal segment that names a
-    // static route directory goes there, and a data request targets a handler
-    // (a page only when the URL names it by a static segment).
     if !nav && mm.via.is_empty() {
         let mut prefix: Vec<&String> = Vec::new();
         for (i, seg) in u.segs.iter().enumerate() {
@@ -234,8 +219,6 @@ fn map_url(
             out.push(t);
         }
     }
-    // A page request: the middleware that runs for the path can rewrite it behind a
-    // prefix.
     if matches!(kind, InvokeKind::Navigation | InvokeKind::Redirect)
         && mm.ambiguities.contains(&Ambiguity::Middleware)
     {
@@ -278,8 +261,6 @@ fn map_url(
             pattern,
         });
     } else if out.is_empty() {
-        // No route of this app serves it: a backend behind the same origin (platform
-        // rewrites), or a 404.
         out.push(Target::External {
             origin: String::new(),
             pattern,
@@ -299,7 +280,6 @@ pub fn map_sites(
     map_sites_kept(app, sites, trpc, opts, &vec![true; sites.len()], &mw)
 }
 
-/// [`map_sites`] for the sites with `keep` set; the others get no targets.
 pub(crate) fn map_sites_kept(
     app: &NextApp,
     sites: &[Site],
@@ -375,8 +355,6 @@ pub(crate) fn map_sites_kept(
                 SiteTarget::Unknown(r) => push(Target::Unknown(r.clone()), None),
             }
         }
-        // A route that another alternative of the site targets by precedence is not
-        // wide.
         wide.retain(|(t, _)| !targets.iter().any(|(x, _)| x == t));
         out.push(MappedSite {
             site: i,
@@ -387,9 +365,6 @@ pub(crate) fn map_sites_kept(
     out
 }
 
-/// The literal prefix of a pattern that is a prefix glued to an unknown path:
-/// every segment known except the last, which is known text followed by an
-/// unknown part, and an open tail (`/api*/**` from `/api${path}`).
 fn open_prefix(u: &UrlPat) -> Option<Vec<String>> {
     if !u.open_tail || matches!(u.origin, Origin::Absolute(_)) {
         return None;
@@ -453,8 +428,6 @@ pub(crate) fn percentile(sorted: &[usize], p: f64) -> usize {
     sorted[i.min(sorted.len() - 1)]
 }
 
-/// What the routes and the middleware of an app reach over module edges: what
-/// is mapped.
 pub(crate) struct Reached {
     /// Per site: some route (or the middleware) reaches its file.
     pub sites: Vec<bool>,
@@ -464,8 +437,6 @@ pub(crate) struct Reached {
     pub middleware: MiddlewareFacts,
 }
 
-/// Sites with their mapped targets, and the handler routes each URL-like string
-/// matches.
 pub(crate) struct Prepared {
     /// Per site.
     pub mapped: Vec<MappedSite>,
@@ -474,7 +445,6 @@ pub(crate) struct Prepared {
     pub string_routes: Vec<Vec<String>>,
 }
 
-/// Maps the sites and the URL-like strings to targets.
 pub(crate) fn prepare(
     app: &NextApp,
     sites: &[Site],
@@ -485,10 +455,6 @@ pub(crate) fn prepare(
 ) -> Prepared {
     let (keep_sites, keep_strings) = (&reached.sites, &reached.strings);
     let mut mapped = map_sites_kept(app, sites, trpc, opts, keep_sites, &reached.middleware);
-    // A pattern that is a prefix glued to an unknown path (`/api${path}`: a wrapper
-    // that adds a prefix, called with an unknown URL) is an unknown target too;
-    // under the bound it reaches the routes of `prefix + s` for the URL-like
-    // strings `s` of the closure.
     let mut prefixes: Vec<Vec<String>> = vec![Vec::new()];
     if opts.bound_unknown {
         for (i, site) in sites.iter().enumerate() {
@@ -515,8 +481,6 @@ pub(crate) fn prepare(
             }
         }
     }
-    // URL-like strings: the handler routes each one matches (alone, and after each
-    // prefix).
     let string_routes: Vec<Vec<String>> = {
         let m = app.matcher().with_context(opts.context.clone());
         let keys: HashMap<&str, (String, &Route)> = app
@@ -535,8 +499,6 @@ pub(crate) fn prepare(
         let own = [opts.context.host.clone()];
         let no_mw = MiddlewareFacts::default();
         let mut cache: HashMap<UrlPat, Vec<String>> = HashMap::new();
-        // Handlers by their first segment: a string that overlaps no handler and that
-        // no rule rewrites matches none, without asking the matcher.
         let mut by_first: HashMap<&str, Vec<&Route>> = HashMap::new();
         let mut dynamic_first: Vec<&Route> = Vec::new();
         for r in app

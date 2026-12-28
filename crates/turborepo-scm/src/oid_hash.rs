@@ -112,8 +112,6 @@ mod tests {
         use turbopath::RelativeUnixPathBuf;
         use turborepo_hash::{FileHashes, TurboHash};
 
-        // The paths and hex values of `turborepo-hash`'s `file_hashes` case,
-        // which pins the same key for the same input.
         let mut files = vec![
             (
                 RelativeUnixPathBuf::new("a").unwrap(),

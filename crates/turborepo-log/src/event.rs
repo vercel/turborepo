@@ -54,7 +54,6 @@ fn sanitize_control_chars(
 
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            // ESC — consume the full ANSI escape sequence.
             match chars.peek().copied() {
                 Some('[') => {
                     // CSI: ESC [ <params> <final byte 0x40..=0x7E per ECMA-48>
@@ -91,18 +90,15 @@ fn sanitize_control_chars(
                 }
                 // Fe (0x40-0x5F), Fp (0x30-0x3F), Fs (0x60-0x7E):
                 // two-character escape sequences. CSI '[' and OSC ']'
-                // are already matched above.
                 Some(c2) if ('0'..='~').contains(&c2) => {
                     chars.next();
                 }
-                _ => {} // Standalone ESC
+                _ => {}
             }
             continue;
         }
 
         // C1 CSI (U+009B): single-byte equivalent of ESC [.
-        // Strip the introducer and consume parameter/final bytes
-        // the same way as the ESC [ branch above.
         if c == '\u{009b}' {
             for c in chars.by_ref() {
                 if ('@'..='~').contains(&c) {
@@ -112,7 +108,6 @@ fn sanitize_control_chars(
             continue;
         }
 
-        // Strip ASCII C0, DEL, and Unicode C1 control characters.
         if c.is_control() {
             if preserve_newlines && c == '\n' {
                 result.push(c);
@@ -911,8 +906,6 @@ mod tests {
 
     #[test]
     fn value_list_holds_only_scalars() {
-        // Value::List(Vec<Scalar>) prevents nesting at the type level.
-        // This test verifies the flat-list contract at runtime.
         let list = Value::from(vec!["a", "b"]);
         match list {
             Value::List(items) => {
@@ -930,7 +923,6 @@ mod tests {
             Source::turbo(Subsystem::Cache),
             "hello\x1b[31mworld\x00".to_string(),
         );
-        // ANSI preserved for terminal rendering, NUL stripped
         assert_eq!(event.message, "hello\x1b[31mworld");
     }
 
@@ -1130,7 +1122,6 @@ mod tests {
 
     #[test]
     fn strip_fp_escape_cursor_save() {
-        // ESC 7 = DECSC (cursor save), Fp range 0x30-0x3F
         assert_eq!(
             strip_control_chars("before\x1b7after", true).as_ref(),
             "beforeafter"
@@ -1139,7 +1130,6 @@ mod tests {
 
     #[test]
     fn strip_fs_escape_ris() {
-        // ESC c = RIS (Reset to Initial State), Fs range 0x60-0x7E
         assert_eq!(
             strip_control_chars("before\x1bcafter", true).as_ref(),
             "beforeafter"

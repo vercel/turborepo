@@ -177,7 +177,6 @@ fn config_dir_from_parts(
 
         let raw = PathBuf::from(dir);
 
-        // Resolve to absolute path if necessary
         let abs = if raw.is_absolute() {
             raw
         } else {
@@ -260,7 +259,6 @@ mod tests {
         assert!(result.is_ok());
         let path = result.unwrap();
         assert!(path.is_some());
-        // Verify it was resolved to an absolute path
         assert!(path.unwrap().as_path().is_absolute());
     }
 
@@ -379,8 +377,6 @@ mod tests {
 
     #[test]
     fn test_normalize_override_value_absolute() {
-        // Build the absolute path from components so the test does not depend
-        // on a literal separator, on either platform.
         let base = if cfg!(windows) {
             PathBuf::from("C:\\repo")
         } else {
@@ -401,7 +397,6 @@ mod tests {
     #[test]
     fn test_normalize_override_value_unset_or_empty() {
         assert!(normalize_override_value(None).is_none());
-        // Empty resolves against cwd, matching the previous startup normalizer.
         let expected_cwd = AbsoluteSystemPathBuf::cwd().unwrap().as_str().to_owned();
         assert_eq!(
             normalize_override_value(Some(String::new())),
@@ -418,14 +413,12 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        // Test that the Error enum formats correctly
         let error = Error::ConfigDirNotFound;
         assert_eq!(error.to_string(), "Config directory not found.");
     }
 
     #[test]
     fn test_error_debug() {
-        // Test that the Error enum can be debug formatted
         let error = Error::ConfigDirNotFound;
         let debug_str = format!("{:?}", error);
         assert!(debug_str.contains("ConfigDirNotFound"));

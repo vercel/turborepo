@@ -1,5 +1,3 @@
-// Windows Job Object wrapper for process tree cleanup.
-//
 // On Windows, killing a process does not cascade to its children. This is
 // especially problematic with ConPTY, which spawns `conhost.exe` as a sibling
 // process. By assigning each child to a Job Object configured with
@@ -106,7 +104,6 @@ impl JobObject {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // Dropping the job on error closes the handle.
         let job = Self { handle };
         job.set_limit_flags(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         Ok(job)
@@ -310,8 +307,6 @@ fn descendant_processes(
         }
     }
 
-    // Re-snapshot after candidates are pinned. Entries absent from the first
-    // snapshot have no retained handle and cannot participate in traversal.
     let entries = process_entries()?
         .into_iter()
         .map(|(pid, parent_pid)| ProcessEntry {

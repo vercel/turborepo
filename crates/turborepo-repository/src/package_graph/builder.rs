@@ -37,13 +37,7 @@ use crate::{
 
 pub struct PackageGraphBuilder<'a> {
     repo_root: &'a AbsoluteSystemPath,
-    /// The calling invocation's parsed repository files, shared by discovery,
-    /// lockfile reading, and dependency splitting.
     repo_files: RepoFiles,
-    /// The root `package.json`, when the repository has one. Absent for a
-    /// pure Cargo workspace (`futureFlags.experimentalCargoWorkspaces` with
-    /// no root `package.json`): there is no JavaScript project, so no
-    /// package manager, lockfile, or root manifest to resolve.
     root_package_json: Option<PackageJson>,
     is_single_package: bool,
     package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
@@ -53,21 +47,12 @@ pub struct PackageGraphBuilder<'a> {
     package_discovery: PackageDiscoveryStrategy,
     package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
-    /// Builds the JavaScript contributor behind the repository traits.
     javascript_factory: Option<JavaScriptContributorFactory>,
-    /// Toolchains registered in addition to JavaScript (e.g. Cargo when
-    /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
-    /// are discovered alongside JavaScript packages.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// Resolve registry contributors at construction, after all builder options
-    /// are known. Only adapters recognizing this repository root participate.
     bootstrap_registries: Vec<Registry>,
     bootstrap_plans: Vec<ContributorPlan>,
-    /// The caller will load every contributor, so lazy construction may start
-    /// their toolchain subprocesses up front.
     prefetch_contributors: bool,
-    /// Managed-tool overrides passed to each contributor's toolchain probes.
     probe_env: ProbeEnv,
 }
 
@@ -187,10 +172,6 @@ pub enum ExternalResolutionSource {
     Generation(#[from] crate::external_resolution::ExternalResolutionError),
 }
 
-// JavaScript contribution errors map onto the pre-existing variants rather than
-// new ones: consumers match on `Error::PackageJson` (diagnostic rendering,
-// io-NotFound telemetry in the run builder), and those contracts must not
-// depend on whether the error surfaced through a contributor.
 impl From<crate::toolchain::Error> for Error {
     fn from(err: crate::toolchain::Error) -> Self {
         match err {
@@ -476,8 +457,6 @@ impl<'a> PackageGraphBuilder<'a> {
             resolve_external_dependencies: self.load_lockfile,
             probe_env: self.probe_env.clone(),
         };
-        // Legacy convenience registration observes once at construction. Root
-        // loaders instead supply a retained plan, so no second probe occurs.
         for registry in std::mem::take(&mut self.bootstrap_registries) {
             self.bootstrap_plans
                 .push(registry.contributor_plan(self.repo_root)?);
@@ -503,18 +482,12 @@ impl<'a> PackageGraphBuilder<'a> {
 }
 
 impl PackageGraphBuilder<'_> {
-    /// Build the `PackageGraph`.
     #[tracing::instrument(skip(self))]
     pub async fn build(mut self) -> Result<PackageGraph, Error> {
         self.register_bootstrap_contributors()?;
-        // Single-package mode is a JavaScript optimization, not permission to
-        // discard the scopes of explicitly registered native contributors.
         self.is_single_package &= self.extra_contributors.is_empty();
         let is_single_package = self.is_single_package;
 
-        // Resolve the package manager once so the JavaScript contributor does
-        // not re-run discovery for it. A pure Cargo workspace has no root
-        // package.json and therefore no JavaScript package manager.
         let resolved_javascript = self.resolve_javascript();
         let known_pm = self
             .package_manager
@@ -562,7 +535,6 @@ impl PackageGraphBuilder<'_> {
         self.register_bootstrap_contributors()?;
         self.is_single_package &= self.extra_contributors.is_empty();
         if self.is_single_package {
-            // Only a JavaScript-only graph may skip contributor inventories.
             let repo_root = self.repo_root.to_owned();
             let graph = Arc::new(self.build().await?);
             return Ok(LazyPackageGraph {
@@ -589,8 +561,6 @@ impl PackageGraphBuilder<'_> {
             ..
         } = self;
 
-        // Resolve the package manager up front exactly as `build` does, so the
-        // typed JavaScript contributor never re-runs discovery for it.
         let resolved_javascript = if package_manager.is_some() {
             None
         } else if let Some(resolved) = resolved_javascript {
@@ -630,19 +600,6 @@ impl PackageGraphBuilder<'_> {
             javascript_factory.as_ref(),
         )?;
 
-        // JavaScript is authoritative from the start; every other contributor
-        // contributes its subprocess-free scope inventory. An inventory that
-        // fails (for example a malformed manifest) fails construction with
-        // the existing diagnostics — core never falls back to running the
-        // toolchain for a run that may not need it.
-        //
-        // Inventories are taken before JavaScript discovery so that a
-        // prefetch, when requested, can start as soon as a contributor's
-        // static inventory proves it owns scopes, and still overlap the rest
-        // of construction. A contributor whose inventory fails or is empty is
-        // never prefetched: no toolchain subprocess starts until static
-        // analysis says the toolchain is in play. Errors still surface in
-        // their original order: JavaScript first, then each inventory.
         let inventory_results = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             extra_contributors
@@ -733,17 +690,12 @@ impl LazyPackageGraph {
     }
 }
 
-/// One contributor's retained observation during lazy construction.
 #[derive(Clone)]
 enum ContributorObservation {
-    /// Authoritative full discovery output.
     Full(DiscoveredPackages),
-    /// Subprocess-free scope inventory: identities and workspace roots only.
     Inventory(DiscoveredPackageScopes),
 }
 
-// Compute names from the entire inventory, not just the loaded contributors.
-// Same-toolchain duplicates still reach the normal duplicate-scope diagnostic.
 fn qualify_shared_names(
     outputs: &mut [(ToolchainId, ContributorObservation)],
 ) -> HashMap<String, Vec<String>> {
@@ -816,9 +768,6 @@ pub struct LazyPlan {
     javascript: Option<Arc<dyn JavaScriptToolchain>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// One observation per contributor, JavaScript first when present.
-    /// Inventory-only contributors are replaced — monotonically — by full
-    /// discovery when loaded.
     observations: Vec<(ToolchainId, ContributorObservation)>,
 }
 
@@ -920,10 +869,6 @@ impl LazyPlan {
                 continue;
             }
             let Some(contributor) = self.contributor(owner) else {
-                // Owners originate from the graph's unloaded scopes, which
-                // only registered contributors produce. Unknown ids cannot
-                // be requested through the public flow; ignore defensively
-                // rather than inventing an error for a caller bug.
                 tracing::debug!(toolchain = %owner, "load requested for an unregistered toolchain");
                 continue;
             };
@@ -946,10 +891,6 @@ impl LazyPlan {
         Ok(graph)
     }
 
-    /// Recompute the graph from the retained observations: JavaScript and
-    /// loaded contributors assemble authoritatively; inventory-only
-    /// contributors contribute scope nodes and workspace roots. Contributors
-    /// are never invoked here.
     async fn reassemble(&self) -> Result<PackageGraph, Error> {
         let contributions: Vec<(ToolchainId, ContributorObservation)> = self.observations.clone();
         let repo_root: &AbsoluteSystemPath = &self.repo_root;
@@ -975,9 +916,6 @@ impl LazyPlan {
     }
 }
 
-/// The builder's state after the package manager and discovery strategy are
-/// resolved: everything contributor discovery needs, and nothing later phases
-/// own.
 struct ResolvedPackageManager<'a> {
     repo_root: &'a AbsoluteSystemPath,
     repo_files: RepoFiles,
@@ -991,17 +929,9 @@ struct ResolvedPackageManager<'a> {
     javascript: Option<Arc<dyn JavaScriptToolchain>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// Precomputed contributor observations. When `Some`, assembly consumes
-    /// them instead of invoking discovery: the lazy construction path
-    /// supplies one entry per registered contributor (JavaScript first when
-    /// present), each either authoritative full discovery or an
-    /// inventory-only scope observation. The eager
-    /// [`super::PackageGraphBuilder::build`] path leaves this `None`.
     contributions: Option<Vec<(ToolchainId, ContributorObservation)>>,
 }
 
-/// The builder's state after contributor discovery, before internal
-/// relationships and the lockfile are resolved.
 struct ResolvedWorkspaces<'a> {
     repo_root: &'a AbsoluteSystemPath,
     repo_files: RepoFiles,
@@ -1013,26 +943,13 @@ struct ResolvedWorkspaces<'a> {
     native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
     native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
     native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// The root `package.json`, absent for a pure Cargo workspace. See
-    /// [`PackageGraphBuilder::root_package_json`].
     root_package_json: Option<PackageJson>,
     load_lockfile: bool,
     resolved_javascript: Option<ResolvedJavaScript>,
-    /// The JavaScript contributor, kept typed: it reads the lockfile and
-    /// computes the JavaScript external versions, and its package manager and
-    /// lockfile serve dependency splitting and the changed-lockfile comparison
-    /// — documented debt, see `crate::toolchain` module docs. Absent for a
-    /// pure Cargo workspace, where there is no JavaScript project.
     javascript: Option<Arc<dyn JavaScriptToolchain>>,
-    /// Scopes contributed by inventory-only observations, keyed by scope
-    /// identity and mapped to the owning, not-yet-loaded toolchain. Eager
-    /// construction is always empty. These scopes are graph nodes for
-    /// identity/directory queries — never executable task metadata.
     unloaded_scopes: BTreeMap<PackageName, ToolchainId>,
 }
 
-/// The builder's state after internal relationships and the lockfile are
-/// resolved, ready to assemble the immutable package graph.
 struct ResolvedLockfile {
     assembler: PackageGraphAssembler,
     knowledge: Arc<RepositoryKnowledge>,
@@ -1042,28 +959,15 @@ struct ResolvedLockfile {
     native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
     native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
     native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// The root `package.json`, absent for a pure Cargo workspace. See
-    /// [`PackageGraphBuilder::root_package_json`].
     root_package_json: Option<PackageJson>,
     lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
     package_manager: Option<JsPackageManager>,
-    /// The JavaScript contributor, kept typed: it reads the lockfile and
-    /// computes the JavaScript external versions, and its package manager and
-    /// lockfile serve dependency splitting and the changed-lockfile comparison
-    /// — documented debt, see `crate::toolchain` module docs. Absent for a
-    /// pure Cargo workspace, where there is no JavaScript project.
     javascript: Option<Arc<dyn JavaScriptToolchain>>,
-    /// Scopes contributed by inventory-only observations, keyed by scope
-    /// identity and mapped to the owning, not-yet-loaded toolchain. Eager
-    /// construction is always empty. These scopes are graph nodes for
-    /// identity/directory queries — never executable task metadata.
     unloaded_scopes: BTreeMap<PackageName, ToolchainId>,
 }
 
 struct PackageGraphAssembler {
-    /// JavaScript workspace manifests keyed by graph identity, for the root
-    /// manifest's dependency classification.
     javascript_manifests: HashMap<PackageName, PackageJson>,
     workspace_graph: Graph<PackageNode, DependencyKind>,
     root_node_index: NodeIndex,
@@ -1144,11 +1048,6 @@ impl PackageGraphAssembler {
         &mut self,
         relationships: &RelationshipKnowledge,
     ) -> Result<(), Error> {
-        // Index workspace nodes by identity string once, so each group and
-        // each dependency edge probes by `&str` instead of allocating a
-        // `PackageName` + `PackageNode` per lookup (previously one per edge).
-        // Borrow the graph fields disjointly: the index reads `node_lookup`
-        // while `add_edge` mutates `workspace_graph`.
         let Self {
             node_lookup,
             workspace_graph,
@@ -1219,11 +1118,6 @@ impl<'a> ResolvedPackageManager<'a> {
         } = builder;
         let assembler = PackageGraphAssembler::new(root_package_json.clone());
 
-        // The discovery strategy is shared (via the JavaScript contributor)
-        // between package discovery and package-manager resolution; the
-        // caching wrapper guarantees the underlying strategy runs once. For a
-        // pure Cargo workspace there is no JavaScript project, so discovery and
-        // the typed contributor are not constructed.
         let (javascript, extra_contributors) = build_contributors(
             repo_root,
             &root_package_json,
@@ -1256,17 +1150,11 @@ impl<'a> ResolvedPackageManager<'a> {
     }
 }
 
-/// The typed JavaScript contributor (when a root `package.json` exists) plus
-/// the additional registered contributors, as produced by
-/// [`build_contributors`].
 type ContributorPair = (
     Option<Arc<dyn JavaScriptToolchain>>,
     Vec<Arc<dyn RepositoryContributor>>,
 );
 
-/// Construct the typed JavaScript contributor (when a root `package.json`
-/// exists) plus the additional contributors, rejecting duplicate toolchain
-/// ids. Shared by eager construction and lazy (re)computation.
 #[expect(clippy::too_many_arguments)]
 fn build_contributors(
     repo_root: &AbsoluteSystemPath,
@@ -1281,10 +1169,6 @@ fn build_contributors(
     lockfile: Option<Arc<dyn Lockfile>>,
     javascript_factory: Option<&JavaScriptContributorFactory>,
 ) -> Result<ContributorPair, Error> {
-    // Pure Cargo workspace: with no root package.json there is no JavaScript
-    // project, so the typed JavaScript contributor is neither constructed nor
-    // queried for a package manager. The graph is built entirely from the
-    // extra contributors (Cargo).
     let javascript = match root_package_json {
         None => None,
         Some(root_package_json) => {
@@ -1318,12 +1202,6 @@ fn build_contributors(
     Ok((javascript, additional_contributors))
 }
 
-/// Workspace manifests for the JavaScript scopes in `knowledge`, keyed by
-/// graph identity.
-///
-/// The builder classifies the root manifest's dependencies itself, and that
-/// rule resolves a workspace specifier against the workspace's declared
-/// version. Known debt, see `crate::toolchain` module docs.
 fn javascript_workspace_manifests(
     javascript: Option<&dyn JavaScriptToolchain>,
     knowledge: &RepositoryKnowledge,
@@ -1355,8 +1233,6 @@ fn observe_package(
         native_tasks,
         task_contract,
     } = package.into_parts();
-    // Producer-resolved external identities are contributed to the
-    // resolution generation separately.
     let mut task_contract =
         task_contract.unwrap_or_else(crate::task_contracts::ScopeTaskContract::empty);
     if let Some(contract_toolchain) = task_contract.toolchain()
@@ -1405,7 +1281,6 @@ fn observe_package(
 }
 
 impl<'a> ResolvedPackageManager<'a> {
-    // need our own type
     #[tracing::instrument(skip(self))]
     async fn parse_package_jsons(self) -> Result<ResolvedWorkspaces<'a>, Error> {
         let Self {
@@ -1425,9 +1300,6 @@ impl<'a> ResolvedPackageManager<'a> {
         } = self;
         let mut discovered: Vec<(ToolchainId, DiscoveredPackage)> = Vec::new();
         let mut workspace_roots = Vec::new();
-        // Scope observations contributed by inventory-only observations. They
-        // become graph nodes (exactly what full native discovery contributes)
-        // but carry no task, relationship, or contract facts.
         let mut inventory_scopes: Vec<PackageScopeObservation> = Vec::new();
         let mut native_relationships = HashMap::new();
         let mut native_external_resolutions = Vec::new();
@@ -1435,14 +1307,9 @@ impl<'a> ResolvedPackageManager<'a> {
         let mut native_change_observations = Vec::new();
         let mut native_prune_domains = Vec::new();
         let mut unloaded_scopes = BTreeMap::new();
-        // Lazy assembly injects precomputed observations; eager assembly
-        // discovers from the contributors now.
         let mut contributor_outputs = match contributions.take() {
             Some(outputs) => outputs,
             None => {
-                // A pre-supplied set of parsed package.json files (used by the
-                // package-change watcher and tests) stands in for JavaScript
-                // discovery only; other toolchains always discover for themselves.
                 let mut contributor_outputs = Vec::with_capacity(extra_contributors.len() + 1);
                 if let Some(javascript) = javascript.as_ref() {
                     let output = match package_jsons.take() {
@@ -1477,12 +1344,6 @@ impl<'a> ResolvedPackageManager<'a> {
                 ContributorObservation::Full(output) => {
                     let (packages, roots, external_resolutions, changes, prune_domains) =
                         output.into_parts();
-                    // Mark every contributor-supplied resolution domain at
-                    // collection: the core lockfile pipeline (the root
-                    // JavaScript domain, appended during assembly) is the only
-                    // other producer, so marking here is exact provenance —
-                    // capability-owned versus core-owned — without naming any
-                    // toolchain.
                     for mut domain in external_resolutions {
                         domain.mark_contributor_supplied();
                         native_external_resolutions.push(domain);
@@ -1505,11 +1366,6 @@ impl<'a> ResolvedPackageManager<'a> {
                     );
                     for scope in scopes {
                         let identity = scope.name().map(str::to_string);
-                        // Inventory-only scopes become graph nodes without
-                        // carrying native facts. JavaScript dependency lookup
-                        // uses manifest provenance, so native names cannot
-                        // capture npm dependencies before or after their owner
-                        // is loaded.
                         if let Some(name) = identity.clone() {
                             unloaded_scopes.insert(PackageName::Other(name), id.clone());
                         }
@@ -1551,9 +1407,6 @@ impl<'a> ResolvedPackageManager<'a> {
                 native_task_observations.push(tasks);
             }
         }
-        // Inventory-only scopes join the same knowledge set: identity and
-        // directory queries see them, and task metadata never claims anything
-        // on their behalf.
         observations.extend(inventory_scopes);
         let root_name = root_package_json.as_ref().map(|package_json| {
             package_json
@@ -1668,9 +1521,6 @@ impl<'a> ResolvedPackageManager<'a> {
                     .package_manager()
                     .await?
                     .with_resolved_nub_lockfile(repo_root);
-                // Command resolution is synchronous; record the resolved
-                // package manager on the toolchain so it does not re-run
-                // discovery.
                 Some(package_manager)
             }
             None => None,
@@ -1771,8 +1621,6 @@ impl<'a> ResolvedPackageManager<'a> {
             change_knowledge,
             prune_knowledge,
             resolution_diffs: native_resolution_diffs,
-            // Single-package construction is always eager: every contributor
-            // was fully discovered, so no scope is inventory-only.
             unloaded_scopes: BTreeMap::new(),
         })
     }
@@ -1787,11 +1635,8 @@ impl<'a> ResolvedWorkspaces<'a> {
     ) -> Result<Arc<RelationshipKnowledge>, Error> {
         let knowledge = self.knowledge.as_ref();
         let path_index = WorkspacePathIndex::from_knowledge(knowledge);
-        // Built once so alias dependency lookups borrow workspace entries
-        // instead of allocating an owned `PackageName` per dependency query.
         let name_index =
             WorkspaceNameIndex::from_knowledge(knowledge, &self.assembler.javascript_manifests);
-        // Compute once — for pnpm/Berry this reads a config file from disk.
         let (link_workspace_packages, catalogs) = match (&self.resolved_javascript, package_manager)
         {
             (Some(resolved), Some(pm)) => {
@@ -1818,9 +1663,6 @@ impl<'a> ResolvedWorkspaces<'a> {
             ),
             (None, None) => (false, None),
         };
-        // Lockfile workspace links are a JavaScript package-manager fact: apply
-        // them to the authored `package.json` scopes that may name a workspace
-        // dependency.
         let javascript_scopes: HashSet<&str> = knowledge
             .package_json_packages()
             .map(|(identity, _)| identity)
@@ -1837,11 +1679,7 @@ impl<'a> ResolvedWorkspaces<'a> {
             .map(|identity| (identity, native_relationships.remove(identity)))
             .collect();
         debug_assert!(native_relationships.is_empty());
-        // Release the map's retained capacity before classification allocates
-        // results.
         drop(native_relationships);
-        // Every discovered package supplies its own classified relationships.
-        // Only the root manifest, which no contributor owns, is classified here.
         let classifier = ManifestRelationshipClassifier::new(
             self.repo_root,
             &self.assembler.javascript_manifests,
@@ -1859,16 +1697,12 @@ impl<'a> ResolvedWorkspaces<'a> {
                     root_package_json.dependencies_with_kind(),
                 )
             });
-        // RelationshipKnowledge sorts the indexed results before retaining the
-        // immutable generation, so evaluation order doesn't matter.
         let groups = inputs
             .into_iter()
             .map(|(identity, native)| -> Result<_, Error> {
                 let mut relationships = match native {
                     Some(relationships) => relationships,
                     None if identity == "//" => root_relationships.take().unwrap_or_default(),
-                    // Inventory-only scopes and custom contributors that supply
-                    // no relationships have none.
                     None => Vec::new(),
                 };
                 if javascript_scopes.contains(identity)
@@ -1911,10 +1745,6 @@ impl<'a> ResolvedWorkspaces<'a> {
                             } else {
                                 DependencyKind::Production
                             };
-                            // Use a synthetic declaration name so a same-name
-                            // external declaration on this manifest cannot
-                            // shadow the lockfile-resolved workspace link in
-                            // relationship projections.
                             relationships.push(Relationship::new(
                                 format!("__lockfile_workspace__:{target_id}"),
                                 kind,
@@ -1935,9 +1765,6 @@ impl<'a> ResolvedWorkspaces<'a> {
 
     #[tracing::instrument(skip(self))]
     async fn resolve_lockfile(mut self) -> Result<ResolvedLockfile, Error> {
-        // Since we've already performed package discovery, this should just be
-        // a cache hit. A pure Cargo workspace has no JavaScript toolchain and
-        // therefore no package manager or lockfile.
         let package_manager = match &self.javascript {
             Some(javascript) => Some(
                 javascript
@@ -1947,10 +1774,6 @@ impl<'a> ResolvedWorkspaces<'a> {
             ),
             None => None,
         };
-        // The JavaScript contributor read the lockfile during discovery; the
-        // graph keeps the handle for workspace links. A pure Cargo workspace
-        // has no JavaScript lockfile: Cargo's own lockfile is handled by the
-        // Cargo toolchain.
         let lockfile = if self.load_lockfile {
             self.javascript
                 .as_ref()
@@ -2019,10 +1842,6 @@ impl ResolvedLockfile {
             javascript,
             unloaded_scopes,
         } = self;
-        // External resolution is produced during repository construction and
-        // retained as an immutable generation. The root JavaScript lockfile
-        // domain's external versions are computed by its contributor; every
-        // other ecosystem supplies its own domain through discovery.
         let mut external_resolution = ExternalResolutionKnowledge::absent();
         let mut javascript_resolution_domain = None;
         if load_lockfile
@@ -2049,8 +1868,6 @@ impl ResolvedLockfile {
                     })?;
             external_resolution = ExternalResolutionKnowledge::complete(Arc::new(generation));
         }
-        // A changed JavaScript lockfile is compared against the same
-        // declarations and resolution this graph was built from.
         if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
             javascript.as_ref(),
             package_manager.as_ref(),
@@ -2070,7 +1887,6 @@ impl ResolvedLockfile {
             node_lookup,
         } = assembler.finish();
 
-        // Include root JavaScript scripts when a root package.json exists.
         if let Some(root_package_json) = &root_package_json {
             native_task_observations.push(crate::native_tasks::observation_from_package_json(
                 "//",

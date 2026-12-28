@@ -1,34 +1,5 @@
-//! Origin marks: where an unknown part of a value comes from.
-//!
-//! The value domain ([`turborepo_trace_core::eval::Value`]) records for every
-//! unknown part a reason string. The value-flow engine ([`crate::flow`])
-//! prefixes that reason with a mark, `@<tag>[<payload>] <source text>`, so the
-//! origin survives concatenation, joins and path operations without changing
-//! the shared value types. When a site cannot be lowered to a reference,
-//! [`combine`] turns the marks of the whole unknown part into the
-//! [`turborepo_trace_core::Origin`] of its uncertainty record plus a payload
-//! for the record's detail (the environment variable, the parameter, the
-//! imported binding).
-//!
-//! Marks are internal: [`strip`] removes them before a reason reaches a record
-//! or a specifier. Source text never contains a mark, because [`clean`]
-//! replaces `@` in every text the engine turns into a reason.
-//!
-//! | tag | meaning | [`Origin`] |
-//! |---|---|---|
-//! | `param` | a parameter bound by callers the file cannot see; payload `<function>#<index>` | `Param` |
-//! | `env` | `process.env.X`; payload `X` | `Env` |
-//! | `argv` | `process.argv` | `Argv` |
-//! | `import` | a binding imported from another module; payload `<specifier>#<name>` | `Imported` |
-//! | `call` | the result of a call that cannot be evaluated; payload the callee | `Call` |
-//! | `data` | runtime data (file contents, `JSON.parse`, network) | `Data` |
-//! | `unknown` | anything else | `Unknown` |
-//! | `listing` | an entry name of a directory listing; transparent (the directory decides) | |
-//! | `ref` | follows a `call` mark: the index of the call in the value-flow engine's table of imported calls with evaluated arguments ([`crate::flow::env`]); transparent | |
-
 use turborepo_trace_core::Origin;
 
-/// The tag of an origin mark.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Tag {
     Param,
@@ -61,7 +32,6 @@ impl Tag {
             .map_or("unknown", |(_, n)| n)
     }
 
-    /// What the payload names, for record details.
     fn label(self) -> &'static str {
         match self {
             Tag::Param => "parameter",
@@ -75,7 +45,6 @@ impl Tag {
     }
 }
 
-/// Maximum length of a marked reason's text and payload.
 const MAX_TEXT: usize = 120;
 
 fn cap(s: &str, max: usize) -> &str {
@@ -89,8 +58,6 @@ fn cap(s: &str, max: usize) -> &str {
     &s[..n]
 }
 
-/// Source text as reason text: whitespace collapsed, capped, and without `@`
-/// (so it can never look like a mark).
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_TEXT));
     for w in text.split_whitespace() {
@@ -112,8 +79,6 @@ pub(crate) fn clean(text: &str) -> String {
     out
 }
 
-/// A marked reason: `@<tag>[<payload>] <text>`. `text` must come from
-/// [`clean`].
 pub(crate) fn mark(tag: Tag, payload: &str, text: &str) -> Box<str> {
     let payload: String = cap(payload, MAX_TEXT)
         .chars()
@@ -127,8 +92,6 @@ pub(crate) fn mark(tag: Tag, payload: &str, text: &str) -> Box<str> {
     format!("@{}[{payload}] {text}", tag.name()).into()
 }
 
-/// The marks in `reason` (a single reason or several merged ones), in order,
-/// and whether the reason starts with a mark.
 fn marks(reason: &str) -> (Vec<(Tag, &str)>, bool) {
     let mut out = Vec::new();
     let mut leading = false;
@@ -159,8 +122,6 @@ fn marks(reason: &str) -> (Vec<(Tag, &str)>, bool) {
     (out, leading)
 }
 
-/// The marks of `reason` as `(tag, payload)` when the reason starts with a
-/// mark, and the text after the last mark.
 pub(crate) fn parse(reason: &str) -> Option<(Vec<(Tag, &str)>, &str)> {
     let (ms, leading) = marks(reason);
     if !leading || ms.is_empty() {
@@ -176,14 +137,10 @@ pub(crate) fn parse(reason: &str) -> Option<(Vec<(Tag, &str)>, &str)> {
     Some((ms, rest))
 }
 
-/// Whether `reason` carries a mark with `tag`.
 pub(crate) fn has_tag(reason: &str, tag: Tag) -> bool {
     marks(reason).0.iter().any(|(t, _)| *t == tag)
 }
 
-/// The marks of `reason` re-applied to `text`: the reason of a value derived
-/// from the one `reason` belongs to (a property of it, the result of a method
-/// on it). Unmarked reasons derive an `unknown` mark.
 pub(crate) fn derive(reason: &str, text: &str) -> Box<str> {
     let (ms, leading) = marks(reason);
     if ms.is_empty() || !leading {
@@ -202,7 +159,6 @@ pub(crate) fn derive(reason: &str, text: &str) -> Box<str> {
     out.into()
 }
 
-/// `reason` without its marks, for records and specifiers.
 pub(crate) fn strip(reason: &str) -> String {
     if !reason.contains('@') {
         return reason.to_owned();
@@ -217,7 +173,6 @@ pub(crate) fn strip(reason: &str) -> String {
     out
 }
 
-/// Byte range of the first mark in `reason`.
 fn find_mark(reason: &str) -> Option<(usize, usize)> {
     let bytes = reason.as_bytes();
     let mut i = 0;
@@ -241,14 +196,6 @@ fn find_mark(reason: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// The origin of an unknown value whose unknown parts have `reasons`, and a
-/// payload for the record detail (`env SCRATCH_DIR`, `parameter load#0`).
-///
-/// The classes the policy may ignore (`Param`, `Env`, `Argv`) are only reported
-/// when every unknown part has one of them; a part of any other origin wins, in
-/// the order `Unknown`, `Data`, `Call`, `Imported`. Unmarked reasons (values
-/// the token evaluator produced) are `Unknown`, except the evaluator's own "one
-/// of N alternatives", which stands for known strings.
 pub(crate) fn combine<'a>(reasons: impl IntoIterator<Item = &'a str>) -> (Origin, String) {
     let mut all: Vec<(Tag, &str)> = Vec::new();
     for r in reasons {
@@ -295,7 +242,6 @@ mod tests {
         assert_eq!(combine([&*r]), (Origin::Env, "env SCRATCH_DIR".to_owned()));
         assert!(has_tag(&r, Tag::Env));
         assert!(!has_tag(&r, Tag::Param));
-        // Merged reasons keep every mark.
         let merged = format!("{r} {}", mark(Tag::Param, "f#0", "name"));
         assert_eq!(strip(&merged), "process.env.SCRATCH_DIR name");
         assert_eq!(combine([merged.as_str()]).0, Origin::Env);
@@ -312,7 +258,6 @@ mod tests {
         assert_eq!(combine([&*p, &*d]).0, Origin::Data);
         assert_eq!(combine([&*c, &*p]).0, Origin::Call);
         assert_eq!(combine([&*d, &*c]).0, Origin::Data);
-        // An unmarked part is unknown and wins.
         assert_eq!(combine([&*p, "foo()"]).0, Origin::Unknown);
         assert_eq!(combine(["foo()"]), (Origin::Unknown, String::new()));
         assert_eq!(combine([&*p, "one of 9 alternatives"]).0, Origin::Param);

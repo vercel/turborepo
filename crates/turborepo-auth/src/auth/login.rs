@@ -191,8 +191,6 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         ensure_trusted_vercel_api(api_client)?;
     }
 
-    // Check if passed in token exists first.
-    // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
             let token_source = classify_existing_vercel_token(token);
@@ -544,8 +542,6 @@ fn wait_for_login_redirect(
             return Ok(token);
         }
 
-        // Not the request we're looking for — send a minimal response and
-        // keep listening.
         let mut write_stream = stream;
         let _ = write_stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
     }
@@ -565,8 +561,6 @@ mod tests {
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
-    // One lock for the crate: the tests of `auth` and `logout` set the same
-    // variables.
     use crate::auth::tests::ENV_LOCK;
 
     fn create_mock_config_dir() -> AbsoluteSystemPathBuf {
@@ -791,8 +785,6 @@ mod tests {
             _team_id: Option<&str>,
             _team_slug: Option<&str>,
         ) -> turborepo_api_client::Result<CachingStatusResponse> {
-            // Mimics a token that is active at the user level but has lost
-            // access to the team (e.g. an expired SAML session).
             if token.expose() == "team-forbidden-token" {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "forbidden".to_string(),
@@ -1006,8 +998,6 @@ mod tests {
     async fn test_reuse_existing_token_skips_team_check_when_unlinked() {
         let api_client = MockApiClient::new();
 
-        // The team-forbidden token is reusable when no team is linked because
-        // the team access check should not run at all.
         let reused = reuse_existing_token(
             Token::existing("team-forbidden-token".to_string()),
             &api_client,
@@ -1142,15 +1132,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let handle = std::thread::spawn(move || {
-            // First: a request without a token (e.g. favicon). Listener should
-            // respond with 204 and keep waiting.
             let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
             let request = "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n";
             stream.write_all(request.as_bytes()).unwrap();
             let mut buf = [0u8; 256];
             let _ = std::io::Read::read(&mut stream, &mut buf);
 
-            // Second: the real callback with a token.
             let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
             let request =
                 "GET /?token=my-login-token&state=test-state HTTP/1.1\r\nHost: localhost\r\n\r\n";

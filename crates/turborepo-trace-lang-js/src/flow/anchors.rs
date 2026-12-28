@@ -120,41 +120,19 @@ use crate::{
     names::{AnchorUse, Followed},
 };
 
-/// Most expressions followed per file.
 const MAX_STEPS: u32 = 512;
-/// Most bindings a value is followed through.
 const MAX_DEPTH: u32 = 8;
-/// Most distinct relative paths one command line names one by one: past it the
-/// line is named as the directories its paths reach, which covers all of them.
 const MAX_COMMAND_WORDS: usize = 256;
 
-/// A function of a package that takes a directory (or a file) and reads only
-/// what the entry says there.
 struct DirConsumer {
     module: &'static str,
-    /// The export path (`config`, `default.config`).
     exports: &'static [&'static str],
-    /// The argument that holds the path.
     arg: usize,
-    /// The property of that argument that holds the path; `None`: the argument
-    /// itself.
     option: Option<&'static str>,
-    /// Properties that change which files are read: with one of them the call
-    /// is an ordinary escape.
     unless: &'static [&'static str],
-    /// The file names read directly in the directory; `None`: the path is the
-    /// file.
     pattern: Option<&'static str>,
 }
 
-/// The table of directory consumers.
-///
-/// - `dotenv-flow`: `config({ path })` and `listFiles({ path })` read `.env`,
-///   `.env.<node_env>`, `.env.local`, `.env.<node_env>.local` and
-///   `.env.defaults` in the directory `path`, unless `pattern` or `files` name
-///   other files.
-/// - `dotenv`: `config({ path })` reads the file `path` (or `<path>.vault` with
-///   a key).
 const DIR_CONSUMERS: &[DirConsumer] = &[
     DirConsumer {
         module: "dotenv-flow",
@@ -199,7 +177,6 @@ pub struct Anchors {
     pub escapes: Vec<EnvEscape>,
 }
 
-/// One entry before lines are known.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Entry {
     cwd: bool,
@@ -213,20 +190,14 @@ struct Walk<'e, 'a, 's, 'r> {
     engine: &'e mut Engine<'a, 's>,
     sites: &'r [turborepo_trace_core::Span],
     entries: Vec<Entry>,
-    /// Evaluated expressions and the base that was followed through them.
     covered: Vec<(u32, u32, bool)>,
-    /// With the base followed and the leaves the value is made of.
     escapes: Vec<(EnvEscape, bool, Vec<JsVal>)>,
-    /// Per base (location, working directory): a use could not be followed.
     failed: [bool; 2],
     seen: HashSet<(SymbolId, bool)>,
-    /// The entries already in [`Walk::entries`].
     named: HashSet<Entry>,
     steps: u32,
 }
 
-/// Follows `uses` (from [`crate::names::scan_parts`]). `sites` are the argument
-/// spans of the sites the recognizer evaluates.
 pub(super) fn follow<'a>(
     engine: &mut Engine<'a, '_>,
     text: &str,
@@ -261,8 +232,6 @@ pub(super) fn follow<'a>(
             as u32
     };
     let mut entries: Vec<Anchored> = Vec::new();
-    // The entry at each place: its line decides it, not the expression it comes
-    // from.
     let mut placed: HashMap<(bool, &str, &str, u32), usize> = HashMap::new();
     for e in w.entries.iter().filter(|e| kept(e.cwd)) {
         let line = line_of(e.at);
@@ -275,7 +244,6 @@ pub(super) fn follow<'a>(
             raised: false,
         };
         match placed.entry((a.cwd, e.rel.as_str(), e.pattern.as_str(), line)) {
-            // An unconditional entry says more than a conditional one for the same place.
             hash_map::Entry::Occupied(o) => {
                 let known = &mut entries[*o.get()];
                 if known.conditional && !a.conditional {
@@ -315,11 +283,8 @@ pub(super) fn follow<'a>(
     }
 }
 
-/// Most values of a leading hole.
 const MAX_LEAD_VALUES: usize = 8;
 
-/// The values of the first hole of the templates at the byte offsets
-/// `templates`, for those where every alternative is a known string.
 fn leading<'a>(engine: &mut Engine<'a, '_>, templates: &[u32]) -> Vec<(u32, Vec<String>)> {
     if templates.is_empty() || crate::names::rule_off("leads") {
         return Vec::new();
@@ -355,9 +320,6 @@ fn leading<'a>(engine: &mut Engine<'a, '_>, templates: &[u32]) -> Vec<(u32, Vec<
     out
 }
 
-/// The expression node each use starts from: the `__dirname` / `__filename`
-/// reference, `import.meta`, the call `process.cwd()`, or the member
-/// `process.env.PWD`.
 fn start_nodes(engine: &Engine<'_, '_>, uses: &[AnchorUse]) -> Vec<Option<NodeId>> {
     let mut out = vec![None; uses.len()];
     let find = |at: u32, cwd: bool| uses.iter().position(|u| u.at == at && u.cwd == cwd);
@@ -377,7 +339,6 @@ fn start_nodes(engine: &Engine<'_, '_>, uses: &[AnchorUse]) -> Vec<Option<NodeId
             }
             AstKind::StaticMemberExpression(m) => {
                 if let Some(i) = find(m.property.span.start, true) {
-                    // `process.cwd()`: the call.
                     let (pid, pk) = engine.parent(node.id());
                     out[i] = Some(match pk {
                         AstKind::CallExpression(c)
@@ -395,8 +356,6 @@ fn start_nodes(engine: &Engine<'_, '_>, uses: &[AnchorUse]) -> Vec<Option<NodeId
     out
 }
 
-/// The leaves of `val` that are anchored: the base and the relative part
-/// (`None`: the file itself or its URL).
 fn anchored_leaves(val: &JsVal) -> Vec<(bool, Option<Value>, JsVal)> {
     let mut out = Vec::new();
     for leaf in evaluator::split_alts(val.clone()) {
@@ -421,8 +380,6 @@ fn is_anchored(val: &JsVal, cwd: bool) -> bool {
     anchored_leaves(val).iter().any(|l| l.0 == cwd)
 }
 
-/// The directory part and the reasons of the unknown tail of the relative part
-/// `v` of an anchored path.
 fn prefix_of(v: &Value) -> (String, Vec<Box<str>>) {
     let clean = |s: &str| s.trim_matches('/').to_owned();
     match evaluator::normalize_value(v.clone(), true) {
@@ -434,8 +391,6 @@ fn prefix_of(v: &Value) -> (String, Vec<Box<str>>) {
                 return (String::new(), reasons);
             };
             let dir = match parts.first() {
-                // The literal start up to its last separator: what follows is a partial
-                // segment.
                 Some(PatPart::Lit(s)) => s.rfind('/').map_or(String::new(), |i| clean(&s[..i])),
                 _ => String::new(),
             };
@@ -471,10 +426,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             .any(|s| s.start <= span.start && span.end <= s.end)
     }
 
-    /// Whether the callee is a function the engine evaluates itself
-    /// (`path.join`, `fileURLToPath`, `new URL`): its result is all that
-    /// becomes of the arguments. A `.join` or `.resolve` of an unknown
-    /// object that the engine takes for `path`'s is not one.
     fn evaluated_callee(&mut self, callee: &'a Expression<'a>) -> bool {
         match self.engine.site(callee) {
             Some(V::Js(JsVal::Func(f))) => !matches!(f, Func::GuessJoin | Func::GuessResolve),
@@ -483,8 +434,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Whether the parent `pk` of the expression spanning `child` derives its
-    /// value from it, as far as the syntax says.
     fn derives(&mut self, pk: AstKind<'a>, child: oxc_span::Span) -> bool {
         let is = |e: &Expression<'a>| e.get_inner_expression().span() == child;
         match pk {
@@ -514,7 +463,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Follows the anchored expression at `node`.
     fn from(&mut self, node: NodeId, cwd: bool, depth: u32) {
         if self.failed[usize::from(cwd)] {
             return;
@@ -527,10 +475,8 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             return self.fail(cwd);
         };
         if !is_anchored(&val, cwd) {
-            // The engine does not see the anchor here.
             return self.fail(cwd);
         }
-        // The maximal path expression.
         let mut cur = node;
         loop {
             let span = self.engine.nodes.kind(cur).span();
@@ -551,13 +497,9 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         self.consume(cur, &val, cwd, depth);
     }
 
-    /// What becomes of the expression `cur` with value `val`.
     fn consume(&mut self, cur: NodeId, val: &JsVal, cwd: bool, depth: u32) {
         let span = self.engine.nodes.kind(cur).span();
         if self.in_site(span) {
-            // The read's own reference says what is read. When the tail is unknown that
-            // reference is a pattern (or a record the names bound): the known directory
-            // is its name. The read has its own record: no use is added.
             for (base, v, _) in anchored_leaves(val) {
                 let (dir, reasons) = v.as_ref().map(prefix_of).unwrap_or_default();
                 if !reasons.is_empty() {
@@ -610,18 +552,15 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                     None => self.escape(span, val, cwd),
                 }
             }
-            // A message: `new Error(dir)`.
             AstKind::NewExpression(n)
                 if error_ctor(self.engine, &n.callee)
                     && n.arguments
                         .iter()
                         .any(|a| a.as_expression().is_some_and(is))
                     && !crate::names::rule_off("message") => {}
-            // `dir.length`, `dir.startsWith(x)`: a number, a truth value.
             AstKind::StaticMemberExpression(m)
                 if is(&m.object) && self.only_tests(pid, m) && !crate::names::rule_off("tests") => {
             }
-            // The default of a parameter: the parameter's uses.
             AstKind::FormalParameter(p)
                 if p.initializer.as_ref().is_some_and(|e| is(e))
                     && !crate::names::rule_off("local") =>
@@ -631,12 +570,9 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                     None => self.escape(span, val, cwd),
                 }
             }
-            // Text that is no path any more (the engine did not keep the anchor): a
-            // message when that is all it is built for.
             AstKind::TemplateLiteral(_) if self.in_message(pid) => {}
             AstKind::BinaryExpression(b)
                 if b.operator == BinaryOperator::Addition && self.in_message(pid) => {}
-            // The value is dropped or only tested.
             AstKind::ExpressionStatement(_)
             | AstKind::IfStatement(_)
             | AstKind::WhileStatement(_)
@@ -648,8 +584,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// The value is bound to `sym` (declared at `decl`): every reference is
-    /// followed.
     fn symbol(
         &mut self,
         sym: SymbolId,
@@ -663,7 +597,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             return;
         }
         if decl.is_some_and(|d| self.exported(d)) {
-            // `export const dir = ...`: other modules get it.
             self.escape(span, val, cwd);
         }
         let scoping = self.engine.scoping;
@@ -677,7 +610,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Whether the declarator `decl` is part of an `export` declaration.
     fn exported(&self, decl: NodeId) -> bool {
         let (p, pk) = self.engine.parent(decl);
         matches!(pk, AstKind::VariableDeclaration(_))
@@ -689,8 +621,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             )
     }
 
-    /// The value is an element of the array literal `container` (`key` is
-    /// `None`) or the property `key` of the object literal `container`.
     fn carried(
         &mut self,
         container: NodeId,
@@ -704,10 +634,8 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         let is = |e: &Expression<'a>| e.get_inner_expression().span() == span;
         let (pid, pk) = self.engine.parent(container);
         match (pk, key) {
-            // Part of what an assertion compares with.
             (AstKind::CallExpression(c), _)
                 if self.matcher(c) && !crate::names::rule_off("tests") => {}
-            // An option of a call.
             (AstKind::CallExpression(c), Some(k)) => {
                 let index = c
                     .arguments
@@ -769,9 +697,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// `array` (an array literal carrying the value, or a reference to its
-    /// binding) is iterated: the loop variable or the callback's parameter
-    /// gets the elements.
     fn iterated(&mut self, array: NodeId, val: &JsVal, cwd: bool, depth: u32) {
         let span = self.engine.nodes.kind(array).span();
         let is = |e: &Expression<'a>| e.get_inner_expression().span() == span;
@@ -795,7 +720,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                     AstKind::CallExpression(c)
                         if c.callee.get_inner_expression().span() == mspan =>
                     {
-                        // An arrow function has no `arguments` of its own.
                         let params = match c.arguments.first().and_then(|a| a.as_expression()) {
                             Some(Expression::ArrowFunctionExpression(f)) => Some(&f.params),
                             _ => None,
@@ -815,8 +739,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// What the call `c` does with its argument `index`, as far as the callee
-    /// says.
     fn argument(&mut self, c: &'a CallExpression<'a>, call: NodeId, index: usize) -> Passed<'a> {
         if !crate::names::rule_off("tests") && (self.matcher(c) || self.asserted(c, call)) {
             return Passed::Dropped;
@@ -832,7 +754,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         if error_ctor(self.engine, &c.callee) && !crate::names::rule_off("message") {
             return Passed::Dropped;
         }
-        // A spread before the argument: its position in the callee is not known.
         if c.arguments[..index]
             .iter()
             .any(|a| matches!(a, Argument::SpreadElement(_)))
@@ -846,7 +767,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                 Passed::Dropped
             }
             Some(V::Func(f)) if !crate::names::rule_off("local") => Passed::Function(f),
-            // A path this process only writes to.
             Some(V::Method(Builtin::Fs | Builtin::FsPromises, name))
                 if written(&name, index)
                     && (!returns_path(&name) || self.dropped(call))
@@ -858,8 +778,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Whether the value of the call at `call` is not used: a statement, also
-    /// awaited.
     fn dropped(&self, call: NodeId) -> bool {
         let (pid, pk) = self.engine.parent(call);
         match pk {
@@ -871,7 +789,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Whether `e` is the `expect` of a test runner: the global, or the import.
     fn is_expect(&mut self, e: &'a Expression<'a>) -> bool {
         let Expression::Identifier(id) = e.get_inner_expression() else {
             return false;
@@ -888,10 +805,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             )
     }
 
-    /// Whether `c` is a call of a comparing matcher: `expect(x).toBe(…)` (also
-    /// behind `.not`, `.resolves`, `.rejects`) or
-    /// `expect.objectContaining(…)`. Its arguments are what the tested
-    /// value is compared with.
     fn matcher(&mut self, c: &'a CallExpression<'a>) -> bool {
         let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
             return false;
@@ -912,8 +825,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// Whether `c` (the node `call`) is `expect(value)` followed by a comparing
-    /// matcher: the value is only compared.
     fn asserted(&mut self, c: &'a CallExpression<'a>, call: NodeId) -> bool {
         if !self.is_expect(&c.callee) {
             return false;
@@ -942,11 +853,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// The value is argument `index` of a call of the file's function `f`: the
-    /// uses of that parameter are followed. `false` (and nothing is kept of
-    /// the attempt) when the parameter is not a plain name, the function
-    /// reads `arguments`, or a use inside cannot be followed: the caller
-    /// then treats the call as an escape.
     fn follow_into(
         &mut self,
         f: FnRef<'a>,
@@ -977,8 +883,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         if self.failed == before.3 {
             return true;
         }
-        // The entries go, and the set that keeps the next walk from naming them
-        // again goes with them.
         for e in &self.entries[before.0..] {
             self.named.remove(e);
         }
@@ -991,8 +895,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         false
     }
 
-    /// Whether the member `m` of the value (the node `member`) only tests it:
-    /// `.length`, or a call of one of its searching methods.
     fn only_tests(&self, member: NodeId, m: &StaticMemberExpression<'a>) -> bool {
         let name = m.property.name.as_str();
         if name == "length" {
@@ -1005,8 +907,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
             )
     }
 
-    /// Whether the text built at `node` (a template or a concatenation that is
-    /// no path) is an argument of a message function and nothing else.
     fn in_message(&self, node: NodeId) -> bool {
         if crate::names::rule_off("message") {
             return false;
@@ -1043,18 +943,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         }
     }
 
-    /// The value is the `cwd` option (in the options object at argument
-    /// `options`) of the call `c`. `true` when `c` starts a child process
-    /// and the entries are made: the words of a known command line that are
-    /// relative paths, each below the directory, or the directories they reach
-    /// when there are too many of them to name one by one; everything below it
-    /// when a part of the command is not known.
-    ///
-    /// This process reads nothing through the value, so it names nothing by
-    /// itself. What the child reads on its own is not modelled, here or for
-    /// a call without `cwd` (a child process is outside the model: README,
-    /// "Limitations"): the rule assumes nothing about it, and only the
-    /// command line's own words are names.
     fn child_cwd(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -1083,7 +971,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         if !leaves.iter().any(|l| l.0 == cwd) {
             return false;
         }
-        // The command line: every argument before the options.
         let mut command: Option<CommandLine> = Some(CommandLine::default());
         for a in &c.arguments[..options] {
             let v = a.as_expression().and_then(|e| self.engine.site(e));
@@ -1114,9 +1001,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                         }
                     }
                 }
-                // More paths than are named one by one: the directories they lead
-                // to, as far above the command's directory as a word climbs, name
-                // all of them.
                 (Some(command), Some((dir, _))) => self.entry(
                     base,
                     at.start,
@@ -1130,8 +1014,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         true
     }
 
-    /// The table entry for argument `index` of the call `c` (its property
-    /// `key`).
     fn consumer(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -1152,7 +1034,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         })
     }
 
-    /// The value goes to the directory consumer `t`.
     fn table(&mut self, t: &DirConsumer, span: oxc_span::Span, val: &JsVal, cwd: bool) {
         let leaves = anchored_leaves(val);
         if !leaves.iter().any(|l| l.0 == cwd) {
@@ -1174,7 +1055,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
     }
 
     fn entry(&mut self, cwd: bool, at: u32, rel: String, pattern: &str, conditional: bool) {
-        // The fact is line-based text.
         if rel.chars().chain(pattern.chars()).any(char::is_control) {
             return self.fail(cwd);
         }
@@ -1192,8 +1072,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         self.entries.push(e);
     }
 
-    /// The value leaves what is evaluated here: everything at or below each
-    /// anchored alternative is named.
     fn escape(&mut self, span: oxc_span::Span, val: &JsVal, cwd: bool) {
         let leaves = anchored_leaves(val);
         if !leaves.iter().any(|l| l.0 == cwd) {
@@ -1207,27 +1085,19 @@ impl<'a> Walk<'_, 'a, '_, '_> {
     fn escape_leaf(&mut self, span: oxc_span::Span, cwd: bool, v: Option<&Value>, leaf: &JsVal) {
         let (dir, reasons) = match v {
             Some(v) => prefix_of(v),
-            // The file itself: its directory.
             None => (String::new(), Vec::new()),
         };
         let origin = origin::combine(reasons.iter().map(|r| &**r)).0;
-        // Every unknown part has to be the environment's: a tail that also has a
-        // parameter or a listing in it is not.
         let mut env = !reasons.is_empty()
             && reasons
                 .iter()
                 .all(|r| matches!(origin::combine([&**r]).0, Origin::Env | Origin::Call))
             && matches!(origin, Origin::Env | Origin::Call)
             && !crate::names::rule_off("env");
-        // A call is a candidate for an environment helper only when a variable name is
-        // among its arguments (`getEnv('KEYS_PATH', fallback)`); the path with any
-        // other call in its tail (`randomUUID()`) is an ordinary escape, with
-        // no record.
         if env && origin == Origin::Call && !env_helper_calls(&self.engine.env.value_of(leaf)) {
             env = false;
         }
         if env {
-            // One use per place and origin: the value of all its leaves together.
             let at = turborepo_trace_core::Span::new(span.start, span.end);
             let known = self
                 .escapes
@@ -1261,8 +1131,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
     }
 }
 
-/// Whether `value` has calls and each of them is given the name of an
-/// environment variable (by convention: upper case) as a literal argument.
 fn env_helper_calls(value: &EnvValue) -> bool {
     use turborepo_trace_core::env::{EnvAlt, is_env_name};
     !value.calls.is_empty()
@@ -1275,19 +1143,12 @@ fn env_helper_calls(value: &EnvValue) -> bool {
         })
 }
 
-/// What a call does with one of its arguments.
 enum Passed<'a> {
-    /// The value is tested, measured against or printed: nothing becomes of it.
     Dropped,
-    /// A function of the file gets it as a parameter.
     Function(FnRef<'a>),
-    /// Nothing is known.
     Other,
 }
 
-/// String (and array) methods that search for their argument and return a truth
-/// value or a position: the ones the token scan treats as tests
-/// ([`crate::names`]).
 fn search_method(name: &str) -> bool {
     matches!(
         name,
@@ -1295,8 +1156,6 @@ fn search_method(name: &str) -> bool {
     )
 }
 
-/// The matchers of `expect(value)` that compare the value with their arguments
-/// and touch no file (`toMatchFileSnapshot` reads one).
 fn comparing_matcher(name: &str) -> bool {
     matches!(
         name,
@@ -1323,7 +1182,6 @@ fn comparing_matcher(name: &str) -> bool {
     )
 }
 
-/// The asymmetric matchers of `expect`: values an assertion compares with.
 fn asymmetric_matcher(name: &str) -> bool {
     matches!(
         name,
@@ -1331,8 +1189,6 @@ fn asymmetric_matcher(name: &str) -> bool {
     )
 }
 
-/// `fs` functions that only write to the path at argument `index` (the
-/// destination of a copy): nothing is read there by the call.
 fn written(name: &str, index: usize) -> bool {
     let name = name.strip_suffix("Sync").unwrap_or(name);
     match index {
@@ -1361,14 +1217,11 @@ fn written(name: &str, index: usize) -> bool {
     }
 }
 
-/// Of the [`written`] functions, the ones whose result can be the path they
-/// made.
 fn returns_path(name: &str) -> bool {
     let name = name.strip_suffix("Sync").unwrap_or(name);
     matches!(name, "mkdir" | "mkdirp" | "mkdirs" | "ensureDir")
 }
 
-/// Whether `e` is the global `name` (no binding of the file shadows it).
 fn is_global(engine: &Engine<'_, '_>, e: &Expression<'_>, name: &str) -> bool {
     match e.get_inner_expression() {
         Expression::Identifier(id) => {
@@ -1383,7 +1236,6 @@ fn is_global(engine: &Engine<'_, '_>, e: &Expression<'_>, name: &str) -> bool {
     }
 }
 
-/// Whether `callee` is one of the global error constructors.
 fn error_ctor(engine: &Engine<'_, '_>, callee: &Expression<'_>) -> bool {
     [
         "Error",
@@ -1399,26 +1251,15 @@ fn error_ctor(engine: &Engine<'_, '_>, callee: &Expression<'_>) -> bool {
     .any(|n| is_global(engine, callee, n))
 }
 
-/// The relative paths a known command line names, in source order and without
-/// repeats, up to [`MAX_COMMAND_WORDS`].
 #[derive(Default)]
 struct CommandLine {
     paths: Vec<String>,
     seen: HashSet<String>,
-    /// More paths than are named one by one: where they all lead is
-    /// [`CommandLine::ups`], not each of them.
     overflow: bool,
-    /// Most directories above the command's working directory that a word
-    /// reaches (its `..` segments), counted for every word, also the ones past
-    /// the limit.
     ups: u32,
 }
 
 impl CommandLine {
-    /// Adds the path word `w`, while there are fewer than [`MAX_COMMAND_WORDS`]
-    /// of them. Its parent steps count either way: past the limit the words are
-    /// not named one by one, and the directory they lead to covers where every
-    /// one of them goes.
     fn add(&mut self, w: &str) {
         self.ups = self.ups.max(turborepo_trace_core::names::ups_of(w));
         if self.overflow || self.seen.contains(w) {
@@ -1434,10 +1275,6 @@ impl CommandLine {
     }
 }
 
-/// The words of the command-line part `v` that are relative paths, added to
-/// `out`. `false` when the part is not made of known strings, or has something
-/// a shell expands (a variable, a substitution, a glob, `~`): which paths it
-/// names is then not known.
 fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
     match v {
         V::Void => true,
@@ -1461,10 +1298,6 @@ fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
     }
 }
 
-/// `dir` climbed by `ups` directories: the place a command line that names more
-/// paths than are kept is named as, which covers the words that lead above
-/// `dir` too. `work/../` is the directory `work` is in, whatever that is, the
-/// same way `work/../f0.js` is `f0.js` for one word.
 fn above(dir: &str, ups: u32) -> String {
     let climbed = format!("{dir}/{}", "../".repeat(ups as usize));
     evaluator::normalize_value(Value::str(climbed), true)
@@ -1472,7 +1305,6 @@ fn above(dir: &str, ups: u32) -> String {
         .map_or_else(String::new, |rel| rel.trim_matches('/').to_owned())
 }
 
-/// The symbol a plain identifier pattern binds.
 fn binding_symbol(p: &BindingPattern<'_>) -> Option<SymbolId> {
     match p {
         BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
@@ -1514,9 +1346,6 @@ mod tests {
         (n, a.map(|a| a.escapes).unwrap_or_default())
     }
 
-    /// `<L|C>[?] <rel> <pattern>` per entry, and whether the coarse marks are
-    /// left (location, working directory) with the parent steps that still
-    /// count.
     fn entries(src: &str) -> (Vec<String>, (bool, bool, u32)) {
         let (n, _) = names(src);
         let list = n
@@ -1543,15 +1372,12 @@ mod tests {
                    {\ndotenvFlow.config({ path: dir, node_env: 'test' });\n}\n}\n";
         let (list, marks) = entries(src);
         assert_eq!(list, ["C  .env*", "C ../.. .env*", "L ../.. .env*"]);
-        // Nothing of the coarse marks is left, and the `..` are part of the entries.
         assert_eq!(marks, (false, false, 0));
-        // Other files in the directory: an option that names them is an escape.
         let (list, _) = entries(
             "import flow from 'dotenv-flow';\nflow.config({ path: __dirname, pattern: \
              'cfg[.node_env]' });\n",
         );
         assert_eq!(list, ["L  **"]);
-        // `dotenv` takes the file.
         let (list, _) = entries(
             "require('dotenv').config({ path: require('path').resolve(process.cwd(), '.env.test') \
              });\n",
@@ -1573,7 +1399,6 @@ mod tests {
                  other(join(d, 'x'));",
                 vec!["L .. **", "L ../x **"],
             ),
-            // An unknown tail stays below the known directory.
             (
                 "import { join } from 'path'; export const f = (name) => load(join(__dirname, \
                  'fixtures', name));",
@@ -1583,23 +1408,19 @@ mod tests {
                 "spawn('node', ['x.js'], { cwd: process.cwd() });",
                 vec!["C  **"],
             ),
-            // The elements of a filtered array go on with the result.
             (
                 "const dirs = [__dirname].filter((d) => ok(d)); use(dirs);",
                 vec!["L  **"],
             ),
-            // What a callback returns goes on with the result of `map`.
             (
                 "import { join } from 'path'; const all = [__dirname].map((d) => join(d, '..', \
                  'x')); use(all);",
                 vec!["L ../x **"],
             ),
-            // A join of an object that is only assumed to be `path`.
             (
                 "const p = tool.join(__dirname, 'a', name); use(p);",
                 vec!["L  **"],
             ),
-            // Returned from a function of the file.
             (
                 "import path from 'path'; function root() { return path.resolve(__dirname, '..'); \
                  } export default root;",
@@ -1614,8 +1435,6 @@ mod tests {
 
     #[test]
     fn a_site_consumes_its_argument() {
-        // A known path: the read's reference says what is read, nothing is named, and
-        // the parent step is part of the evaluated path.
         let (list, marks) = entries(
             "import { readFileSync } from 'fs'; import { resolve, join } from 'path';\nconst d = \
              resolve(__dirname, '..');\nconst part = 'conf' + 'ig';\nexport const load = () => \
@@ -1623,7 +1442,6 @@ mod tests {
         );
         assert_eq!(list, Vec::<String>::new());
         assert_eq!(marks, (false, false, 0));
-        // An unknown tail: the read is a pattern below the directory, which is named.
         let (list, marks) = entries(
             "import { readFileSync } from 'fs'; import { resolve, join } from 'path';\nconst d = \
              resolve(__dirname, '..');\nexport const load = (name) => readFileSync(join(d, \
@@ -1631,8 +1449,6 @@ mod tests {
         );
         assert_eq!(list, ["L ../data **"]);
         assert_eq!(marks, (false, false, 0));
-        // A member of the location escapes with it; a value that is only tested or
-        // measured names nothing.
         let (list, marks) = entries("if (__dirname.split('/').pop() === 'x') { run(); }");
         assert_eq!((list.len(), marks.0), (1, false));
         let (list, marks) = entries("if (__dirname.length > 3) { run(); }");
@@ -1644,43 +1460,36 @@ mod tests {
     #[test]
     fn a_base_that_is_only_measured_against_or_printed_names_nothing() {
         for (src, want) in [
-            // The base of `path.relative`: the result is the other path, without a base.
             (
                 "import path from 'path'; const root = path.resolve(__dirname, '../..');\nexport \
                  const rel = (f) => path.relative(root, f);",
                 vec![],
             ),
-            // As the target it is what the result leads to.
             (
                 "import path from 'path'; const root = path.resolve(__dirname, '../..');\nexport \
                  const rel = (f) => path.relative(f, root);",
                 vec!["L ../.. **"],
             ),
-            // Searches and the length.
             (
                 "const root = require('path').resolve(__dirname, '..');\nexport const inside = \
                  (p) => p.startsWith(root) && root.length < p.length;\nexport const has = (p) => \
                  root.includes(p) || p.indexOf(root) === 0;",
                 vec![],
             ),
-            // A part of the path is still a path.
             (
                 "const root = require('path').resolve(__dirname, '..'); use(root.slice(1));",
                 vec!["L .. **"],
             ),
-            // Messages, also as text built from the path.
             (
                 "const root = require('path').resolve(__dirname, '..');\nconsole.log(root); \
                  console.warn(`root is ${root}`);\nexport function f() { throw new Error('not \
                  below ' + root + '!'); }",
                 vec![],
             ),
-            // Text that goes somewhere else is not a message.
             (
                 "const root = require('path').resolve(__dirname, '..'); run(`--root=${root} x`);",
                 vec!["L .. **"],
             ),
-            // A `console` of the file is some function.
             (
                 "const console = make(); console.log(__dirname);",
                 vec!["L  **"],
@@ -1695,13 +1504,11 @@ mod tests {
     #[test]
     fn what_an_assertion_compares_and_what_is_only_written_names_nothing() {
         for (src, want) in [
-            // The arguments and the subject of a comparing matcher.
             (
                 "const root = require('path').resolve(__dirname, '..');\ntest('t', () => { \
                  expect(find()).toBe(root); expect(root).not.toEqual(other()); });",
                 vec![],
             ),
-            // An expected call: also inside the literal an asymmetric matcher is given.
             (
                 "import { expect, test, vi } from 'vitest';\ntest('t', () => \
                  {\nexpect(spawn).toHaveBeenCalledWith('pnpm', ['run', \
@@ -1709,8 +1516,6 @@ mod tests {
                  import.meta.url).pathname }));\n});",
                 vec![],
             ),
-            // A matcher that reads the file it is given, and a subject handed to one
-            // that is not known.
             (
                 "test('t', async () => { await expect(render()).toMatchFileSnapshot(__dirname); \
                  });",
@@ -1720,12 +1525,10 @@ mod tests {
                 "test('t', () => { expect(__dirname).toBeADirectory(); });",
                 vec!["L  **"],
             ),
-            // An `expect` of the file is some function.
             (
                 "import { expect } from './my-assert'; expect(x).toBe(__dirname);",
                 vec!["L  **"],
             ),
-            // Writes: nothing is read there.
             (
                 "import fs from 'node:fs'; import { writeFile, rm } from 'node:fs/promises'; \
                  import path from 'node:path';\nconst out = path.resolve(__dirname, \
@@ -1735,13 +1538,11 @@ mod tests {
                  rm(path.join(out, 'stale', name), { force: true });\n}",
                 vec![],
             ),
-            // The source of a copy is read, and so is what `readFile` is given.
             (
                 "import fs from 'fs'; import path from 'path';\nexport const keep = (name) => \
                  fs.copyFileSync(path.join(__dirname, 'in', name), tmp(name));",
                 vec!["L in **"],
             ),
-            // `mkdir` can return the path it made.
             (
                 "import fs from 'fs'; export const made = fs.mkdirSync(__dirname, { recursive: \
                  true });",
@@ -1757,14 +1558,12 @@ mod tests {
     #[test]
     fn the_working_directory_of_a_child_process_names_the_paths_of_its_command() {
         for (src, want) in [
-            // A known command without a path: nothing is read through it.
             (
                 "import { execSync } from 'child_process'; import path from \
                  'path';\nexecSync('git status --porcelain', { stdio: 'pipe', cwd: \
                  path.join(__dirname, '../..') });",
                 vec![],
             ),
-            // Its relative paths are below the directory; a bare word is no name.
             (
                 "import { spawnSync } from 'node:child_process';\nspawnSync('node', \
                  ['scripts/build.js', '--out=../dist/a.json', 'fast'], { cwd: \
@@ -1776,19 +1575,16 @@ mod tests {
                  process.cwd() });",
                 vec!["C  **"],
             ),
-            // A part that is not known may be a path.
             (
                 "import cp from 'child_process'; export const run = (cmd) => cp.execSync(cmd, { \
                  cwd: __dirname });",
                 vec!["L  **"],
             ),
-            // What the shell expands is not known either.
             (
                 "import { execSync } from 'child_process'; execSync('cat *.json', { cwd: \
                  __dirname });",
                 vec!["L  **"],
             ),
-            // Another function called `spawn`.
             (
                 "import { spawn } from './run'; spawn('git', ['status'], { cwd: __dirname });",
                 vec!["L  **"],
@@ -1805,33 +1601,25 @@ mod tests {
         let command = |n: usize| {
             let paths: Vec<String> = (0..n).map(|i| format!("d/{i}.js")).collect();
             let words = paths.join(" ");
-            // One string the engine reads as a known command line.
             assert!(words.len() < 4096, "{}", words.len());
             format!(
                 "import {{ execSync }} from 'child_process';\nexecSync('node {words}', {{ cwd: \
                  __dirname }});"
             )
         };
-        // Every path the command names is an entry, up to the limit.
         let (list, _) = entries(&command(MAX_COMMAND_WORDS));
         assert_eq!(list.len(), MAX_COMMAND_WORDS, "{list:?}");
         assert_eq!(list[0], "L d/0.js **", "{list:?}");
-        // One more than that is not named one by one: the directory it names them
-        // below covers them all, and none of these words climbs above it.
         let (list, marks) = entries(&command(MAX_COMMAND_WORDS + 1));
         assert_eq!(list, vec!["L  **"], "{marks:?}");
         assert_eq!((marks.0, marks.1), (false, false), "{marks:?}");
     }
 
-    /// A line over the limit is not read word by word, and its words can lead
-    /// above the directory it runs in: it is named as the directories they
-    /// reach, which covers every one of them.
     #[test]
     fn a_command_over_the_limit_names_where_its_words_can_go() {
         let command = |cwd: &str, word: &str, n: usize| {
             let paths: Vec<String> = (0..n).map(|i| format!("{word}{i}.js")).collect();
             let words = paths.join(" ");
-            // One string of the file: the engine reads it as a known command line.
             assert!(words.len() < 4096, "{}", words.len());
             format!(
                 "import {{ execSync }} from 'child_process';\nexecSync('node {words}', {{ cwd: \
@@ -1839,24 +1627,19 @@ mod tests {
             )
         };
         for (cwd, word, under, over) in [
-            // Two directories above the file's own.
             ("__dirname", "../../", "L ../../0.js **", "L ../.. **"),
-            // Words that climb out of the command's directory: the place they lead
-            // to is the working directory itself, not the sibling it sits in.
             (
                 "require('path').join(process.cwd(), 'work')",
                 "../",
                 "C 0.js **",
                 "C  **",
             ),
-            // Words below it: that directory is the place.
             (
                 "require('path').join(process.cwd(), 'work')",
                 "d/",
                 "C work/d/0.js **",
                 "C work **",
             ),
-            // A directory already two above the working directory, climbed once more.
             (
                 "require('path').resolve(process.cwd(), '..', '..')",
                 "../",
@@ -1864,21 +1647,15 @@ mod tests {
                 "C ../../.. **",
             ),
         ] {
-            // Under the limit every word is named where it goes.
             let (list, _) = entries(&command(cwd, word, MAX_COMMAND_WORDS));
             assert_eq!(list.len(), MAX_COMMAND_WORDS, "{cwd} {word} {list:?}");
             assert_eq!(list[0], under, "{cwd} {word} {list:?}");
-            // Over it their parent steps are not lost: the fallback is the place
-            // they all lead to.
             let (list, marks) = entries(&command(cwd, word, MAX_COMMAND_WORDS + 1));
             assert_eq!(list, vec![over], "{cwd} {word} {marks:?}");
             assert_eq!((marks.0, marks.1), (false, false), "{cwd} {marks:?}");
         }
     }
 
-    /// Every entry a file names is kept: the walk deduplicates them, it does
-    /// not drop them. A file with more than a thousand of them, from five
-    /// command lines of 256 paths each, keeps all of them.
     #[test]
     fn every_entry_of_many_command_lines_is_kept() {
         let mut src = String::from("import { execSync } from 'child_process';\n");
@@ -1894,13 +1671,9 @@ mod tests {
         let (n, _) = names(&src);
         assert_eq!(n.anchored.len(), 5 * MAX_COMMAND_WORDS);
         assert!(!n.overflow, "{n:?}");
-        // The location was followed: no coarse mark names it again.
         assert_eq!(n.anchor, None, "{n:?}");
     }
 
-    /// One string literal holds hundreds of thousands of distinct relative
-    /// paths within the parser's size limit: the words are added to a set, and
-    /// the first one past the limit ends the command line's reading.
     #[test]
     fn a_command_of_many_paths_stays_linear() {
         let mut command = String::new();
@@ -1920,7 +1693,6 @@ mod tests {
     #[test]
     fn an_argument_of_a_function_of_the_file_is_followed_into_it() {
         for (src, want) in [
-            // A root that only bounds an upward search.
             (
                 "import { join } from 'path'; import { existsSync } from 'fs';\nfunction \
                  nearest(rootDir, start) {\nlet cur = start;\nwhile (!existsSync(join(cur, \
@@ -1929,7 +1701,6 @@ mod tests {
                  nearest(join(process.cwd(), '..', '..'), dir);",
                 vec![],
             ),
-            // A reader with the directory as a parameter: the reads are references.
             (
                 "import { readFileSync } from 'fs'; import path from 'path';\nconst root = \
                  path.resolve(__dirname, '..');\nconst read = (base, file) => \
@@ -1937,7 +1708,6 @@ mod tests {
                  read(path.join(root, '..'), 'agent/lib/lint.ts');",
                 vec![],
             ),
-            // What the function does with it counts.
             (
                 "function use(dir) { other(dir); } use(__dirname);",
                 vec!["L  **"],
@@ -1947,7 +1717,6 @@ mod tests {
                  'packages', name)); pkg(join(__dirname, '..'), 'a');",
                 vec!["L ../packages/a **"],
             ),
-            // What the function returns goes on with the result of the call.
             (
                 "const same = (d) => d; other(same(__dirname));",
                 vec!["L  **"],
@@ -1956,18 +1725,15 @@ mod tests {
                 "function up(d) { return require('path').join(d, '..'); } other(up(__dirname));",
                 vec!["L .. **"],
             ),
-            // The default of a parameter.
             (
                 "import { join } from 'path'; const root = join(__dirname, '..');\nexport \
                  function depth(dir = root) { return dir.length; }",
                 vec![],
             ),
-            // `arguments` reads the parameter under another name: the call is an escape.
             (
                 "function f(d) { return other(arguments[0]); } f(__dirname);",
                 vec!["L  **"],
             ),
-            // A spread before it: the position is not known.
             (
                 "function f(a, d) { return d.length; } f(...xs, __dirname);",
                 vec!["L  **"],
@@ -1995,13 +1761,11 @@ mod tests {
             (a.cwd, &*a.rel, &*a.pattern, a.conditional, a.line),
             (false, "../..", "**", true, 7)
         );
-        // The use is where the path leaves: the argument of the imported function.
         assert_eq!(escapes[0].detail, "dir");
         assert_eq!(escapes.len(), 1);
         assert_eq!(escapes[0].origin, Origin::Call);
         assert_eq!(escapes[0].value.calls.len(), 1);
         assert_eq!(escapes[0].value.calls[0].export, "envOr");
-        // A variable read directly.
         let (n, escapes) = names(
             "import { join } from 'path'; export const dir = join(__dirname, '..', \
              process.env.DATA_DIR);",
@@ -2009,7 +1773,6 @@ mod tests {
         assert_eq!(n.anchored.len(), 1);
         assert!(n.anchored[0].conditional);
         assert_eq!(escapes[0].origin, Origin::Env);
-        // Nor is a call that is given no variable name: an ordinary escape, no record.
         let (n, escapes) = names(
             "import path from 'node:path'; import { randomUUID } from 'node:crypto';\nexport \
              function scratchFile(): string { return path.resolve(__dirname, '../.scratch', \
@@ -2020,14 +1783,12 @@ mod tests {
             ("../.scratch", false)
         );
         assert!(escapes.is_empty());
-        // A tail with a parameter in it is not the environment's alone.
         let (n, escapes) = names(
             "import { join } from 'path'; export const f = (x) => g(join(__dirname, x, \
              process.env.DATA_DIR));",
         );
         assert!(!n.anchored[0].conditional);
         assert!(escapes.is_empty());
-        // A parameter is not the environment's.
         let (n, escapes) =
             names("import { join } from 'path'; export const f = (x) => g(join(__dirname, x));");
         assert!(!n.anchored[0].conditional);
@@ -2044,7 +1805,6 @@ mod tests {
                 .map(|n| n.shape.to_string())
                 .collect()
         };
-        // A URL is not a path.
         assert_eq!(
             shapes(
                 "const API = 'https://api.example.com'; export const u = (id) => \
@@ -2052,8 +1812,6 @@ mod tests {
             ),
             Vec::<String>::new()
         );
-        // Also through a constant that is itself a template (the host is a name of its
-        // own).
         assert_eq!(
             shapes(
                 "export const HOST = 'example.com'; export const BASE = `https://${HOST}`; export \
@@ -2062,13 +1820,10 @@ mod tests {
             ),
             ["example.com"]
         );
-        // A directory makes the name longer.
         assert_eq!(
             shapes("const BASE = 'fixtures/data'; export const f = `${BASE}/a.json`;"),
             ["fixtures/data", "fixtures/data/a.json"]
         );
-        // A constant that is shadowed where the template is: the parameter is not
-        // known.
         assert_eq!(
             shapes(
                 "const API = 'https://api.example.com'; export const u = (API) => \
@@ -2076,7 +1831,6 @@ mod tests {
             ),
             ["apps/list"]
         );
-        // A binding with another assignment is not a constant.
         assert_eq!(
             shapes(
                 "let API = 'https://api.example.com'; API = pick(); export const u = \
@@ -2088,17 +1842,13 @@ mod tests {
 
     #[test]
     fn what_cannot_be_followed_keeps_the_coarse_mark() {
-        // The engine has no value for `PWD`: the working directory mark stays, with the
-        // parent steps of the file.
         let (list, marks) =
             entries("const up = require('path').resolve(process.env.PWD, '..'); helper(up);");
         assert_eq!(list, Vec::<String>::new());
         assert_eq!(marks, (false, true, 1));
-        // `eval`: the file is not analyzed.
         let (list, marks) = entries("eval(code); helper(__dirname);");
         assert_eq!(list, Vec::<String>::new());
         assert_eq!(marks, (true, false, 0));
-        // One base followed, the other not.
         let (list, marks) = entries("helper(__dirname); other(process.env.INIT_CWD);");
         assert_eq!(list, ["L  **"]);
         assert_eq!(marks, (false, true, 0));

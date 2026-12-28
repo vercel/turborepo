@@ -1,28 +1,3 @@
-//! tRPC: procedure calls, the router tree, and the HTTP entry.
-//!
-//! - **Server**: every `router({...})` / `createTRPCRouter({...})` /
-//!   `t.router({...})` call is a router; its properties are procedures (a chain
-//!   ending in `.query(…)`, `.mutation(…)` or `.subscription(…)`), nested
-//!   routers (inline, a local binding or an import, also `lazy(() =>
-//!   import(…))`), or spreads; `mergeRouters(a, b)` unites routers. The roots
-//!   are the routers given to an HTTP adapter (`fetchRequestHandler({ router
-//!   })`, `createNextApiHandler`, …) or, without one, the routers no other
-//!   router nests. The tree gives every procedure path (`user.byId`) and the
-//!   file that defines it.
-//! - **Client**: a member chain `root.a.b.<terminal>(…)` whose terminal is a
-//!   tRPC client method (`useQuery`, `useMutation`, `query`, `mutate`,
-//!   `queryOptions`, `prefetch`, `invalidate`, …) and whose root is a tRPC
-//!   client: a binding created by `createTRPCReact`, `createTRPCNext`,
-//!   `createTRPCClient`, `createTRPCProxyClient`, `createTRPCOptionsProxy`,
-//!   `createTRPCContext` (`useTRPC()`), `createServerSideHelpers`,
-//!   `createHydrationHelpers`, `x.useUtils()` / `x.useContext()`,
-//!   `createCaller(…)` / `createCallerFactory(…)(…)`, directly or through
-//!   imports; or any root when the path is a procedure (or a router) of the
-//!   tree. A server-side caller is called without a terminal:
-//!   `caller.user.byId(input)`.
-//! - **HTTP entry**: the file of the adapter call; when it is a route of the
-//!   app, procedure targets name it as the serving route.
-
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -34,7 +9,6 @@ use turborepo_trace_lang_js::lexer::TokKind;
 use super::model::{InvokeKind, Site, SiteTarget};
 use crate::nextjs::jseval::{Decl, Files, JsFile, call_sites};
 
-/// A procedure of the router tree.
 #[derive(Clone, Debug)]
 pub(crate) struct ProcDef {
     pub path: String,
@@ -43,12 +17,10 @@ pub(crate) struct ProcDef {
     pub line: u32,
 }
 
-/// The tRPC side of the scanned files.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrpcScan {
     pub sites: Vec<Site>,
     pub procedures: Vec<ProcDef>,
-    /// Files with an HTTP adapter call.
     pub handlers: Vec<PathBuf>,
 }
 
@@ -91,8 +63,6 @@ const TERMINALS: &[&str] = &[
     "revalidate",
 ];
 
-/// Terminals no other common API has: enough to accept a chain whose path the
-/// tree has.
 const CREATORS: &[&str] = &[
     "createTRPCReact",
     "createTRPCNext",
@@ -133,31 +103,22 @@ fn is_router_fn(name: &str) -> bool {
 
 #[derive(Debug)]
 enum Entry {
-    Proc {
-        kind: String,
-        line: u32,
-    },
-    /// A nested router defined inline: its index.
+    Proc { kind: String, line: u32 },
     Inline(usize),
-    /// A reference to resolve: the token of the name.
     Ref(usize),
 }
 
 #[derive(Debug)]
 struct RouterDef {
     file: Rc<JsFile>,
-    /// `(key, entry)`; an empty key merges the entry's children.
     entries: Vec<(String, Entry)>,
 }
 
 struct Trees {
     routers: Vec<RouterDef>,
-    /// `(file id, token of the call)` → router.
     by_call: HashMap<(u32, usize), usize>,
 }
 
-/// The kind of the procedure whose builder chain is `[a, b)`: the last
-/// top-level `.query(` / `.mutation(` / `.subscription(`.
 fn procedure_kind(f: &JsFile, a: usize, b: usize) -> Option<String> {
     let mut kind = None;
     let mut k = a;
@@ -180,8 +141,6 @@ fn procedure_kind(f: &JsFile, a: usize, b: usize) -> Option<String> {
 }
 
 impl Trees {
-    /// Reads the router call whose callee starts at `at` and whose `(` is
-    /// `open`.
     fn router(&mut self, f: &Rc<JsFile>, at: usize, open: usize, merge: bool) -> Option<usize> {
         if let Some(&i) = self.by_call.get(&(f.id, at)) {
             return Some(i);
@@ -238,8 +197,6 @@ impl Trees {
         Some(idx)
     }
 
-    /// A router property value `[a, b)`: a procedure, an inline router, or a
-    /// reference.
     fn value(&mut self, f: &Rc<JsFile>, a: usize, b: usize) -> Option<Entry> {
         if let Some(kind) = procedure_kind(f, a, b) {
             return Some(Entry::Proc {
@@ -247,7 +204,6 @@ impl Trees {
                 line: f.line(a),
             });
         }
-        // `router({...})`, `t.router({...})`, `lazy(() => import('./x'))`.
         let mut k = a;
         while f.kind(k) == TokKind::Ident
             && matches!(f.kind(k + 1), TokKind::Dot | TokKind::OptChain)
@@ -269,7 +225,6 @@ impl Trees {
     }
 }
 
-/// The router a name at token `t` refers to, through bindings and imports.
 fn resolve_router(
     files: &Files<'_>,
     trees: &Trees,
@@ -289,7 +244,6 @@ fn resolve_router(
         if let Some(&i) = trees.by_call.get(&(g.id, a)) {
             return Some(i);
         }
-        // An alias: `export const appRouter = base`.
         if init.1 == a + 1 && g.kind(a) == TokKind::Ident {
             return resolve_router(files, trees, g, a, depth + 1);
         }
@@ -315,8 +269,6 @@ fn chain(f: &JsFile, at: usize) -> Vec<String> {
     v
 }
 
-/// Whether the expression starting at `a` creates a tRPC client: a creator
-/// call, or a method of a client (`trpc.useUtils()`, `createCaller(ctx)`).
 fn creates_client(files: &Files<'_>, f: &Rc<JsFile>, init: (usize, usize), depth: u32) -> bool {
     let mut a = init.0;
     if f.text(a) == "await" {
@@ -329,12 +281,9 @@ fn creates_client(files: &Files<'_>, f: &Rc<JsFile>, init: (usize, usize), depth
     if c.iter().any(|n| CREATORS.contains(&n.as_str())) {
         return true;
     }
-    // `useTRPC()` where `useTRPC` comes from `createTRPCContext()`,
-    // `api.useUtils()`.
     is_client(files, f, a, depth + 1)
 }
 
-/// Whether the name at token `t` is a tRPC client (or a hook that returns one).
 fn is_client(files: &Files<'_>, f: &Rc<JsFile>, t: usize, depth: u32) -> bool {
     if depth > 5 {
         return false;
@@ -358,10 +307,8 @@ fn is_client(files: &Files<'_>, f: &Rc<JsFile>, t: usize, depth: u32) -> bool {
     }
 }
 
-/// Scans `paths` for the router tree, the HTTP entries and procedure calls.
 pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
     let mut out = TrpcScan::default();
-    // Only repositories that use tRPC.
     let mut any = false;
     let mut cands: Vec<Rc<JsFile>> = Vec::new();
     for p in paths {
@@ -377,7 +324,6 @@ pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
     if !any {
         return out;
     }
-    // Routers and adapters.
     let mut trees = Trees {
         routers: Vec::new(),
         by_call: HashMap::new(),
@@ -405,7 +351,6 @@ pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
                 }
                 for (p, q) in f.split_commas(x + 1, y - 1) {
                     if f.text(p) == "router" {
-                        // `router: appRouter` or the shorthand `router`.
                         let t = if f.kind(p + 1) == TokKind::Colon {
                             p + 2
                         } else {
@@ -420,13 +365,11 @@ pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
         }
         per_file.push((f.clone(), css));
     }
-    // The tree from the roots.
     let mut root_ids: Vec<usize> = roots
         .iter()
         .filter_map(|(f, t)| resolve_router(files, &trees, f, *t, 0))
         .collect();
     if root_ids.is_empty() {
-        // No adapter: the routers no other router nests.
         let mut nested: HashSet<usize> = HashSet::new();
         for r in &trees.routers {
             for (_, e) in &r.entries {
@@ -492,7 +435,6 @@ pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
                     && d.path.as_bytes()[p.len()] == b'.'
             })
     };
-    // Calls.
     for (f, css) in &per_file {
         for cs in css {
             if cs.is_new || cs.path.starts_with("?.") {
@@ -506,7 +448,6 @@ pub(crate) fn scan_trpc(files: &Files<'_>, paths: &[PathBuf]) -> TrpcScan {
             let (path, api) = if TERMINALS.contains(&terminal) && c.len() >= 3 {
                 (c[1..c.len() - 1].join("."), terminal.to_string())
             } else {
-                // A server-side caller: `caller.user.byId(input)`.
                 (c[1..].join("."), "caller".to_string())
             };
             let client = is_client(files, f, cs.at, 0);

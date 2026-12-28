@@ -4,8 +4,6 @@ use std::{
     time::Duration,
 };
 
-// The atomic covers `cargo test`'s in-process parallelism; flock covers
-// test processes that run at the same time.
 #[cfg(test)]
 static PTY_TEST_LOCK: AtomicBool = AtomicBool::new(false);
 

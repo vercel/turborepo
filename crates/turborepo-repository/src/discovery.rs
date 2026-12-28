@@ -1,9 +1,3 @@
-//! turborepo-discovery
-//!
-//! This package contains a number of strategies for discovering various things
-//! about a workspace. These traits come with a basic implementation and some
-//! adaptors that can be used to compose them together.
-
 use futures::StreamExt;
 use tracing::Instrument;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -128,7 +122,6 @@ pub async fn discover_turbo_config_path(
         tokio::fs::try_exists(turbo_jsonc.as_path())
     );
 
-    // Discovery has historically treated stat errors as a missing optional config.
     select_turbo_config_path(
         directory,
         turbo_json_exists.unwrap_or_default(),
@@ -144,7 +137,6 @@ pub type DiscoveryFuture<'a> = std::pin::Pin<
 
 /// Defines a strategy for discovering packages on the filesystem.
 pub trait PackageDiscovery {
-    // desugar to assert that the future is Send
     /// Discover packages on the filesystem. In the event that this would block,
     /// some strategies may return `Err(Error::Unavailable)`. If you want to
     /// wait, use `discover_packages_blocking` which will wait for the result.
@@ -172,11 +164,6 @@ where
     }
 }
 
-/// We want to allow for lazily generating the PackageDiscovery implementation
-/// to prevent unnecessary work. This trait allows us to do that.
-///
-/// Note: there is a blanket implementation for everything that implements
-/// PackageDiscovery
 pub trait PackageDiscoveryBuilder {
     type Output: PackageDiscovery;
     type Error: std::error::Error;
@@ -347,8 +334,6 @@ impl PackageDiscovery for LocalPackageDiscovery {
                     }
                 },
                 Some(Err(error)) => match error.as_ref() {
-                    // if there is not a list of workspaces, it is not necessarily an error. just
-                    // report no workspaces
                     package_manager::Error::Workspace(_) => {
                         return Ok(DiscoveryResponse {
                             workspaces: vec![],
@@ -388,9 +373,6 @@ impl PackageDiscovery for LocalPackageDiscovery {
                 });
             }
 
-            // `buffered` keeps discovery order deterministic while letting the
-            // per-workspace config discovery run concurrently — sequentially these
-            // per-workspace syscalls cost ~20ms on large monorepos.
             futures::stream::iter(package_paths.into_iter().map(|path| async move {
                 let package_dir = path.parent().expect("non-root");
                 let turbo_json = discover_turbo_config_path(package_dir).await?;
@@ -410,8 +392,6 @@ impl PackageDiscovery for LocalPackageDiscovery {
         })
     }
 
-    // there is no notion of waiting for upstream deps here, so this is the same as
-    // the non-blocking
     fn discover_packages_blocking(&self) -> DiscoveryFuture<'_> {
         self.discover_packages()
     }
@@ -583,11 +563,9 @@ mod caching_tests {
             let observed = primary.clone();
             let discovery = CachingPackageDiscovery::new(primary);
 
-            // First call should use primary discovery
             let _first_result = discovery.discover_packages().await.unwrap();
             assert_eq!(observed.calls(), 1);
 
-            // Second call should use cached data and not increase call count
             let _second_result = discovery.discover_packages().await.unwrap();
             assert_eq!(observed.calls(), 1);
         });

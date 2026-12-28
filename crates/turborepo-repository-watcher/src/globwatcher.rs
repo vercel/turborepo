@@ -30,9 +30,6 @@ struct RouteNode {
     glob_sets: HashSet<usize>,
 }
 
-/// An immutable snapshot of all active and pending glob sets. Literal prefixes
-/// route an event to a small set of possible matches; only those sets pay the
-/// cost of exact include/exclude matching.
 #[derive(Clone, Default)]
 struct GlobRoutingIndex {
     root: RouteNode,
@@ -54,9 +51,6 @@ impl GlobRoutingIndex {
         index
     }
 
-    /// Adds one logical registration without rebuilding existing routes. The
-    /// returned count is useful for asserting that registration work is bounded
-    /// by the new glob's size rather than the number of existing registrations.
     fn insert(&mut self, glob_set: GlobSet) -> usize {
         if let Some(&id) = self.glob_set_ids.get(&glob_set) {
             self.references[id] += 1;
@@ -77,9 +71,6 @@ impl GlobRoutingIndex {
             work += 1;
             let prefix = literal_prefix(raw);
             if prefix.as_os_str().is_empty() {
-                // A component glob cannot cross a separator. In contrast, a
-                // leading glob with a separator (notably **/...) can match at
-                // arbitrary depth and must remain a repository-wide fallback.
                 let routes = if raw.contains('/') {
                     &mut self.unprefixed
                 } else {
@@ -199,7 +190,6 @@ fn literal_prefix(raw: &str) -> PathBuf {
 pub struct GlobSet {
     include: HashMap<String, Matcher>,
     exclude: Matcher,
-    // Note that these globs do not include the leading '!' character
     exclude_raw: BTreeSet<String>,
 }
 
@@ -307,10 +297,6 @@ impl From<oneshot::error::RecvError> for Error {
 pub struct GlobWatcher {
     root: AbsoluteSystemPathBuf,
     cookie_writer: CookieWriter,
-    // _exit_ch exists to trigger a close on the receiver when an instance
-    // of this struct is dropped. The task that is receiving events will exit,
-    // dropping the other sender for the broadcast channel, causing all receivers
-    // to be notified of a close.
     _exit_ch: oneshot::Sender<()>,
     query_ch_lazy: OptionalWatch<mpsc::Sender<CookiedRequest<Query>>>,
     state: SharedGlobState,
@@ -365,11 +351,8 @@ pub enum Query {
 struct GlobTracker {
     root: AbsoluteSystemPathBuf,
 
-    /// maintains the list of <GlobSet> to watch for a given hash
     state: SharedGlobState,
 
-    /// maps a string glob to the compiled glob and the hashes for which this
-    /// glob hasn't changed
     glob_statuses: HashMap<String, (Matcher, HashSet<Hash>)>,
 
     exit_signal: oneshot::Receiver<()>,
@@ -406,13 +389,9 @@ impl GlobWatcher {
         let watcher_root = root.clone();
         tokio::task::spawn(async move {
             let Ok(recv) = source.subscribe(scope).await else {
-                // if this fails, it means that the filewatcher is not available
-                // so starting the glob tracker is pointless
                 return;
             };
 
-            // if the receiver is closed, it means the glob watcher is closed and we
-            // probably don't want to start the glob tracker
             let (query_ch, query_recv) = mpsc::channel(128);
             if query_ch_tx.send(Some(query_ch)).is_err() {
                 tracing::debug!("no queryers for glob watcher, exiting");
@@ -480,9 +459,6 @@ impl GlobWatcher {
                 Err(error.into())
             }
             Err(error) => {
-                // Mark first, then rendezvous with the single tracker task. If
-                // commit is in progress, the cancellation is processed after it
-                // and removes precisely this generation before Timeout escapes.
                 registration.cancelled.store(true, Ordering::Release);
                 self.cancel_registration(&registration).await;
                 Err(error.into())
@@ -501,11 +477,6 @@ impl GlobWatcher {
         candidates: HashSet<String>,
         timeout: Duration,
     ) -> Result<HashSet<String>, Error> {
-        // Without an active or pending registration for this hash, every
-        // candidate is reported as changed no matter which file events are
-        // still in flight: events only ever invalidate registrations, and a
-        // registration requested after this call is ordered after it. The
-        // answer is already known, so skip the cookie round trip.
         if self.is_available() && !self.has_registration_for(&hash) {
             return Ok(candidates);
         }
@@ -576,7 +547,6 @@ impl GlobWatcher {
         {
             let _ = completed.await;
         } else {
-            // The tracker is gone, so no commit can race this direct cleanup.
             self.remove_registration_direct(registration.id);
         }
     }
@@ -719,8 +689,6 @@ fn dynamic_watch_scope(
             return false;
         };
 
-        // Queries are ordered by cookie events, so cookies must remain in scope even
-        // when no output globs have been registered yet.
         if cookie_root.relation_to_path(&path) == PathRelation::Parent {
             return true;
         }
@@ -787,10 +755,6 @@ impl GlobTracker {
                 let hash = registration.hash.clone();
                 let glob_set = registration.glob_set.clone();
                 debug!("watching globs {:?} for hash {}", glob_set, hash);
-                // Assume cookie handling has happened external to this component.
-                // Other tasks _could_ write to the
-                // same output directories, however we are relying on task
-                // execution dependencies to prevent that.
                 let Some((previous, removed_path)) = ({
                     let mut state = self
                         .state
@@ -832,22 +796,13 @@ impl GlobTracker {
                 mut candidates,
                 resp,
             } => {
-                // Assume cookie handling has happened external to this component.
-                // Build a set of candidate globs that *may* have changed.
-                // An empty set translates to all globs have not changed.
                 let state = self
                     .state
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(active) = state.active.get(&hash) {
-                    candidates.retain(|glob_str| {
-                        // We are keeping the globs from candidates that
-                        // we don't have a record of as unchanged.
-                        // If we do have a record, drop it from candidates.
-                        !active.glob_set.include.contains_key(glob_str)
-                    });
+                    candidates.retain(|glob_str| !active.glob_set.include.contains_key(glob_str));
                 }
-                // If the client has gone away, we don't care about the error
                 let _ = resp.send(Ok(candidates));
             }
         }
@@ -915,7 +870,6 @@ impl GlobTracker {
                         return;
                     }
                     let Ok(to_match) = self.root.anchor(path) else {
-                        // irrelevant filesystem update
                         return;
                     };
                     self.handle_path_change(&to_match.to_unix());
@@ -936,8 +890,6 @@ impl GlobTracker {
         }
     }
 
-    /// on_error takes the conservative approach of considering everything
-    /// changed in the event of any error related to filewatching
     fn on_error(&mut self, err: WatchError) {
         warn!(
             "encountered filewatching error, flushing all globs: {}",
@@ -989,20 +941,11 @@ impl GlobTracker {
     }
 }
 
-/// The observable effects of invalidating the candidate globs for one event.
 #[derive(Debug)]
 struct InvalidationSummary {
-    /// The number of candidate globs that were inspected for a match, whether
-    /// or not they matched the event path.
     inspected: usize,
-    /// The number of registration snapshot transitions applied. Each
-    /// transition removes invalidated includes from an active registration
-    /// and refreshes its routing entries and physical prefixes.
     transitions: usize,
-    /// Whether a watched physical path may have been removed and the physical
-    /// watch interest needs to be recomputed.
     removed_path: bool,
-    /// Physical paths that became newly interesting.
     added_paths: Vec<PathBuf>,
 }
 
@@ -1023,10 +966,6 @@ fn invalidate_path_candidates(
         })
         .collect::<HashSet<_>>();
     let mut inspected = 0;
-    // Invalidated includes are grouped by hash so that each active registration
-    // applies a single snapshot transition. Cloning the registration's GlobSet
-    // (and replaying routing and physical-prefix updates) once per matching
-    // glob made one event quadratic in the number of overlapping includes.
     let mut invalidations: HashMap<Hash, Vec<String>> = HashMap::new();
 
     for glob_str in &candidate_globs {
@@ -1041,9 +980,6 @@ fn invalidate_path_candidates(
 
             hashes_for_glob.retain(|hash| {
                 let Some(active) = state.active.get(hash) else {
-                    // This shouldn't ever happen, but if we aren't tracking this hash at
-                    // all, we don't need to keep it in the set of hashes that are relevant
-                    // for this glob.
                     debug_assert!(
                         false,
                         "A glob is referencing a hash that we are not tracking. This is most \
@@ -1051,7 +987,6 @@ fn invalidate_path_candidates(
                     );
                     return false;
                 };
-                // If we match an exclusion, don't invalidate this hash.
                 if active.glob_set.is_excluded(path) {
                     return true;
                 }
@@ -1075,9 +1010,6 @@ fn invalidate_path_candidates(
     let mut changes = Vec::new();
     for (hash, glob_strs) in invalidations {
         let Some(active) = state.active.get_mut(&hash) else {
-            // Unreachable: the matching loop only records hashes that have an
-            // active registration. If bookkeeping ever drifts, there is
-            // nothing left to transition.
             debug_assert!(
                 false,
                 "An invalidation is referencing a hash that we are not tracking. This is most \
@@ -1249,8 +1181,6 @@ mod test {
             );
         }
 
-        // One include plus three literal components per registration. This is
-        // independent of how many routes were already registered.
         assert_eq!(work, 20_000);
         assert_eq!(index.glob_set_ids.len(), 5_000);
     }
@@ -1311,15 +1241,11 @@ mod test {
         state.routing_index.insert(glob_set);
         state.pending.insert(registration.id, registration.clone());
 
-        // Deterministically model the boundary that used to race: state was
-        // committed, but the response had not yet been observed at the deadline.
         assert!(commit_registration_state(&mut state, &registration).is_some());
         registration.cancelled.store(true, Ordering::Release);
         assert!(remove_registration_state(&mut state, registration.id).is_some());
         assert!(!state.active.contains_key("hash"));
 
-        // A delayed cancellation for generation 41 must not remove a newer
-        // registration for the same hash.
         state.active.insert(
             "hash".to_string(),
             ActiveRegistration {
@@ -1429,12 +1355,8 @@ mod test {
         assert!(glob_statuses.is_empty());
     }
 
-    /// The file name that the overlapping include globs all match.
     const OVERLAPPING_EVENT: &str = "dist/output.js";
 
-    /// Generates `count` distinct include globs that all match `event` by
-    /// wildcarding one, two, or three characters of its file name, mirroring
-    /// overlapping output globs such as `dist/o?tput.js`.
     fn overlapping_patterns(event: &str, count: usize) -> Vec<String> {
         let (prefix, name) = event
             .rsplit_once('/')
@@ -1485,8 +1407,6 @@ mod test {
         result
     }
 
-    /// Builds a `GlobState` with one active registration per entry, along with
-    /// the unchanged-glob bookkeeping that the tracker maintains.
     fn watched_state(
         root: &AbsoluteSystemPathBuf,
         registrations: Vec<(String, Vec<String>, Vec<String>)>,
@@ -1533,8 +1453,6 @@ mod test {
         assert!(!state.routing_index.matches(relative(OVERLAPPING_EVENT)));
         assert!(state.physical_prefixes.is_empty());
         assert!(summary.removed_path);
-        // One event must apply one snapshot transition per registration, not
-        // one per matching include glob.
         assert_eq!(summary.transitions, 1);
         assert!(summary.added_paths.is_empty());
     }
@@ -1583,8 +1501,6 @@ mod test {
                 .collect::<Vec<_>>(),
             [5]
         );
-        // The surviving registration is re-registered in a single transition,
-        // so each physical prefix is reported as added at most once.
         assert_eq!(summary.transitions, 1);
         assert_eq!(summary.added_paths, vec![root.as_std_path().join("dist")]);
     }
@@ -1645,8 +1561,6 @@ mod test {
         assert_eq!(summary.inspected, 4);
         assert!(!summary.removed_path);
         assert!(summary.added_paths.is_empty());
-        // The excluded registration keeps every include and its
-        // unchanged-glob bookkeeping.
         assert_eq!(
             state.active["excluded"]
                 .glob_set
@@ -1663,7 +1577,6 @@ mod test {
                 HashSet::from(["excluded".to_string()])
             );
         }
-        // The surviving set's exclusion still matches the event path.
         assert!(!state.routing_index.matches(relative(OVERLAPPING_EVENT)));
         assert_eq!(
             state
@@ -1717,8 +1630,6 @@ mod test {
         assert_eq!(summary.inspected, 3);
         assert!(!summary.removed_path);
         assert!(summary.added_paths.is_empty());
-        // "partial" keeps only its unrelated include, "full" is removed
-        // entirely, and "excluded" is untouched.
         assert_eq!(
             state.active["partial"]
                 .glob_set
@@ -1739,8 +1650,6 @@ mod test {
             HashSet::from([shared_match.clone()])
         );
         assert_eq!(state.active_ids.len(), 2);
-        // The shared glob is still unchanged only for the excluded hash, and
-        // the second glob has no remaining hashes.
         assert_eq!(
             glob_statuses[&shared_match].1,
             HashSet::from(["excluded".to_string()])
@@ -1750,8 +1659,6 @@ mod test {
             glob_statuses[&unrelated].1,
             HashSet::from(["partial".to_string()])
         );
-        // The excluded hash keeps watching the event path's glob, and routing
-        // matches account for its exclusion.
         assert!(!state.routing_index.matches(relative(OVERLAPPING_EVENT)));
         assert!(state.routing_index.matches(relative("dist/unrelated.js")));
         assert_eq!(
@@ -1765,13 +1672,6 @@ mod test {
         assert_eq!(summary.transitions, 2);
     }
 
-    /// Manual benchmark for the cost of one event that matches many include
-    /// globs in a single registration. Run with:
-    ///
-    /// ```text
-    /// cargo test -p turborepo-filewatch --lib globwatcher_invalidation_bench \
-    ///     --release --ignored --nocapture --test-threads=1
-    /// ```
     #[test]
     #[ignore = "manual performance harness"]
     fn globwatcher_invalidation_bench() {
@@ -1794,7 +1694,6 @@ mod test {
                 );
                 timings.push(start.elapsed());
                 transitions.push(summary.transitions);
-                // Sanity: the event invalidates the entire registration.
                 assert!(state.active.is_empty());
                 assert!(glob_statuses.is_empty());
             }
@@ -1817,18 +1716,6 @@ mod test {
     }
 
     fn setup(repo_root: &AbsoluteSystemPath) {
-        // Directory layout:
-        // <repo_root>/
-        //   .git/
-        //   my-pkg/
-        //     irrelevant
-        //     dist/
-        //       dist-file
-        //       distChild/
-        //         child-file
-        //     .next/
-        //       next-file
-        //       cache/
         repo_root.join_component(".git").create_dir_all().unwrap();
         let pkg_path = repo_root.join_component("my-pkg");
         pkg_path.create_dir_all().unwrap();
@@ -1929,7 +1816,6 @@ mod test {
         let globs = make_glob_set(strings(raw_includes), strings(&raw_excludes)).unwrap();
         let candidates: HashSet<String> = raw_includes.iter().map(|s| s.to_string()).collect();
 
-        // Registering makes the watcher available and writes cookies.
         glob_watcher
             .watch_globs("registered".to_string(), globs, timeout)
             .await
@@ -1948,7 +1834,6 @@ mod test {
             "no cookie for an unregistered hash"
         );
 
-        // A registered hash still answers after a cookie round trip.
         let results = glob_watcher
             .get_changed_globs("registered".to_string(), candidates.clone(), timeout)
             .await
@@ -1987,7 +1872,6 @@ mod test {
             .unwrap();
         assert!(results.is_empty());
 
-        // Make an irrelevant change
         repo_root
             .join_components(&["my-pkg", "irrelevant"])
             .create_with_contents("some bytes")
@@ -1998,7 +1882,6 @@ mod test {
             .unwrap();
         assert!(results.is_empty());
 
-        // Make an excluded change
         repo_root
             .join_components(&["my-pkg", ".next", "cache", "foo"])
             .create_with_contents("some bytes")
@@ -2009,7 +1892,6 @@ mod test {
             .unwrap();
         assert!(results.is_empty());
 
-        // Make a relevant change
         repo_root
             .join_components(&["my-pkg", "dist", "foo"])
             .create_with_contents("some bytes")
@@ -2019,7 +1901,6 @@ mod test {
             changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(results, expected);
 
-        // Change a file matching the other glob
         repo_root
             .join_components(&["my-pkg", ".next", "foo"])
             .create_with_contents("some bytes")
@@ -2086,26 +1967,21 @@ mod test {
             .unwrap();
         assert!(results.is_empty());
 
-        // Make a change that is excluded in one of the hashes but not in the other
         repo_root
             .join_components(&["my-pkg", ".next", "cache", "foo"])
             .create_with_contents("hello")
             .unwrap();
-        // expect one changed glob for the first hash
         let expected = HashSet::from_iter(["my-pkg/.next/**".to_string()]);
         let results =
             changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(results, expected);
 
-        // The second hash which excludes the change should still not have any changed
-        // globs
         let results = glob_watcher
             .get_changed_globs(second_hash.clone(), second_candidates.clone(), timeout)
             .await
             .unwrap();
         assert!(results.is_empty());
 
-        // Make a change for second_hash
         repo_root
             .join_components(&["my-pkg", ".next", "bar"])
             .create_with_contents("hello")
@@ -2150,7 +2026,6 @@ mod test {
             .await
             .unwrap();
 
-        // A change to an irrelevant file
         repo_root
             .join_components(&["my-pkg", ".next", "foo"])
             .create_with_contents("hello")
@@ -2163,7 +2038,6 @@ mod test {
             .unwrap();
         assert!(results.is_empty());
 
-        // Change the watched file
         let watched_file = repo_root.join_components(&["my-pkg", ".next", "next-file:build"]);
         watched_file.create_with_contents("hello").unwrap();
         let results = glob_watcher
@@ -2173,20 +2047,6 @@ mod test {
         assert_eq!(results, candidates);
     }
 
-    // -----------------------------------------------------------------------
-    // Regression tests for OutputWatcher trait compatibility
-    //
-    // These tests verify that GlobWatcher's API satisfies the contract
-    // required by the OutputWatcher trait (defined in turborepo-run-cache).
-    // When we replace the daemon with in-process file watching, an
-    // InProcessOutputWatcher will delegate to GlobWatcher. These tests
-    // ensure the delegation is correct.
-    // -----------------------------------------------------------------------
-
-    /// Verifies that watch_globs + get_changed_globs round-trips correctly
-    /// when used with the PatternSet API that OutputWatcher uses.
-    /// This mirrors what the daemon server does in its NotifyOutputsWritten
-    /// and GetChangedOutputs RPC handlers.
     #[tokio::test]
     async fn test_output_watcher_delegation_unchanged() {
         let timeout = Duration::from_secs(2);
@@ -2199,8 +2059,6 @@ mod test {
         let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());
         let glob_watcher = GlobWatcher::new(repo_root.clone(), cookie_writer, watcher.source());
 
-        // Simulate notify_outputs_written: construct GlobSet from string slices
-        // (the same conversion InProcessOutputWatcher will do)
         let include_globs = vec!["my-pkg/dist/**".to_string()];
         let exclude_globs: Vec<String> = vec![];
         let glob_set = make_glob_set(include_globs.clone(), exclude_globs).unwrap();
@@ -2211,22 +2069,18 @@ mod test {
             .await
             .unwrap();
 
-        // Simulate get_changed_outputs: pass include globs as candidates
         let candidates: HashSet<String> = include_globs.into_iter().collect();
         let changed = glob_watcher
             .get_changed_globs(hash.clone(), candidates, timeout)
             .await
             .unwrap();
 
-        // No files were modified, so nothing should have changed
         assert!(
             changed.is_empty(),
             "expected no changed outputs when no files were modified, got: {changed:?}"
         );
     }
 
-    /// Verifies that after registering globs via watch_globs and then
-    /// modifying a file that matches, get_changed_globs reports the change.
     #[tokio::test]
     async fn test_output_watcher_delegation_with_change() {
         let timeout = Duration::from_secs(2);
@@ -2249,7 +2103,6 @@ mod test {
             .await
             .unwrap();
 
-        // Modify a file matching the glob
         repo_root
             .join_components(&["my-pkg", "dist", "new-output"])
             .create_with_contents("build output")
@@ -2267,8 +2120,6 @@ mod test {
         );
     }
 
-    /// Verifies that exclusion globs are properly respected when constructing
-    /// a GlobSet from a PatternSet (the path InProcessOutputWatcher uses).
     #[tokio::test]
     async fn test_output_watcher_delegation_exclusions() {
         let timeout = Duration::from_secs(2);
@@ -2291,7 +2142,6 @@ mod test {
             .await
             .unwrap();
 
-        // Write a file that matches the EXCLUSION glob — should not trigger change
         repo_root
             .join_components(&["my-pkg", ".next", "cache", "cached-file"])
             .create_with_contents("cached data")
@@ -2309,10 +2159,6 @@ mod test {
         );
     }
 
-    /// A bare output directory is rewritten to its tree by cache save's walk.
-    /// Watch mode takes the same PatternSet policy, so changes inside it
-    /// invalidate the output while an excluded subtree and a prefix-sharing
-    /// sibling do not.
     #[tokio::test]
     async fn literal_output_directory_invalidates_like_globwalk_selection() {
         let timeout = Duration::from_secs(2);

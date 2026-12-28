@@ -74,7 +74,6 @@ impl Debouncer {
             select! {
                 _ = self.bump.notified() => {
                     trace!("debouncer notified");
-                    // reset timeout
                     let current_serial = {
                         let current_serial = self
                             .serial
@@ -86,8 +85,6 @@ impl Debouncer {
                         current_serial
                     };
                     if current_serial == serial {
-                        // we timed out between the serial update and the notification.
-                        // ignore this notification, we've already bumped the timer
                         continue;
                     } else {
                         serial = current_serial;
@@ -95,8 +92,6 @@ impl Debouncer {
                     }
                 }
                 _ = timeout => {
-                    // check if serial is still valid. It's possible a bump came in before the timeout,
-                    // but we haven't been notified yet.
                     let mut current_serial_opt = self
                         .serial
                         .lock()
@@ -105,8 +100,6 @@ impl Debouncer {
                         return;
                     };
                     if current_serial == serial {
-                        // if the serial is what we last observed, and the timer expired, we timed out.
-                        // we're done. Mark that we won't accept any more bumps and return
                         *current_serial_opt = None;
                         return;
                     } else {
@@ -136,17 +129,13 @@ mod tests {
             debouncer_copy.debounce().await;
         });
         for _ in 0..10 {
-            // assert that we can continue bumping it past the original timeout
             tokio::time::sleep(Duration::from_millis(2)).await;
             assert!(debouncer.bump());
         }
         let start = Instant::now();
         handle.await.unwrap();
         let end = Instant::now();
-        // give some wiggle room to account for race conditions, but assert that we
-        // didn't immediately complete after the last bump
         assert!(end - start > Duration::from_millis(5));
-        // we shouldn't be able to bump it after it's run out it's timeout
         assert!(!debouncer.bump());
     }
 }

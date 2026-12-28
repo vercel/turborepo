@@ -1,41 +1,3 @@
-//! The block skim behind [`Lexer::next_matching_top`].
-//!
-//! # Idea
-//!
-//! Most bytes of a JS file cannot change the lexer's state: identifiers,
-//! whitespace and most operators. Only a few bytes can ("events"): quotes and
-//! backtick (literals), `/` (comment, regex or division), `( ) [ ] { }` (the
-//! context stack and template resumption), `?` and `:` (ternaries, `case`
-//! labels), non-ASCII bytes (Unicode whitespace or identifiers), and, by
-//! dialect, `!` (TypeScript non-null assertion) and `<` (JSX). The skim
-//! classifies 64 bytes at a time into an event mask and an identifier mask
-//! ([`turborepo_trace_core::lexkit::blocks`], SIMD) and jumps from event to
-//! event. Identifiers between events matter only if they may be one of
-//! the watched words (trigger keywords, dynamic trigger words, and `case` /
-//! `default`, which open a label): SIMD sets of their first and second bytes
-//! (and of the bytes of one-letter words) select candidate word starts, which a
-//! first-byte/length filter then checks. Everything else is never tokenized.
-//!
-//! # Previous significant token, lazily
-//!
-//! Some events depend on the previous significant token: `/` and `<` (regex or
-//! JSX allowed), `{` (block or object), `(` (after `if` / `while` / `for` /
-//! `with` / `for await`), `!` (TS postfix), triggers (the keyword is void after
-//! `.`, `TYPE_POS`, `prev_kw`) and the end of input. For those, [`Lexer::lst`]
-//! reconstructs that token from the bytes just before the event: the last
-//! non-whitespace byte is the end of either an identifier-like word (whose
-//! keyword needs the token before it: `a.if` vs `if`) or an operator run, which
-//! is re-lexed forward with the same rules as the full lexer ([`op_tok`]).
-//! Events that do not depend on it (`)`, `]`, `[`, `}`, `?`, `:`, literals)
-//! just commit their own token.
-//!
-//! The state at `q` (the end of the last committed token) is always exact.
-//! Whenever the reconstruction would be ambiguous (a number swallowing a `.` or
-//! an exponent sign, `await` before `(`, a word glued to a non-ASCII byte), the
-//! skim rewinds to `q` and re-lexes that run with the full lexer
-//! ([`Lexer::skim_exact_until`]). Runs are disjoint, so the total work stays
-//! linear.
-
 use std::sync::LazyLock;
 
 use turborepo_trace_core::lexkit::blocks::{BLOCK, ByteSet, masks_n};
@@ -48,15 +10,11 @@ use super::{
     },
 };
 
-/// ASCII identifier bytes.
-// Invariant: a fixed byte set that fits the tables (unit-tested).
 #[allow(clippy::expect_used)]
 static ID_SET: LazyLock<ByteSet> = LazyLock::new(|| {
     ByteSet::new(|b| IDENT_CLASS[b as usize] == 1).expect("identifier set fits nibble tables")
 });
 
-/// Event bytes per dialect, indexed by `ts as usize * 2 + jsx as usize`.
-// Invariant: fixed byte sets that fit the tables (unit-tested).
 #[allow(clippy::expect_used)]
 static EV_SETS: LazyLock<[ByteSet; 4]> = LazyLock::new(|| {
     [(false, false), (false, true), (true, false), (true, true)]
@@ -87,7 +45,6 @@ fn is_ws(b: u8) -> bool {
     class(b) & SK_WS != 0
 }
 
-/// Whether the word at `w` is a property (`a.function`, `a . function`).
 fn after_dot(src: &[u8], w: usize) -> bool {
     let mut i = w;
     while i > 0 && is_ws(src[i - 1]) {
@@ -96,11 +53,6 @@ fn after_dot(src: &[u8], w: usize) -> bool {
     i > 0 && src[i - 1] == b'.'
 }
 
-/// Whether the identifier-byte run ending at `i` (inclusive, not extending
-/// below `q`) may be the end of a number token. Numbers consume letters, one
-/// `.` and exponent signs (`1e+x.y` is a single number), so runs joined by `.`
-/// or `e+` / `e-` are followed back to a digit. Conservative: may say yes for
-/// non-numbers, never no for numbers.
 #[inline]
 fn maybe_number_ending(src: &[u8], q: usize, i: usize) -> bool {
     let mut i = i;
@@ -126,8 +78,6 @@ fn maybe_number_ending(src: &[u8], q: usize, i: usize) -> bool {
     true
 }
 
-/// Whether the `.`, `+` or `-` at `j` may be swallowed by a number token ending
-/// just before it (`1.`, `1e+`).
 #[inline(always)]
 fn joins_number(src: &[u8], q: usize, j: usize) -> bool {
     if j <= q || !is_id(src[j - 1]) {
@@ -141,11 +91,6 @@ fn joins_number(src: &[u8], q: usize, j: usize) -> bool {
     ok && maybe_number_ending(src, q, j - 1)
 }
 
-/// Length and kind of the operator token at `i`, for bytes that start neither
-/// an identifier, number, literal, bracket, comment nor regex: the operator
-/// cases of [`Lexer::normal`] (`.` is never followed by a digit here, `#` never
-/// by an identifier start, `<` is not JSX, and the TypeScript postfix-`!`
-/// decision is the caller's).
 #[inline(always)]
 pub(super) fn op_tok(src: &[u8], i: usize) -> (usize, TokKind) {
     let b = src[i];
@@ -201,39 +146,24 @@ pub(super) fn op_tok(src: &[u8], i: usize) -> (usize, TokKind) {
     }
 }
 
-/// The previous significant token at some position, reconstructed by
-/// [`Lexer::lst`].
 #[derive(Copy, Clone, Debug)]
 struct Lst {
-    /// The token's kind and keyword, or `None` if no token lies between the
-    /// last committed one and the position.
     tok: Option<(TokKind, Kw)>,
-    /// Whether a line terminator lies between that token and the position.
     nl: bool,
 }
 
 enum Step {
-    /// Keep skimming from `self.pos` (state committed through it).
     Next,
-    /// As [`Step::Next`], after tokens from the full lexer (which may end in an
-    /// identifier byte).
     NextLexed,
-    /// Return this token.
     Hit(Token),
-    /// The run is ambiguous: re-lex it with the full lexer.
     Exact,
-    /// JSX mode was entered.
     Mode,
 }
 
 impl Lexer<'_> {
-    /// Builds `skim_filter` and `skim_first` for `(mask, top_mask)`
-    /// (normalized).
     fn build_skim_filter(&mut self, mask: u64, top_mask: u64) {
         let mut f = [0u16; 256];
         let mut second = [false; 256];
-        // `function` is always a candidate so a following `await` / `yield` knows
-        // whether it is a keyword, even when the mask does not stop on it.
         let words = (mask
             | top_mask
             | (1 << Kw::Case as u8)
@@ -264,9 +194,6 @@ impl Lexer<'_> {
                 *s = de & (1 << 1) != 0;
             }
         }
-        // Words are found through ASCII identifier bytes only (a non-ASCII byte is an
-        // event that re-lexes exactly), so only the ASCII parts of the sets
-        // matter; they always fit the nibble tables (at most 8 rows).
         self.skim_first = ByteSet::new(|b| b < 0x80 && f[b as usize] != 0).unwrap_or(*ID_SET);
         self.skim_second = ByteSet::new(|b| b < 0x80 && second[b as usize]).unwrap_or(*ID_SET);
         self.skim_short_first = ByteSet::new(|b| b < 0x80 && short[b as usize]).unwrap_or(*ID_SET);
@@ -274,14 +201,7 @@ impl Lexer<'_> {
         self.skim_key = Some((mask, top_mask));
     }
 
-    /// Event mask, identifier mask and candidate-word mask of the block at
-    /// `base`. Candidates are word starts whose first byte is in
-    /// `skim_first` and whose second byte is in `skim_second`, or one-byte
-    /// words whose byte is in `skim_short_first`. `carry` is the identifier
-    /// bit of the byte before the block (0 at a token boundary, where a word
-    /// may start after any byte).
     #[inline(always)]
-    // Invariant: the slice is exactly BLOCK bytes (`get(base..base + BLOCK)`).
     #[allow(clippy::expect_used)]
     fn skim_block(&self, base: usize, carry: u64, ev_set: &ByteSet) -> (u64, u64, u64) {
         let src = self.src;
@@ -295,8 +215,6 @@ impl Lexer<'_> {
         let [ev, id, first, second, short] = match src.get(base..base + BLOCK) {
             Some(b) => masks_n(b.try_into().expect("block length"), sets),
             None => {
-                // Past the end: padding (no events, no identifiers), and the end itself is
-                // an event.
                 let mut buf = [b' '; BLOCK];
                 let n = src.len() - base;
                 buf[..n].copy_from_slice(&src[base..]);
@@ -306,15 +224,12 @@ impl Lexer<'_> {
             }
         };
         let starts = id & !((id << 1) | carry);
-        // The byte after the last one is in the next block: let it through.
         let next = id >> 1;
         let long = first & ((second >> 1) | (1 << 63));
         let one = short & !next;
         (ev, id, starts & (long | one))
     }
 
-    /// The block skim. `mask` / `top_mask` are normalized (see
-    /// `next_matching_top`).
     pub(super) fn skim(&mut self, mask: u64, top_mask: u64) -> Token {
         if self.skim_key != Some((mask, top_mask)) {
             self.build_skim_filter(mask, top_mask);
@@ -329,13 +244,10 @@ impl Lexer<'_> {
                     return t;
                 }
             }
-            // The state is exact at `q`. `ev` and `cand` hold the events and candidate
-            // words of the block at `base` that are not yet processed.
             let mut q = self.pos;
             let mut base = q;
             let (mut ev, mut id, mut cand) = self.skim_block(base, 0, &ev_set);
             loop {
-                // Candidate words before the next event (all of them if there is none).
                 let before = ev.wrapping_sub(1) & !ev;
                 while cand & before != 0 {
                     let off = cand.trailing_zeros() as usize;
@@ -383,16 +295,12 @@ impl Lexer<'_> {
                 };
                 q = self.pos;
                 let rel = q - base;
-                // After a token from the full lexer, a word may start right after an
-                // identifier byte (`1$a`: the number ends at `$`), which the block's word
-                // starts miss.
                 if rel >= BLOCK
                     || (glued && is_id(src[q - 1]) && src.get(q).is_some_and(|&b| is_id(b)))
                 {
                     base = q;
                     (ev, id, cand) = self.skim_block(base, 0, &ev_set);
                 } else if rel == p - base + 1 {
-                    // A one-byte event token.
                     ev &= ev - 1;
                 } else {
                     let keep = u64::MAX << rel;
@@ -403,9 +311,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Re-lexes from `q` (where the state is exact) with the full lexer until
-    /// the token at `stop` has been consumed. Returns a matching token if
-    /// one is reached.
     #[cold]
     #[inline(never)]
     fn skim_exact_until(
@@ -431,37 +336,28 @@ impl Lexer<'_> {
         None
     }
 
-    /// A filtered identifier-byte word at `w..e` (in the run after `q`).
     #[inline(always)]
     fn skim_word(&mut self, q: usize, w: usize, e: usize, mask: u64, top_mask: u64) -> Step {
         let src = self.src;
         if src.get(e).is_some_and(|&c| c >= 0x80) {
-            // The identifier continues with non-ASCII bytes (or ends at Unicode
-            // whitespace).
             return Step::Exact;
         }
         if w > q {
             let b = src[w - 1];
             if b == b'#' {
-                // `#word`: a private name.
                 return Step::Next;
             }
             if joins_number(src, q, w - 1) {
-                // `1.x`, `1e+x`: maybe one number token.
                 return Step::Exact;
             }
         }
         if src[w..e].contains(&b'\\') {
-            // Escaped identifier: the full lexer decodes it before classification.
             return Step::Exact;
         }
         let kw0 = keyword(&src[w..e]);
         if kw0 == Kw::Function && !after_dot(src, w) {
-            // The body `{` consumes this even when `function` is not a trigger.
             self.arm_function(w, e);
         }
-        // A keyword after `.` is a plain identifier, so it may still be a dynamic
-        // trigger.
         let maybe = self.dyn_hit(w, e)
             || (kw0 != Kw::None
                 && ((mask | top_mask) & (1u64 << kw0 as u8) != 0
@@ -501,7 +397,6 @@ impl Lexer<'_> {
         Step::Hit(self.tok(TokKind::Ident, w, depth, kw, flags))
     }
 
-    /// The event byte at `p` (or the end of input), after the run `q..p`.
     #[inline(always)]
     fn skim_event(&mut self, q: usize, p: usize, mask: u64, top_mask: u64) -> Step {
         let src = self.src;
@@ -515,8 +410,6 @@ impl Lexer<'_> {
         };
         match b {
             b'(' => {
-                // Only `if`, `while`, `for`, `with` or `await` before it can make this a
-                // condition paren: check their last two bytes first.
                 let mut j = p;
                 while j > q && is_ws(src[j - 1]) {
                     j -= 1;
@@ -533,7 +426,6 @@ impl Lexer<'_> {
                     self.apply_lst(l);
                     self.paren_kind()
                 } else {
-                    // After some other token: a plain paren.
                     CtxKind::Paren
                 };
                 self.pos = p + 1;
@@ -629,30 +521,22 @@ impl Lexer<'_> {
                 }
                 return Step::NextLexed;
             }
-            // Non-ASCII: Unicode whitespace or identifier bytes.
             _ => return Step::Exact,
         }
         Step::Next
     }
 
-    /// Commits a reconstructed previous token (see [`Lexer::lst`]).
     #[inline(always)]
     fn apply_lst(&mut self, l: Lst) {
         if let Some((kind, kw)) = l.tok {
-            // `prev_kw` becomes stale here; it is only read when `last_kw` is `await`,
-            // which `lst` never reconstructs.
             self.commit(kind, kw);
             if kind == TokKind::Bang {
-                // Only JS reaches this (`!` is an event in TypeScript): never a postfix.
                 self.last_bang_postfix = false;
             }
         }
         self.newline = l.nl;
     }
 
-    /// The previous significant token at `x`, where `q..x` contains no events
-    /// (and so no literals or comments). `None` if it cannot be determined
-    /// cheaply and exactly.
     #[inline(always)]
     fn lst(&self, q: usize, x: usize) -> Option<Lst> {
         let src = self.src;
@@ -681,16 +565,12 @@ impl Lexer<'_> {
         } else {
             (self.op_run_last(q, e)?, Kw::None)
         };
-        // Contextual keywords (`of`, `await`, `yield`) and the function-body
-        // state they depend on are decided by the full lexer, token by token.
         if matches!(tok.1, Kw::Await | Kw::Of | Kw::Yield | Kw::Function) {
             return None;
         }
         Some(Lst { tok: Some(tok), nl })
     }
 
-    /// Kind and keyword of the identifier-like word `s..e` (not starting with a
-    /// digit) that is the last token of a run starting at `q`.
     #[inline(always)]
     fn word_tok(&self, q: usize, s: usize, e: usize) -> Option<(TokKind, Kw)> {
         let src = self.src;
@@ -699,8 +579,6 @@ impl Lexer<'_> {
         }
         let kw0 = keyword(&src[s..e]);
         if kw0 == Kw::None {
-            // A plain identifier, a private name (`#x`) or the tail of a number (`1.x`):
-            // all values without a keyword, which the lexer treats alike.
             return Some((TokKind::Ident, Kw::None));
         }
         if s > q {
@@ -709,11 +587,9 @@ impl Lexer<'_> {
                 return Some((TokKind::PrivateName, Kw::None));
             }
             if joins_number(src, q, s - 1) {
-                // One number token, or a keyword after `.` / an operator.
                 return None;
             }
         }
-        // A keyword is a plain identifier after `.` / `?.`.
         let mut j = s;
         while j > q && is_ws(src[j - 1]) {
             j -= 1;
@@ -728,8 +604,6 @@ impl Lexer<'_> {
         Some((TokKind::Ident, if after_dot { Kw::None } else { kw0 }))
     }
 
-    /// The kind of the last token of the operator run ending at `e` (`src[e -
-    /// 1]` is an operator byte), re-lexed forward from the run's start.
     #[inline(always)]
     fn op_run_last(&self, q: usize, e: usize) -> Option<TokKind> {
         let src = self.src;
@@ -759,7 +633,6 @@ fn has_nl(s: &[u8]) -> bool {
     s.iter().any(|&c| class(c) & SK_NL != 0)
 }
 
-/// The keyword with discriminant `k`, if any.
 fn kw_from_u8(k: u8) -> Option<Kw> {
     const ALL: [Kw; 37] = [
         Kw::None,
@@ -837,8 +710,6 @@ mod tests {
         }
     }
 
-    /// `op_tok` agrees with the full lexer on every operator sequence of up to
-    /// three bytes (followed by a space or an identifier).
     #[test]
     fn op_tok_matches_full_lexer() {
         let alphabet: &[u8] = b";,.=!<>+-*&|%^@#~\x01\x7f";
@@ -846,7 +717,6 @@ mod tests {
             for &a in alphabet {
                 for &b in alphabet.iter().chain(b" x") {
                     for &c in alphabet.iter().chain(b" x") {
-                        // After a value, so `<` is not JSX (and `#!` is no hashbang).
                         let src = [b'x', b' ', a, b, c, b' ', b'y'];
                         if a == b'#' && IDENT_START[b as usize] {
                             continue;

@@ -108,8 +108,6 @@ impl AbsoluteSystemPath {
         Self::from_utf8_path(path)
     }
 
-    /// Converts a `Utf8Path` to an `AbsoluteSystemPath`.
-    /// Errors if `Utf8Path` is relative.
     fn from_utf8_path(path: &Utf8Path) -> Result<&Self, PathError> {
         if path.is_relative() {
             return Err(PathError::NotAbsolute(path.to_string()));
@@ -164,17 +162,12 @@ impl AbsoluteSystemPath {
                     format!("refusing to use symlink as directory: {self}"),
                 ));
             }
-            Ok(info) if info.is_dir() && info.permissions() == permissions => {
-                // Directory already exists with correct permissions
-                (false, false)
-            }
+            Ok(info) if info.is_dir() && info.permissions() == permissions => (false, false),
             Ok(info) if info.is_dir() => (false, true),
             Ok(_) => {
-                // Path exists as a file
                 self.remove_file()?;
                 (true, true)
             }
-            // If this errors then the path doesn't exist and we can create it as expected
             Err(_) => (true, true),
         };
         if create {
@@ -217,7 +210,6 @@ impl AbsoluteSystemPath {
             Err(_) => (true, true),
         };
         if create {
-            // Create the directory without following symlinks below `root`.
             root.create_dir_all()?;
             let relative = root
                 .anchor(self)
@@ -511,7 +503,6 @@ impl AbsoluteSystemPath {
     }
 
     pub fn try_exists(&self) -> Result<bool, PathError> {
-        // try_exists is an experimental API and not yet in fs_err
         std::fs::exists(&self.0).map_err(|source| crate::PathError::IO {
             operation: "try_exists",
             source,
@@ -675,13 +666,10 @@ impl AbsoluteSystemPath {
         let mut stack = vec![];
         for segment in self.0.components() {
             match segment {
-                // skip over prefix/root dir
-                // we can ignore this
                 Utf8Component::CurDir => {
                     continue;
                 }
                 Utf8Component::ParentDir => {
-                    // should error if there's nothing popped
                     stack.pop();
                 }
                 c => stack.push(c),
@@ -701,11 +689,7 @@ impl AbsoluteSystemPath {
         }
     }
 
-    // TODO: consider consolidating with `relation_to_path` below
     pub fn contains(&self, other: &Self) -> bool {
-        // On windows, trying to get a relative path between files on different volumes
-        // is an error. We don't care about the error, it's good enough for us to say
-        // that one path doesn't contain the other if they're on different volumes.
         #[cfg(windows)]
         if self.components().next() != other.components().next() {
             return false;
@@ -725,20 +709,13 @@ impl AbsoluteSystemPath {
         let mut other_components = other.components();
         loop {
             match (self_components.next(), other_components.next()) {
-                // Non-matching component, the paths diverge
                 (Some(self_component), Some(other_component))
                     if self_component != other_component =>
                 {
                     return PathRelation::Divergent;
                 }
-                // A matching component, continue iterating
                 (Some(_), Some(_)) => {}
-                // We've reached the end of a possible parent without hitting a
-                // non-matching component. Return Parent.
                 (None, _) => return PathRelation::Parent,
-                // We've hit the end of the other path without hitting the
-                // end of this path. Since we haven't hit a non-matching component,
-                // our path must be a child
                 (_, None) => return PathRelation::Child,
             }
         }
@@ -1198,11 +1175,9 @@ mod tests {
             let test_path = test_dir.path().join("secret.json");
             let path = AbsoluteSystemPathBuf::new(test_path.to_str().unwrap())?;
 
-            // Create a file with world-readable permissions first
             path.create_with_contents("old contents")?;
             path.set_mode(0o644)?;
 
-            // Overwrite with secret contents
             path.create_with_contents_secret(r#"{"token":"new_secret"}"#)?;
 
             let metadata = fs::metadata(path.as_path())?;

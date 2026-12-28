@@ -99,8 +99,6 @@ pub async fn listen_socket(
     let mut lock = pidlock::Pidlock::new(pid_path.as_std_path().to_owned());
 
     trace!("acquiring pidlock");
-    // this will fail if the pid is already owned
-    // todo: make sure we fall back and handle this
     lock.acquire()?;
     sock_path.remove_file().ok();
 
@@ -167,7 +165,6 @@ pub async fn listen_socket(
         let stream = futures::stream::unfold(listener, move |listener| {
             let task_running = running.clone();
             async move {
-                // ensure the underlying thread is aborted on drop
                 let task_listener = listener.clone();
                 let task = tokio::task::spawn_blocking(move || {
                     loop {
@@ -728,7 +725,6 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
         let paths = Paths::from_repo_root(&repo_root).unwrap();
         paths.pid_file.ensure_dir().unwrap();
-        // A pid that will never be running and is guaranteed not to be us
         paths.pid_file.create_with_contents("100000").unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
@@ -847,11 +843,6 @@ mod test {
         let running = Arc::new(AtomicBool::new(true));
         let result = listen_socket(&paths.pid_file, &paths.sock_file, running).await;
 
-        // Note: PidLock doesn't implement Debug, so we can't unwrap_err()
-
-        // todo: update this test. we should delete the socket file first, remove the
-        // pid file, and start a new daemon. the old one should just time
-        // out, and this should not error.
         if let Err(err) = result {
             assert_matches!(err, SocketOpenError::LockError(PidlockError::AlreadyOwned));
         } else {

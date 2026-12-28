@@ -26,7 +26,7 @@ use crate::{
 const DEFAULT_SSO_PROVIDER: &str = "SAML/OIDC Single Sign-On";
 const DEFAULT_HOST_NAME: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 9789;
-const SSO_REDIRECT_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
+const SSO_REDIRECT_TIMEOUT: Duration = Duration::from_secs(300);
 
 enum ExistingSSOTokenAction {
     Reuse(Token),
@@ -163,9 +163,6 @@ pub async fn sso_login<T: Client + TokenClient>(
         ensure_trusted_vercel_api(api_client)?;
     }
 
-    // Check if token exists first. Must be there for the user and contain the
-    // sso_team passed into this function.
-    // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
             let token_source = classify_existing_vercel_token(token);
@@ -293,7 +290,6 @@ pub async fn sso_login<T: Client + TokenClient>(
     )
     .await?;
 
-    // Verify the SSO token with the API
     let secret_verification_token = Credential::from(verification_token.clone());
 
     let token_name = make_token_name()?;
@@ -423,7 +419,6 @@ fn wait_for_sso_redirect(listener: TcpListener, expected_state: &str) -> Result<
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
-        // Only process requests that look like the real callback
         let is_callback = params.contains_key("token") || params.contains_key("loginError");
         if !is_callback {
             let mut write_stream = stream;
@@ -824,15 +819,12 @@ mod tests {
         let handle = std::thread::spawn({
             let state = state.to_string();
             move || {
-                // First: a request without token/loginError (e.g. favicon).
-                // Listener responds with 204 and keeps waiting.
                 let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
                 let request = format!("GET /?state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
                 stream.write_all(request.as_bytes()).unwrap();
                 let mut buf = [0u8; 256];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
 
-                // Second: the real callback with a token.
                 let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
                 let request = format!(
                     "GET /?token=my-sso-token&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"

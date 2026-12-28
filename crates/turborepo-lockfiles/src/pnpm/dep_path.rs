@@ -20,7 +20,6 @@ pub enum Error {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DepPath<'a> {
-    // todo we possibly keep the full string here for 0-cost serialization
     pub name: &'a str,
     pub version: &'a str,
     pub host: Option<&'a str>,
@@ -62,7 +61,6 @@ impl<'a> DepPath<'a> {
             if s.starts_with('(') {
                 let (_, suffixes) = parse_v6_suffixes(s).ok()?;
                 suffixes.iter().find_map(|s| s.strip_prefix("patch_hash="))
-            // Check if suffix is pre v6
             } else if let Some(idx) = s.find('_') {
                 Some(&s[..idx])
             } else {
@@ -104,7 +102,6 @@ fn parse_dep_path_v9(input: &str) -> Result<DepPath<'_>, Error> {
         .skip(1)
         .find_map(|(idx, ch)| (ch == '@').then_some(idx))
         .ok_or_else(|| Error::MissingAt(input.to_owned()))?;
-    // Need to check if sep_index is valid index
     if sep_index >= input.len() {
         return Err(Error::MissingVersion(input.to_owned()));
     }

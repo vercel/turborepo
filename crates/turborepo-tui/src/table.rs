@@ -41,8 +41,6 @@ pub(super) fn width_hint<'a>(tasks: impl Iterator<Item = &'a str>) -> u16 {
         .max()
         .unwrap_or_default()
         .clamp(min_width, 40) as u16;
-    // Add space for leading space, status emoji, trailing space, and space before
-    // task name
     task_name_width + 4
 }
 
@@ -82,7 +80,6 @@ impl<'b, W> TaskTable<'b, W> {
             .map(move |(name, result)| {
                 let base_style = self.task_style(name);
                 let icon = match result {
-                    // matches Next.js (and many other CLI tools) https://github.com/vercel/next.js/blob/1a04d94aaec943d3cce93487fea3b8c8f8898f31/packages/next/src/build/output/log.ts
                     TaskResult::Success => {
                         let style = if self.should_dim_task(name) {
                             Style::default().green().add_modifier(Modifier::DIM)

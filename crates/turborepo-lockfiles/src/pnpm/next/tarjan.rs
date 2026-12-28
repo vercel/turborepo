@@ -1,6 +1,3 @@
-//! Port of pnpm `next_format/tarjan.rs`: strongly connected components, for
-//! the peer cycles the resolver collapses.
-
 use std::collections::HashMap;
 
 pub(super) struct Components {

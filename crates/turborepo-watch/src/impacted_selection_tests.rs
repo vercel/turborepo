@@ -237,15 +237,11 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         );
     }
 
-    // A persistent, non-interruptible dev task cannot restart on input changes.
     let dev_only = task_input_selection
         .impacted_by(&packages(&["web"]), &changed(&["packages/web/dev.config"]));
     assert!(dev_only.packages.is_empty());
     assert!(dev_only.stoppable_ids.is_empty());
 
-    // A file outside an interruptible persistent task's inputs must not
-    // restart it. This pure selection decision used to cost a live watcher
-    // plus three ten-second negative assertions in the CLI suite.
     let outside_inputs =
         task_input_selection.impacted_by(&packages(&["web"]), &changed(&["packages/web/notes.md"]));
     assert!(outside_inputs.packages.is_empty());
@@ -266,8 +262,6 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         "deleted files do not match existing task inputs"
     );
 
-    // A package-aware run (and the task-input fallback without file paths)
-    // restarts only the affected task graph's package owners.
     let package_selection = WatchTaskSelection {
         task_inputs: false,
         ..task_input_selection
@@ -303,9 +297,6 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         matches!(partial, ChangedPackages::Some { ref packages, .. } if names(packages) == HashSet::from(["go-app".into()]))
     );
 
-    // A root task configuration change affects all restartable domains; a
-    // Rediscover event supersedes pending partial work and bypasses the watched
-    // package filter, ready for RunBuilder's full-graph path.
     let all = task_input_selection.impacted_by(&packages(&["web"]), &changed(&["turbo.json"]));
     assert_eq!(
         names(&all.packages),

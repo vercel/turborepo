@@ -1,5 +1,3 @@
-//! Package discovery fixtures shared by tests in this crate and its dependents.
-
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

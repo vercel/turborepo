@@ -15,8 +15,6 @@ use crate::Error;
 const DEFAULT_VERCEL_ISSUER: &str = "https://vercel.com";
 pub(crate) const TURBOREPO_CLIENT_ID: &str = "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD";
 const DEVICE_FLOW_SCOPE: &str = "openid profile email offline_access";
-// Per-request timeout for token polling. If the server doesn't respond
-// within this window, we back off (doubling the interval).
 const DEVICE_TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -476,7 +474,7 @@ mod tests {
         let resp: DeviceAuthorizationResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.device_code, "dc_abc");
         assert!(resp.verification_uri_complete.is_none());
-        assert_eq!(resp.interval, 5); // default
+        assert_eq!(resp.interval, 5);
     }
 
     #[test]
@@ -493,7 +491,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_origins_subdomain() {
-        // Vercel's real setup: issuer is vercel.com, endpoints on api.vercel.com
         let metadata = AuthorizationServerMetadata {
             issuer: "https://vercel.com".to_string(),
             device_authorization_endpoint:
@@ -520,9 +517,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_origins_rejects_suffix_match() {
-        // Verify that the subdomain check uses a proper domain boundary (the
-        // leading `.`), so `el.com` and `notvercel.com` don't pass for issuer
-        // `vercel.com`.
         let make = |ep_host: &str| AuthorizationServerMetadata {
             issuer: "https://vercel.com".to_string(),
             device_authorization_endpoint: format!("https://{ep_host}/api/device"),
@@ -533,7 +527,6 @@ mod tests {
         assert!(validate_endpoint_origins(&make("el.com")).is_err());
         assert!(validate_endpoint_origins(&make("notvercel.com")).is_err());
         assert!(validate_endpoint_origins(&make("evil-vercel.com")).is_err());
-        // But a proper subdomain should pass
         assert!(validate_endpoint_origins(&make("api.vercel.com")).is_ok());
     }
 

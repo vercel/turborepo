@@ -83,23 +83,6 @@ pub fn sources() -> Vec<&'static dyn TaskSource> {
 /// The tasks of turbo's native packages.
 pub struct Native;
 
-/// Which native package kinds the root `turbo.json` turns on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Flags {
-    cargo: bool,
-    python: bool,
-    go: bool,
-}
-
-fn flags(model: &turborepo_trace_core::repo::Model, root: &Path) -> Flags {
-    let flags = model.get().turbo_root(root).future_flags;
-    Flags {
-        cargo: flags.cargo,
-        python: flags.python,
-        go: flags.go,
-    }
-}
-
 fn read_toml(fs: &Fsx, p: &Path) -> Option<toml::Table> {
     toml::from_str(&fs.read_to_string(p).ok()?).ok()
 }
@@ -357,14 +340,22 @@ pub fn package_name(
     if fs.is_file(&dir.join("package.json")) {
         return None;
     }
-    let f = flags(model, root);
-    f.cargo
+    let enabled = model.get().turbo_root(root).future_flags;
+    enabled
+        .is_enabled("rust")
         .then(|| crate_at(fs, root, dir))
         .flatten()
-        .or_else(|| f.python.then(|| project_at(fs, root, dir)).flatten())
+        .or_else(|| {
+            enabled
+                .is_enabled("python")
+                .then(|| project_at(fs, root, dir))
+                .flatten()
+        })
         .map(|(name, _)| name)
         .or_else(|| {
-            f.go.then(|| module_at(fs, root, dir))
+            enabled
+                .is_enabled("go")
+                .then(|| module_at(fs, root, dir))
                 .flatten()
                 .map(|m| go_package_name(&m))
         })
@@ -580,8 +571,8 @@ impl TaskSource for Native {
         if cx.fs.is_file(&dir.join("package.json")) && dir != root {
             return Vec::new();
         }
-        let f = flags(&cx.workspace.model, root);
-        if !(f.cargo || f.python || f.go) {
+        let enabled = cx.workspace.model.get().turbo_root(root).future_flags;
+        if enabled.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -593,7 +584,7 @@ impl TaskSource for Native {
             out.push(t);
         };
         let no_package_json = !cx.fs.is_file(&dir.join("package.json"));
-        if f.cargo
+        if enabled.is_enabled("rust")
             && no_package_json
             && cx
                 .workspace
@@ -633,7 +624,7 @@ impl TaskSource for Native {
                 }
             }
         }
-        if f.go
+        if enabled.is_enabled("go")
             && no_package_json
             && let Some(module) = module_at(cx.fs, root, dir)
         {
@@ -643,7 +634,7 @@ impl TaskSource for Native {
             });
             go = found;
         }
-        if f.python {
+        if enabled.is_enabled("python") {
             let manifest = dir.join("pyproject.toml");
             let pytest = |m: &toml::Table| declared(m).iter().any(|d| d == "pytest");
             let root_manifest = (dir == root).then(|| read_toml(cx.fs, &manifest)).flatten();

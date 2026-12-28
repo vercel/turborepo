@@ -1,13 +1,3 @@
-//! Build fingerprints, effective fingerprints and their diff over
-//! `fixtures/next-build/lab` (a trimmed real Turbopack build) and edited copies
-//! of it.
-//!
-//! The copies model what two real builds differ in: rebuild noise (build id,
-//! action ids, content-hash names), a changed module, stylesheet changes,
-//! routing changes. The checks against real builds of mutated apps are the
-//! lab's (the development repository's `scripts/next-build-lab`).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -64,7 +54,6 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A copy of the fixture build in a temporary project.
 struct Copy {
     _tmp: tempfile::TempDir,
     project: PathBuf,
@@ -84,8 +73,6 @@ impl Copy {
         }
     }
 
-    /// Replaces `from` by `to` in every file under `sub` that contains
-    /// `marker`; returns how many files changed.
     fn edit(&self, sub: &str, marker: &str, from: &str, to: &str) -> usize {
         let mut files = Vec::new();
         files_under(&self.dist.join(sub), &mut files);
@@ -102,8 +89,6 @@ impl Copy {
         n
     }
 
-    /// Changes a server chunk that only `pathname` loads (library chunks are
-    /// one-module stubs in the fixture).
     fn change_own_chunk(&self, pathname: &str) {
         let b = load();
         let of = |p: &str| -> Vec<String> {
@@ -153,7 +138,6 @@ fn fingerprint_covers_every_route() {
     assert_eq!(about.css.files, 2);
     assert!(about.prerender.files >= 3);
     assert_eq!(about.own, about.effective);
-    // Routes differ from each other; handlers have no client side.
     assert_ne!(about.own, fp.routes["/pricing"].own);
     assert_eq!(fp.routes["/api/hello"].client.files, 0);
     for k in [
@@ -166,23 +150,18 @@ fn fingerprint_covers_every_route() {
     ] {
         assert!(fp.global.contains_key(k), "{k}");
     }
-    // The stylesheet rule sets are kept once per distinct set of files.
     assert!(!fp.css.is_empty() && fp.css.len() <= 3);
     assert!(fp.css[about.css_rules.as_ref().unwrap()].0.len() > 10);
-    // Round trip.
     let json = serde_json::to_string(&fp).unwrap();
     assert_eq!(serde_json::from_str::<Fingerprint>(&json).unwrap(), fp);
 }
 
 #[test]
 fn rebuild_noise_does_not_change_fingerprints() {
-    // The same build elsewhere on disk, with another build id, other action ids and
-    // another content-hash name for a client chunk.
     let c = Copy::new();
     let base = base_fingerprint();
     let b = load();
     assert!(c.replace_everywhere(BUILD_ID, "Zk9-qqqqqqqqqqqqqqqq1") > 0);
-    // The id also occurs regex-escaped (data route regexes), here inside JSON.
     c.replace_everywhere("Al\\\\-SShdjXUxDRuupQCSZm", "Zk9\\\\-qqqqqqqqqqqqqqqq1");
     std::fs::rename(
         c.dist.join("static").join(BUILD_ID),
@@ -237,7 +216,6 @@ fn a_changed_module_marks_the_routes_that_load_it() {
 
 #[test]
 fn stylesheet_changes_by_rule() {
-    // A new utility class in the global stylesheet: no route changes by itself.
     let c = Copy::new();
     assert_eq!(
         c.edit(
@@ -255,7 +233,6 @@ fn stylesheet_changes_by_rule() {
     let v = d.css.values().next().unwrap();
     assert!(v.utilities_only, "{v:?}");
     assert_eq!(v.added, vec![".zz-new"]);
-    // Strictly, every page that loads the stylesheet changed.
     let strict = diff(&base, &head, CssMode::Strict).unwrap();
     assert!(strict.changed.len() >= 5);
     assert!(
@@ -266,7 +243,6 @@ fn stylesheet_changes_by_rule() {
     );
     assert!(!strict.changed.contains_key("/api/hello"));
 
-    // A changed declaration of an existing rule affects every route in both modes.
     let c = Copy::new();
     assert_eq!(
         c.edit(
@@ -307,8 +283,6 @@ fn relation() -> InvokeRelation {
         method: None,
         via: vec!["fetch".into()],
     };
-    // /pricing fetches /api/report-data, which fetches /api/hello; /about only
-    // links.
     r.routes
         .entry("app/(marketing)/pricing/page".into())
         .or_default()
@@ -329,7 +303,6 @@ fn effective_fingerprints_follow_invocations() {
     let mut base = base_fingerprint();
     let report = apply(&mut base, &relation());
     assert!(report.unknown_targets.is_empty(), "{report:?}");
-    // The trimmed fixture lists an action of a route it does not contain.
     assert_eq!(report.unknown_routes, vec!["app/idioms/page"]);
     let pricing = &base.routes["/pricing"];
     assert_ne!(pricing.own, pricing.effective);
@@ -338,7 +311,6 @@ fn effective_fingerprints_follow_invocations() {
         base.routes["/api/hello"].own,
         base.routes["/api/hello"].effective
     );
-    // The server action is listed on the entry that bundles it, from the manifest.
     assert!(
         base.routes["/dashboard/settings"]
             .invokes
@@ -346,8 +318,6 @@ fn effective_fingerprints_follow_invocations() {
             .any(|i| i.kind == InvokeKind::Action && i.found == Found::Manifest)
     );
 
-    // The innermost handler changes: its callers are affected, transitively; a
-    // linking page is not.
     let c = Copy::new();
     c.change_own_chunk("/api/hello");
     let mut head = c.fingerprint();
@@ -366,7 +336,6 @@ fn effective_fingerprints_follow_invocations() {
         base.routes["/pricing"].effective
     );
 
-    // An unevaluable request stands for every handler.
     let mut open = InvokeRelation::new();
     open.routes.insert(
         "/about".into(),
@@ -389,7 +358,6 @@ fn effective_fingerprints_follow_invocations() {
 
 #[test]
 fn volatile_values_are_not_content() {
-    // The same module with another inlined value (a commit SHA through `env`).
     let c = Copy::new();
     assert!(
         c.edit(
@@ -425,7 +393,6 @@ fn volatile_values_are_not_content() {
     )
     .unwrap();
     assert!(d.is_empty(), "{d:?}");
-    // Without declaring it, the route changes.
     let d = diff(&c.fingerprint(), &other.fingerprint(), CssMode::Strict).unwrap();
     assert_eq!(d.changed.keys().collect::<Vec<_>>(), vec!["/about"]);
 }

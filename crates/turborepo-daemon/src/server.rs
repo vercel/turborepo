@@ -62,12 +62,8 @@ pub struct FileWatching<W: PackageChangesWatcher + 'static> {
 
 impl<W: PackageChangesWatcher + 'static> Clone for FileWatching<W> {
     fn clone(&self) -> Self {
-        // Clone the OnceLock by getting its value (if set) and setting it on the new
-        // lock This preserves the original behavior where clones share the same
-        // watcher Arc
         let new_package_changes_watcher = OnceLock::new();
         if let Some(watcher) = self.package_changes_watcher.get() {
-            // The Arc is cloned, so both instances share the same underlying watcher
             let _ = new_package_changes_watcher.set(Arc::clone(watcher));
         }
 
@@ -176,9 +172,6 @@ where
     where
         F: Fn(PackageChangesWatcherArgs) -> W + Send + Sync + 'static,
     {
-        // Run the actual service. It takes ownership of the struct given to it,
-        // so we use a private struct with just the pieces of state needed to handle
-        // RPCs.
         TurboGrpcService {
             repo_root,
             paths,
@@ -201,9 +194,6 @@ where
             package_changes_watcher_factory,
         } = self;
 
-        // A channel to trigger the shutdown of the gRPC server. This is handed out
-        // to components internal to the server process such as root watching, as
-        // well as available to the gRPC server itself to handle the shutdown RPC.
         let (trigger_shutdown, mut shutdown_signal) = mpsc::channel::<()>(1);
 
         let factory = package_changes_watcher_factory.clone();
@@ -230,7 +220,6 @@ where
         let bump_timeout = Arc::new(BumpTimeout::new(timeout));
         let timeout_fut = bump_timeout.wait();
 
-        // when one of these futures complete, let the server gracefully shutdown
         let (grpc_shutdown_tx, shutdown_reason) = oneshot::channel();
         let shutdown_fut = async move {
             select! {
@@ -247,28 +236,15 @@ where
                 .service(proto::turbod_server::TurbodServer::new(service));
 
             Server::builder()
-                // we respect the timeout specified by the client if it is set, but
-                // have a default timeout for non-blocking calls of 100ms, courtesy of
-                // `DefaultTimeoutLayer`. the REQUEST_TIMEOUT, however, is the
-                // maximum time we will wait for a response, regardless of the client's
-                // preferences. it cannot be exceeded.
                 .timeout(REQUEST_TIMEOUT)
                 .add_service(service)
                 .serve_with_incoming_shutdown(stream, shutdown_fut)
         };
-        // Wait for the server to exit.
-        // This can be triggered by timeout, root watcher, or an RPC
         tracing::debug!("server started");
         let _ = server_fut.await;
         tracing::debug!("server exited");
-        // Ensure our timer will exit
         running.store(false, Ordering::SeqCst);
-        // We expect to have a signal from the grpc server on what triggered the exit
         let close_reason = shutdown_reason.await.unwrap_or(CloseReason::ServerClosed);
-        // Now that the server has exited, the TurboGrpcService instance should be
-        // dropped. The root watcher still has a reference to a receiver, keeping
-        // the filewatcher alive. Trigger the root watcher to exit. We don't care
-        // if we fail to send, root watching may have exited already
         let _ = exit_root_watch.send(());
         let _ = watch_root_handle.await;
         trace!("root watching exited");
@@ -292,9 +268,6 @@ type TurboGrpcServiceInnerInit<W> = Result<
     WatchError,
 >;
 
-// we have a grpc service that uses watching package discovery, and where the
-// watching package hasher also uses watching package discovery as well as
-// falling back to a local package hasher
 impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
     pub(crate) fn new<F>(
         repo_root: AbsoluteSystemPathBuf,
@@ -316,9 +289,6 @@ impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
 
         tracing::debug!("initing package discovery");
 
-        // exit_root_watch delivers a signal to the root watch loop to exit.
-        // In the event that the server shuts down via some other mechanism, this
-        // cleans up root watching task.
         let (exit_root_watch, root_watch_exit_signal) = oneshot::channel();
         let watch_root_handle = tokio::task::spawn(watch_root(
             file_watching.clone(),
@@ -385,14 +355,11 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
             path == watched_root.as_std_path()
         }))
         .await
-        // we can only encounter an error here if the file watcher is closed (a recv error)
         .map_err(|_| WatchError::Setup("file watching shut down".to_string()))?;
 
     tracing::debug!("watching root: {:?}", root);
 
     loop {
-        // Ignore the outer layer of Result, if the sender has closed, filewatching has
-        // gone away and we can return.
         select! {
             _ = &mut exit_signal => break,
             event = recv_events.recv() => {
@@ -401,16 +368,12 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
                 };
                 tracing::debug!("root watcher received event: {:?}", event);
                 let should_trigger_shutdown = match event {
-                    // filewatching can throw some weird events, so check that the root is actually gone
-                    // before triggering a shutdown
                     Ok(event) if event.paths.iter().any(|p| p == (&root as &AbsoluteSystemPath)) => !root.exists(),
                     Ok(_) => false,
                     Err(error) => !error.is_invalidation()
                 };
                 if should_trigger_shutdown {
                     warn!("Root watcher triggering shutdown");
-                    // We don't care if a shutdown has already been triggered,
-                    // so we can ignore the error.
                     let _ = trigger_shutdown.send(()).await;
                     break;
                 }
@@ -439,7 +402,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
             Version::parse(&client_version),
             Version::parse(server_version),
         ) {
-            // if we fail to parse, or the constraint is invalid, we have a version mismatch
             (_, Err(_), _) | (_, _, Err(_)) | (Err(UnknownEnumValue(_)), _, _) => false,
             (Ok(range), Ok(client), Ok(server)) => compare_versions(client, server, range),
         };
@@ -459,9 +421,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
     ) -> Result<tonic::Response<proto::ShutdownResponse>, tonic::Status> {
         self.trigger_shutdown().await;
 
-        // if Some(Ok), then the server is shutting down now
-        // if Some(Err), then the server is already shutting down
-        // if None, then someone has already called shutdown
         Ok(tonic::Response::new(proto::ShutdownResponse {}))
     }
 
@@ -516,7 +475,6 @@ fn compare_versions(client: Version, server: Version, constraint: proto::Version
                 && client.patch <= server.patch
         }
         proto::VersionRange::Minor => client.major == server.major && client.minor <= server.minor,
-        // changes to major version is always incompatible
         proto::VersionRange::Major => client.major == server.major,
     }
 }
@@ -544,7 +502,6 @@ mod test {
         proto::VersionRange,
     };
 
-    // A simple mock for PackageChangesWatcher for testing
     struct MockPackageChangesWatcher {
         tx: broadcast::Sender<PackageChangeEvent>,
     }
@@ -609,8 +566,6 @@ mod test {
         )
     }
 
-    // the windows runner starts a new thread to accept uds requests,
-    // so we need a multi-threaded runtime
     #[tokio::test(flavor = "multi_thread")]
     #[tracing_test::traced_test]
     async fn lifecycle() {
@@ -637,8 +592,6 @@ mod test {
             MockPackageChangesWatcher::new,
         );
 
-        // the package watcher reads data from the package.json file
-        // so we need to create it
         repo_root.create_dir_all().unwrap();
         let package_json = repo_root.join_component("package.json");
         package_json
@@ -657,11 +610,9 @@ mod test {
             "pid file must be present at {:?}",
             paths.pid_file
         );
-        // signal server exit
         tx.send(CloseReason::Interrupt).unwrap();
         handle.await.unwrap().unwrap();
 
-        // The serve future should be dropped here, closing the server.
         tracing::info!("yay we are done");
 
         assert!(!paths.pid_file.exists(), "pid file must be deleted");
@@ -669,8 +620,6 @@ mod test {
         tracing::info!("and files cleaned up");
     }
 
-    // the windows runner starts a new thread to accept uds requests,
-    // so we need a multi-threaded runtime
     #[tokio::test(flavor = "multi_thread")]
     #[tracing_test::traced_test]
     async fn timeout() {
@@ -697,8 +646,6 @@ mod test {
             MockPackageChangesWatcher::new,
         );
 
-        // the package watcher reads data from the package.json file
-        // so we need to create it
         repo_root.create_dir_all().unwrap();
         let package_json = repo_root.join_component("package.json");
         package_json
@@ -759,9 +706,7 @@ mod test {
 
         let handle = tokio::task::spawn(server.serve());
 
-        // give filewatching some time to bootstrap
         tokio::time::sleep(Duration::from_secs(1)).await;
-        // Remove the root
         repo_root.remove_dir_all().unwrap();
 
         let close_reason = tokio::time::timeout(Duration::from_secs(1), handle)

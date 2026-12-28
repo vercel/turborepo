@@ -1,5 +1,3 @@
-//! JavaScript root recognition, independent of graph contributor construction.
-
 use std::io::ErrorKind;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -24,12 +22,10 @@ pub struct ResolvedJavaScript {
 }
 
 impl ResolvedJavaScript {
-    /// The package manager resolved for this workspace.
     pub fn package_manager(&self) -> &JsPackageManager {
         &self.package_manager
     }
 
-    /// Consume the resolution, returning the package manager.
     pub fn into_package_manager(self) -> JsPackageManager {
         self.package_manager
     }
@@ -88,10 +84,6 @@ pub struct JavaScriptWorkspace {
 
 impl JavaScriptWorkspace {
     /// Resolve the package manager, workspace globs, and pnpm settings once.
-    ///
-    /// This is the only function that builds [`JsPackageManager`]. Callers
-    /// pass their fallback policy in and pass the result on instead of
-    /// detecting again.
     pub fn resolve(
         dir: &AbsoluteSystemPath,
         package_json: &PackageJson,
@@ -201,8 +193,6 @@ impl JavaScriptBootstrap {
         }
     }
 
-    /// Observe once, retaining the original missing-manifest error for graph
-    /// callers.
     pub(super) fn observe(
         dir: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
@@ -268,8 +258,6 @@ mod tests {
         let npm_lock = [("package-lock.json", "{}")];
         let pnpm_lock = [("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")];
 
-        // A malformed legacy declaration falls back to the lockfile for every
-        // policy that allows detection; strict declaration resolution rejects it.
         let malformed = r#"{"packageManager":"nonsense","workspaces":["packages/*"]}"#;
         for policy in [
             PackageManagerFallback::InvalidDeclaration,
@@ -297,8 +285,6 @@ mod tests {
             Error::InvalidPackageManager { .. }
         ));
 
-        // A missing declaration is still required by `InvalidDeclaration`;
-        // explicit detection policies may infer from the lockfile.
         let missing = r#"{"workspaces":["packages/*"]}"#;
         let (_dir, resolved) = resolve_fixture(
             missing,
@@ -328,8 +314,6 @@ mod tests {
             );
         }
 
-        // Detection failures differ by policy: surfacing the detection error,
-        // keeping the declaration error, or defaulting to npm.
         let (_dir, resolved) = resolve_fixture(missing, &[], PackageManagerFallback::Detect);
         assert!(matches!(resolved.unwrap_err(), Error::NoPackageManager(_)));
         let (_dir, resolved) = resolve_fixture(
@@ -347,8 +331,6 @@ mod tests {
             &JsPackageManager::npm()
         );
 
-        // An invalid devEngines declaration is a definitive error under the
-        // declaration policy, not a lockfile guess.
         let invalid_dev_engines = r#"{
             "devEngines": {"packageManager": {"name": "pnpm", "version": ">=9.0.0"}}
         }"#;
@@ -362,8 +344,6 @@ mod tests {
             Error::InvalidDevEnginesPackageManager { .. }
         ));
 
-        // A valid declaration keeps its version for display and builds the
-        // composed value once.
         let declared = r#"{"packageManager":"pnpm@9.12.3","workspaces":["packages/*"]}"#;
         let (_dir, resolved) =
             resolve_fixture(declared, &pnpm_lock, PackageManagerFallback::DetectOrNpm);
@@ -463,8 +443,6 @@ mod tests {
                 .is_some()
         );
 
-        // A later resolution reads the changed files instead of reusing a
-        // previous parse or compiled globs.
         write(root, "pnpm-workspace.yaml", "packages:\n  - libs/*\n");
         let changed = JavaScriptWorkspace::resolve(
             root,

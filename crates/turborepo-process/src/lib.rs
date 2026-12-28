@@ -173,8 +173,6 @@ pub struct ProcessManager {
     use_pty: bool,
     #[cfg(not(unix))]
     wrapper_ctrl_c: bool,
-    // Captured before the TUI may put stdout in raw mode. Reapply it to child
-    // PTYs so task processes do not inherit TUI-specific terminal settings.
     #[cfg(unix)]
     pty_termios: Option<libc::termios>,
 }
@@ -231,8 +229,6 @@ impl ProcessManager {
 
     /// Construct a process manager and infer if pty should be used
     pub fn infer(wrapper_ctrl_c: bool) -> Self {
-        // Only use PTY if we're not on windows and we're currently hooked up to a
-        // in a TTY
         let use_pty = !cfg!(windows) && turborepo_stdio::stdout().is_terminal();
         Self::new(use_pty, wrapper_ctrl_c)
     }
@@ -348,10 +344,6 @@ impl ProcessManager {
         let children_to_stop: Vec<_> = {
             let mut lock = self.lock_state();
 
-            // If we're closing, return early - close() will stop all children and they
-            // should report Shutdown. By checking is_closing under the lock, we ensure
-            // mutual exclusion: either close() runs first (we return early here), or we
-            // run first and remove children before close() can see them.
             if lock.is_closing {
                 return;
             }
@@ -405,8 +397,6 @@ impl ProcessManager {
             self.closed.send_replace(true);
 
             for child in lock.children.values().flatten() {
-                // Mark each child as closing so it knows this is a shutdown, not a restart.
-                // This is done under the lock to ensure mutual exclusion with stop_tasks().
                 child.set_closing();
                 let child = child.clone();
                 set.spawn(async move {
@@ -624,7 +614,6 @@ mod test {
             "child process should exit before output is printed"
         );
 
-        // Verify that we can't start new child processes
         assert!(
             manager
                 .spawn(get_command(), Duration::from_secs(2), test_task_id())
@@ -673,7 +662,6 @@ mod test {
 
         manager.stop().await;
 
-        // this is idempotent, so calling it after the manager is stopped is ok
         let kill_code = child.kill().await;
         assert_eq!(kill_code, Some(ChildExit::Finished(Some(0))));
 
@@ -727,7 +715,6 @@ mod test {
             }));
         }
 
-        // wait for tasks to start
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         match strategy {
@@ -736,7 +723,6 @@ mod test {
             _ => panic!("unknown strategy"),
         }
 
-        // tasks return proper exit code
         assert!(
             tasks.all(|v| async { v.unwrap() == expected }).await,
             "not all tasks returned the correct code: {expected:?}"
@@ -753,13 +739,10 @@ mod test {
             .unwrap()
             .unwrap();
 
-        // let the task start
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let start_time = Instant::now();
 
-        // we support 'close escalation'; someone can call
-        // stop even if others are waiting
         let (exit, _, _) = join! {
             child.wait_with_piped_outputs(&mut out),
             manager.wait(),
@@ -839,8 +822,6 @@ mod test {
             .unwrap()
             .unwrap();
 
-        // Give the child time to install its SIGINT handler before we begin the
-        // graceful shutdown flow.
         sleep(Duration::from_millis(500)).await;
 
         let shutdown_manager = manager.clone();
@@ -1108,8 +1089,6 @@ mod test {
             .wait_for("resize:35x110", Duration::from_secs(5))
             .await;
 
-        // Release the first PTY child and its PtyTestGuard before spawning a
-        // second PTY child under the test lock.
         manager.stop_tasks(&[first_task_id]).await;
         let first_exit = tokio::time::timeout(Duration::from_secs(5), first_output_task)
             .await

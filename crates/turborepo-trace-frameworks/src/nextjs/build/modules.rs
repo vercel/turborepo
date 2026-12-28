@@ -53,7 +53,6 @@
 /// Whether chunks can be split (the `oxc` feature).
 pub const AVAILABLE: bool = cfg!(feature = "oxc");
 
-/// Marks around an integer literal in a canonical text.
 const NUM_OPEN: char = '\u{1}';
 const NUM_CLOSE: char = '\u{2}';
 
@@ -157,19 +156,15 @@ mod imp {
 
     use super::{Chunk, ChunkModule, NUM_CLOSE, NUM_OPEN};
 
-    /// An identifier occurrence bound to a symbol of the chunk.
     struct Occ {
         start: u32,
         end: u32,
         symbol: SymbolId,
     }
 
-    /// An export list whose entries are compared in sorted order.
     struct ExportList {
-        /// The array literal.
         start: u32,
         end: u32,
-        /// The entries: `(start, end, name start, name end)`.
         entries: Vec<(u32, u32, u32, u32)>,
     }
 
@@ -177,27 +172,13 @@ mod imp {
         text: &'s str,
         scoping: &'s Scoping,
         occs: Vec<Occ>,
-        /// Start offsets of identifiers that are also a property key
-        /// (shorthand).
         shorthand: HashSet<u32>,
-        /// Integer arguments of calls on a factory's context parameter (filled
-        /// after the walk, from `calls`).
         nums: Vec<(u32, u32)>,
-        /// Calls `x.y(..)` with integer arguments: the start of `x`, the
-        /// arguments.
         calls: Vec<(u32, Vec<(u32, u32)>)>,
         lists: Vec<ExportList>,
-        /// Text written in place of a range: a re-export string with its pairs
-        /// sorted, a list of chunk names as one placeholder.
         subs: Vec<(u32, u32, String)>,
     }
 
-    /// A string literal of `name,local` pairs (what `x.S([id,
-    /// "name,local,..."])` re-exports from a module) with the pairs in
-    /// sorted order: the bundler sorts them by name, and the
-    /// name of a server action is its id, salted per build. `None` if the
-    /// literal is not such a list (an odd number of fields, fewer than two
-    /// pairs, an escape).
     fn sorted_pairs(lit: &str) -> Option<String> {
         let quote = lit.chars().next()?;
         if !(quote == '"' || quote == '\'')
@@ -348,20 +329,14 @@ mod imp {
         }
 
         fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
-            // A list of chunk files (`["static/chunks/a.js","static/chunks/b.css"]`: what a
-            // lazy import loads). Which chunks, and how many, is how the bundler grouped
-            // the modules; the files count through the closure of the route
-            // that loads them.
             if !it.elements.is_empty()
                 && it.elements.iter().all(|e| match e {
-                    ArrayExpressionElement::StringLiteral(s) => {
-                        // As written, after the opening quote.
-                        self.text[s.span.start as usize..s.span.end as usize]
-                            .get(1..)
-                            .is_some_and(|v| {
-                                v.starts_with("static/chunks/") || v.starts_with("server/chunks/")
-                            })
-                    }
+                    ArrayExpressionElement::StringLiteral(s) => self.text
+                        [s.span.start as usize..s.span.end as usize]
+                        .get(1..)
+                        .is_some_and(|v| {
+                            v.starts_with("static/chunks/") || v.starts_with("server/chunks/")
+                        }),
                     _ => false,
                 })
             {
@@ -375,8 +350,6 @@ mod imp {
         }
     }
 
-    /// The entries of an export list: a name, an optional `0`, a value. `None`
-    /// if the array has another shape or fewer than two entries.
     fn export_entries(arr: &ArrayExpression<'_>) -> Option<Vec<(u32, u32, u32, u32)>> {
         let els = &arr.elements;
         let mut out = Vec::new();
@@ -409,7 +382,6 @@ mod imp {
         (out.len() >= 2).then_some(out)
     }
 
-    /// Writes canonical text.
     struct Emit<'t> {
         text: &'t str,
         occs: &'t [Occ],
@@ -417,14 +389,12 @@ mod imp {
         nums: &'t [(u32, u32)],
         lists: &'t [ExportList],
         subs: &'t [(u32, u32, String)],
-        /// Symbol → its number in this text.
         index: HashMap<SymbolId, usize>,
         out: String,
     }
 
     impl Emit<'_> {
         fn range(&mut self, start: u32, end: u32) {
-            // The marks outlive `self`: copies of the references keep `self.out` free.
             let (text, occs, nums, lists, subs, shorthand) = (
                 self.text,
                 self.occs,
@@ -449,7 +419,6 @@ mod imp {
                 if s == Some(next) && l != Some(next) && o != Some(next) && n != Some(next) {
                     let sub = &subs[si];
                     si += 1;
-                    // Inside a range that was written already: once.
                     if sub.0 < at {
                         continue;
                     }
@@ -464,7 +433,6 @@ mod imp {
                     if next < at {
                         continue;
                     }
-                    // Up to and including the `[`.
                     self.out
                         .push_str(&text[at as usize..list.start as usize + 1]);
                     let mut order: Vec<&(u32, u32, u32, u32)> = list.entries.iter().collect();
@@ -475,15 +443,12 @@ mod imp {
                         }
                         self.range(e.0, e.1);
                     }
-                    // The `]` is written with what follows.
                     at = list.end - 1;
                     continue;
                 }
                 if o == Some(next) {
                     let occ = &occs[oi];
                     oi += 1;
-                    // Inside a list that was written, or overlapping records (a shorthand
-                    // key and its value): once.
                     if occ.start < at {
                         continue;
                     }
@@ -517,8 +482,6 @@ mod imp {
         }
     }
 
-    /// The array of an assignment to `module.exports` or of a `.push(...)`
-    /// call.
     fn list<'a, 'b>(text: &str, stmt: &'b Statement<'a>) -> Option<&'b ArrayExpression<'a>> {
         let Statement::ExpressionStatement(es) = stmt else {
             return None;
@@ -541,8 +504,6 @@ mod imp {
         }
     }
 
-    /// The statements of a function that is called where it is written:
-    /// `(()=>{...})()`, `!function(){...}()`.
     fn called_body<'a, 'b>(stmt: &'b Statement<'a>) -> Option<&'b [Statement<'a>]> {
         let Statement::ExpressionStatement(es) = stmt else {
             return None;
@@ -572,8 +533,6 @@ mod imp {
         }
     }
 
-    /// The module list: a top-level statement, or one inside a wrapper
-    /// function.
     fn find<'a, 'b>(
         text: &str,
         stmts: &'b [Statement<'a>],
@@ -593,12 +552,6 @@ mod imp {
         None
     }
 
-    /// The list a function returns when it is called where it is written, as an
-    /// element of a module list: `(()=>{"use
-    /// strict";return[1,a=>{..},2,b=>{..}]})()`. The bundler writes a group
-    /// of modules that share a scope this way. With the range of the statements
-    /// before the `return` (the declarations the modules share), if there are
-    /// any.
     fn returned_group<'a, 'b>(
         el: &'b ArrayExpressionElement<'a>,
     ) -> Option<(&'b ArrayExpression<'a>, Option<(u32, u32)>)> {
@@ -640,10 +593,6 @@ mod imp {
         Some((arr, prelude))
     }
 
-    /// The source of a factory's leading `"use strict"` directive. A module has
-    /// one when it stands alone and none inside a group whose function has
-    /// it: the directive says where the bundler put the module, not what
-    /// the module does.
     fn strict_directive<'t>(text: &'t str, el: &ArrayExpressionElement<'_>) -> Option<&'t str> {
         let directives = match el {
             ArrayExpressionElement::ArrowFunctionExpression(f) => match &f.body {
@@ -658,8 +607,6 @@ mod imp {
         matches!(src.trim_end_matches(';'), "\"use strict\"" | "'use strict'").then_some(src)
     }
 
-    /// The start of the first parameter of every factory in `arr`, groups
-    /// included.
     fn factory_params(arr: &ArrayExpression<'_>, out: &mut Vec<u32>) {
         for el in &arr.elements {
             if let Some((group, _)) = returned_group(el) {
@@ -679,12 +626,8 @@ mod imp {
         }
     }
 
-    /// Writes the canonical text of some ranges of the chunk.
     type Canonical<'c> = dyn Fn(&[(u32, u32)]) -> String + 'c;
 
-    /// The modules of a list: ids followed by a factory. An element that is
-    /// itself a list is a group of modules
-    /// (`[[1,a=>{..},2,b=>{..}],3,c=>{..}]`) and is read the same way.
     fn modules_of(
         text: &str,
         arr: &ArrayExpression<'_>,
@@ -693,8 +636,6 @@ mod imp {
     ) {
         let mut ids: Vec<String> = Vec::new();
         for el in &arr.elements {
-            // A group in a called function: its modules, and the declarations they share as
-            // a text of their own.
             if ids.is_empty()
                 && let Some((group, prelude)) = returned_group(el)
             {
@@ -743,7 +684,6 @@ mod imp {
                 }
             }
         }
-        // Ids without a factory (should not happen) still count.
         for id in ids {
             out.modules.push(ChunkModule {
                 id,
@@ -778,7 +718,6 @@ mod imp {
         c.visit_program(&program);
         c.subs.sort_by_key(|s| s.0);
         c.occs.sort_by_key(|o| (o.start, o.end));
-        // The context parameters: the first parameter of every factory in the list.
         let symbol_at: HashMap<u32, SymbolId> =
             c.occs.iter().map(|o| (o.start, o.symbol)).collect();
         let mut params: Vec<u32> = Vec::new();
@@ -817,7 +756,6 @@ mod imp {
 
         let mut out = Chunk::default();
         modules_of(text, arr, &canonical, &mut out);
-        // The code around the list: wrappers, the runtime of an entry chunk.
         out.other.push(canonical(&[
             (0, arr.span.start),
             (arr.span.end, text.len() as u32),
@@ -831,7 +769,6 @@ mod imp {
 
         const SERVER: &str = r#"module.exports=[34468,a=>{"use strict";var b=a.i(47560);a.S([b,"x"],34468)},47560,(a,b,c)=>{"use strict";let d=a.r(1);function e(f){return d.jsx("h1",{children:f.title})}a.s(["Hero",()=>e])}];"#;
 
-        /// The texts with every integer as written.
         fn plain(c: &Chunk) -> Vec<String> {
             c.modules
                 .iter()
@@ -850,8 +787,6 @@ mod imp {
 
         #[test]
         fn renamed_locals_are_equal() {
-            // The same chunk with every local renamed, as a minifier would in another
-            // build.
             let renamed = r#"module.exports=[34468,q=>{"use strict";var z=q.i(47560);q.S([z,"x"],34468)},47560,(r,s,t)=>{"use strict";let u=r.r(1);function v(w){return u.jsx("h1",{children:w.title})}r.s(["Hero",()=>v])}];"#;
             assert_eq!(split(SERVER), split(renamed));
         }
@@ -859,7 +794,6 @@ mod imp {
         #[test]
         fn content_changes_differ() {
             let base = plain(&split(SERVER).unwrap());
-            // A string, a property name, a number and a global are content.
             for (from, to) in [
                 (r#""h1""#, r#""h2""#),
                 ("f.title", "f.label"),
@@ -870,14 +804,12 @@ mod imp {
                 assert_eq!(base[0], other[0], "{from}");
                 assert_ne!(base[1], other[1], "{from}");
             }
-            // Using a different local is a change, not a renaming.
             let swapped = SERVER.replace("children:f.title", "children:d.title");
             assert_ne!(base[1], plain(&split(&swapped).unwrap())[1]);
         }
 
         #[test]
         fn modules_do_not_depend_on_their_chunk() {
-            // The second module alone in another chunk, with other names, is the same.
             let alone = r#"module.exports=[47560,(x,y,z)=>{"use strict";let k=x.r(1);function m(n){return k.jsx("h1",{children:n.title})}x.s(["Hero",()=>m])}];"#;
             assert_eq!(
                 split(SERVER).unwrap().modules[1],
@@ -891,7 +823,6 @@ mod imp {
             let c = split(client).unwrap();
             assert_eq!(c.modules.len(), 1, "{c:?}");
             assert_eq!(c.modules[0].id, "42724");
-            // The script element, and the code around the list (with the runtime after it).
             assert_eq!(c.other.len(), 2);
             let renamed = client.replace(
                 "var a=1;function b(c){return a+c}",
@@ -909,7 +840,6 @@ mod imp {
             let other_key = r#"module.exports=[1,a=>{let y=1;a.s({y})}];"#;
             assert_eq!(split(a), split(expanded));
             assert_ne!(split(a), split(other_key));
-            // Destructuring: the key names the property read.
             let d1 = r#"module.exports=[1,a=>{let{x}=a;return x}];"#;
             let d2 = r#"module.exports=[1,a=>{let{x:q}=a;return q}];"#;
             let d3 = r#"module.exports=[1,a=>{let{y}=a;return y}];"#;
@@ -921,14 +851,11 @@ mod imp {
         fn not_a_chunk() {
             assert!(split("var R=require('x');R.m(1)").is_none());
             assert!(split("module.exports=[1,a=>{").is_none());
-            // An array passed to some other call is not a module list.
             assert!(split("foo([1,a=>a]);").is_none());
         }
 
         #[test]
         fn wrapped_chunks_are_split() {
-            // A debug-id statement in front, the chunk inside a called function, comments
-            // after.
             let wrapped = format!(
                 ";!function(){{try{{var e=globalThis,n=(new \
                  e.Error).stack;n&&((e._debugIds||(e._debugIds={{}}))[n]=\"<DEBUG_ID>\"\
@@ -938,14 +865,12 @@ mod imp {
             assert!(super::super::is_turbopack_chunk(&wrapped));
             let w = split(&wrapped).unwrap();
             assert_eq!(w.modules, split(SERVER).unwrap().modules);
-            // The wrapper is part of the chunk's other code.
             assert_ne!(w.other, split(SERVER).unwrap().other);
         }
 
         #[test]
         fn integers_are_marked_and_resolved() {
             let c = split(SERVER).unwrap();
-            // Module 34468 names 47560 and itself.
             let named = resolve(&c.modules[0].text, |n| match n {
                 "47560" => Some("hero"),
                 "34468" => Some("self"),
@@ -953,7 +878,6 @@ mod imp {
             });
             assert!(named.contains(".i(<hero>)"), "{named}");
             assert!(named.contains("],<self>)"), "{named}");
-            // With another id for the same target, the importer is the same once resolved.
             let other = split(&SERVER.replace("47560", "99999")).unwrap();
             let again = resolve(&other.modules[0].text, |n| match n {
                 "99999" => Some("hero"),
@@ -965,8 +889,6 @@ mod imp {
 
         #[test]
         fn only_arguments_of_the_context_are_module_ids() {
-            // 47560 as a constant and as an argument of another object's method is a
-            // number.
             let c = split(
                 r#"module.exports=[7,(a,b)=>{var x=47560,t=[];a.i(47560);t.slice(47560);b.i(47560);(()=>a.r(47560))()}];"#,
             )
@@ -979,13 +901,11 @@ mod imp {
 
         #[test]
         fn a_group_of_modules_is_read_as_modules() {
-            // The first element is a list of its own.
             let grouped = r#"module.exports=[[34468,a=>{"use strict";var b=a.i(47560);a.S([b,"x"],34468)},47560,(a,b,c)=>{"use strict";let d=a.r(1);function e(f){return d.jsx("h1",{children:f.title})}a.s(["Hero",()=>e])}],9,(a,b,c)=>{b.exports=a.x("node:crypto",()=>require("node:crypto"))}];"#;
             let g = split(grouped).unwrap();
             assert_eq!(g.modules.len(), 3, "{g:?}");
             assert_eq!(g.modules[..2], split(SERVER).unwrap().modules[..]);
             assert_eq!(g.modules[2].id, "9");
-            // Module ids inside the group are marked too.
             assert_eq!(
                 super::super::integers(&g.modules[0].text),
                 ["47560", "34468"]
@@ -994,31 +914,23 @@ mod imp {
 
         #[test]
         fn export_lists_are_sorted() {
-            // The module that lists an entry's server actions sorts them by id.
             let a = r#"module.exports=[7,a=>{var e=a.i(11),f=a.i(12),g=a.i(13);a.s(["<ACTION x#a>",()=>f.n,"<ACTION x#b>",()=>e.P,"<ACTION y#c>",0,g])}];"#;
             let b = r#"module.exports=[7,a=>{var e=a.i(11),f=a.i(12),g=a.i(13);a.s(["<ACTION y#c>",0,g,"<ACTION x#b>",()=>e.P,"<ACTION x#a>",()=>f.n])}];"#;
             assert_eq!(split(a), split(b));
-            // Another getter for a name is a change.
             let c = a.replace("()=>f.n", "()=>e.n");
             assert_ne!(split(a), split(&c));
         }
 
         #[test]
         fn a_group_in_a_called_function_is_read_as_modules() {
-            // The modules alone, and as a group that shares a function and its directive.
             let alone = r#"module.exports=[500001,a=>{"use strict";var b=a.i(700001);a.s(["Card",0,()=>b.x])},500002,500003,c=>{"use strict";c.v(1)}];"#;
             let grouped = r#"module.exports=[(()=>{"use strict";return[500001,a=>{var b=a.i(700001);a.s(["Card",0,()=>b.x])},500002,500003,c=>{c.v(1)}]})()];"#;
             let (a, g) = (split(alone).unwrap(), split(grouped).unwrap());
             assert_eq!(g.modules.len(), 3, "{g:?}");
-            // A module is the same alone and in a group: where the directive stands is not
-            // content.
             assert_eq!(a.modules, g.modules);
-            // Module ids inside the group are marked.
             assert_eq!(super::super::integers(&g.modules[0].text), ["700001"]);
-            // The client form, with the script element first.
             let client = r#"(globalThis.TURBOPACK||(globalThis.TURBOPACK=[])).push(["object"==typeof document?document.currentScript:void 0,(()=>{"use strict";return[500001,a=>{var b=a.i(700001);a.s(["Card",0,()=>b.x])},500002,500003,c=>{c.v(1)}]})()]);"#;
             assert_eq!(split(client).unwrap().modules, g.modules);
-            // Another target and another string are changes.
             let target = split(&grouped.replace("700001", "700777")).unwrap();
             assert_ne!(plain(&g), plain(&target));
             let string = split(&grouped.replace(r#""Card""#, r#""Cart""#)).unwrap();
@@ -1042,8 +954,6 @@ mod imp {
 
         #[test]
         fn reexport_pairs_are_sorted_and_their_modules_marked() {
-            // `S` lists what a module re-exports from other modules as `name,local` pairs,
-            // sorted by name; the name of a server action is its id.
             let a = r#"module.exports=[7,a=>{"use strict";a.S([810002,"<ACTION lib/a.ts#save>,x,<ACTION lib/a.ts#load>,y",0,810003,"<ACTION lib/b.ts#run>,z"])}];"#;
             let b = a.replace(
                 "<ACTION lib/a.ts#save>,x,<ACTION lib/a.ts#load>,y",
@@ -1054,7 +964,6 @@ mod imp {
                 super::super::integers(&split(a).unwrap().modules[0].text),
                 ["810002", "810003"]
             );
-            // Another local for a name and another source module are changes.
             assert_ne!(split(a), split(&a.replace("save>,x", "save>,w")));
             assert_ne!(
                 plain(&split(a).unwrap()),
@@ -1064,13 +973,10 @@ mod imp {
 
         #[test]
         fn a_list_of_chunk_names_is_grouping() {
-            // The loader of a lazy import: the chunks to load, then the module to run.
             let a = r#"module.exports=[7,a=>{a.v(b=>Promise.all(["static/chunks/<F>.js","static/chunks/<F>.css"].map(c=>b.l(c))).then(()=>b(900001)))}];"#;
             let b = a.replace(r#","static/chunks/<F>.css""#, "");
             assert_eq!(split(a), split(&b));
-            // What runs after the chunks are loaded is content.
             assert_ne!(split(a), split(&a.replace("900001", "900002")));
-            // A list of other strings is content.
             let c = r#"module.exports=[7,a=>{a.v(["x","y"])}];"#;
             assert_ne!(split(c), split(&c.replace(r#","y""#, "")));
         }

@@ -1,9 +1,3 @@
-//! Mechanical `uv.lock` filtering for `turbo prune`.
-//!
-//! uv owns workspace membership and dependency-graph semantics through
-//! `uv workspace metadata`. This module does not resolve uv dependencies; it
-//! only removes `[[package]]` tables that metadata determined are unreachable.
-
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, thiserror::Error)]
