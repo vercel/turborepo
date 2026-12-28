@@ -245,9 +245,8 @@ fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
         if entry.file_type().is_dir() {
             continue;
         }
-        // sccache creates a backup exclusion marker, not a compiler entry.
-        if entry.depth() == 1 && entry.file_type().is_file() && entry.file_name() == "CACHEDIR.TAG"
-        {
+        // Both the main cache and the nested preprocessor cache create this marker.
+        if entry.file_type().is_file() && entry.file_name() == "CACHEDIR.TAG" {
             continue;
         }
         let name = entry

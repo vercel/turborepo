@@ -2247,6 +2247,32 @@ mod test {
     }
 
     #[tokio::test]
+    async fn compiler_archive_keeps_preprocessor_entries_but_not_cache_tags() {
+        let temp = tempdir().unwrap();
+        let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let mut task = task_cache_for_outputs(&repo, vec![]);
+        let key = "mixed-compiler-cache".to_owned();
+        let first = task.load_seed(key.clone()).await.unwrap().unwrap();
+        let root = first.directory.path();
+        let object = std::path::Path::new("a/a").join("a".repeat(64));
+        let preprocessed = std::path::Path::new("preprocessor/b/b/b").join("b".repeat(64));
+        for path in [&object, &preprocessed] {
+            std::fs::create_dir_all(root.join(path.parent().unwrap())).unwrap();
+            std::fs::write(root.join(path), b"entry").unwrap();
+        }
+        std::fs::write(root.join("preprocessor/CACHEDIR.TAG"), b"marker").unwrap();
+        task.pending_state = Some(first);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+
+        let restored = task.load_seed(key).await.unwrap().unwrap();
+        let root = restored.directory.path();
+        assert!(root.join(object).is_file());
+        assert!(root.join(preprocessed).is_file());
+        assert!(!root.join("preprocessor/CACHEDIR.TAG").exists());
+    }
+
+    #[tokio::test]
     async fn compiler_seed_refreshes_only_when_new_entries_appear() {
         let temp = tempdir().unwrap();
         let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
