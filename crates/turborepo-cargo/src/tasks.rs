@@ -555,7 +555,7 @@ pub(super) struct CargoWorkspaceDetails {
     pub(super) target_directory: AbsoluteSystemPathBuf,
     pub(super) host_target: Option<String>,
     pub(super) supported_targets: HashSet<String>,
-    pub(super) compiler_identified: bool,
+    pub(super) compiler: Option<Arc<str>>,
     pub(super) repository_config_alters_output_layout: bool,
     pub(super) repository_config_untracked: bool,
     pub(super) external_config_present: bool,
@@ -638,6 +638,22 @@ impl TaskContract for CargoTaskContract {
         }
     }
 
+    fn compiler_cache(
+        &self,
+        task: &str,
+        command: &std::process::Command,
+        version: &str,
+    ) -> Option<turborepo_repository::task_contracts::CompilerCachePlan> {
+        crate::build_state::plan(
+            &self.repo_root,
+            self.workspace.as_ref()?,
+            &self.package,
+            task,
+            command,
+            version,
+        )
+    }
+
     fn variant_input_exclusions(
         &self,
         package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
@@ -701,7 +717,7 @@ impl TaskContract for CargoTaskContract {
             io.env.push("CLIPPY_CONF_DIR".to_string());
         }
         if let Some(workspace) = &self.workspace
-            && !workspace.compiler_identified
+            && workspace.compiler.is_none()
         {
             io.input_safety = toolchain::DerivedInputSafety::Untracked;
             io.cache_reason = Some("Turborepo could not identify the Rust compiler".to_string());

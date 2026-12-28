@@ -49,7 +49,7 @@ pub use js::{JsLockfileKind, detect_js, parse_js, parse_js_named};
 pub use npm::*;
 pub use pnpm::PnpmLockfile;
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::Serialize;
 use turbopath::RelativeUnixPathBuf;
 pub use uv::{
@@ -59,15 +59,11 @@ pub use uv::{
 pub use vlt::VltLockfile;
 pub use yarn1::Yarn1Lockfile;
 
-// The closure walk visits every edge of every workspace's dependency closure,
-// so these caches are probed millions of times on large repos. They use
-// FxHash instead of the DoS-resistant default: lockfile contents are developer
-// tooling input, not an adversarial hash-flooding vector, and the long string
-// keys make SipHash a measurable cost.
-//
 // Resolutions cache interned package ids (plus a shared `Arc` of the package)
 // so a cache hit is a refcount bump instead of cloning the package's strings.
-type ResolveCache = DashMap<String, Option<(u32, Arc<Package>)>, FxBuildHasher>;
+// Keys come from lockfile contents, so this uses the randomly seeded default
+// hasher to prevent collision flooding.
+type ResolveCache = DashMap<String, Option<(u32, Arc<Package>)>>;
 // Dependency maps are shared behind an `Arc` so cache hits are a refcount bump
 // instead of a deep clone of the map. The cache is shared across all
 // workspaces, so each package's dependency map would otherwise be cloned once
@@ -80,7 +76,7 @@ type DepsCache = DashMap<u32, Option<Arc<BTreeMap<String, String>>>, FxBuildHash
 /// letting visited-set checks hash a `u32` instead of two heap strings.
 #[derive(Default)]
 struct PackageInterner {
-    ids: DashMap<Package, (u32, Arc<Package>), FxBuildHasher>,
+    ids: DashMap<Package, (u32, Arc<Package>)>,
     next: std::sync::atomic::AtomicU32,
 }
 
@@ -422,7 +418,7 @@ impl IndexedClosures {
     /// member and sort only the distinct table; ranks are monotone in value,
     /// so each (sorted) closure maps to ascending indices.
     fn from_sorted(closures: SortedClosures) -> Self {
-        let mut slot_of: FxHashMap<&Package, u32> = FxHashMap::default();
+        let mut slot_of: HashMap<&Package, u32> = HashMap::new();
         let mut unique: Vec<&Arc<Package>> = Vec::new();
         let slots: Vec<(&String, Vec<u32>)> = closures
             .iter()

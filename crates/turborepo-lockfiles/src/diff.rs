@@ -15,11 +15,11 @@ use std::{
     any::Any,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 
 use bitflags::bitflags;
 use fixedbitset::FixedBitSet;
-use rustc_hash::FxHashMap;
 
 use crate::{
     BerryLockfile, BunLockfile, Error, Lockfile, NpmLockfile, PnpmLockfile, VltLockfile,
@@ -176,7 +176,7 @@ pub struct ViewMeta {
 pub struct LockfileView {
     packages: Vec<ViewPackage>,
     importers: Vec<ViewImporter>,
-    descriptors: BTreeMap<String, String>,
+    descriptors: BTreeMap<String, Arc<str>>,
     meta: ViewMeta,
 }
 
@@ -186,7 +186,7 @@ impl LockfileView {
     pub(crate) fn from_parts(
         mut packages: Vec<ViewPackage>,
         mut importers: Vec<ViewImporter>,
-        descriptors: BTreeMap<String, String>,
+        descriptors: BTreeMap<String, Arc<str>>,
         meta: ViewMeta,
     ) -> Self {
         for package in &mut packages {
@@ -216,8 +216,8 @@ impl LockfileView {
         &self.importers
     }
 
-    /// Yarn descriptor (`name@range`) to package id.
-    pub fn descriptors(&self) -> &BTreeMap<String, String> {
+    /// Yarn descriptor (`name@range`) to shared package id.
+    pub fn descriptors(&self) -> &BTreeMap<String, Arc<str>> {
         &self.descriptors
     }
 
@@ -600,7 +600,7 @@ struct Identities {
 
 fn identities(old: &LockfileView, new: &LockfileView) -> Identities {
     fn intern<'a>(
-        table: &mut FxHashMap<IdentityKey<'a>, u32>,
+        table: &mut HashMap<IdentityKey<'a>, u32>,
         packages: &'a [ViewPackage],
     ) -> Vec<u32> {
         packages
@@ -611,7 +611,7 @@ fn identities(old: &LockfileView, new: &LockfileView) -> Identities {
             })
             .collect()
     }
-    let mut table: FxHashMap<IdentityKey<'_>, u32> = FxHashMap::default();
+    let mut table: HashMap<IdentityKey<'_>, u32> = HashMap::new();
     table.reserve(old.packages.len() + 64);
     let old_ids = intern(&mut table, &old.packages);
     let new_ids = intern(&mut table, &new.packages);
@@ -642,7 +642,7 @@ type ClassEdge = (u32, u8, u32);
 fn class_edges<'l>(
     lock: &'l LockfileView,
     id_to_index: &HashMap<&str, u32>,
-    strings: &mut FxHashMap<&'l str, u32>,
+    strings: &mut HashMap<&'l str, u32>,
 ) -> Vec<Vec<ClassEdge>> {
     let mut intern = |s: &'l str| {
         let next = strings.len() as u32;
@@ -684,7 +684,7 @@ fn classes<'l>(old: &'l LockfileView, new: &'l LockfileView, ids: &Identities) -
         .enumerate()
         .map(|(i, p)| (p.id.as_str(), i as u32))
         .collect();
-    let mut strings: FxHashMap<&'l str, u32> = FxHashMap::default();
+    let mut strings: HashMap<&'l str, u32> = HashMap::new();
     let sides = [
         class_edges(old, &old_by_id, &mut strings),
         class_edges(new, &new_by_id, &mut strings),

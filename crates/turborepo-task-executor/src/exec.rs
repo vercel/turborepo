@@ -348,6 +348,7 @@ impl TaskExecutor {
                 .can_cache(&self.task_hash, &self.task_id_for_display)
                 .unwrap_or(true)
         {
+            self.task_cache.save_build_state().await;
             if let Err(e) = self
                 .task_cache
                 .save_outputs(task_duration)
@@ -427,6 +428,12 @@ impl TaskExecutor {
             None => None,
         };
 
+        let mut cmd = self.cmd.clone();
+        let compiler_cache = self.task_cache.compiler_cache(|| cmd.clone().into()).await;
+        if let Some(cache) = &compiler_cache {
+            cmd.envs(cache.environment());
+        }
+
         // The task is only presented as running once its process is about
         // to exist. Everything before this point — cache restore, waiting
         // on the serial group — happens while the task is still pending,
@@ -439,7 +446,6 @@ impl TaskExecutor {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
         // Spawn the process
-        let cmd = self.cmd.clone();
         let mut process =
             match self
                 .manager
@@ -541,7 +547,12 @@ impl TaskExecutor {
             status
         };
         match exit_status {
-            ChildExit::Finished(Some(0)) => Ok(ExecOutcome::Success(SuccessOutcome::Run)),
+            ChildExit::Finished(Some(0)) => {
+                if let Some(cache) = compiler_cache {
+                    cache.finish(&mut self.task_cache);
+                }
+                Ok(ExecOutcome::Success(SuccessOutcome::Run))
+            }
             ChildExit::Finished(Some(code)) => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
                     tracing::debug!("error reading logs: {e}");

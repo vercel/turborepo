@@ -5,7 +5,7 @@
 //! module maps that crate's normalized view into the model the trace engine
 //! queries.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use turborepo_lockfiles::{
     Lockfile as CoreLockfile,
@@ -129,12 +129,7 @@ fn build(format: LockfileFormat, version: String, view: LockfileView) -> Lockfil
         patched_dependencies: view.meta().patched_dependencies.clone(),
     };
     let mut lock = Lockfile::from_parts(format, version, packages, importers, meta);
-    let descriptors: BTreeMap<String, Arc<str>> = view
-        .descriptors()
-        .iter()
-        .map(|(descriptor, id)| (descriptor.clone(), Arc::from(id.as_str())))
-        .collect();
-    lock.set_descriptors(descriptors);
+    lock.set_descriptors(view.descriptors().clone());
     lock
 }
 

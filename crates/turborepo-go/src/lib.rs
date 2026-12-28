@@ -6,7 +6,9 @@
 //! the `go` command.
 //!
 //! Discovery reads workspace membership from `go work edit -json`, module paths
-//! from `go mod edit -json`, and internal relationships from `go mod graph`.
+//! from `go mod edit -json`, internal relationships from `go mod graph` plus
+//! package imports reported by `go list`, and module versions from
+//! `go list -m all`.
 //!
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalGoWorkspaces`.
