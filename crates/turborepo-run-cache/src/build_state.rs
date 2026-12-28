@@ -1,13 +1,14 @@
 //! A compiler cache is an optional input on a task miss, never a task result.
 //! Each task owns a private server. Publish only when it adds compiler entries.
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_blocking::block_in_place;
@@ -20,7 +21,42 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub(super) struct Seed {
     pub(super) directory: TempDir,
     key: String,
-    original: HashSet<AnchoredSystemPathBuf>,
+    base: BTreeSet<AnchoredSystemPathBuf>,
+    additions: BTreeSet<AnchoredSystemPathBuf>,
+}
+
+// Limit the extra lookup to large caches. Keep one cumulative update per base,
+// never a chain. A replacement base with different paths starts a new
+// generation.
+const MIN_BASE_ENTRIES: usize = 128;
+
+impl Seed {
+    fn update_key(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"sccache-update-v1\0");
+        hash.update(&self.key);
+        for file in &self.base {
+            hash.update([0]);
+            hash.update(file.as_str());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    fn merge_update(&mut self, update: &Path) -> Result<(), Error> {
+        let files = entries(update)?;
+        for file in files {
+            if self.base.contains(&file) {
+                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+            }
+            let dest = self.directory.path().join(file.as_path());
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(update.join(file.as_path()), dest)?;
+            self.additions.insert(file);
+        }
+        Ok(())
+    }
 }
 
 impl TaskCache {
@@ -64,7 +100,7 @@ impl TaskCache {
     pub(super) async fn load_seed(&self, key: String) -> Result<Option<Seed>, Error> {
         let directory = private_dir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(directory.path())?;
-        let original = if self.run_cache.cache.fetch(&anchor, &key).await?.is_some() {
+        let base = if self.run_cache.cache.fetch(&anchor, &key).await?.is_some() {
             let files = block_in_place(|| entries(directory.path()))?;
             if files.is_empty() {
                 return Ok(None);
@@ -77,40 +113,70 @@ impl TaskCache {
             if self.run_cache.writes_disabled || fs::read_dir(directory.path())?.next().is_some() {
                 return Ok(None);
             }
-            HashSet::new()
+            BTreeSet::new()
         };
-        Ok(Some(Seed {
+        let mut seed = Seed {
             directory,
             key,
-            original,
-        }))
+            base,
+            additions: BTreeSet::new(),
+        };
+        if seed.base.len() >= MIN_BASE_ENTRIES {
+            // Isolate partial extractions: a missing update leaves the base usable.
+            let update = private_dir()?;
+            let anchor = AbsoluteSystemPathBuf::try_from(update.path())?;
+            if self
+                .run_cache
+                .cache
+                .fetch(&anchor, &seed.update_key())
+                .await?
+                .is_some()
+            {
+                block_in_place(|| seed.merge_update(update.path()))?;
+            }
+        }
+        Ok(Some(seed))
     }
 
     pub async fn save_build_state(&mut self) {
-        let Some(Seed {
-            directory,
-            key,
-            original,
-        }) = self.pending_state.take()
-        else {
+        let Some(seed) = self.pending_state.take() else {
             return;
         };
         if self.run_cache.writes_disabled {
             return;
         }
-        let Ok(files) = block_in_place(|| entries(directory.path())) else {
+        let Ok(mut files) = block_in_place(|| entries(seed.directory.path())) else {
             return;
         };
         // sccache keys entries by path. Hits can touch files and evictions can
         // offset additions, so neither timestamps nor file counts suffice.
-        if !files.iter().any(|file| !original.contains(file)) {
+        let mut base_count = 0;
+        let mut new_entry = false;
+        for file in &files {
+            if seed.base.contains(file) {
+                base_count += 1;
+            } else if !seed.additions.contains(file) {
+                new_entry = true;
+            }
+        }
+        if !new_entry {
             return;
         }
+        // Fold large updates and base evictions into a single fresh snapshot.
+        let key = if base_count >= MIN_BASE_ENTRIES
+            && base_count == seed.base.len()
+            && files.len() - base_count <= base_count / 4
+        {
+            files.retain(|file| !seed.base.contains(file));
+            seed.update_key()
+        } else {
+            seed.key
+        };
         tracing::debug!(task=%self.task_id, count=files.len(), "saving compiler cache");
         if let Err(err) = self
             .run_cache
             .cache
-            .put_snapshot(directory, key, files)
+            .put_snapshot(seed.directory, key, files)
             .await
         {
             tracing::debug!(%err, "could not cache compiler entries");

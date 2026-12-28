@@ -2273,6 +2273,74 @@ mod test {
     }
 
     #[tokio::test]
+    async fn compiler_refresh_keeps_the_base_and_reuses_previous_additions() {
+        let temp = tempdir().unwrap();
+        let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let mut task = task_cache_for_outputs(&repo, vec![]);
+        let key = "large-compiler-cache".to_owned();
+        let first = task.load_seed(key.clone()).await.unwrap().unwrap();
+        for index in 0..128 {
+            std::fs::write(
+                first.directory.path().join(format!("{index:064x}")),
+                b"base",
+            )
+            .unwrap();
+        }
+        task.pending_state = Some(first);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+
+        for index in 128..130 {
+            let seed = task.load_seed(key.clone()).await.unwrap().unwrap();
+            let root = seed.directory.path();
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), index);
+            std::fs::write(root.join(format!("{index:064x}")), b"new").unwrap();
+            task.pending_state = Some(seed);
+            task.save_build_state().await;
+            task.run_cache.cache.wait().await.unwrap();
+        }
+
+        // Fetch the base alone, as an older client or a store missing the additions
+        // would.
+        let base = tempdir().unwrap();
+        let anchor = AbsoluteSystemPathBuf::try_from(base.path()).unwrap();
+        let (_, files) = task
+            .run_cache
+            .cache
+            .fetch(&anchor, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(files.len(), 128);
+        let seed = task.load_seed(key.clone()).await.unwrap().unwrap();
+        for index in 128..130 {
+            assert_eq!(
+                std::fs::read(seed.directory.path().join(format!("{index:064x}"))).unwrap(),
+                b"new"
+            );
+        }
+        // An eviction must not bring the old base back on the next restore.
+        std::fs::remove_file(seed.directory.path().join(format!("{:064x}", 0))).unwrap();
+        std::fs::write(
+            seed.directory.path().join(format!("{:064x}", 130)),
+            b"replacement",
+        )
+        .unwrap();
+        task.pending_state = Some(seed);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let latest = task.load_seed(key).await.unwrap().unwrap();
+        assert!(!latest.directory.path().join(format!("{:064x}", 0)).exists());
+        assert!(
+            latest
+                .directory
+                .path()
+                .join(format!("{:064x}", 130))
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
     async fn compiler_seed_refreshes_only_when_new_entries_appear() {
         let temp = tempdir().unwrap();
         let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
