@@ -9,10 +9,11 @@ concept = "The GraphQL schema and server that answer questions about a repositor
 
 [dependencies]
 async-graphql = { workspace = true }
-async-graphql-axum = { workspace = true }
-axum = { workspace = true, default-features = false, features = ["http1", "tokio"] }
 camino = { workspace = true }
 globwalk = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { version = "1.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }
 oxc_allocator = { workspace = true }

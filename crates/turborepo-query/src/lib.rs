@@ -17,7 +17,6 @@ use std::{
 };
 
 use async_graphql::*;
-use axum::{response, response::IntoResponse};
 use external_package::ExternalPackage;
 use itertools::Itertools;
 use package::Package;
@@ -1158,10 +1157,8 @@ fn convert_task_change_reason(reason: affected_tasks::TaskChangeReason) -> TaskC
     }
 }
 
-pub async fn graphiql() -> impl IntoResponse {
-    // GraphiQLSource always rendered the same HTML for this fixed version and
-    // endpoint; embedding that output avoids compiling its template per request.
-    response::Html(include_str!("query_ide.html"))
+pub async fn graphiql() -> &'static str {
+    include_str!("query_ide.html")
 }
 
 pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> Result<(), Error> {

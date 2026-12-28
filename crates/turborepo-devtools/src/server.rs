@@ -3,28 +3,22 @@
 //! Provides a WebSocket endpoint that clients can connect to receive
 //! real-time graph updates as the repository changes.
 
-use std::sync::Arc;
+use std::{io::ErrorKind, sync::Arc};
 
-use axum::{
-    Router,
-    extract::{
-        Query, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
-    },
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use futures::{SinkExt, StreamExt};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
 };
-use serde::Deserialize;
+use sha1::{Digest, Sha1};
 use thiserror::Error;
 use tokio::{
-    net::TcpListener,
-    sync::{RwLock, broadcast},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{RwLock, broadcast, mpsc},
 };
 use tracing::{debug, error, info, warn};
 use turbopath::AbsoluteSystemPathBuf;
@@ -35,6 +29,13 @@ use crate::{
 };
 
 const AUTH_TOKEN_LENGTH: usize = 32;
+const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HEAD_SIZE: usize = 64 * 1024;
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+const OPCODE_CLOSE: u8 = 0x8;
+const OPCODE_PING: u8 = 0x9;
+const OPCODE_PONG: u8 = 0xa;
+const OPCODE_TEXT: u8 = 0x1;
 
 /// Errors that can occur in the devtools server
 #[derive(Debug, Error)]
@@ -115,16 +116,13 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
 
     /// Run the server until shutdown
     pub async fn run(self) -> Result<(), ServerError> {
-        // Build initial graph state
         let initial_state = build_graph_state(&self.repo_root, &self.task_graph_builder).await?;
         let graph_state = Arc::new(RwLock::new(initial_state));
         let (update_tx, _) = broadcast::channel::<()>(16);
 
-        // Start file watcher
         let watcher = DevtoolsWatcher::new_with_paths(self.repo_root.clone(), self.watcher_paths)?;
         let mut watch_rx = watcher.subscribe();
 
-        // Spawn task to handle file changes and rebuild graph
         let graph_state_clone = graph_state.clone();
         let update_tx_clone = update_tx.clone();
         let repo_root_clone = self.repo_root.clone();
@@ -140,7 +138,6 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
                         {
                             Ok(new_state) => {
                                 *graph_state_clone.write().await = new_state;
-                                // Notify all connected clients
                                 let _ = update_tx_clone.send(());
                                 info!("Graph rebuilt successfully");
                             }
@@ -154,7 +151,6 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
             debug!("File watcher task ended");
         });
 
-        // Create app state
         let app_state = AppState {
             graph_state,
             update_tx,
@@ -162,12 +158,6 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
             allowed_origin: self.allowed_origin,
         };
 
-        // Build router
-        let app = Router::new()
-            .route("/", get(ws_handler))
-            .with_state(app_state);
-
-        // Bind and serve
         let addr = format!("127.0.0.1:{}", self.port);
         let listener = TcpListener::bind(&addr)
             .await
@@ -178,20 +168,23 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
 
         info!("Devtools server listening on ws://{}", addr);
 
-        axum::serve(listener, app)
-            .await
-            .map_err(|source| crate::server::ServerError::Server {
-                operation: "run",
-                source,
-            })?;
-
-        Ok(())
+        loop {
+            let (stream, _) =
+                listener
+                    .accept()
+                    .await
+                    .map_err(|source| crate::server::ServerError::Server {
+                        operation: "accept",
+                        source,
+                    })?;
+            let state = app_state.clone();
+            tokio::spawn(async move {
+                if let Err(error) = handle_connection(stream, state).await {
+                    debug!("Devtools connection error: {}", error);
+                }
+            });
+        }
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct AuthQuery {
-    token: Option<String>,
 }
 
 fn generate_auth_token() -> String {
@@ -200,131 +193,472 @@ fn generate_auth_token() -> String {
 }
 
 fn validate_ws_request(
-    headers: &HeaderMap,
-    query: &AuthQuery,
+    headers: &[(String, String)],
+    token: Option<&str>,
     auth_token: &str,
     allowed_origin: &str,
-) -> Result<(), StatusCode> {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|origin| origin.to_str().ok())
-    else {
-        return Err(StatusCode::FORBIDDEN);
+) -> Result<(), u16> {
+    let Some(origin) = header_value(headers, "origin") else {
+        return Err(403);
     };
 
     if origin != allowed_origin {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(403);
     }
 
-    if query.token.as_deref() != Some(auth_token) {
-        return Err(StatusCode::UNAUTHORIZED);
+    if token != Some(auth_token) {
+        return Err(401);
     }
 
     Ok(())
 }
 
-/// WebSocket upgrade handler
-async fn ws_handler(
-    headers: HeaderMap,
-    Query(query): Query<AuthQuery>,
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> Response {
-    if let Err(status) =
-        validate_ws_request(&headers, &query, &state.auth_token, &state.allowed_origin)
-    {
-        return status.into_response();
-    }
-
-    ws.on_upgrade(|socket| handle_socket(socket, state))
-        .into_response()
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
 }
 
-/// Handle a WebSocket connection
-async fn handle_socket(socket: WebSocket, state: AppState) {
-    let (mut sender, mut receiver) = socket.split();
+struct RequestHead {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+}
 
-    // Send initial state
+fn parse_request_head(head: &[u8]) -> Result<RequestHead, ()> {
+    let head = std::str::from_utf8(head).map_err(|_| ())?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or(())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or(())?.to_string();
+    let target = parts.next().ok_or(())?.to_string();
+    let version = parts.next().ok_or(())?.to_string();
+    if parts.next().is_some() {
+        return Err(());
+    }
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(())?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    Ok(RequestHead {
+        method,
+        target,
+        version,
+        headers,
+    })
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+async fn read_request_head(stream: &mut TcpStream) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(position) = find_header_end(&buffer) {
+            let head = buffer[..position].to_vec();
+            let pending = buffer[position + 4..].to_vec();
+            return Ok(Some((head, pending)));
+        }
+        if buffer.len() > MAX_HEAD_SIZE {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "HTTP request head too large",
+            ));
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(None),
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn upgrade_key(headers: &[(String, String)]) -> Result<String, u16> {
+    let Some(connection) = header_value(headers, "connection") else {
+        return Err(400);
+    };
+    if !connection
+        .split(',')
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    {
+        return Err(400);
+    }
+
+    let Some(upgrade) = header_value(headers, "upgrade") else {
+        return Err(400);
+    };
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Err(400);
+    }
+
+    let Some(version) = header_value(headers, "sec-websocket-version") else {
+        return Err(400);
+    };
+    if version != "13" {
+        return Err(400);
+    }
+
+    let Some(key) = header_value(headers, "sec-websocket-key") else {
+        return Err(400);
+    };
+    if key.trim().is_empty() {
+        return Err(400);
+    }
+
+    Ok(key.trim().to_string())
+}
+
+fn accept_key(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(WEBSOCKET_GUID.as_bytes());
+    STANDARD.encode(hasher.finalize())
+}
+
+fn query_token(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(key) == "token" {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let Some(high) = hex_digit(bytes[index + 1]) else {
+                    decoded.push(bytes[index]);
+                    index += 1;
+                    continue;
+                };
+                let Some(low) = hex_digit(bytes[index + 2]) else {
+                    decoded.push(bytes[index]);
+                    index += 1;
+                    continue;
+                };
+                decoded.push((high << 4) | low);
+                index += 3;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn write_error_response(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    let reason = match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        426 => "Upgrade Required",
+        _ => "Error",
+    };
+    let response =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn handle_connection(mut stream: TcpStream, state: AppState) -> std::io::Result<()> {
+    let Some((head, pending)) = read_request_head(&mut stream).await? else {
+        return Ok(());
+    };
+    let Ok(request) = parse_request_head(&head) else {
+        return write_error_response(&mut stream, 400).await;
+    };
+
+    let (path, query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((request.target.as_str(), ""));
+    if path != "/" {
+        return write_error_response(&mut stream, 404).await;
+    }
+    if request.method != "GET" {
+        return write_error_response(&mut stream, 405).await;
+    }
+    if request.version != "HTTP/1.1" {
+        return write_error_response(&mut stream, 426).await;
+    }
+
+    let key = match upgrade_key(&request.headers) {
+        Ok(key) => key,
+        Err(status) => return write_error_response(&mut stream, status).await,
+    };
+    let token = query_token(query);
+    if let Err(status) = validate_ws_request(
+        &request.headers,
+        token.as_deref(),
+        &state.auth_token,
+        &state.allowed_origin,
+    ) {
+        return write_error_response(&mut stream, status).await;
+    }
+
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: \
+         websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(&key)
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+
+    handle_socket(stream, pending, state).await;
+    Ok(())
+}
+
+struct WsFrame {
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+enum WsEvent {
+    Frame { opcode: u8, payload: Vec<u8> },
+    Error(String),
+}
+
+fn parse_frame(buffer: &[u8]) -> Result<Option<(WsFrame, usize)>, String> {
+    if buffer.len() < 2 {
+        return Ok(None);
+    }
+    let first = buffer[0];
+    let second = buffer[1];
+    if first & 0x70 != 0 {
+        return Err("reserved WebSocket bits set".to_string());
+    }
+    let opcode = first & 0x0f;
+    if second & 0x80 == 0 {
+        return Err("client frame not masked".to_string());
+    }
+    let length_code = second & 0x7f;
+    let mut cursor = 2;
+    let payload_len = if length_code <= 125 {
+        usize::from(length_code)
+    } else if length_code == 126 {
+        if buffer.len() < cursor + 2 {
+            return Ok(None);
+        }
+        let length = u16::from_be_bytes([buffer[cursor], buffer[cursor + 1]]);
+        cursor += 2;
+        usize::from(length)
+    } else {
+        if buffer.len() < cursor + 8 {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&buffer[cursor..cursor + 8]);
+        cursor += 8;
+        usize::try_from(u64::from_be_bytes(bytes))
+            .map_err(|_| "frame length overflow".to_string())?
+    };
+    if payload_len > MAX_FRAME_SIZE {
+        return Err(format!("frame too large: {payload_len}"));
+    }
+    let fin = first & 0x80 != 0;
+    let mask_end = cursor + 4;
+    if buffer.len() < mask_end {
+        return Ok(None);
+    }
+    let mask = [
+        buffer[cursor],
+        buffer[cursor + 1],
+        buffer[cursor + 2],
+        buffer[cursor + 3],
+    ];
+    cursor = mask_end;
+    let Some(frame_end) = cursor.checked_add(payload_len) else {
+        return Err("frame length overflow".to_string());
+    };
+    if buffer.len() < frame_end {
+        return Ok(None);
+    }
+    if opcode >= 0x8 && (payload_len > 125 || !fin) {
+        return Err("invalid control frame".to_string());
+    }
+    let mut payload = buffer[cursor..frame_end].to_vec();
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[index % 4];
+    }
+    Ok(Some((WsFrame { opcode, payload }, frame_end)))
+}
+
+async fn read_ws_loop(
+    mut reader: OwnedReadHalf,
+    mut pending: Vec<u8>,
+    sender: mpsc::Sender<WsEvent>,
+) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match parse_frame(&pending) {
+            Ok(Some((frame, consumed))) => {
+                pending.drain(..consumed);
+                let is_close = frame.opcode == OPCODE_CLOSE;
+                if sender
+                    .send(WsEvent::Frame {
+                        opcode: frame.opcode,
+                        payload: frame.payload,
+                    })
+                    .await
+                    .is_err()
+                    || is_close
+                {
+                    return;
+                }
+            }
+            Ok(None) => match reader.read(&mut chunk).await {
+                Ok(0) => return,
+                Ok(read) => pending.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => {
+                    let _ = sender.send(WsEvent::Error(error.to_string())).await;
+                    return;
+                }
+            },
+            Err(error) => {
+                let _ = sender.send(WsEvent::Error(error)).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn write_frame(
+    writer: &mut OwnedWriteHalf,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut header = [0u8; 10];
+    header[0] = 0x80 | (opcode & 0x0f);
+    let header_len = match payload.len() {
+        len @ 0..=125 => {
+            header[1] = len as u8;
+            2
+        }
+        len @ 126..=65535 => {
+            header[1] = 126;
+            header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            4
+        }
+        len => {
+            header[1] = 127;
+            header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+            10
+        }
+    };
+    writer.write_all(&header[..header_len]).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
+    let (reader, mut writer) = stream.into_split();
+    let (sender, mut receiver) = mpsc::channel(16);
+    tokio::spawn(read_ws_loop(reader, pending, sender));
+
     let init_state = state.graph_state.read().await.clone();
-    let init_msg = ServerMessage::Init { data: init_state };
-    let init_msg = match serde_json::to_string(&init_msg) {
+    let init_msg = match serde_json::to_string(&ServerMessage::Init { data: init_state }) {
         Ok(message) => message,
         Err(e) => {
             error!("Failed to serialize initial state: {}", e);
             return;
         }
     };
-
-    if let Err(e) = sender.send(Message::Text(init_msg.into())).await {
+    if let Err(e) = write_frame(&mut writer, OPCODE_TEXT, init_msg.as_bytes()).await {
         error!("Failed to send initial state: {}", e);
         return;
     }
-
     debug!("Client connected, sent initial state");
 
-    // Subscribe to updates
     let mut update_rx = state.update_tx.subscribe();
-
     loop {
         tokio::select! {
-            // Handle incoming messages from client
-            msg = receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Text(_text))) => {
-                        // Currently we only expect pong messages, which we can ignore
-                        // Future: handle RequestTaskGraph here
-                    }
-                    Some(Ok(Message::Close(_))) => {
+            event = receiver.recv() => {
+                match event {
+                    Some(WsEvent::Frame {
+                        opcode: OPCODE_CLOSE,
+                        payload,
+                    }) => {
+                        let _ = write_frame(&mut writer, OPCODE_CLOSE, &payload).await;
                         debug!("Client disconnected");
                         break;
                     }
-                    Some(Ok(Message::Ping(data)))
-                        if sender.send(Message::Pong(data.clone())).await.is_err() => {
+                    Some(WsEvent::Frame {
+                        opcode: OPCODE_PING,
+                        payload,
+                    }) => {
+                        if write_frame(&mut writer, OPCODE_PONG, &payload).await.is_err() {
                             break;
                         }
-                    Some(Err(e)) => {
-                        // Connection resets without closing handshake are expected when
-                        // clients disconnect abruptly (laptop sleep, network drop, etc.)
-                        debug!("WebSocket error: {}", e);
+                    }
+                    Some(WsEvent::Frame { .. }) => {}
+                    Some(WsEvent::Error(error)) => {
+                        debug!("WebSocket error: {}", error);
                         break;
                     }
                     None => {
                         debug!("Client connection closed");
                         break;
                     }
-                    _ => {}
                 }
             }
-
-            // Handle graph updates
             result = update_rx.recv() => {
                 if result.is_err() {
-                    // Channel closed
                     break;
                 }
 
                 let new_state = state.graph_state.read().await.clone();
-                let update_msg = ServerMessage::Update { data: new_state };
-                let update_msg = match serde_json::to_string(&update_msg) {
+                let update_msg = match serde_json::to_string(&ServerMessage::Update { data: new_state }) {
                     Ok(message) => message,
                     Err(e) => {
                         error!("Failed to serialize graph update: {}", e);
                         break;
                     }
                 };
-
-                if let Err(e) = sender.send(Message::Text(update_msg.into())).await {
+                if let Err(e) = write_frame(&mut writer, OPCODE_TEXT, update_msg.as_bytes()).await {
                     warn!("Failed to send update: {}", e);
                     break;
                 }
-
                 debug!("Sent graph update to client");
             }
         }
     }
 }
 
-/// Build the current graph state from the repository
 async fn build_graph_state(
     repo_root: &AbsoluteSystemPathBuf,
     task_graph_builder: &dyn RepositoryGraphBuilder,
@@ -344,27 +678,13 @@ async fn build_graph_state(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderValue;
-
     use super::*;
 
     const AUTH_TOKEN: &str = "session-token";
     const ALLOWED_ORIGIN: &str = "https://turborepo.dev";
 
-    fn headers_with_origin(origin: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        let value = match HeaderValue::from_str(origin) {
-            Ok(value) => value,
-            Err(error) => panic!("invalid test origin {origin}: {error}"),
-        };
-        headers.insert(header::ORIGIN, value);
-        headers
-    }
-
-    fn query_with_token(token: Option<&str>) -> AuthQuery {
-        AuthQuery {
-            token: token.map(ToString::to_string),
-        }
+    fn headers_with_origin(origin: &str) -> Vec<(String, String)> {
+        vec![("origin".to_string(), origin.to_string())]
     }
 
     #[test]
@@ -378,55 +698,153 @@ mod tests {
     #[test]
     fn allows_matching_origin_and_token() {
         let headers = headers_with_origin(ALLOWED_ORIGIN);
-        let query = query_with_token(Some(AUTH_TOKEN));
 
         assert_eq!(
-            validate_ws_request(&headers, &query, AUTH_TOKEN, ALLOWED_ORIGIN),
+            validate_ws_request(&headers, Some(AUTH_TOKEN), AUTH_TOKEN, ALLOWED_ORIGIN),
             Ok(())
         );
     }
 
     #[test]
     fn rejects_missing_origin() {
-        let headers = HeaderMap::new();
-        let query = query_with_token(Some(AUTH_TOKEN));
+        let headers = Vec::new();
 
         assert_eq!(
-            validate_ws_request(&headers, &query, AUTH_TOKEN, ALLOWED_ORIGIN),
-            Err(StatusCode::FORBIDDEN)
+            validate_ws_request(&headers, Some(AUTH_TOKEN), AUTH_TOKEN, ALLOWED_ORIGIN),
+            Err(403)
         );
     }
 
     #[test]
     fn rejects_wrong_origin() {
         let headers = headers_with_origin("https://example.com");
-        let query = query_with_token(Some(AUTH_TOKEN));
 
         assert_eq!(
-            validate_ws_request(&headers, &query, AUTH_TOKEN, ALLOWED_ORIGIN),
-            Err(StatusCode::FORBIDDEN)
+            validate_ws_request(&headers, Some(AUTH_TOKEN), AUTH_TOKEN, ALLOWED_ORIGIN),
+            Err(403)
         );
     }
 
     #[test]
     fn rejects_missing_token() {
         let headers = headers_with_origin(ALLOWED_ORIGIN);
-        let query = query_with_token(None);
 
         assert_eq!(
-            validate_ws_request(&headers, &query, AUTH_TOKEN, ALLOWED_ORIGIN),
-            Err(StatusCode::UNAUTHORIZED)
+            validate_ws_request(&headers, None, AUTH_TOKEN, ALLOWED_ORIGIN),
+            Err(401)
         );
     }
 
     #[test]
     fn rejects_wrong_token() {
         let headers = headers_with_origin(ALLOWED_ORIGIN);
-        let query = query_with_token(Some("wrong-token"));
 
         assert_eq!(
-            validate_ws_request(&headers, &query, AUTH_TOKEN, ALLOWED_ORIGIN),
-            Err(StatusCode::UNAUTHORIZED)
+            validate_ws_request(&headers, Some("wrong-token"), AUTH_TOKEN, ALLOWED_ORIGIN),
+            Err(401)
         );
+    }
+
+    #[test]
+    fn computes_websocket_accept_key() {
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn parses_mask_query_token() {
+        assert_eq!(
+            query_token("port=9876&token=abc%2D123&x=1"),
+            Some("abc-123".to_string())
+        );
+        assert_eq!(query_token("port=9876"), None);
+    }
+
+    #[tokio::test]
+    async fn serves_initial_state_after_websocket_upgrade() {
+        use std::time::Duration;
+
+        use crate::types::{GraphState, PackageGraphData, TaskGraphData};
+
+        let state = GraphState {
+            package_graph: PackageGraphData {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            task_graph: TaskGraphData {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            repo_root: "/tmp".to_string(),
+            turbo_version: "test".to_string(),
+        };
+        let (update_tx, _) = broadcast::channel(16);
+        let app_state = AppState {
+            graph_state: Arc::new(RwLock::new(state)),
+            update_tx,
+            auth_token: AUTH_TOKEN.to_string(),
+            allowed_origin: ALLOWED_ORIGIN.to_string(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept connection");
+            handle_connection(stream, app_state).await
+        });
+
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let request = format!(
+            "GET /?token={AUTH_TOKEN} HTTP/1.1\r\nHost: localhost\r\nConnection: \
+             Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: \
+             dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: \
+             {ALLOWED_ORIGIN}\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write handshake");
+
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let needle = b"\"type\":\"init\",";
+        while !buffer.windows(needle.len()).any(|window| window == needle) {
+            let read = stream.read(&mut chunk).await.expect("read websocket data");
+            assert!(read > 0, "connection closed before initial state");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&buffer);
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert!(head.contains("{\"type\":\"init\","));
+
+        drop(stream);
+        let result = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server finishes")
+            .expect("server join");
+        result.expect("connection handled");
+    }
+
+    #[test]
+    fn decodes_masked_text_frame() {
+        let mut frame = vec![0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d];
+        frame.extend_from_slice(&[
+            b'h' ^ 0x37,
+            b'e' ^ 0xfa,
+            b'l' ^ 0x21,
+            b'l' ^ 0x3d,
+            b'o' ^ 0x37,
+        ]);
+        let (decoded, consumed) = parse_frame(&frame)
+            .unwrap_or_else(|error| panic!("frame should parse: {error}"))
+            .unwrap_or_else(|| panic!("frame should be complete"));
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded.opcode, OPCODE_TEXT);
+        assert_eq!(decoded.payload, b"hello");
     }
 }

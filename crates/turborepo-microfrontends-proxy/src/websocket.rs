@@ -10,8 +10,7 @@ use std::{
 use dashmap::DashMap;
 use hyper::{Request, Response, StatusCode, body::Incoming, header::HOST, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::sync::broadcast;
-use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+use tokio::{io::AsyncWriteExt, sync::broadcast};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -242,154 +241,80 @@ async fn proxy_websocket_connection(
     ws_id: usize,
     connection_count: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use futures_util::StreamExt;
-
-    let client_ws =
-        WebSocketStream::from_raw_socket(TokioIo::new(client_upgraded), Role::Server, None).await;
-
-    let server_ws =
-        WebSocketStream::from_raw_socket(TokioIo::new(server_upgraded), Role::Client, None).await;
-
     debug!("WebSocket bidirectional proxy established for {}", app_name);
 
-    let (mut client_sink, mut client_stream) = client_ws.split();
-    let (mut server_sink, mut server_stream) = server_ws.split();
-
+    let (mut client_read, mut client_write) = tokio::io::split(TokioIo::new(client_upgraded));
+    let (mut server_read, mut server_write) = tokio::io::split(TokioIo::new(server_upgraded));
     let mut shutdown_rx = ws_shutdown_tx.subscribe();
 
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.recv() => {
-                handle_websocket_shutdown(&mut client_sink, &mut server_sink, &app_name).await;
-                break;
+    let shutdown = tokio::select! {
+        _ = shutdown_rx.recv() => true,
+        result = tokio::io::copy(&mut client_read, &mut server_write) => {
+            if let Err(error) = result {
+                error!("Error forwarding client -> server: {}", error);
+            } else {
+                debug!("Client stream ended");
             }
-            client_msg = client_stream.next() => {
-                if !handle_client_message(client_msg, &mut server_sink).await {
-                    break;
-                }
-            }
-            server_msg = server_stream.next() => {
-                if !handle_server_message(server_msg, &mut client_sink).await {
-                    break;
-                }
-            }
+            false
         }
+        result = tokio::io::copy(&mut server_read, &mut client_write) => {
+            if let Err(error) = result {
+                error!("Error forwarding server -> client: {}", error);
+            } else {
+                debug!("Server stream ended");
+            }
+            false
+        }
+    };
+
+    if shutdown {
+        info!(
+            "Received shutdown signal for websocket connection to {}",
+            app_name
+        );
+        debug!("Sending close frames to client and server for {}", app_name);
+
+        let close_payload = [0x03u8, 0xe8];
+        if let Err(error) = client_write
+            .write_all(&[0x88, 0x02, close_payload[0], close_payload[1]])
+            .await
+        {
+            warn!(
+                "Failed to send close frame to client for {}: {}",
+                app_name, error
+            );
+        }
+        let mask: [u8; 4] = rand::random();
+        let masked_close = [
+            0x88,
+            0x82,
+            mask[0],
+            mask[1],
+            mask[2],
+            mask[3],
+            close_payload[0] ^ mask[0],
+            close_payload[1] ^ mask[1],
+        ];
+        if let Err(error) = server_write.write_all(&masked_close).await {
+            warn!(
+                "Failed to send close frame to server for {}: {}",
+                app_name, error
+            );
+        }
+        let _ = client_write.flush().await;
+        let _ = server_write.flush().await;
+        debug!("Close frames sent and flushed for {}", app_name);
+
+        tokio::time::sleep(WEBSOCKET_CLOSE_DELAY).await;
+
+        let _ = client_write.shutdown().await;
+        let _ = server_write.shutdown().await;
+        info!("Websocket connection to {} closed gracefully", app_name);
     }
 
     cleanup_websocket_connection(&ws_handles, ws_id, &app_name, connection_count);
 
     Ok(())
-}
-
-async fn handle_websocket_shutdown<S>(client_sink: &mut S, server_sink: &mut S, app_name: &str)
-where
-    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
-    <S as futures_util::Sink<tokio_tungstenite::tungstenite::Message>>::Error: std::fmt::Display,
-{
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message;
-
-    info!(
-        "Received shutdown signal for websocket connection to {}",
-        app_name
-    );
-    debug!("Sending close frames to client and server for {}", app_name);
-
-    if let Err(e) = client_sink.send(Message::Close(None)).await {
-        warn!(
-            "Failed to send close frame to client for {}: {}",
-            app_name, e
-        );
-    }
-    if let Err(e) = server_sink.send(Message::Close(None)).await {
-        warn!(
-            "Failed to send close frame to server for {}: {}",
-            app_name, e
-        );
-    }
-    let _ = client_sink.flush().await;
-    let _ = server_sink.flush().await;
-    debug!("Close frames sent and flushed for {}", app_name);
-
-    tokio::time::sleep(WEBSOCKET_CLOSE_DELAY).await;
-
-    let _ = client_sink.close().await;
-    let _ = server_sink.close().await;
-    info!("Websocket connection to {} closed gracefully", app_name);
-}
-
-async fn handle_client_message<S>(
-    client_msg: Option<
-        Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>,
-    >,
-    server_sink: &mut S,
-) -> bool
-where
-    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
-    <S as futures_util::Sink<tokio_tungstenite::tungstenite::Message>>::Error: std::fmt::Display,
-{
-    use futures_util::SinkExt;
-
-    match client_msg {
-        Some(Ok(msg)) => {
-            if msg.is_close() {
-                debug!("Client sent close frame");
-                let _ = server_sink.send(msg).await;
-                let _ = server_sink.close().await;
-                return false;
-            }
-            if let Err(e) = server_sink.send(msg).await {
-                error!("Error forwarding client -> server: {}", e);
-                return false;
-            }
-            true
-        }
-        Some(Err(e)) => {
-            error!("Error reading from client: {}", e);
-            false
-        }
-        None => {
-            debug!("Client stream ended");
-            false
-        }
-    }
-}
-
-async fn handle_server_message<S>(
-    server_msg: Option<
-        Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>,
-    >,
-    client_sink: &mut S,
-) -> bool
-where
-    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
-    <S as futures_util::Sink<tokio_tungstenite::tungstenite::Message>>::Error: std::fmt::Display,
-{
-    use futures_util::SinkExt;
-
-    match server_msg {
-        Some(Ok(msg)) => {
-            if msg.is_close() {
-                debug!("Server sent close frame");
-                let _ = client_sink.send(msg).await;
-                let _ = client_sink.close().await;
-                return false;
-            }
-            if let Err(e) = client_sink.send(msg).await {
-                error!("Error forwarding server -> client: {}", e);
-                return false;
-            }
-            true
-        }
-        Some(Err(e)) => {
-            error!("Error reading from server: {}", e);
-            false
-        }
-        None => {
-            debug!("Server stream ended");
-            false
-        }
-    }
 }
 
 fn cleanup_websocket_connection(
