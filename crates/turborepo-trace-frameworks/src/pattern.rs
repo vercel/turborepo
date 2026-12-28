@@ -394,10 +394,109 @@ pub fn prefix_state(pattern: &str, rel: &str) -> Vec<u64> {
     GlobMatcher::new(pattern).state(rel)
 }
 
+pub(crate) enum LazyScan {
+    Match,
+    Dead(u64),
+    State(u64),
+    Fallback,
+}
+
+/// A lazily determinized automaton shared by one filter pattern. It keeps the
+/// cache behind a mutex and never clears it, so state identifiers stay valid
+/// for the matcher's lifetime; a cache overflow or error falls back.
+pub(crate) struct LazyDfa {
+    dfa: regex_automata::hybrid::dfa::DFA,
+    state: std::sync::Mutex<LazyDfaState>,
+}
+
+struct LazyDfaState {
+    cache: regex_automata::hybrid::dfa::Cache,
+    ids: std::collections::HashMap<regex_automata::hybrid::LazyStateID, u64>,
+    next_id: u64,
+}
+
+impl LazyDfa {
+    pub(crate) fn new(pattern: &str) -> Option<Self> {
+        use regex_automata::hybrid::dfa::{Config, DFA};
+        let dfa = DFA::builder()
+            .configure(
+                Config::new()
+                    .cache_capacity(1 << 20)
+                    .minimum_cache_clear_count(Some(0)),
+            )
+            .build(pattern)
+            .ok()?;
+        let cache = dfa.create_cache();
+        Some(Self {
+            dfa,
+            state: std::sync::Mutex::new(LazyDfaState {
+                cache,
+                ids: std::collections::HashMap::new(),
+                next_id: 0,
+            }),
+        })
+    }
+
+    pub(crate) fn scan(&self, subject: &str, match_stops: bool) -> LazyScan {
+        use regex_automata::Input;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.cache.clear_count() != 0 {
+            return LazyScan::Fallback;
+        }
+        let LazyDfaState {
+            cache,
+            ids,
+            next_id,
+        } = &mut *guard;
+        let Ok(mut sid) = self
+            .dfa
+            .start_state_forward(cache, &Input::new(subject.as_bytes()))
+        else {
+            return LazyScan::Fallback;
+        };
+        for &b in subject.as_bytes() {
+            let Ok(next) = self.dfa.next_state(cache, sid, b) else {
+                return LazyScan::Fallback;
+            };
+            sid = next;
+            if sid.is_quit() {
+                return LazyScan::Fallback;
+            }
+            if match_stops && sid.is_match() {
+                return LazyScan::Match;
+            }
+            if sid.is_dead() {
+                let id = intern(ids, next_id, sid);
+                return LazyScan::Dead(id);
+            }
+        }
+        if cache.clear_count() != 0 {
+            return LazyScan::Fallback;
+        }
+        let id = intern(ids, next_id, sid);
+        LazyScan::State(id)
+    }
+}
+
+fn intern(
+    ids: &mut std::collections::HashMap<regex_automata::hybrid::LazyStateID, u64>,
+    next_id: &mut u64,
+    sid: regex_automata::hybrid::LazyStateID,
+) -> u64 {
+    *ids.entry(sid).or_insert_with(|| {
+        let id = *next_id;
+        *next_id += 1;
+        id
+    })
+}
+
 enum GlobRead {
     Invalid,
     Dead,
-    State(regex_automata::util::primitives::StateID),
+    State(u64),
     Fallback,
 }
 
@@ -405,7 +504,7 @@ enum GlobRead {
 /// rank and distinguish routes with exactly the semantics of
 /// [`glob_matches`] / [`CompiledPattern`].
 pub(crate) struct GlobMatcher {
-    dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
+    dfa: Option<LazyDfa>,
     invalid: bool,
     /// Per brace alternative, the compiled segment matchers used only as a
     /// progress hint when ranking compatible routes.
@@ -434,16 +533,7 @@ impl GlobMatcher {
         let dfa = if invalid {
             None
         } else {
-            use regex_automata::dfa::{StartKind, dense};
-            dense::Builder::new()
-                .configure(
-                    dense::Config::new()
-                        .start_kind(StartKind::Unanchored)
-                        .dfa_size_limit(Some(1 << 20))
-                        .determinize_size_limit(Some(1 << 20)),
-                )
-                .build(&source)
-                .ok()
+            LazyDfa::new(&source)
         };
         let segments = expand_braces(pattern)
             .into_iter()
@@ -487,21 +577,11 @@ impl GlobMatcher {
         let Some(dfa) = &self.dfa else {
             return GlobRead::Fallback;
         };
-        use regex_automata::dfa::Automaton;
-        let input = regex_automata::Input::new(subject.as_bytes());
-        let Ok(mut sid) = dfa.start_state_forward(&input) else {
-            return GlobRead::Fallback;
-        };
-        for &b in subject.as_bytes() {
-            sid = dfa.next_state(sid, b);
-            if dfa.is_quit_state(sid) {
-                return GlobRead::Fallback;
-            }
-            if dfa.is_dead_state(sid) {
-                return GlobRead::Dead;
-            }
+        match dfa.scan(subject, false) {
+            LazyScan::Dead(_) => GlobRead::Dead,
+            LazyScan::State(id) => GlobRead::State(id),
+            LazyScan::Match | LazyScan::Fallback => GlobRead::Fallback,
         }
-        GlobRead::State(sid)
     }
 
     pub(crate) fn rank(&self, subject: &str) -> Option<usize> {
@@ -517,7 +597,7 @@ impl GlobMatcher {
         match self.read(subject) {
             GlobRead::Invalid => vec![3],
             GlobRead::Dead => vec![4],
-            GlobRead::State(sid) => vec![0, u64::from(sid.as_u32())],
+            GlobRead::State(id) => vec![0, id],
             GlobRead::Fallback => subject_bytes_state(subject),
         }
     }

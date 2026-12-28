@@ -941,22 +941,13 @@ struct GlobFilter {
 }
 
 struct RegexFilterState {
-    dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
+    dfa: Option<crate::pattern::LazyDfa>,
 }
 
 impl RegexFilterState {
     fn new(r: &JsRegex) -> Self {
-        use regex_automata::dfa::{StartKind, dense};
         let text = crate::pattern::regex_automaton_text(r);
-        let dfa = dense::Builder::new()
-            .configure(
-                dense::Config::new()
-                    .start_kind(StartKind::Unanchored)
-                    .dfa_size_limit(Some(1 << 20))
-                    .determinize_size_limit(Some(1 << 20)),
-            )
-            .build(&text)
-            .ok();
+        let dfa = crate::pattern::LazyDfa::new(&text);
         Self { dfa }
     }
 
@@ -966,24 +957,15 @@ impl RegexFilterState {
     /// id]` is a DFA state; a regex no automaton can build records the
     /// subject itself so its routes are never merged.
     fn state(&self, subject: &str) -> Vec<u64> {
-        use regex_automata::dfa::Automaton;
+        use crate::pattern::LazyScan;
         let Some(dfa) = &self.dfa else {
             return subject_state(subject);
         };
-        let input = regex_automata::Input::new(subject.as_bytes());
-        let Ok(mut sid) = dfa.start_state_forward(&input) else {
-            return subject_state(subject);
-        };
-        for &b in subject.as_bytes() {
-            sid = dfa.next_state(sid, b);
-            if dfa.is_quit_state(sid) {
-                return subject_state(subject);
-            }
-            if dfa.is_match_state(sid) {
-                return vec![1];
-            }
+        match dfa.scan(subject, true) {
+            LazyScan::Match => vec![1],
+            LazyScan::Dead(id) | LazyScan::State(id) => vec![0, id],
+            LazyScan::Fallback => subject_state(subject),
         }
-        vec![0, u64::from(sid.as_u32())]
     }
 }
 

@@ -52,8 +52,6 @@ turborepo-trace-lockfile = { workspace = true }
 regex-automata = { version = "0.4", default-features = false, features = [
   "std",
   "syntax",
-  "dfa-build",
-  "dfa-search",
   "hybrid",
 ] }
 # JS regexes with lookaround or backreferences (patterns in runner configs), which `regex`
