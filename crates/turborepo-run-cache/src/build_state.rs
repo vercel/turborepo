@@ -259,7 +259,7 @@ fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
         {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
-        files.push(AnchoredSystemPathBuf::from_system_path(
+        files.push(AnchoredSystemPathBuf::try_from(
             entry.path().strip_prefix(root)?,
         )?);
     }
