@@ -270,7 +270,7 @@ pub(crate) fn tokenize_with_comments(
                         if exponent
                             && i + 1 < n
                             && matches!(src[i], b'+' | b'-')
-                            && src[i + 1].is_ascii_digit()
+                            && (src[i + 1].is_ascii_digit() || src[i + 1] == b'_')
                         {
                             i += 1;
                         }
@@ -616,6 +616,9 @@ mod tests {
         assert_eq!(nums("0x1e+2"), "0x1e|2");
         assert_eq!(nums("1e + 2"), "1e|2");
         assert_eq!(nums("1e+ 2"), "1e|2");
+        assert_eq!(nums("1e+_2"), "1e+_2");
+        assert_eq!(nums("1E-_2"), "1E-_2");
+        assert_eq!(nums("1e+ _2"), "1e");
     }
 
     #[test]

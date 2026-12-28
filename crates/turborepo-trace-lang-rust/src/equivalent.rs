@@ -331,6 +331,14 @@ mod tests {
             "const X: f64 = 1.5e+2;",
             "const X: f64 = 1.5e+ 2;"
         ));
+        assert!(!runtime_equivalent(
+            "const X: f64 = 1e+_2;",
+            "const X: f64 = 1e+ _2;"
+        ));
+        assert!(!runtime_equivalent(
+            "const X: f64 = 1E-_2;",
+            "const X: f64 = 1E- _2;"
+        ));
         assert!(runtime_equivalent(
             "const X: f64 = 1e+2;",
             "const X: f64=1e+2;"
