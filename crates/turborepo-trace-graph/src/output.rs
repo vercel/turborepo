@@ -490,7 +490,7 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
             let kinds: Vec<_> = u.reasons.iter().map(|r| r.0.as_str()).collect();
             match &u.bound {
                 // A load with an unknown target, bounded by the declared packages.
-                Some(b) => format!("uncertain ({}; {b}) at", kinds.join(", ")),
+                Some(b) => format!("uncertain ({}; {}) at", kinds.join(", "), show(b)),
                 None => format!("uncertain ({})", kinds.join(", ")),
             }
         }

@@ -16,7 +16,7 @@ use turborepo_trace_core::{
 };
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
-    NodeId, NodeSet, Policy, RefFlags, Verdict,
+    NodeId, NodeSet, Policy, RefFlags, Verdict, output::show,
 };
 use turborepo_trace_store::Graph;
 
@@ -501,21 +501,43 @@ fn config_note(r: &crate::configdiff::Report) -> String {
     let fields = if r.fields.is_empty() {
         String::new()
     } else {
-        format!(" ({})", r.fields.join(", "))
+        let fields = r
+            .fields
+            .iter()
+            .map(|f| show(f).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" ({fields})")
     };
     if r.field_level {
         let named = if r.named.is_empty() {
             String::new()
         } else {
-            format!("; {}", r.named.join("; "))
+            let named = r
+                .named
+                .iter()
+                .map(|n| show(n).to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("; {named}")
         };
         format!(
             "config {}{fields}: {}; seeded {} reader(s) of the file, {} task(s), {} dependency \
              link(s), {} importer(s) (+{} for type-checking entries only){named}",
-            r.path, r.reason, r.readers, r.tasks, r.links, r.importers, r.type_importers
+            show(&r.path),
+            show(&r.reason),
+            r.readers,
+            r.tasks,
+            r.links,
+            r.importers,
+            r.type_importers
         )
     } else {
-        format!("config {}{fields}: whole-file change: {}", r.path, r.reason)
+        format!(
+            "config {}{fields}: whole-file change: {}",
+            show(&r.path),
+            show(&r.reason)
+        )
     }
 }
 
@@ -656,8 +678,9 @@ fn write_cwd_assumed(
     for s in notes.iter().take(5) {
         writeln!(
             out,
-            "  assumed: {s} (a repository is not checked out below directories whose names repeat \
-             a path inside it; --strict does not assume it)"
+            "  assumed: {} (a repository is not checked out below directories whose names repeat \
+             a path inside it; --strict does not assume it)",
+            show(s)
         )?;
     }
     if notes.len() > 5 {
@@ -1207,28 +1230,28 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     // A config module that links a package the lockfile diff changed counts as
     // changed for the nodes that read its values too
     // (crate::configdiff::config_imports).
-    {
-        let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
-            .map(turborepo_trace_graph::PackageId)
-            .filter(|&p| {
-                matches!(
-                    g.package_info(p).version,
-                    turborepo_trace_graph::PackageVersion::Workspace
-                )
-            })
-            .collect();
-        let mut scoped: Vec<_> = fx
-            .packages
-            .iter()
-            .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
-            .collect();
-        for change in &fx.unscoped {
-            for p in &change.packages {
-                scoped.push((*p, all_importers.as_slice(), change.source.as_str()));
-            }
-        }
-        crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
-    }
+    let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
+        .map(turborepo_trace_graph::PackageId)
+        .filter(|&p| {
+            matches!(
+                g.package_info(p).version,
+                turborepo_trace_graph::PackageVersion::Workspace
+            )
+        })
+        .collect();
+    let scoped: Vec<_> = fx
+        .packages
+        .iter()
+        .flat_map(|change| {
+            let importers = change.importers(&all_importers);
+            let source = change.source.as_str();
+            change
+                .packages
+                .iter()
+                .map(move |&package| (package, importers, source))
+        })
+        .collect();
+    crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
     fx.notes.extend(cfx.notes.iter().cloned());
     // A `next.config` whose route rules changed is no input change for the jest
     // tests of a `next/jest` project (crate::nextconfigdiff).
@@ -1255,19 +1278,12 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         let packages: Vec<crate::tsgovern::ChangedPackage<'_>> = fx
             .packages
             .iter()
-            .map(|p| crate::tsgovern::ChangedPackage {
-                name: g.package_info(p.package).name,
+            .flat_map(|change| change.packages.iter())
+            .map(|&p| crate::tsgovern::ChangedPackage {
+                name: g.package_info(p).name,
                 relinked: false,
-                cause: turborepo_trace_graph::Cause::Package { package: p.package },
+                cause: turborepo_trace_graph::Cause::Package { package: p },
             })
-            .chain(
-                fx.unscoped_packages()
-                    .map(|p| crate::tsgovern::ChangedPackage {
-                        name: g.package_info(p).name,
-                        relinked: false,
-                        cause: turborepo_trace_graph::Cause::Package { package: p },
-                    }),
-            )
             .chain(
                 fx.importer_deps
                     .iter()
@@ -1312,11 +1328,21 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     cs.seeds.extend(tsfx.seeds.iter().cloned());
     cs.type_seeds.extend(cfx.type_seeds.iter().cloned());
     cs.type_seeds.extend(tsfx.type_seeds.iter().cloned());
-    for p in &fx.packages {
-        cs.push_scoped(p.package, p.importers.clone());
-    }
-    for p in fx.unscoped_packages() {
-        cs.push_package(p);
+    for change in &fx.packages {
+        match &change.scope {
+            lockdiff::ChangeScope::All => {
+                for &p in &change.packages {
+                    cs.push_package(p);
+                }
+            }
+            lockdiff::ChangeScope::Only(importers) => {
+                let shared: std::sync::Arc<[turborepo_trace_graph::PackageId]> =
+                    importers.as_slice().into();
+                for &p in &change.packages {
+                    cs.push_scoped_shared(p, std::sync::Arc::clone(&shared));
+                }
+            }
+        }
     }
     // Directories the change made or removed: no file of the diff names them, and a
     // lookup that asked for one by name has another answer (crate::dirchange). Of
@@ -2135,13 +2161,13 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
             writeln!(out, "  note: {}", config_note(r))?;
         }
         for n in cfx.notes.iter().chain(&tsfx.notes) {
-            writeln!(out, "  note: {n}")?;
+            writeln!(out, "  note: {}", show(n))?;
         }
         if !steering_changes.is_empty() {
-            let shown: Vec<&str> = steering_changes
+            let shown: Vec<String> = steering_changes
                 .iter()
                 .take(3)
-                .map(|c| c.path.as_str())
+                .map(|c| show(&c.path).to_string())
                 .collect();
             writeln!(
                 out,
@@ -2212,7 +2238,7 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                     .filter(|n| !hit.contains(*n))
                     .map(|n| g.path(n))
                     .collect();
-                let all_importer_roots: Vec<&str> = (0..g.package_count())
+                let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
                     .map(turborepo_trace_graph::PackageId)
                     .filter(|&p| {
                         matches!(
@@ -2220,34 +2246,28 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                             turborepo_trace_graph::PackageVersion::Workspace
                         )
                     })
-                    .map(|p| g.package_info(p).root)
                     .collect();
-                let mut packages: Vec<serde_json::Value> = fx
+                let packages: Vec<serde_json::Value> = fx
                     .packages
                     .iter()
-                    .map(|p| {
-                        let info = g.package_info(p.package);
-                        serde_json::json!({
-                            "name": info.name,
-                            "version": info.version.as_str(),
-                            "importers": p.importers.iter().map(|i| g.package_info(*i).root).collect::<Vec<_>>(),
-                            "source": p.source,
-                            "reason": p.reason,
+                    .flat_map(|change| {
+                        let importers: Vec<&str> = change
+                            .importers(&all_importers)
+                            .iter()
+                            .map(|i| g.package_info(*i).root)
+                            .collect();
+                        change.packages.iter().map(move |&package| {
+                            let info = g.package_info(package);
+                            serde_json::json!({
+                                "name": info.name,
+                                "version": info.version.as_str(),
+                                "importers": &importers,
+                                "source": change.source.as_str(),
+                                "reason": change.reason,
+                            })
                         })
                     })
                     .collect();
-                for change in &fx.unscoped {
-                    for p in &change.packages {
-                        let info = g.package_info(*p);
-                        packages.push(serde_json::json!({
-                            "name": info.name,
-                            "version": info.version.as_str(),
-                            "importers": all_importer_roots,
-                            "source": change.source,
-                            "reason": change.reason,
-                        }));
-                    }
-                }
                 let v = serde_json::json!({
                     "policy": report.policy,
                     "base": git.as_ref().map(|g| serde_json::json!({
@@ -2614,7 +2634,7 @@ fn affected<H: HarnessOptions + ?Sized>(
              ms, total {} ms",
             changes.len(),
             fx.drop.len() - wf.drop.len(),
-            fx.package_change_count(),
+            fx.packages.iter().map(|c| c.packages.len()).sum::<usize>(),
             report.entry_count + entries.missing.len(),
             report.seed_count,
             report.reached_count,

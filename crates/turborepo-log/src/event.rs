@@ -16,6 +16,31 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 ///
 /// Returns `Cow::Borrowed` when no changes are needed.
 pub(crate) fn strip_control_chars(input: &str, preserve_newlines: bool) -> Cow<'_, str> {
+    sanitize_control_chars(input, preserve_newlines, false)
+}
+
+/// True when `sequence` is a complete SGR styling sequence:
+/// `ESC [` followed by digits, `;`, or `:`, ending in `m`.
+fn is_sgr_sequence(sequence: &str) -> bool {
+    let Some(body) = sequence
+        .strip_prefix("\x1b[")
+        .and_then(|rest| rest.strip_suffix('m'))
+    else {
+        return false;
+    };
+    body.chars()
+        .all(|c| c.is_ascii_digit() || c == ';' || c == ':')
+}
+
+/// Shared sanitizer behind [`strip_control_chars`] and
+/// [`sanitize_message`]. When `preserve_sgr` is true, well-formed SGR
+/// styling sequences are kept verbatim; every other escape sequence and
+/// control character is removed.
+fn sanitize_control_chars(
+    input: &str,
+    preserve_newlines: bool,
+    preserve_sgr: bool,
+) -> Cow<'_, str> {
     let needs_work = input
         .chars()
         .any(|c| c.is_control() && (!preserve_newlines || c != '\n'));
@@ -34,10 +59,21 @@ pub(crate) fn strip_control_chars(input: &str, preserve_newlines: bool) -> Cow<'
                 Some('[') => {
                     // CSI: ESC [ <params> <final byte 0x40..=0x7E per ECMA-48>
                     chars.next();
+                    let mut raw = if preserve_sgr {
+                        String::from("\x1b[")
+                    } else {
+                        String::new()
+                    };
                     for c in chars.by_ref() {
+                        if preserve_sgr {
+                            raw.push(c);
+                        }
                         if ('@'..='~').contains(&c) {
                             break;
                         }
+                    }
+                    if preserve_sgr && is_sgr_sequence(&raw) {
+                        result.push_str(&raw);
                     }
                 }
                 Some(']') => {
@@ -93,30 +129,17 @@ pub(crate) fn strip_control_chars(input: &str, preserve_newlines: bool) -> Cow<'
 /// Sanitize a user-provided message string.
 ///
 /// Strips control characters and ANSI escape sequences while
-/// preserving newlines (multi-line messages are common).
-/// Strip control characters but preserve ANSI escape sequences.
-///
-/// ANSI codes are kept so that the TerminalSink can render colors.
-/// Sinks that produce machine-readable output (StructuredLogSink,
-/// FileSink) strip ANSI at write time.
+/// preserving newlines (multi-line messages are common) and well-formed
+/// SGR styling sequences (`ESC [ <digits, ';', ':'> m`), which
+/// `TerminalSink` renders as colors. All other terminal controls — OSC,
+/// cursor motion, erase, private CSI modes — are removed. Sinks that
+/// produce machine-readable output (StructuredLogSink, FileSink) strip
+/// SGR sequences at write time.
 fn sanitize_message(input: String) -> String {
-    // Only strip non-ANSI control characters (NUL, BEL, etc.)
-    // while preserving ANSI escape sequences and newlines.
-    let needs_strip = input.bytes().any(|b| {
-        // Control chars excluding \n (0x0A) and ESC (0x1B)
-        b < 0x20 && b != b'\n' && b != 0x1B
-    });
-    if !needs_strip {
-        return input;
+    match sanitize_control_chars(&input, true, true) {
+        Cow::Borrowed(_) => input,
+        Cow::Owned(sanitized) => sanitized,
     }
-    input
-        .chars()
-        .filter(|&c| {
-            let b = c as u32;
-            // Keep printable, newline, ESC, and everything >= 0x20
-            b >= 0x20 || c == '\n' || c == '\x1B'
-        })
-        .collect()
 }
 
 /// Severity level for user-facing log events.
@@ -637,7 +660,8 @@ impl LogEvent {
     /// Create a new event with the current timestamp and no fields.
     ///
     /// The message is sanitized: control characters (except newline) and
-    /// ANSI escape sequences are stripped.
+    /// ANSI escape sequences other than well-formed SGR styling are
+    /// stripped.
     pub fn new(level: Level, source: Source, message: impl Into<String>) -> Self {
         Self {
             level,
@@ -677,7 +701,8 @@ impl LogEvent {
     }
 
     /// Human-readable message text. Sanitized on construction: control
-    /// characters (except newline) and ANSI escape sequences are stripped.
+    /// characters (except newline) and ANSI escape sequences other than
+    /// well-formed SGR styling are stripped.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -910,14 +935,53 @@ mod tests {
     }
 
     #[test]
-    fn message_preserves_ansi_clear_screen() {
+    fn message_strips_erase_and_cursor_controls() {
         let event = LogEvent::new(
             Level::Warn,
             Source::turbo(Subsystem::Cache),
-            "before\x1b[2Jafter".to_string(),
+            "before\x1b[2J\x1b[H\x1b[?25lafter".to_string(),
         );
-        // ANSI escape sequences preserved
-        assert_eq!(event.message, "before\x1b[2Jafter");
+        assert_eq!(event.message, "beforeafter");
+    }
+
+    #[test]
+    fn message_strips_osc_sequences() {
+        let event = LogEvent::new(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "before\x1b]0;spoofed title\x07after".to_string(),
+        );
+        assert_eq!(event.message, "beforeafter");
+    }
+
+    #[test]
+    fn message_strips_non_sgr_escapes_and_controls() {
+        let event = LogEvent::new(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "a\x1b7b\x1bcc\x00d\x7Fe\r\nf".to_string(),
+        );
+        assert_eq!(event.message, "abcde\nf");
+    }
+
+    #[test]
+    fn message_preserves_trusted_sgr_styling() {
+        let event = LogEvent::new(
+            Level::Info,
+            Source::turbo(Subsystem::Summary),
+            "\x1b[1m\x1b[38;2;1;2;3mhello\x1b[0m world".to_string(),
+        );
+        assert_eq!(event.message, "\x1b[1m\x1b[38;2;1;2;3mhello\x1b[0m world");
+    }
+
+    #[test]
+    fn message_strips_private_parameter_sequences_ending_in_m() {
+        let event = LogEvent::new(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "before\x1b[?25m\x1b[>4;2mafter".to_string(),
+        );
+        assert_eq!(event.message, "beforeafter");
     }
 
     #[test]
@@ -1023,15 +1087,13 @@ mod tests {
     }
 
     #[test]
-    fn message_preserves_c1_csi() {
-        // C1 CSI (0x9B) is a control character but part of ANSI escape
-        // sequences. The message preserves it for terminal rendering.
+    fn message_strips_c1_csi() {
         let event = LogEvent::new(
             Level::Warn,
             Source::turbo(Subsystem::Cache),
-            "\u{9b}31mred\u{9b}0m text",
+            "\u{9b}2Jred\u{9b}0m text",
         );
-        assert_eq!(event.message, "\u{9b}31mred\u{9b}0m text");
+        assert_eq!(event.message, "red text");
     }
 
     #[test]

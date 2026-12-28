@@ -244,6 +244,37 @@ fn unused_reexported_file_is_skipped() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn explain_escapes_control_characters_in_skipped_paths() {
+    let skipped = "src/b\u{1b}[31m.ts";
+    let d = repo(&[
+        (
+            "src/index.ts",
+            "export * from './a';\nexport * from './b\u{1b}[31m';\n",
+        ),
+        (skipped, "export const b = 2;\nexport type B = number;\n"),
+    ]);
+    let r = d.path();
+    write(r, skipped, "export const b = 3;\nexport type B = string;\n");
+    let e = explain(r, "test/a.test.ts");
+    assert!(!e.contains('\u{1b}'), "{e:?}");
+    assert!(
+        e.contains(
+            "src/b\\u{1b}[31m.ts skipped: not imported through src/index.ts, side-effect free"
+        ),
+        "{e}"
+    );
+    let o = ok(
+        r,
+        &[
+            "affected", "--tests", "jest", "--since", "HEAD", "--format", "json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["barrels"]["candidates"], serde_json::json!([skipped]));
+}
+
 #[test]
 fn a_test_file_that_reexports_the_changed_file_is_selected() {
     // What loads a test file may read what it exports (a plugin that turns every

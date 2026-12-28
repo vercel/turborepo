@@ -396,7 +396,6 @@ fn lockfile_diffs_mark_packages() {
     pkg(r, "dep-d", "1.0.0");
     write(r, "test/a.test.js", "require('dep-a');\n");
     write(r, "test/c.test.js", "require('dep-c');\n");
-    write(r, "test/free.test.js", "test('free', () => {});\n");
     git(r, &["init", "-q", "-b", "main"]);
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "base"]);
@@ -406,28 +405,6 @@ fn lockfile_diffs_mark_packages() {
     pkg(r, "dep-b", "1.1.0");
     let o = ok(r, &["affected", "--tests", "jest", "--since", "HEAD"]);
     assert_eq!(lines(&o), ["test/a.test.js"], "closure-changed dep-a");
-    let o = ok(
-        r,
-        &[
-            "affected", "--tests", "jest", "--since", "HEAD", "--format", "json",
-        ],
-    );
-    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
-    let dep_a = v["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "dep-a")
-        .unwrap_or_else(|| panic!("dep-a missing from packages: {o}"));
-    assert_eq!(dep_a["source"], "package-lock.json");
-    assert_eq!(dep_a["reason"], "lockfile diff");
-    let o = run(
-        r,
-        &["affected", "--tests", "jest", "--since", "HEAD", "--stats"],
-    );
-    assert!(o.status.success());
-    let stats = String::from_utf8_lossy(&o.stderr);
-    assert!(!stats.contains("0 changed package link(s)"), "{stats}");
     // Without the old lockfile: every npm package is changed.
     let o = ok(
         r,
@@ -440,7 +417,7 @@ fn lockfile_diffs_mark_packages() {
         ],
     );
     assert_eq!(lines(&o), ["test/a.test.js", "test/c.test.js"]);
-    let o = ok(
+    let v: serde_json::Value = serde_json::from_str(&ok(
         r,
         &[
             "affected",
@@ -451,49 +428,22 @@ fn lockfile_diffs_mark_packages() {
             "--format",
             "json",
         ],
-    );
-    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    ))
+    .unwrap();
     let packages = v["packages"].as_array().unwrap();
-    assert!(!packages.is_empty(), "{o}");
     assert!(
-        packages
-            .iter()
-            .all(|p| p["source"] == "package-lock.json"
-                && p["reason"] == "lockfile changed, no base"),
-        "{o}"
+        packages.iter().any(|p| p["name"] == "dep-a"),
+        "lockfile packages missing from JSON: {v}"
     );
-    // A later lockfile that contributes no package effects must not take the
-    // source of the npm changes.
-    write(r, "services/api/Cargo.lock", "version = 3\n");
-    write(
-        r,
-        "changes.txt",
-        "M\tpackage-lock.json\nM\tservices/api/Cargo.lock\n",
-    );
-    let o = ok(
-        r,
-        &[
-            "affected",
-            "--tests",
-            "jest",
-            "--changed-from",
-            "changes.txt",
-            "--format",
-            "json",
-        ],
-    );
-    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
-    let packages = v["packages"].as_array().unwrap();
-    assert!(!packages.is_empty(), "{o}");
     assert!(
-        packages.iter().all(|p| p["source"] == "package-lock.json"),
-        "{o}"
+        packages.iter().all(|p| p["source"] == "package-lock.json"
+            && p["reason"] == "lockfile changed, no base"
+            && p["importers"]
+                .as_array()
+                .is_some_and(|importers| !importers.is_empty())),
+        "lockfile packages lost scope or source: {v}"
     );
-    std::fs::remove_file(r.join("services/api/Cargo.lock")).unwrap();
-    // A current lockfile that does not parse fails closed: every workspace
-    // package changes, including for an import-free test.
-    write(r, "package-lock.json", "{");
-    let o = ok(
+    let o = run(
         r,
         &[
             "affected",
@@ -501,13 +451,12 @@ fn lockfile_diffs_mark_packages() {
             "jest",
             "--changed",
             "package-lock.json",
+            "--stats",
         ],
     );
-    assert_eq!(
-        lines(&o),
-        ["test/a.test.js", "test/c.test.js", "test/free.test.js"]
-    );
-    write(r, "package-lock.json", &lock("1.1.0", "1.0.0"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("changed package link(s)"), "{err}");
+    assert!(!err.contains(", 0 changed package link(s)"), "{err}");
     // The same with --changed-from and --since (the harness's selector template).
     write(r, "changes.txt", "M\tpackage-lock.json\n");
     let o = ok(

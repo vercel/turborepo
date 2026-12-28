@@ -811,3 +811,65 @@ fn a_computed_path_in_the_working_directory_is_bounded_by_names() {
     write(r, "apps/plain/src/p.js", "module.exports = 2;\n");
     assert_eq!(since_default(r), ["apps/plain/src/p.test.js"]);
 }
+
+const NEXT_PLUGIN_LOCK: &str =
+    "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  apps/site:\n    dependencies:\n      \
+     next-plugin:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  \
+     next-plugin@1.0.0:\n    resolution: {integrity: sha512-next-plugin==}\n\nsnapshots:\n\n  \
+     next-plugin@1.0.0: {}\n";
+
+#[test]
+fn an_added_lockfile_seeds_the_tests_that_read_npm_packages_from_the_config() {
+    let d = repo();
+    let r = d.path();
+    write(r, ".gitignore", ".turbo/trace/\n");
+    write(
+        r,
+        "apps/site/next.config.mjs",
+        "import { withPlugin } from 'next-plugin';\nexport default withPlugin({ \
+         transpilePackages: ['@scope/ui'] });\n",
+    );
+    write(
+        r,
+        "apps/site/package.json",
+        r#"{"name":"site","version":"1.0.0","scripts":{"test":"jest"},"dependencies":{"next-plugin":"1.0.0"}}"#,
+    );
+    write(
+        r,
+        "services/api/go.mod",
+        "module example.com/api\n\ngo 1.22\n",
+    );
+    git(r, &["init", "-q"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    write(
+        r,
+        "services/api/go.mod",
+        "module example.com/api\n\ngo 1.23\n",
+    );
+    write(r, "pnpm-lock.yaml", NEXT_PLUGIN_LOCK);
+    assert_eq!(since(r, &[]), SITE_TEST, "added pnpm lockfile");
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "jest",
+            "--since",
+            "HEAD",
+            "--on-uncertain",
+            "ignore",
+            "--explain",
+            "apps/site/lib/a.test.ts",
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(
+        o.status.success(),
+        "harness failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let why = String::from_utf8_lossy(&o.stdout);
+    assert!(why.contains("pnpm-lock.yaml"), "{why}");
+    assert!(!why.contains("services/api/go.mod"), "{why}");
+}

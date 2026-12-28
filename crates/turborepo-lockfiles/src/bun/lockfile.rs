@@ -10,7 +10,7 @@ use super::{BunLockfile, VersionSpec, resolve::LOCKFILE_KEY_SPEC_PREFIX};
 use crate::Lockfile;
 
 impl Lockfile for BunLockfile {
-    #[tracing::instrument(skip(self, workspace_path))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
@@ -82,7 +82,7 @@ impl Lockfile for BunLockfile {
         Ok(None)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,

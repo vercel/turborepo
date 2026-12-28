@@ -241,6 +241,20 @@ fn a_go_sum_change_alone_selects_the_tests_of_its_module() {
 }
 
 #[test]
+fn a_no_base_lockfile_change_stays_inside_its_module() {
+    let r = repo();
+    for path in ["svc/flags/go.mod", "svc/flags/go.sum"] {
+        let mut selected: Vec<String> = r
+            .harness(&["affected", "--tests", "gotest", "--changed", path])
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        selected.sort();
+        assert_eq!(selected, [HANDLER], "{path}");
+    }
+}
+
+#[test]
 fn a_local_replace_is_a_first_party_edge() {
     let r = repo();
     // Code of the replaced module: its own tests and the tests of its importers.

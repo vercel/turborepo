@@ -99,6 +99,7 @@ use std::{
 use crate::{
     change::{Cause, Change, ChangeKind, ChangeSet, EntryResult, Verdict},
     engine::Engine,
+    output::show,
     set::NodeSet,
     view::{Edge, GraphView, NodeId},
     vocab::EdgeFilter,
@@ -581,24 +582,24 @@ impl PruneReport {
                 Reason::Barrel(f, Some(b)) if b != entry => writeln!(
                     out,
                     "  {} skipped: not imported through {}, side-effect free",
-                    g.path(f),
-                    g.path(b)
+                    show(g.path(f)),
+                    show(g.path(b))
                 )?,
                 Reason::Barrel(f, _) => writeln!(
                     out,
                     "  {} skipped: none of its exports is used, side-effect free",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::Unused(f, names) if names.is_empty() => writeln!(
                     out,
                     "  {} skipped: none of its exports changed, and it does the same when it is \
                      loaded",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::Unused(f, names) => writeln!(
                     out,
                     "  {} skipped: only {} changed in it, and nothing this entry loads uses {}",
-                    g.path(f),
+                    show(g.path(f)),
                     list(&names),
                     if names.len() == 1 { "it" } else { "them" }
                 )?,
@@ -606,34 +607,36 @@ impl PruneReport {
                     out,
                     "  {} skipped: only types, comments or formatting changed (same JavaScript as \
                      at the base revision)",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::TypeOnly(f, Some((a, b))) => writeln!(
                     out,
                     "  {} not followed: {} imports {} only for types, which the test runner does \
                      not load",
-                    g.path(f),
-                    g.path(a),
-                    g.path(b)
+                    show(g.path(f)),
+                    show(g.path(a)),
+                    show(g.path(b))
                 )?,
                 Reason::Mocked(m, importer, at) if importer == entry => writeln!(
                     out,
-                    "  not selected through {}: replaced by the mock at {at}",
-                    g.path(m)
+                    "  not selected through {}: replaced by the mock at {}",
+                    show(g.path(m)),
+                    show(&at)
                 )?,
                 Reason::Mocked(m, importer, at) => writeln!(
                     out,
-                    "  not selected through {}: replaced by the mock at {at} (loaded by {})",
-                    g.path(m),
-                    g.path(importer)
+                    "  not selected through {}: replaced by the mock at {} (loaded by {})",
+                    show(g.path(m)),
+                    show(&at),
+                    show(g.path(importer))
                 )?,
                 Reason::Unregistered(mock, module, by, others) => writeln!(
                     out,
                     "  not selected through {}: the mock of {} for tests that load {}{}, which \
                      the test does not",
-                    g.path(mock),
-                    g.path(module),
-                    g.path(by),
+                    show(g.path(mock)),
+                    show(g.path(module)),
+                    show(g.path(by)),
                     match others {
                         0 => String::new(),
                         n => format!(" (or one of {n} other file(s) that register it)"),
@@ -643,7 +646,7 @@ impl PruneReport {
                     out,
                     "  {} not followed: reached only through type-only imports, which the test \
                      runner does not load",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
             }
         }
@@ -690,14 +693,25 @@ impl PruneReport {
                     out,
                     "  {}: none of its exports changed (the order of its exports, or a name that \
                      was added or removed)",
-                    g.path(r.changed)
+                    show(g.path(r.changed))
                 )?;
             } else {
-                writeln!(out, "  {}: only {} changed", g.path(r.changed), list(names))?;
+                writeln!(
+                    out,
+                    "  {}: only {} changed",
+                    show(g.path(r.changed)),
+                    list(names)
+                )?;
             }
         }
-        let (file, name, from) = (g.path(r.node), display_name(&r.name), g.path(r.from));
-        let detail = detail(r).map(|d| format!(" ({d})")).unwrap_or_default();
+        let (file, name, from) = (
+            show(g.path(r.node)).to_string(),
+            show(&display_name(&r.name)).to_string(),
+            show(g.path(r.from)).to_string(),
+        );
+        let detail = detail(r)
+            .map(|d| format!(" ({})", show(&d)))
+            .unwrap_or_default();
         match r.how {
             How::Entry => writeln!(out, "  {file} uses {name} of {from}{detail}"),
             How::LoadTime => writeln!(
@@ -737,7 +751,7 @@ fn list(names: &[String]) -> String {
     let mut out = names
         .iter()
         .take(4)
-        .map(String::as_str)
+        .map(|n| show(n).to_string())
         .collect::<Vec<_>>()
         .join(", ");
     if names.len() > 4 {

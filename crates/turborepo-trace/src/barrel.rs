@@ -52,6 +52,7 @@ use turborepo_trace_graph::{
         Candidate, Forwarded, ModuleSource, ReExport, ReExportKind, Reading, Shape, Taint,
         TaintedImport, Use,
     },
+    output::show,
 };
 use turborepo_trace_lang_js::{
     extract::exports::{self as ex, Names, scan_shape},
@@ -2055,6 +2056,15 @@ pub(crate) fn evaluate<'a, G: GraphView + Sync>(
     }
 }
 
+/// Repository-derived names joined for a terminal line.
+fn joined(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| show(n).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What `--explain` says about changed exports beyond the walk's own record
 /// (`turborepo_trace_graph::barrel::Reader`).
 #[derive(Default)]
@@ -2097,7 +2107,7 @@ impl ExportNotes {
             format!(
                 ", and that the builders of {} only build a value from their arguments when a \
                  module calls them while it loads (--strict does not assume that)",
-                self.assumed_builders.join(", ")
+                joined(&self.assumed_builders)
             )
         };
         let names = if self.assumed_names.is_empty() {
@@ -2106,7 +2116,7 @@ impl ExportNotes {
             format!(
                 "; that {} export the names a changed file newly imports from them (--strict does \
                  not assume that)",
-                self.assumed_names.join(", ")
+                joined(&self.assumed_names)
             )
         };
         writeln!(
@@ -2137,8 +2147,9 @@ impl ExportNotes {
         {
             writeln!(
                 out,
-                "  {} counts as changed as a whole: {why}",
-                g.path(*first)
+                "  {} counts as changed as a whole: {}",
+                show(g.path(*first)),
+                show(why)
             )?;
         }
         Ok(())

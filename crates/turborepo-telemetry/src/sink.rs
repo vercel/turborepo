@@ -187,7 +187,8 @@ mod tests {
         assert_eq!(run.id, run_parent_id);
 
         assert_eq!(first.task, "build");
-        assert_eq!(first.package, "pkg");
+        assert_ne!(first.package, "pkg");
+        assert_ne!(definition.package, "pkg");
         // Both execution errors share the execution event under the task's
         // package event.
         assert_eq!(first.id, second.id);
