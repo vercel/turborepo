@@ -25,8 +25,8 @@ workspace = true
 
 [dependencies]
 libc = { workspace = true }
-log = "0.4.1"
 thiserror = { workspace = true }
+tracing = { workspace = true }
 turbopath = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

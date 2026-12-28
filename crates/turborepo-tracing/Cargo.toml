@@ -19,8 +19,7 @@ pprof = { version = "0.15.0", features = [
 ], optional = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
-tracing-chrome = "0.7.1"
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing-subscriber = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }
 

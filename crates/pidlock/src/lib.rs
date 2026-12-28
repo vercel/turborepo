@@ -3,6 +3,7 @@
 //! ability to query the owner of the pidlock.
 
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     fs,
@@ -12,8 +13,8 @@ use std::{
     process,
 };
 
-use log::warn;
 use thiserror::Error;
+use tracing::warn;
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 
 /// Errors that may occur during the `Pidlock` lifetime.

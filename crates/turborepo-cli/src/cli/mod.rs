@@ -2,7 +2,7 @@ use std::{collections::HashMap, env, ffi::OsString, mem, sync::Arc};
 
 use camino::Utf8Path;
 pub(crate) use error::Error;
-use tracing::{debug, log::warn};
+use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;

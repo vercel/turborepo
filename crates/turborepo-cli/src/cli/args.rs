@@ -4,7 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
 use serde::Serialize;
 use thiserror::Error;
-use tracing::{error, log::warn};
+use tracing::{error, warn};
 use turborepo_run::opts::{DEFAULT_CACHE_WORKERS, RunInvocation};
 use turborepo_telemetry::{
     events::{EventType, command::CommandEventBuilder, generic::GenericEventBuilder},

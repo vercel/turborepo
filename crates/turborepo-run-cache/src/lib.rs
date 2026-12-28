@@ -21,7 +21,7 @@ use std::{
 use globwalk::PatternSet;
 use itertools::Itertools;
 use tokio::sync::oneshot;
-use tracing::{debug, info, log::warn};
+use tracing::{debug, info, warn};
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };

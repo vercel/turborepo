@@ -15,11 +15,10 @@ use owo_colors::{
 };
 use tracing::{Event, Level, Subscriber, field::Visit, metadata::LevelFilter, trace};
 use tracing_appender::{non_blocking::NonBlocking, rolling::RollingFileAppender};
-use tracing_chrome::ChromeLayer;
 pub use tracing_subscriber::reload::Error;
 use tracing_subscriber::{
-    EnvFilter, Layer, Registry,
-    filter::Filtered,
+    Layer, Registry,
+    filter::{Filtered, Targets},
     fmt::{
         self, FmtContext, FormatEvent, FormatFields, MakeWriter,
         format::{DefaultFields, Writer},
@@ -30,6 +29,9 @@ use tracing_subscriber::{
     reload::{self, Handle},
 };
 use turborepo_style::ColorConfig;
+
+mod chrome;
+use chrome::{ChromeGuard, ChromeLayer};
 
 // a lot of types to make sure we record the right relationships
 
@@ -170,8 +172,8 @@ impl SwitchableWriterHandle {
 /// The first generic parameter refers to the previous layer, which
 /// is in this case the default layer (`Registry`).
 type StdErrLog = fmt::Layer<Registry, DefaultFields, TurboFormatter, SwitchableWriter>;
-/// We filter this using an EnvFilter.
-type StdErrLogFiltered = Filtered<StdErrLog, EnvFilter, Registry>;
+/// We filter this using a Targets filter.
+type StdErrLogFiltered = Filtered<StdErrLog, Targets, Registry>;
 /// When the `StdErrLogFiltered` is applied to the `Registry`, we get a
 /// `StdErrLogLayered`, which forms the base for the next layer.
 type StdErrLogLayered = layer::Layered<StdErrLogFiltered, Registry>;
@@ -181,8 +183,8 @@ type StdErrLogLayered = layer::Layered<StdErrLogFiltered, Registry>;
 type DaemonLog = fmt::Layer<StdErrLogLayered, DefaultFields, fmt::format::Format, NonBlocking>;
 /// This layer can be reloaded. `None` means the layer is disabled.
 type DaemonReload = reload::Layer<Option<DaemonLog>, StdErrLogLayered>;
-/// The daemon log's `EnvFilter` is itself reloadable. It starts as `off` and
-/// is swapped to an INFO-level filter when daemon logging is enabled.
+/// The daemon log's `Targets` filter is itself reloadable. It starts as `off`
+/// and is swapped to an INFO-level filter when daemon logging is enabled.
 ///
 /// The filter must start `off`: it declares interest in callsites for the
 /// whole layer stack, and the daemon logger is disabled in every non-daemon
@@ -195,7 +197,7 @@ type DaemonReload = reload::Layer<Option<DaemonLog>, StdErrLogLayered>;
 /// `Filtered` only gets a `FilterId` when the subscriber stack is first
 /// built; one constructed later and swapped in via `reload` would silently
 /// drop everything.
-type DaemonFilterReload = reload::Layer<EnvFilter, StdErrLogLayered>;
+type DaemonFilterReload = reload::Layer<Targets, StdErrLogLayered>;
 /// The reloadable daemon log layer combined with its reloadable filter.
 type DaemonLogFiltered = Filtered<DaemonReload, DaemonFilterReload, StdErrLogLayered>;
 /// When the `DaemonLogFiltered` is applied to the `StdErrLogLayered`, we get a
@@ -206,29 +208,53 @@ type DaemonLogLayered = layer::Layered<DaemonLogFiltered, StdErrLogLayered>;
 /// to a file. It is applied on top of the `DaemonLogLayered` layer.
 type ChromeLog = ChromeLayer<DaemonLogLayered>;
 
-/// Builds the `EnvFilter` used by the stderr and daemon log layers.
+/// Builds the `Targets` filter used by the stderr and daemon log layers.
 ///
 /// `level` is the default directive when neither `TURBO_LOG_VERBOSITY` nor a
 /// verbosity flag override is present. `level_override` (derived from `-v`
 /// flags) takes precedence over the global default but not over per-module
 /// directives.
-fn build_env_filter(level: LevelFilter, level_override: Option<LevelFilter>) -> EnvFilter {
-    let mut filter = EnvFilter::builder()
-        .with_default_directive(level.into())
-        .with_env_var("TURBO_LOG_VERBOSITY")
-        .from_env_lossy();
+#[allow(clippy::disallowed_methods)]
+fn build_filter(level: LevelFilter, level_override: Option<LevelFilter>) -> Targets {
+    let mut filter = Targets::new();
+    let mut has_directive = false;
+    let verbosity = std::env::var("TURBO_LOG_VERBOSITY").unwrap_or_default();
 
-    for directive in ["reqwest=error", "rustls=error", "hyper=warn", "h2=warn"] {
-        if let Ok(directive) = directive.parse() {
-            filter = filter.add_directive(directive);
+    for directive in verbosity.split(',').filter(|part| !part.is_empty()) {
+        match directive.parse::<Targets>() {
+            Ok(parsed) => {
+                has_directive = true;
+                if let Some(default) = parsed.default_level() {
+                    filter = filter.with_default(default);
+                }
+                for (target, level) in parsed.iter() {
+                    filter = filter.with_target(target, level);
+                }
+            }
+            Err(error) => {
+                turborepo_stdio::stderrln!("ignoring `{directive}`: {error}");
+            }
         }
     }
 
-    if let Some(max_level) = level_override {
-        filter.add_directive(max_level.into())
-    } else {
-        filter
+    if !has_directive {
+        filter = filter.with_default(level);
     }
+
+    for (target, level) in [
+        ("reqwest", LevelFilter::ERROR),
+        ("rustls", LevelFilter::ERROR),
+        ("hyper", LevelFilter::WARN),
+        ("h2", LevelFilter::WARN),
+    ] {
+        filter = filter.with_target(target, level);
+    }
+
+    if let Some(max_level) = level_override {
+        filter = filter.with_default(max_level);
+    }
+
+    filter
 }
 
 pub struct TurboSubscriber {
@@ -238,7 +264,7 @@ pub struct TurboSubscriber {
 
     /// Handle to swap the daemon log filter from `off` to a real filter when
     /// daemon logging is enabled.
-    daemon_filter_update: Handle<EnvFilter, StdErrLogLayered>,
+    daemon_filter_update: Handle<Targets, StdErrLogLayered>,
 
     /// The level override derived from the `-v` verbosity flag, kept so that
     /// the daemon log filter can be constructed when daemon logging is
@@ -250,7 +276,7 @@ pub struct TurboSubscriber {
     daemon_guard: Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>,
 
     chrome_update: Handle<Option<ChromeLog>, DaemonLogLayered>,
-    chrome_guard: Mutex<Option<tracing_chrome::FlushGuard>>,
+    chrome_guard: Mutex<Option<ChromeGuard>>,
 
     /// The resolved file path for chrome tracing output, if enabled.
     chrome_tracing_file: Mutex<Option<String>>,
@@ -294,13 +320,14 @@ impl TurboSubscriber {
                 !color_config.should_strip_ansi(),
                 stderr_handle.clone(),
             ))
-            .with_filter(build_env_filter(LevelFilter::WARN, level_override));
+            .with_filter(build_filter(LevelFilter::WARN, level_override));
 
         // we set this layer to None to start with, effectively disabling it
         let (logrotate, daemon_update) = reload::Layer::new(Option::<DaemonLog>::None);
         // the filter starts as `off` so the disabled layer declares no
         // callsite interest; `set_daemon_logger` swaps in a real filter
-        let (daemon_filter, daemon_filter_update) = reload::Layer::new(EnvFilter::new("off"));
+        let (daemon_filter, daemon_filter_update) =
+            reload::Layer::new(Targets::new().with_default(LevelFilter::OFF));
         let logrotate: DaemonLogFiltered = logrotate.with_filter(daemon_filter);
 
         let (chrome, chrome_update) = reload::Layer::new(Option::<ChromeLog>::None);
@@ -385,7 +412,7 @@ impl TurboSubscriber {
             .with_ansi(false);
 
         self.daemon_filter_update
-            .reload(build_env_filter(LevelFilter::INFO, self.level_override))?;
+            .reload(build_filter(LevelFilter::INFO, self.level_override))?;
         self.daemon_update.reload(Some(layer))?;
         self.daemon_guard
             .lock()
@@ -403,13 +430,14 @@ impl TurboSubscriber {
         include_args: bool,
     ) -> Result<(), Error> {
         let file_path = to_file.as_ref().to_string_lossy().to_string();
-
-        let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
-            .file(to_file)
-            .include_args(include_args)
-            .include_locations(true)
-            .trace_style(tracing_chrome::TraceStyle::Async)
-            .build();
+        let file = match std::fs::File::create(to_file.as_ref()) {
+            Ok(file) => file,
+            Err(_) => return Ok(()),
+        };
+        let (layer, guard) = match ChromeLog::new(file, include_args) {
+            Ok(layer) => layer,
+            Err(_) => return Ok(()),
+        };
 
         self.chrome_update.reload(Some(layer))?;
         self.chrome_guard
