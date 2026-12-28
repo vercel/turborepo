@@ -115,16 +115,13 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
 
     /// Run the server until shutdown
     pub async fn run(self) -> Result<(), ServerError> {
-        // Build initial graph state
         let initial_state = build_graph_state(&self.repo_root, &self.task_graph_builder).await?;
         let graph_state = Arc::new(RwLock::new(initial_state));
         let (update_tx, _) = broadcast::channel::<()>(16);
 
-        // Start file watcher
         let watcher = DevtoolsWatcher::new_with_paths(self.repo_root.clone(), self.watcher_paths)?;
         let mut watch_rx = watcher.subscribe();
 
-        // Spawn task to handle file changes and rebuild graph
         let graph_state_clone = graph_state.clone();
         let update_tx_clone = update_tx.clone();
         let repo_root_clone = self.repo_root.clone();
@@ -140,7 +137,6 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
                         {
                             Ok(new_state) => {
                                 *graph_state_clone.write().await = new_state;
-                                // Notify all connected clients
                                 let _ = update_tx_clone.send(());
                                 info!("Graph rebuilt successfully");
                             }
@@ -154,7 +150,6 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
             debug!("File watcher task ended");
         });
 
-        // Create app state
         let app_state = AppState {
             graph_state,
             update_tx,
@@ -162,12 +157,10 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
             allowed_origin: self.allowed_origin,
         };
 
-        // Build router
         let app = Router::new()
             .route("/", get(ws_handler))
             .with_state(app_state);
 
-        // Bind and serve
         let addr = format!("127.0.0.1:{}", self.port);
         let listener = TcpListener::bind(&addr)
             .await
@@ -244,7 +237,6 @@ async fn ws_handler(
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
-    // Send initial state
     let init_state = state.graph_state.read().await.clone();
     let init_msg = ServerMessage::Init { data: init_state };
     let init_msg = match serde_json::to_string(&init_msg) {
@@ -262,17 +254,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     debug!("Client connected, sent initial state");
 
-    // Subscribe to updates
     let mut update_rx = state.update_tx.subscribe();
 
     loop {
         tokio::select! {
-            // Handle incoming messages from client
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(_text))) => {
-                        // Currently we only expect pong messages, which we can ignore
-                        // Future: handle RequestTaskGraph here
                     }
                     Some(Ok(Message::Close(_))) => {
                         debug!("Client disconnected");
@@ -296,10 +284,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 }
             }
 
-            // Handle graph updates
             result = update_rx.recv() => {
                 if result.is_err() {
-                    // Channel closed
                     break;
                 }
 

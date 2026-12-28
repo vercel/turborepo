@@ -94,8 +94,6 @@ impl Package {
     }
 
     pub fn get_task_names(&self) -> BTreeSet<String> {
-        // Resolved graph entries include scriptless configured tasks. Keep
-        // native scripts too, even when they are not configured in the graph.
         self.run
             .workspace()
             .pkg_dep_graph()

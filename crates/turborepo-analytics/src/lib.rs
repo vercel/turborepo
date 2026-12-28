@@ -29,9 +29,6 @@ use turborepo_secret::Credential;
 pub use turborepo_vercel_api::AnalyticsEvent;
 use uuid::Uuid;
 
-// Bound each request to 100 events; any partial batch is sent at the end of the
-// run. The API's request body limit is not specified here; this is an event
-// count, not a byte limit.
 const BUFFER_THRESHOLD: usize = 100;
 
 /// Credential refreshes running outside the analytics worker runtime.
@@ -205,8 +202,6 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             )
             .await;
             let rejected = match first {
-                // We don't log an error for a timeout because
-                // that's what the Go code does.
                 Err(_) => return,
                 Ok(Ok(())) => return,
                 Ok(Err(err)) if !err.is_auth_rejection() => {
@@ -236,10 +231,6 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             let allow_failed = recovery_failed.clone();
             let failure_session = session.clone();
             let failure_failed = recovery_failed;
-            // Recovery is not part of the best-effort HTTP upload: a batch
-            // timeout, worker shutdown, or runtime shutdown must not drop a
-            // token refresh that already rotated the refresh token. Run it on
-            // its own runtime in an OS thread, then deliver its result.
             let (tx, rx) = tokio::sync::oneshot::channel();
             // A blocking task is awaited by Tokio on runtime shutdown, so a
             // token refresh that already rotated the refresh token still
@@ -334,8 +325,6 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
         let Some(mut requests) = requests else {
             return;
         };
-        // If close_with_timeout expires, dropping the JoinHandle detaches
-        // the worker, allowing pending requests to finish in the background.
         while let Some(result) = requests.join_next().await {
             if let Err(err) = result {
                 debug!("analytics request task failed: {}", err);
@@ -375,7 +364,6 @@ mod tests {
 
     #[derive(Clone)]
     struct DummyClient {
-        // A vector that stores each batch of events
         events: Arc<Mutex<RefCell<Vec<Vec<AnalyticsEvent>>>>>,
         tx: mpsc::UnboundedSender<()>,
     }
@@ -399,7 +387,6 @@ mod tests {
         }
     }
 
-    // Asserts that we get the message immediately before the timeout
     async fn expected_immediate_message(rx: &mut UnboundedReceiver<()>) {
         let timeout = tokio::time::sleep(std::time::Duration::from_millis(150));
 
@@ -442,11 +429,8 @@ mod tests {
                 .unwrap();
         }
         let found = client.events();
-        // Should have no events since we haven't flushed yet
         assert_eq!(found.len(), 0);
 
-        // Even after the former idle flush timeout, the partial batch waits
-        // until the run ends.
         assert!(
             tokio::time::timeout(Duration::from_millis(250), rx.recv())
                 .await
@@ -545,7 +529,6 @@ mod tests {
         }
         drop(analytics_sender);
 
-        // The bounded public close should return even when HTTP is slow.
         tokio::time::timeout(
             Duration::from_secs(1),
             analytics_handle.close_with_timeout(),
@@ -670,8 +653,6 @@ mod tests {
                 })
                 .unwrap();
         }
-        // Don't drop the sender: closing must still drain the channel and wait
-        // for all the requests, including the final partial batch.
         tokio::time::timeout(Duration::from_secs(1), analytics_handle.close())
             .await
             .expect("timeout before close")
@@ -709,7 +690,6 @@ mod tests {
             client,
         );
 
-        // Send an event that will cause the client to error
         assert!(
             analytics_sender
                 .send(AnalyticsEvent {
@@ -723,10 +703,8 @@ mod tests {
             "sender should swallow client errors"
         );
 
-        // Wait a bit for the error to be handled
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Should not panic when closing
         analytics_handle.close_with_timeout().await;
     }
 
@@ -932,7 +910,6 @@ mod tests {
             _api_auth: &APIAuth,
             _events: Vec<AnalyticsEvent>,
         ) -> Result<(), turborepo_api_client::Error> {
-            // Simulate an error using a simple error type
             Err(turborepo_api_client::Error::ReadError {
                 operation: "record_analytics",
                 source: std::io::Error::other("test error"),

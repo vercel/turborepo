@@ -52,8 +52,6 @@ impl VendorSpec {
     }
 }
 
-// A row declares the variant, display name, telemetry constant, environment
-// rule, and the commit, branch, and user variables the vendor sets.
 macro_rules! vendors {
     (
         $(
