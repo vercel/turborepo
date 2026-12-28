@@ -872,4 +872,47 @@ mod tests {
         assert_eq!(lock.importers()[0].dependencies.len(), 8);
         assert_eq!(lock.importers()[0].name.as_deref(), Some("root"));
     }
+
+    #[test]
+    fn berry_merged_descriptors_share_resolution() {
+        let descriptor_count = 512usize;
+        let key = (0..descriptor_count)
+            .map(|i| format!("pkg@npm:^1.0.{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long_ref = "x".repeat(32 * 1024);
+        let resolution = format!("pkg@npm:1.0.0-{long_ref}");
+        let src = format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  dependencies:
+    pkg: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"{key}":
+  version: 1.0.0
+  resolution: "{resolution}"
+  languageName: node
+  linkType: hard
+"#
+        );
+
+        let lock = crate::parse(crate::LockfileKind::YarnBerry, &src).unwrap();
+        let shared: Vec<&Arc<str>> = lock
+            .descriptors
+            .values()
+            .filter(|id| id.as_ref() == resolution.as_str())
+            .collect();
+        assert_eq!(shared.len(), descriptor_count);
+        assert!(
+            shared.iter().all(|id| Arc::ptr_eq(id, shared[0])),
+            "merged descriptors must share one resolution allocation"
+        );
+    }
 }
