@@ -65,9 +65,6 @@ impl ChangedPackages {
         }
     }
 
-    /// Filter a `Some` set down to only packages in the watched set.
-    /// `All` is left unchanged because it triggers a full rebuild that
-    /// recomputes the watched set from scratch.
     fn filter_to_watched(&mut self, watched_packages: &HashSet<PackageName>) {
         if let ChangedPackages::Some { packages, .. } = self {
             packages.retain(|pkg| watched_packages.contains(pkg));
@@ -75,8 +72,6 @@ impl ChangedPackages {
     }
 }
 
-/// Adapts `GlobWatcher` to the `OutputWatcher` trait so it can be passed
-/// to `RunCache`/`TaskCache` for output change tracking.
 struct InProcessOutputWatcher {
     glob_watcher: Arc<GlobWatcher>,
 }
@@ -124,16 +119,10 @@ impl OutputWatcher for InProcessOutputWatcher {
 pub type ManagedSelector =
     Box<dyn Fn() -> Result<Option<Arc<run::ManagedRun>>, run::Error> + Send + Sync>;
 
-/// The selection's portable identity, `None` when unmanaged.
 fn managed_identity(selection: Option<&Arc<run::ManagedRun>>) -> Option<&str> {
     selection.map(|tools| tools.snapshot().fingerprint())
 }
 
-/// Announce a change to the run's task list to every sink.
-///
-/// The terminal UI draws the list from the same event every other sink
-/// receives, so watch mode needs no channel of its own. A logger without sinks
-/// has nothing to tell.
 fn announce_task_list(event: turborepo_log::TaskEvent) {
     if let Some(logger) = turborepo_log::global_logger() {
         logger.task_event(&event);
@@ -142,23 +131,15 @@ fn announce_task_list(event: turborepo_log::TaskEvent) {
 
 pub struct WatchClient {
     run: Arc<Run>,
-    /// The discovered repository kept across changes. Partial reruns plan on
-    /// it directly; only a change that can alter repository shape replaces it.
     workspace: Workspace,
-    /// One session for every change: its cache and remote preflight stay
-    /// open while each change resolves a fresh `TaskPlan`.
     session: RunSession,
     remote_cache_status: RemoteCacheStatus,
     select_managed: ManagedSelector,
     watched_packages: HashSet<PackageName>,
-    // Active runs and completed-run stoppers share one lifecycle. A completed
-    // task can still own persistent processes that must be stopped later.
     lifecycle: WatchRunLifecycle<run::RunStopper>,
     _watching: WatchStack,
     _package_changes_watcher: PackageChangesWatcher,
     output_watcher: Arc<dyn OutputWatcher>,
-    // Subscribed eagerly (before building the Run) so we don't miss the
-    // initial Rediscover event from the PackageChangesWatcher.
     package_change_events: broadcast::Receiver<PackageChangeEvent>,
     base: RunBuilderInput,
     telemetry: CommandEventBuilder,
@@ -169,9 +150,6 @@ pub struct WatchClient {
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
 }
 
-/// The builder input for one watch run: the remote cache stays off unless the
-/// experimental flag asks for writes, and root configuration is reloaded from
-/// disk on rediscovery.
 fn watch_builder_input(
     base: &RunBuilderInput,
     experimental_write_cache: bool,
@@ -187,14 +165,6 @@ fn watch_builder_input(
     input
 }
 
-/// True when a changed file may have altered the package graph: a workspace
-/// manifest (`package.json`/`package.jsonc`), the package manager's lockfile,
-/// pnpm's workspace-definition file, or any toolchain watch-spec definition
-/// file. Watch-mode partial reruns reuse the cached package graph only when
-/// this is false. Everything else that defines the graph (workspace glob
-/// changes, root `turbo.json`) already triggers full rediscovery upstream of
-/// this check, and task configuration is reloaded per run, so package-level
-/// `turbo.json` changes stay correct on a shared graph.
 fn package_graph_invalidated(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     lockfile_name: Option<&str>,
@@ -222,9 +192,6 @@ struct RunHandle<S> {
     run_task: JoinHandle<Result<i32, run::Error>>,
 }
 
-/// Run completion does not imply process completion: a finished run can still
-/// own persistent tasks through its stopper. Keep that transition and the
-/// stop-before-join ordering testable independently of `Run`/ProcessManager.
 struct WatchRunLifecycle<S> {
     active_runs: Vec<RunHandle<S>>,
     background_stoppers: Vec<S>,
@@ -242,9 +209,6 @@ impl<S: Clone> WatchRunLifecycle<S> {
         self.active_runs.push(handle);
     }
 
-    /// Returns the errors of runs that failed before or around their tasks,
-    /// such as a missing package manager or stale managed tools. Watch keeps
-    /// going, but must report them instead of idling silently.
     async fn settle_completed(&mut self) -> Vec<run::Error> {
         let mut failures = Vec::new();
         for handle in &mut self.active_runs {
@@ -289,9 +253,6 @@ impl<S: Clone> WatchRunLifecycle<S> {
         }
     }
 
-    /// Stop both active and completed runs, returning every stopper for the
-    /// subsequent cache-write shutdown. The injected callback selects graceful
-    /// or forced process shutdown; joining always follows stopping.
     async fn drain_for_shutdown<F, Fut>(&mut self, mut stop: F) -> Vec<S>
     where
         F: FnMut(S) -> Fut,
@@ -311,21 +272,9 @@ impl<S: Clone> WatchRunLifecycle<S> {
     }
 }
 
-/// Format the slowest-to-hash files reported by the [`HashWatcher`] into a
-/// leading-newline hint for a stalled-startup message, with one file per line
-/// since the paths are long and hard to scan inline, e.g.:
-///
-/// ```text
-///  Slowest files to hash:
-///   foo.tmp (12.3s, still hashing)
-///   bar (4.1s)
-/// ```
-///
-/// Returns an empty string when nothing notable was recorded.
 fn slowest_files_hint(slowest: &[turborepo_scm::SlowestFile]) -> String {
     use std::fmt::Write as _;
 
-    // Cap how many we list so the message stays readable.
     const MAX_LISTED: usize = 3;
     if slowest.is_empty() {
         return String::new();
@@ -408,8 +357,6 @@ struct ImpactedTasks {
     stoppable_ids: Vec<TaskId<'static>>,
 }
 
-/// Keep task-input and package-aware stop decisions aligned with the partial
-/// RunBuilder rerun, without depending on a running watcher or child process.
 struct WatchTaskSelection<'a> {
     engine: &'a turborepo_task_filter::TaskGraph,
     graph: &'a PackageGraph,
@@ -505,7 +452,6 @@ impl WatchClient {
                 None
             };
 
-        // Build the in-process file watching stack (replaces the daemon).
         let watching = WatchStack::start(
             base.repo_root.clone(),
             base.opts.repo_opts.allow_no_package_manager,
@@ -519,8 +465,6 @@ impl WatchClient {
                 "watch stack did not start the output watcher".to_string(),
             )
         })?;
-        // The watcher builds its own graph and must enable the same ecosystems
-        // and managed-tool probe overrides.
         let probe_env = match &base.managed_environment {
             Some(tools) => tools.probe_env().map_err(run::Error::ManagedTools)?,
             None => turborepo_repository::toolchain::ProbeEnv::default(),
@@ -539,8 +483,6 @@ impl WatchClient {
             graph_features,
         );
 
-        // Subscribe before building the Run so we don't miss the initial
-        // Rediscover event that PackageChangesWatcher emits on startup.
         let package_change_events = package_changes_watcher.package_changes().await;
 
         let output_watcher: Arc<dyn OutputWatcher> =
@@ -595,22 +537,10 @@ impl WatchClient {
         reason = "retain the structured watch-mode error type"
     )]
     pub async fn start(&mut self) -> Result<(), Error> {
-        let mut events = std::mem::replace(
-            &mut self.package_change_events,
-            // Replace with a dummy receiver. The real one is consumed above.
-            broadcast::channel(1).1,
-        );
+        let mut events =
+            std::mem::replace(&mut self.package_change_events, broadcast::channel(1).1);
 
-        // Wait for the initial Rediscover event, which signals that the file
-        // watcher is ready. The PackageChangesWatcher emits this on startup.
-        // The initial scan (recursive watch setup + package graph build +
-        // hashing) can be slow when a large file or tree lives in the repo, so
-        // poll with a short per-attempt timeout and keep retrying up to a
-        // generous cap rather than failing on the first stall. The channel
-        // stays alive between attempts, so no events are lost.
         const STARTUP_ATTEMPT: Duration = Duration::from_secs(10);
-        // Shared with the package-changes subscriber's inner wait so the inner
-        // timeout is never shorter than this outer cap.
         let startup_cap = Duration::from_secs(startup_timeout_secs());
         let started = std::time::Instant::now();
         let mut warned = false;
@@ -664,9 +594,6 @@ impl WatchClient {
                     Self::wait_for_pending_changes(&pending_changes, &notify_run).await;
 
                 if let Some(mut changed_packages) = some_changed_packages {
-                    // Stop impacted tasks and wait for prior runs to finish
-                    // before starting new ones. This prevents concurrent
-                    // builds of the same package and stale cache-hit signals.
                     debug!(?changed_packages, "processing changed packages");
                     match changed_packages {
                         ChangedPackages::Some {
@@ -693,8 +620,6 @@ impl WatchClient {
                     let new_run = self.execute_run(changed_packages).await?;
                     self.lifecycle.push(new_run);
 
-                    // Persistent tasks are fire-and-forget. Completed runs may
-                    // still own their processes, so retain their stoppers.
                     debug!(
                         active_runs = self.lifecycle.active_runs.len(),
                         "waiting for runs to complete"
@@ -798,9 +723,7 @@ impl WatchClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .deref_mut()
             {
-                ChangedPackages::All => {
-                    // Already rediscovering everything, ignore
-                }
+                ChangedPackages::All => {}
                 ChangedPackages::Some {
                     packages,
                     changed_files,
@@ -883,8 +806,6 @@ impl WatchClient {
 
         debug!(?pkgs, impacted_packages = ?selection.packages, stoppable_tasks = ?selection.stoppable_ids,
             "identified impacted tasks for changed packages");
-        // Non-interruptible persistent tasks survive partial reruns; full
-        // rediscovery stops them through the lifecycle's full-stop path.
         let stoppable_ids = &selection.stoppable_ids;
         self.lifecycle
             .stop_tasks(|stopper| async move {
@@ -895,10 +816,6 @@ impl WatchClient {
         selection.packages
     }
 
-    /// Reselects managed tools for a rerun like a new `turbo run`, so drift
-    /// fails with `turbo setup` guidance instead of running system tools.
-    /// turbo's own probes were activated once at startup, so a selection that
-    /// differs from the startup one needs a restart, not a silent switch.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
@@ -913,15 +830,6 @@ impl WatchClient {
         Ok(current)
     }
 
-    /// Start executing tasks.
-    ///
-    /// If `changed_packages` is `Some(set)`, only tasks in those packages run.
-    /// If `All`, we rebuild the entire Run struct and re-run everything.
-    ///
-    /// Persistent tasks are handled as fire-and-forget by the scheduler in
-    /// watch mode: they run as background processes tracked by the
-    /// ProcessManager while the run itself completes after non-persistent
-    /// tasks finish.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
@@ -1199,8 +1107,6 @@ mod test {
 
     #[tokio::test]
     async fn lifecycle_returns_failed_runs_for_reporting() {
-        // A run that fails outside its tasks, such as on stale managed tools,
-        // must surface instead of leaving watch silently idle.
         let events = Arc::new(Mutex::new(Vec::new()));
         let mut lifecycle = WatchRunLifecycle::new();
         let (succeeded, done) = recording_run("succeeded", &events);
@@ -1234,8 +1140,6 @@ mod test {
 
     #[tokio::test]
     async fn lifecycle_shutdown_joins_before_returning_cache_owners() {
-        // The callback represents the signal-selected stop policy. Actual
-        // RunStopper signal and cache behavior stays in the real watch smokes.
         for graceful in [true, false] {
             let events = Arc::new(Mutex::new(Vec::new()));
             let mut lifecycle = WatchRunLifecycle::new();
@@ -1546,7 +1450,6 @@ mod test {
             Some("pnpm-lock.yaml"),
             &WatchSpec::default()
         ));
-        // A different package manager's lockfile name must not match.
         assert!(!package_graph_invalidated(
             &files(&["pnpm-lock.yaml"]),
             Some("yarn.lock"),
@@ -1585,8 +1488,6 @@ mod test {
 
     #[test]
     fn graph_reused_when_turbo_json_changes() {
-        // Task configuration is reloaded on every run even with a shared
-        // package graph, so turbo.json changes do not invalidate the graph.
         let changed = files(&["packages/foo/turbo.json"]);
         assert!(!package_graph_invalidated(
             &changed,
@@ -1856,7 +1757,6 @@ mod test {
         assert!(hint.contains("still hashing"), "got: {hint}");
         assert!(hint.contains("bar"), "got: {hint}");
         assert!(hint.contains("12.3s"), "got: {hint}");
-        // One file per line: each listed file should be on its own line.
         assert!(
             hint.lines()
                 .any(|l| l.contains("big.tmp") && !l.contains("bar")),

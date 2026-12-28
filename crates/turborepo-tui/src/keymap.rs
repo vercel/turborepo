@@ -230,7 +230,6 @@ const fn row(
 /// row that matches decides what a key does, so a row for one view or one
 /// overlay comes before the keys the task list shares.
 const KEYMAP: &[Binding] = &[
-    // Ctrl+C stops the run wherever the user is, even with logs selected.
     row(&[Key::Ctrl('c')], When::Anywhere, Action::Interrupt, None),
     row(
         &[Key::Char('c')],
@@ -244,9 +243,7 @@ const KEYMAP: &[Binding] = &[
         Action::ExitInteractive,
         Some("Stop interacting with task"),
     ),
-    // The pane forwards every key the rows above do not claim to the task.
     row(&[Key::Any], When::Pane, Action::ForwardToTask, None),
-    // Esc closes the topmost thing that is open before it leaves the search.
     row(
         &[Key::Esc],
         When::HelpPopupOpen,
@@ -275,8 +272,6 @@ const KEYMAP: &[Binding] = &[
         },
         None,
     ),
-    // The search box takes characters and the list navigation instead of
-    // running the bindings they have in the task list.
     row(&[Key::Enter], When::Search, Action::SearchLock, None),
     row(
         &[Key::Up],
@@ -433,9 +428,6 @@ pub(crate) fn help_lines() -> Vec<String> {
                 .map(|help| (binding.keys, binding.label(), help))
         })
         .collect::<Vec<_>>();
-    // Pad to the widest single-key label so a long multi-key alias (such as
-    // `Shift+d or PageDown`) does not push every other row's description right
-    // and clip the popup in narrow terminals.
     let width = rows
         .iter()
         .filter(|(keys, _, _)| keys.len() == 1)

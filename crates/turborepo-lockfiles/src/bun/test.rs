@@ -33,10 +33,8 @@ fn test_global_change_version_mismatch() {
     let v0_lockfile = BunLockfile::from_str(&v0_contents).unwrap();
     let v1_lockfile = BunLockfile::from_str(&v1_contents).unwrap();
 
-    // Version change should be detected
     assert!(v0_lockfile.global_change(&v1_lockfile));
 
-    // Same version should not be a global change
     assert!(!v0_lockfile.global_change(&v0_lockfile));
     assert!(!v1_lockfile.global_change(&v1_lockfile));
 }
@@ -104,7 +102,6 @@ fn test_new_fields_parsing() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Check that new fields are parsed
     assert_eq!(lockfile.data.overrides.len(), 1);
     assert_eq!(
         lockfile.data.overrides.get("foo"),
@@ -172,13 +169,11 @@ fn test_override_functionality_no_override() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Resolve bar - should get original version since no override exists for bar
     let result = lockfile
         .resolve_package("", "bar", "^1.0.0")
         .unwrap()
         .unwrap();
 
-    // Should resolve to original version (no override)
     assert_eq!(result.key, "bar@1.0.0");
     assert_eq!(result.version, "1.0.0");
 }
@@ -299,25 +294,20 @@ fn test_subgraph_filters_overrides() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Create subgraph with only foo package
     let subgraph = lockfile
         .subgraph(&["apps/web".into()], &["foo@1.0.0".into()])
         .unwrap();
     let subgraph_data = subgraph.lockfile().unwrap();
 
-    // All overrides are preserved to stay in sync with the root
-    // package.json that turbo prune copies as-is
     assert_eq!(subgraph_data.overrides.len(), 3);
     assert!(subgraph_data.overrides.contains_key("foo"));
     assert!(subgraph_data.overrides.contains_key("bar"));
     assert!(subgraph_data.overrides.contains_key("unused"));
 
-    // Check that workspaces are correct
     assert_eq!(subgraph_data.workspaces.len(), 2);
     assert!(subgraph_data.workspaces.contains_key(""));
     assert!(subgraph_data.workspaces.contains_key("apps/web"));
 
-    // Check that packages are correct
     assert_eq!(subgraph_data.packages.len(), 1);
     assert!(subgraph_data.packages.contains_key("foo"));
     assert!(!subgraph_data.packages.contains_key("bar"));
@@ -350,13 +340,11 @@ fn test_override_with_patches() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Resolve lodash - should get override version with patch
     let result = lockfile
         .resolve_package("", "lodash", "^4.17.20")
         .unwrap()
         .unwrap();
 
-    // Should resolve to overridden version with patch
     assert_eq!(result.key, "lodash@4.17.21");
     assert_eq!(result.version, "4.17.21+patches/lodash@4.17.21.patch");
 }
@@ -388,21 +376,17 @@ fn test_catalog_with_overrides() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Resolve react - should get override version instead of catalog version
     let result = lockfile
         .resolve_package("", "react", "catalog:")
         .unwrap()
         .unwrap();
 
-    // Should resolve to overridden version
     assert_eq!(result.key, "react@19.0.0");
     assert_eq!(result.version, "19.0.0");
 }
 
 #[test]
 fn test_optional_dependencies_not_in_lockfile() {
-    // Test that optional dependencies that are not present in the lockfile
-    // don't cause errors when calculating transitive closures
     let lockfile_content = r#"{
             "lockfileVersion": 1,
             "workspaces": {
@@ -438,13 +422,11 @@ fn test_optional_dependencies_not_in_lockfile() {
 
     let lockfile = BunLockfile::from_str(lockfile_content).unwrap();
 
-    // This should not error even though @emnapi/wasi-threads is not in the packages
     let deps = lockfile
         .all_dependencies("@emnapi/runtime@1.5.0")
         .unwrap()
         .unwrap();
 
-    // Should only contain tslib, not @emnapi/wasi-threads
     assert_eq!(deps.len(), 1);
     let keys: Vec<_> = deps.keys().collect();
     assert_eq!(keys.len(), 1);
@@ -454,7 +436,6 @@ fn test_optional_dependencies_not_in_lockfile() {
 
 #[test]
 fn test_integration_v1_catalog_override_patch_combined() {
-    // Test combining V1 format, catalogs, overrides, and patches
     let contents = serde_json::to_string(&json!({
         "lockfileVersion": 1,
         "workspaces": {
@@ -506,19 +487,16 @@ fn test_integration_v1_catalog_override_patch_combined() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Test catalog resolution with override
     let lodash_result = lockfile
         .resolve_package("", "lodash", "catalog:")
         .unwrap()
         .unwrap();
-    // Should resolve catalog to 4.17.20, then override to 4.17.21, then apply patch
     assert_eq!(lodash_result.key, "lodash@4.17.21");
     assert_eq!(
         lodash_result.version,
         "4.17.21+patches/lodash-security.patch"
     );
 
-    // Test V1 workspace dependency from packages/ui to packages/utils
     let utils_result = lockfile
         .resolve_package("packages/ui", "@repo/utils", "packages/utils")
         .unwrap()
@@ -526,7 +504,6 @@ fn test_integration_v1_catalog_override_patch_combined() {
     assert_eq!(utils_result.key, "@repo/utils@2.0.0");
     assert_eq!(utils_result.version, "2.0.0");
 
-    // Test catalog resolution from named catalog
     let react_result = lockfile
         .resolve_package("packages/ui", "react", "catalog:ui")
         .unwrap()
@@ -534,7 +511,6 @@ fn test_integration_v1_catalog_override_patch_combined() {
     assert_eq!(react_result.key, "react@18.0.0");
     assert_eq!(react_result.version, "18.0.0");
 
-    // Verify all fields are preserved
     assert_eq!(lockfile.data.lockfile_version, 1);
     assert_eq!(lockfile.data.overrides.len(), 1);
     assert_eq!(lockfile.data.catalog.len(), 1);
@@ -544,7 +520,6 @@ fn test_integration_v1_catalog_override_patch_combined() {
 
 #[test]
 fn test_integration_complex_subgraph_filtering() {
-    // Test subgraph filtering with all features enabled
     let contents = serde_json::to_string(&json!({
         "lockfileVersion": 1,
         "workspaces": {
@@ -612,7 +587,6 @@ fn test_integration_complex_subgraph_filtering() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Create subgraph for web app only
     let subgraph = lockfile
         .subgraph(
             &[
@@ -625,30 +599,21 @@ fn test_integration_complex_subgraph_filtering() {
         .unwrap();
     let subgraph_data = subgraph.lockfile().unwrap();
 
-    // Verify workspace filtering
-    assert_eq!(subgraph_data.workspaces.len(), 4); // root + 3 specified
+    assert_eq!(subgraph_data.workspaces.len(), 4);
     assert!(subgraph_data.workspaces.contains_key(""));
     assert!(subgraph_data.workspaces.contains_key("apps/web"));
     assert!(subgraph_data.workspaces.contains_key("packages/ui"));
     assert!(subgraph_data.workspaces.contains_key("packages/shared"));
     assert!(!subgraph_data.workspaces.contains_key("apps/api"));
 
-    // Verify package filtering. The requested react@19.0.0 and lodash@4.17.21
-    // resolutions only exist under alias-style keys ("react-19",
-    // "lodash-override") that no surviving package references by name, so the
-    // final sweep drops them the same way bun's clean pass would. In a real
-    // bun lockfile, overridden dependencies are keyed under the dependency
-    // name and survive pruning.
     assert_eq!(subgraph_data.packages.len(), 0);
     assert!(!subgraph_data.packages.contains_key("express"));
 
-    // All overrides are preserved to stay in sync with root package.json
     assert_eq!(subgraph_data.overrides.len(), 3);
     assert!(subgraph_data.overrides.contains_key("react"));
     assert!(subgraph_data.overrides.contains_key("lodash"));
     assert!(subgraph_data.overrides.contains_key("express"));
 
-    // Verify patches filtering
     assert_eq!(subgraph_data.patched_dependencies.len(), 1);
     assert!(
         subgraph_data
@@ -661,7 +626,6 @@ fn test_integration_complex_subgraph_filtering() {
             .contains_key("express@4.18.0")
     );
 
-    // Verify catalogs are preserved (they're kept for potential references)
     assert_eq!(subgraph_data.catalog.len(), 1);
     assert_eq!(subgraph_data.catalogs.len(), 1);
 }
@@ -699,7 +663,6 @@ fn test_subgraph_includes_transitive_dependencies() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Simulate what turbo prune would call: Get transitive closure first
     let unresolved_deps: std::collections::BTreeMap<String, String> =
         [("@hookform/resolvers".to_string(), "^5.0.1".to_string())]
             .into_iter()
@@ -707,16 +670,13 @@ fn test_subgraph_includes_transitive_dependencies() {
     let closure =
         crate::transitive_closure(&lockfile, "apps/acme-client", unresolved_deps, false).unwrap();
 
-    // Convert closure to idents
     let package_idents: Vec<String> = closure.iter().map(|pkg| pkg.key.clone()).collect();
 
-    // Create subgraph with the transitive closure
     let subgraph = lockfile
         .subgraph(&["apps/acme-client".into()], &package_idents)
         .unwrap();
     let subgraph_data = subgraph.lockfile().unwrap();
 
-    // Verify @hookform/resolvers is included
     assert!(
         subgraph_data
             .packages
@@ -725,7 +685,6 @@ fn test_subgraph_includes_transitive_dependencies() {
         "@hookform/resolvers should be in subgraph"
     );
 
-    // Verify @standard-schema/utils is included (transitive dependency)
     assert!(
         subgraph_data
             .packages
@@ -734,7 +693,6 @@ fn test_subgraph_includes_transitive_dependencies() {
         "@standard-schema/utils should be in subgraph as transitive dependency"
     );
 
-    // Verify peer dependency is also included
     assert!(
         subgraph_data
             .packages
@@ -744,10 +702,6 @@ fn test_subgraph_includes_transitive_dependencies() {
     );
 }
 
-/// Test that pruning a lockfile with GitHub dependencies doesn't corrupt
-/// the format. GitHub packages should have 3 elements: [ident, info,
-/// checksum] NOT 4 elements with an empty registry: [ident, "", info,
-/// checksum]
 #[test]
 fn test_prune_github_package_format() {
     let lockfile_json = json!({
@@ -782,8 +736,6 @@ fn test_prune_github_package_format() {
 
     let encoded = String::from_utf8(subgraph.encode().unwrap()).unwrap();
 
-    // Verify the GitHub package has exactly 3 elements (no empty string registry)
-    // The output should contain the ident followed directly by the info object
     assert!(
         !encoded.contains(r#"["some-lib@github:user/repo#abc123", "", {"#),
         "GitHub package should NOT have empty string registry field"
@@ -794,8 +746,6 @@ fn test_prune_github_package_format() {
     );
 }
 
-/// Test that metadata sections are preserved through encode round-trip.
-/// Bun expects configVersion, trustedDependencies, overrides, and catalogs.
 #[test]
 fn test_encode_preserves_metadata_sections() {
     let lockfile_json = json!({
@@ -819,13 +769,11 @@ fn test_encode_preserves_metadata_sections() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Verify configVersion is present
     assert!(
         encoded.contains(r#""configVersion": 1"#),
         "configVersion should be preserved in encoded output"
     );
 
-    // Verify trustedDependencies section is present with its contents
     assert!(
         encoded.contains(r#""trustedDependencies""#),
         "trustedDependencies section should be present"
@@ -839,7 +787,6 @@ fn test_encode_preserves_metadata_sections() {
         "trustedDependencies should contain sharp"
     );
 
-    // Verify overrides section is present with its contents
     assert!(
         encoded.contains(r#""overrides""#),
         "overrides section should be present"
@@ -849,7 +796,6 @@ fn test_encode_preserves_metadata_sections() {
         "overrides should contain lodash"
     );
 
-    // Verify catalog section is present with its contents
     assert!(
         encoded.contains(r#""catalog""#),
         "catalog section should be present"
@@ -860,8 +806,6 @@ fn test_encode_preserves_metadata_sections() {
     );
 }
 
-/// Test that optionalPeers arrays use compact format without trailing
-/// commas. Bun expects: ["react", "vue"] NOT [ "react", "vue", ]
 #[test]
 fn test_optional_peers_compact_format() {
     let lockfile_json = json!({
@@ -890,9 +834,6 @@ fn test_optional_peers_compact_format() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Verify optionalPeers uses compact format without leading/trailing spaces or
-    // commas The array should be formatted as ["react", "vue"] or ["vue",
-    // "react"] NOT as [ "react", "vue", ] or similar
     assert!(
         !encoded.contains(r#"[ ""#),
         "optionalPeers array should NOT have leading space after opening bracket"
@@ -902,16 +843,12 @@ fn test_optional_peers_compact_format() {
         "optionalPeers array should NOT have trailing comma before closing bracket"
     );
 
-    // Verify the optionalPeers field exists and has content
     assert!(
         encoded.contains(r#""optionalPeers""#),
         "optionalPeers field should be present"
     );
 }
 
-/// Test that named catalogs (catalogs field) are preserved through encode.
-/// This tests the plural "catalogs" field, not the singular "catalog"
-/// field.
 #[test]
 fn test_encode_preserves_named_catalogs() {
     let lockfile_json = json!({
@@ -939,7 +876,6 @@ fn test_encode_preserves_named_catalogs() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Verify default catalog is present
     assert!(
         encoded.contains(r#""catalog""#),
         "default catalog section should be present"
@@ -949,13 +885,11 @@ fn test_encode_preserves_named_catalogs() {
         "default catalog should contain lodash"
     );
 
-    // Verify named catalogs section is present
     assert!(
         encoded.contains(r#""catalogs""#),
         "named catalogs section should be present"
     );
 
-    // Verify frontend catalog entries
     assert!(
         encoded.contains(r#""frontend""#),
         "frontend catalog should be present"
@@ -969,7 +903,6 @@ fn test_encode_preserves_named_catalogs() {
         "frontend catalog should contain vue"
     );
 
-    // Verify backend catalog entries
     assert!(
         encoded.contains(r#""backend""#),
         "backend catalog should be present"
@@ -980,7 +913,6 @@ fn test_encode_preserves_named_catalogs() {
     );
 }
 
-/// Test that patched_dependencies are preserved through encode.
 #[test]
 fn test_encode_preserves_patched_dependencies() {
     let lockfile_json = json!({
@@ -1009,7 +941,6 @@ fn test_encode_preserves_patched_dependencies() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Verify patchedDependencies section is present
     assert!(
         encoded.contains(r#""patchedDependencies""#),
         "patchedDependencies section should be present"
@@ -1024,8 +955,6 @@ fn test_encode_preserves_patched_dependencies() {
     );
 }
 
-/// Test that packages section is correctly encoded with proper format.
-/// This verifies the packages field ordering and structure.
 #[test]
 fn test_encode_packages_structure() {
     let lockfile_json = json!({
@@ -1061,13 +990,11 @@ fn test_encode_packages_structure() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Verify packages section exists
     assert!(
         encoded.contains(r#""packages""#),
         "packages section should be present"
     );
 
-    // Verify package entries are present with correct identifiers
     assert!(
         encoded.contains(r#""is-odd": ["is-odd@3.0.1""#),
         "is-odd package should be present with correct format"
@@ -1077,15 +1004,12 @@ fn test_encode_packages_structure() {
         "is-number package should be present with correct format"
     );
 
-    // Verify packages have registry field (empty string for npm packages)
     assert!(
         encoded.contains(r#"["is-odd@3.0.1", "","#),
         "npm packages should have empty string registry field"
     );
 }
 
-/// Comprehensive test that all metadata sections are written in correct
-/// order. Bun expects a specific ordering of top-level keys.
 #[test]
 fn test_encode_section_ordering() {
     let lockfile_json = json!({
@@ -1111,7 +1035,6 @@ fn test_encode_section_ordering() {
     let lockfile = BunLockfile::from_str(&lockfile_json.to_string()).unwrap();
     let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
 
-    // Find positions of each section to verify ordering
     let lockfile_version_pos = encoded.find(r#""lockfileVersion""#).unwrap();
     let config_version_pos = encoded.find(r#""configVersion""#).unwrap();
     let workspaces_pos = encoded.find(r#""workspaces""#).unwrap();
@@ -1122,9 +1045,6 @@ fn test_encode_section_ordering() {
     let packages_pos = encoded.find(r#""packages""#).unwrap();
     let patched_deps_pos = encoded.find(r#""patchedDependencies""#).unwrap();
 
-    // Verify ordering: lockfileVersion < configVersion < workspaces <
-    // trustedDependencies < overrides < catalog < catalogs < packages <
-    // patchedDependencies
     assert!(
         lockfile_version_pos < config_version_pos,
         "lockfileVersion should come before configVersion"
@@ -1161,8 +1081,6 @@ fn test_encode_section_ordering() {
 
 #[test]
 fn test_turbo_version_rejects_non_semver() {
-    // Malicious version strings that could be used for RCE via npx should be
-    // rejected
     let malicious_versions = [
         "file:./malicious.tgz",
         "https://evil.com/malicious.tgz",
@@ -1195,11 +1113,6 @@ fn test_turbo_version_rejects_non_semver() {
     }
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/11923
-// When multiple workspaces depend on different versions of the same package
-// (e.g., color-convert@3.x, color-convert@2.x, color-convert@1.x), pruning
-// for a single workspace must preserve the nested key hierarchy so bun
-// resolves the correct version for each parent.
 #[test]
 fn test_subgraph_multiple_versions_same_package() {
     let contents = serde_json::to_string(&json!({
@@ -1258,7 +1171,6 @@ fn test_subgraph_multiple_versions_same_package() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Compute transitive closure for app1 (simulating turbo prune --scope=app1)
     let mut app1_deps = std::collections::BTreeMap::new();
     app1_deps.insert("color".to_string(), "^5.0.3".to_string());
     app1_deps.insert("express-winston".to_string(), "4.2.0".to_string());
@@ -1267,23 +1179,15 @@ fn test_subgraph_multiple_versions_same_package() {
 
     let package_idents: Vec<String> = closure.iter().map(|pkg| pkg.key.clone()).collect();
 
-    // Create subgraph
     let subgraph = lockfile
         .subgraph(&["apps/app1".into()], &package_idents)
         .unwrap();
 
-    // Verify the pruned lockfile round-trips correctly
     let encoded = subgraph.encode().unwrap();
     let encoded_str = String::from_utf8(encoded).unwrap();
 
     let reparsed =
         BunLockfile::from_str(&encoded_str).expect("pruned lockfile should be parseable");
-
-    // app1 uses:
-    //   color -> color-convert@3.1.3 -> color-name@2.1.0
-    //   express-winston -> chalk -> chalk/ansi-styles@3.2.1
-    //     -> chalk/ansi-styles/color-convert@1.9.3
-    //     -> chalk/ansi-styles/color-convert/color-name@1.1.3
 
     let has_ident = |ident: &str| reparsed.data.packages.values().any(|e| e.ident == ident);
 
@@ -1297,14 +1201,11 @@ fn test_subgraph_multiple_versions_same_package() {
         "color-convert@1.9.3 (for chalk/ansi-styles) should be in subgraph"
     );
 
-    // color-convert@2.0.1 (used by ansi-styles@4.3.0, app2-only) should NOT be
-    // present
     assert!(
         !has_ident("color-convert@2.0.1"),
         "color-convert@2.0.1 (app2 only) should NOT be in subgraph"
     );
 
-    // ansi-styles@4.3.0 (app2-only) should NOT be present
     assert!(
         !has_ident("ansi-styles@4.3.0"),
         "ansi-styles@4.3.0 (app2 only) should NOT be in subgraph"
@@ -1315,14 +1216,12 @@ fn test_subgraph_multiple_versions_same_package() {
         "color-name@1.1.3 (for chalk chain) should be in subgraph"
     );
 
-    // color should resolve to 5.0.3
     let color_dep = reparsed
         .resolve_package("apps/app1", "color", "^5.0.3")
         .unwrap()
         .expect("should resolve color");
     assert_eq!(color_dep.key, "color@5.0.3");
 
-    // chalk should resolve to 2.4.2
     let chalk_dep = reparsed
         .resolve_package("apps/app1", "chalk", "^2.4.2")
         .unwrap()
@@ -1330,11 +1229,6 @@ fn test_subgraph_multiple_versions_same_package() {
     assert_eq!(chalk_dep.key, "chalk@2.4.2");
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/12744
-// Bun resolves nested package dependencies from ancestor scopes too. If
-// `npm/@npmcli/arborist` depends on `@npmcli/metavuln-calculator`, the
-// matching entry is `npm/@npmcli/metavuln-calculator`, not
-// `npm/@npmcli/arborist/@npmcli/metavuln-calculator`.
 #[test]
 fn test_subgraph_preserves_ancestor_scoped_nested_dependencies() {
     let contents = serde_json::to_string(&json!({
@@ -1388,10 +1282,6 @@ fn test_subgraph_preserves_ancestor_scoped_nested_dependencies() {
     );
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/12156
-// When pruning removes the hoisted version of a package but keeps a nested
-// version, the nested entry must be promoted to top-level so that bun's
-// --frozen-lockfile doesn't reject the structural change.
 #[test]
 fn test_nested_entries_promoted_when_hoisted_version_pruned() {
     let contents = serde_json::to_string(&json!({
@@ -1449,9 +1339,6 @@ fn test_nested_entries_promoted_when_hoisted_version_pruned() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Prune for apps/web only. The transitive closure includes
-    // negotiator@0.6.3 (via accepts) but NOT negotiator@0.6.4 (only
-    // needed by compression, which is in apps/admin).
     let mut web_deps = std::collections::BTreeMap::new();
     web_deps.insert("express".to_string(), "^4.18.0".to_string());
     let closure = crate::transitive_closure(&lockfile, "apps/web", web_deps, false).unwrap();
@@ -1465,8 +1352,6 @@ fn test_nested_entries_promoted_when_hoisted_version_pruned() {
     let encoded_str = String::from_utf8(encoded).unwrap();
     let pruned = BunLockfile::from_str(&encoded_str).expect("pruned lockfile should be parseable");
 
-    // The nested entry "accepts/negotiator" should be promoted to
-    // "negotiator" since the hoisted negotiator@0.6.4 was pruned.
     assert!(
         pruned.data.packages.contains_key("negotiator"),
         "negotiator should exist as a top-level entry after promotion"
@@ -1481,7 +1366,6 @@ fn test_nested_entries_promoted_when_hoisted_version_pruned() {
     );
 }
 
-// Test nested key promotion with deeply nested chains
 #[test]
 fn test_nested_promotion_deep_chain() {
     let contents = serde_json::to_string(&json!({
@@ -1524,10 +1408,6 @@ fn test_nested_promotion_deep_chain() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Prune for apps/web. The transitive closure includes chalk ->
-    // chalk/ansi-styles -> chalk/ansi-styles/color-convert ->
-    // chalk/ansi-styles/color-convert/color-name but NOT the hoisted
-    // ansi-styles@4.3.0, color-convert@2.0.1, or color-name@2.1.0.
     let mut web_deps = std::collections::BTreeMap::new();
     web_deps.insert("express-winston".to_string(), "4.2.0".to_string());
     let closure = crate::transitive_closure(&lockfile, "apps/web", web_deps, false).unwrap();
@@ -1541,10 +1421,6 @@ fn test_nested_promotion_deep_chain() {
     let encoded_str = String::from_utf8(encoded).unwrap();
     let pruned = BunLockfile::from_str(&encoded_str).expect("pruned lockfile should be parseable");
 
-    // After promotion, deeply nested entries should be flattened.
-    // "chalk/ansi-styles" → "ansi-styles" (promoted, children renamed)
-    // "ansi-styles/color-convert" → "color-convert" (promoted, children renamed)
-    // "color-convert/color-name" → "color-name" (promoted)
     assert!(
         pruned.data.packages.contains_key("ansi-styles"),
         "ansi-styles should be promoted to top-level"
@@ -1558,13 +1434,11 @@ fn test_nested_promotion_deep_chain() {
         "color-name should be promoted to top-level"
     );
 
-    // No nested keys should remain for these packages
     assert!(
         !pruned.data.packages.contains_key("chalk/ansi-styles"),
         "chalk/ansi-styles should have been promoted"
     );
 
-    // Verify idents
     assert_eq!(
         pruned.data.packages["ansi-styles"].ident,
         "ansi-styles@3.2.1"
@@ -1576,9 +1450,6 @@ fn test_nested_promotion_deep_chain() {
     assert_eq!(pruned.data.packages["color-name"].ident, "color-name@1.1.3");
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/11701
-// file: protocol dependencies should be serialized as 2-element arrays
-// [ident, info], not corrupted into 4-element arrays [ident, "", info, ""]
 #[test]
 fn test_file_protocol_roundtrip() {
     let contents = serde_json::to_string(&json!({
@@ -1614,7 +1485,6 @@ fn test_file_protocol_roundtrip() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Verify the file: entry was parsed correctly
     let sdk_entry = &lockfile.data.packages["@api/sdk"];
     assert_eq!(sdk_entry.ident, "@api/sdk@file:apps/api/.api/apis/sdk");
     assert!(
@@ -1626,7 +1496,6 @@ fn test_file_protocol_roundtrip() {
         "file: packages should not have checksum"
     );
 
-    // Prune to just the api workspace
     let mut api_deps = std::collections::BTreeMap::new();
     api_deps.insert(
         "@api/sdk".to_string(),
@@ -1644,11 +1513,9 @@ fn test_file_protocol_roundtrip() {
     let encoded = subgraph.encode().unwrap();
     let encoded_str = String::from_utf8(encoded).unwrap();
 
-    // The encoded lockfile must be reparseable
     let reparsed = BunLockfile::from_str(&encoded_str)
         .expect("pruned lockfile with file: deps should be parseable");
 
-    // Verify the file: entry survived the roundtrip as a 2-element array
     let sdk_reparsed = &reparsed.data.packages["@api/sdk"];
     assert_eq!(sdk_reparsed.ident, "@api/sdk@file:apps/api/.api/apis/sdk");
     assert!(
@@ -1660,17 +1527,12 @@ fn test_file_protocol_roundtrip() {
         "file: packages should not gain a checksum after roundtrip"
     );
 
-    // Verify the encoded string does NOT contain empty strings for the file: entry
-    // A correct entry looks like: ["@api/sdk@file:apps/api/.api/apis/sdk", { ... }]
-    // A corrupted entry looks like: ["@api/sdk@file:apps/api/.api/apis/sdk", "", {
-    // ... }, ""]
     assert!(
         !encoded_str.contains(r#""@api/sdk@file:apps/api/.api/apis/sdk", """#),
         "file: entry should not have empty registry string inserted"
     );
 }
 
-// Regression test: link: protocol dependencies should also be 2-element arrays
 #[test]
 fn test_link_protocol_roundtrip() {
     let contents = serde_json::to_string(&json!({
@@ -1713,12 +1575,6 @@ fn test_link_protocol_roundtrip() {
     );
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/12252
-// When two workspaces have workspace-scoped entries for the same package
-// at different versions, and a shared transitive dependency references that
-// package with a wide semver range, the transitive closure must resolve
-// to the correct workspace-scoped version for each workspace — not whichever
-// version happened to be cached first during parallel processing.
 #[test]
 fn test_all_transitive_closures_deterministic_with_workspace_scoped_packages() {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1760,9 +1616,6 @@ fn test_all_transitive_closures_deterministic_with_workspace_scoped_packages() {
         BTreeMap::from([("shared".to_string(), "^1.0.0".to_string())]),
     );
 
-    // Run multiple times to catch race-condition-driven non-determinism.
-    // Before the fix, the result would vary depending on which workspace
-    // populated the shared resolve cache first.
     let mut prev_app_a: Option<HashSet<crate::Package>> = None;
     let mut prev_app_b: Option<HashSet<crate::Package>> = None;
 
@@ -1792,8 +1645,6 @@ fn test_all_transitive_closures_deterministic_with_workspace_scoped_packages() {
         prev_app_b = Some(app_b_pkgs.clone());
     }
 
-    // `lib` is nested under workspace names, so its edges must be reported
-    // as workspace-sensitive (forcing the per-workspace walk above).
     let resolver = lockfile
         .transitive_edge_resolver()
         .expect("bun supports edge resolution");
@@ -1807,10 +1658,6 @@ fn test_all_transitive_closures_deterministic_with_workspace_scoped_packages() {
     ));
 }
 
-// Without workspace-scoped entries every transitive edge resolves the same way
-// for every workspace, so closures come from the shared DP. They must match
-// independent per-workspace walks, including nested, overridden, and
-// workspace-protocol edges.
 #[test]
 fn test_all_transitive_closures_dp_matches_per_workspace_walk() {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1871,7 +1718,6 @@ fn test_all_transitive_closures_dp_matches_per_workspace_walk() {
 
     let sorted =
         crate::all_transitive_closures_sorted(&lockfile, workspaces.clone(), false).unwrap();
-    // The DP interns packages, so the shared `lib@2.0.0` is one allocation.
     let lib_in = |ws: &str| {
         sorted[ws]
             .iter()
@@ -1896,18 +1742,10 @@ fn test_all_transitive_closures_dp_matches_per_workspace_walk() {
     assert!(app_b.contains(&"ansi-styles@4.3.0") && !app_b.contains(&"ansi-styles@6.2.1"));
 }
 
-// Two installs of one ident and checksum can resolve their nested
-// dependencies differently. Enumerating only the first install hides the
-// other's children from every closure, so an update beneath the hidden install
-// leaves workspace identities untouched and affected detection skips its
-// consumers.
 #[test]
 fn test_duplicate_ident_installations_expose_each_nested_child() {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    // `foo@1.0.0` is installed twice with the same checksum: hoisted, resolving
-    // its `child` to the first argument, and nested under `mid`, resolving it to
-    // the second. Only `apps/nested` reaches the second install.
     let lockfile_for = |hoisted_child: &str, nested_child: &str| {
         let contents = serde_json::to_string(&json!({
             "lockfileVersion": 1,
@@ -1977,7 +1815,6 @@ fn test_duplicate_ident_installations_expose_each_nested_child() {
         "a child update beneath the nested install must change its consumer: {nested_after:?}"
     );
 
-    // The hoisted install's child is the one `apps/direct` resolves.
     let direct_before = closure_of(&before, "apps/direct");
     let direct_after = closure_of(&hoisted_child_updated, "apps/direct");
     assert!(
@@ -1986,10 +1823,6 @@ fn test_duplicate_ident_installations_expose_each_nested_child() {
     );
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/12816
-// Duplicate alias keys that point at the same package need matching nested
-// children. If pruning keeps `string-width` and `string-width-cjs` but only
-// one `*/emoji-regex` child, Bun rewrites the pruned lockfile.
 #[test]
 fn test_subgraph_preserves_duplicate_alias_nested_children() {
     let contents = serde_json::to_string(&json!({
@@ -2120,7 +1953,6 @@ fn test_subgraph_preserves_nested_workspace_dependency_version() {
     assert_eq!(pruned.data.packages["b/is-number"].ident, "is-number@6.0.0");
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/12962
 #[test]
 fn test_subgraph_preserves_hoisted_transitive_version_with_nested_mismatch() {
     let contents = serde_json::to_string(&json!({
@@ -2194,10 +2026,6 @@ fn test_subgraph_preserves_hoisted_transitive_version_with_nested_mismatch() {
     assert_eq!(app_base_x.key, "base-x@5.0.1");
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/13101
-// When a patched package exists at two versions in the prune closure, the
-// patched hoisted version must be preserved and patchedDependencies must not
-// be dropped.
 #[test]
 fn test_subgraph_preserves_patched_dependency_when_two_versions_exist() {
     let contents = serde_json::to_string(&json!({
@@ -2242,7 +2070,6 @@ fn test_subgraph_preserves_patched_dependency_when_two_versions_exist() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Simulate lockfile_keys from `turbo prune` (external transitive deps only).
     let lockfile_keys: Vec<String> = [
         "is-number@4.0.0",
         "is-number@6.0.0",
@@ -2299,9 +2126,6 @@ fn test_subgraph_preserves_patched_dependency_when_two_versions_exist() {
     );
 }
 
-// When the patched hoisted version is missing from lockfile_keys but still
-// required by a workspace importer, prune must retain the patch and the
-// patched version instead of promoting the nested alternative.
 #[test]
 fn test_subgraph_preserves_patch_when_patched_version_missing_from_lockfile_keys() {
     let contents = serde_json::to_string(&json!({
@@ -2346,8 +2170,6 @@ fn test_subgraph_preserves_patch_when_patched_version_missing_from_lockfile_keys
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // Omit is-odd@3.0.1 from lockfile_keys, as can happen when only the nested
-    // version appears in the package graph's transitive external dependencies.
     let lockfile_keys: Vec<String> = ["is-number@4.0.0", "is-odd@2.0.0", "turbo@2.9.14"]
         .into_iter()
         .map(String::from)
@@ -2384,10 +2206,6 @@ fn test_subgraph_preserves_patch_when_patched_version_missing_from_lockfile_keys
     );
 }
 
-// A patched entry carries `+<patch path>` in the version reported for
-// cache identity. That suffix is not valid SemVer, so a range check run
-// against it parsed nothing and accepted every range, letting a patched
-// hoisted version shadow an incompatible nested one.
 #[test]
 fn test_patched_hoisted_does_not_match_incompatible_nested_range() {
     let contents = serde_json::to_string(&json!({
@@ -2427,8 +2245,6 @@ fn test_patched_hoisted_does_not_match_incompatible_nested_range() {
     assert_eq!(nested.key, "is-odd@0.1.2");
     assert_eq!(nested.version, "0.1.2");
 
-    // The patched hoisted entry still serves the range that selects it, and
-    // keeps reporting its patch for cache identity.
     let patched = lockfile
         .resolve_package("apps/api", "is-odd", "3.0.1")
         .unwrap()
@@ -2436,8 +2252,6 @@ fn test_patched_hoisted_does_not_match_incompatible_nested_range() {
     assert_eq!(patched.key, "is-odd@3.0.1");
     assert_eq!(patched.version, "3.0.1+patches/is-odd@3.0.1.patch");
 
-    // Pruning the workspace that only reaches is-odd@0.1.2 must not drag in
-    // the patched 3.0.1, and must keep the 0.1.2 subtree it needs.
     let pruned = prune_to_string(&lockfile, "apps/web", &[("is-even", "1.0.0")]);
     let pruned_lockfile = BunLockfile::from_str(&pruned).unwrap();
     assert_eq!(
@@ -2497,17 +2311,12 @@ fn test_parses_v2_lockfile_and_resolves_workspace_and_external() {
     assert_eq!(lockfile.data.lockfile_version, 2);
     assert_eq!(lockfile.data.config_version, Some(1));
 
-    // Workspace-direct resolution (the V1 optimization path) is gated on
-    // `lockfile_version >= 1`, so it must keep firing for V2.
-    // `VersionSpec::Workspace` is parsed from a bare workspace path; matches
-    // how every other test exercises it.
     let workspace_dep = lockfile
         .resolve_package("", "a", "packages/a")
         .unwrap()
         .expect("workspace dep resolves on V2");
     assert_eq!(workspace_dep.key, "a@0.0.0");
 
-    // Hoisted external resolution is shared with V1; spot-check one entry.
     let external = lockfile
         .resolve_package("packages/a", "is-number", "^6.0.0")
         .unwrap()
@@ -2515,15 +2324,6 @@ fn test_parses_v2_lockfile_and_resolves_workspace_and_external() {
     assert_eq!(external.version, "6.0.0");
 }
 
-/// Regression for a 3-level nested version split that `turbo prune` drops.
-///
-/// `@vite-pwa/nuxt@1` depends on `pathe@^1` (direct) AND `@nuxt/kit@^3`, while
-/// the workspace also depends on `@nuxt/kit@^4`. The hoisted `@nuxt/kit@4`
-/// keeps `@nuxt/kit@3` nested under `@vite-pwa/nuxt`, and that nested
-/// `@nuxt/kit@3` needs `pathe@^2` — recorded at the 3-level key
-/// `@vite-pwa/nuxt/@nuxt/kit/pathe`. Prune must preserve that key, otherwise
-/// bun resolves the nested `@nuxt/kit@3`'s pathe to the nearest ancestor
-/// `@vite-pwa/nuxt/pathe@1.1.2` (wrong major).
 #[test]
 fn test_prune_preserves_three_level_nested_version() {
     let contents = serde_json::to_string(&json!({
@@ -2579,13 +2379,6 @@ fn test_prune_preserves_three_level_nested_version() {
     );
 }
 
-// https://github.com/vercel/turborepo/issues/13204
-// A scoped package like "@types/webpack" whose unscoped name matches one of
-// its own dependencies ("webpack") must not be treated as a nested entry for
-// that dependency. The parent-chain walk previously split "@types/webpack" at
-// the scope separator, found the "@types/webpack" entry under the bogus
-// ancestor key "@types" + "/webpack", and pinned the webpack dependency to
-// @types/webpack's version, dropping webpack from the pruned lockfile.
 #[test]
 fn test_scoped_package_name_not_mistaken_for_nested_entry() {
     let contents = serde_json::to_string(&json!({
@@ -2621,8 +2414,6 @@ fn test_scoped_package_name_not_mistaken_for_nested_entry() {
 
     let lockfile = BunLockfile::from_str(&contents).unwrap();
 
-    // The webpack dependency of @types/webpack must keep its original spec
-    // instead of being pinned to @types/webpack's own version.
     let deps = lockfile
         .all_dependencies("@types/webpack@5.28.5")
         .unwrap()
@@ -2660,14 +2451,6 @@ fn test_scoped_package_name_not_mistaken_for_nested_entry() {
     );
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/13233
-// When a dependency is resolved from an ancestor scope of its source key
-// (e.g. `@headlessui/react/@floating-ui/react/@floating-ui/utils` providing
-// `@floating-ui/utils` for a deeply nested `@floating-ui/dom`), the entry must
-// not be copied into the pruned lockfile under that stale ancestor key once
-// the dependent has been renamed by promotion/de-aliasing. Bun rejects the
-// resulting lockfile because the dependent can no longer resolve the
-// dependency.
 #[test]
 fn test_subgraph_relocates_ancestor_scoped_dep_for_renamed_dependent() {
     let contents = serde_json::to_string(&json!({
@@ -2729,7 +2512,6 @@ fn test_subgraph_relocates_ancestor_scoped_dep_for_renamed_dependent() {
         .unwrap();
     let data = subgraph.lockfile().unwrap();
 
-    // Every nested key must still have its parent chain in the lockfile.
     for key in data.packages.keys() {
         if let Some(parent) = PackageKey::parse(key).parent() {
             assert!(
@@ -2739,8 +2521,6 @@ fn test_subgraph_relocates_ancestor_scoped_dep_for_renamed_dependent() {
         }
     }
 
-    // Every declared dependency must resolve the way bun does: direct nested
-    // entry, then ancestor scopes, then top-level.
     for (key, entry) in &data.packages {
         let Some(info) = &entry.info else { continue };
         for dep_name in info.dependencies.keys() {
@@ -2759,11 +2539,6 @@ fn test_subgraph_relocates_ancestor_scoped_dep_for_renamed_dependent() {
     }
 }
 
-// Regression test for https://github.com/vercel/turborepo/issues/15079
-// Promoting a nested entry to the top level must keep its dependencies that
-// were only resolvable from the entry's old parent scope. Otherwise bun
-// resolves them from the top level, where a different version may sit outside
-// the promoted package's declared range.
 #[test]
 fn test_promoted_nested_entry_keeps_its_dependency_version() {
     let contents = serde_json::to_string(&json!({
@@ -2812,9 +2587,6 @@ fn test_promoted_nested_entry_keeps_its_dependency_version() {
         "the nested log-symbols@4 should be promoted to the top level"
     );
 
-    // Bun resolves each dependency by walking up from the dependent's key and
-    // taking the first entry with a matching name, so every declared range has
-    // to be satisfied by the entry that walk lands on.
     for (key, entry) in &pruned.data.packages {
         let Some(info) = &entry.info else { continue };
         for (dep_name, dep_spec) in &info.dependencies {
@@ -2838,8 +2610,6 @@ fn test_promoted_nested_entry_keeps_its_dependency_version() {
     }
 }
 
-/// Prunes `lockfile` down to `workspace` and the closure of `deps`, then
-/// encodes the result the way `turbo prune` writes bun.lock.
 fn prune_to_string(lockfile: &BunLockfile, workspace: &str, deps: &[(&str, &str)]) -> String {
     let deps: std::collections::BTreeMap<String, String> = deps
         .iter()
@@ -2853,10 +2623,6 @@ fn prune_to_string(lockfile: &BunLockfile, workspace: &str, deps: &[(&str, &str)
     String::from_utf8(subgraph.encode().unwrap()).unwrap()
 }
 
-// Bun writes lockfileVersion 3 when `overrides` contains nested rules, which
-// are stored as object values. Bun's `--frozen-lockfile` compares the whole
-// overrides set against the root package.json (which prune copies verbatim),
-// so the section has to survive prune byte-for-byte, nested rules included.
 #[test]
 fn test_parses_v3_lockfile_with_nested_overrides() {
     let overrides = json!({
@@ -2914,9 +2680,6 @@ fn test_parses_v3_lockfile_with_nested_overrides() {
     let expected_overrides: Map<String, OverrideValue> = serde_json::from_value(overrides).unwrap();
     assert_eq!(lockfile.data.overrides, expected_overrides);
 
-    // Flat rules and the parent's own "." rule apply; a nested child rule and a
-    // rule keyed by a parent range do not (Bun materializes those as nested
-    // lockfile keys, which resolution follows on its own).
     assert_eq!(lockfile.apply_overrides("lodash", "^4.0.0"), "4.17.21");
     assert_eq!(lockfile.apply_overrides("micromatch", "^4.0.0"), "4.0.5");
     assert_eq!(lockfile.apply_overrides("picomatch", "^2.2.0"), "^2.2.0");
@@ -2976,9 +2739,6 @@ fn test_parses_v3_lockfile_with_nested_overrides() {
     assert!(!reparsed.data.packages.contains_key("is-odd"));
 }
 
-// Bun accepts object overrides at every lockfile version on read; a lockfile
-// that fails the version 2 invariants but has nested rules is written as
-// version 1 with objects in it.
 #[test]
 fn test_object_overrides_parse_at_older_lockfile_versions() {
     let contents = serde_json::to_string(&json!({
@@ -3034,9 +2794,6 @@ fn test_negative_lockfile_version_is_rejected() {
     ));
 }
 
-// Bun diffs the lockfile's trustedDependencies against the ones declared in
-// package.json on every install; prune copies the root package.json verbatim,
-// so the lockfile section has to be copied verbatim too.
 #[test]
 fn test_prune_preserves_trusted_dependencies() {
     let contents = serde_json::to_string(&json!({
@@ -3074,9 +2831,6 @@ fn test_prune_preserves_trusted_dependencies() {
     assert!(!reparsed.data.packages.contains_key("sharp"));
 }
 
-// Bun links workspace bins from the `bin`/`binDir` fields of the workspace
-// entries, so a pruned lockfile without them installs the workspaces with no
-// bins.
 #[test]
 fn test_prune_preserves_workspace_bins() {
     let contents = serde_json::to_string(&json!({
@@ -3162,7 +2916,6 @@ fn test_prune_preserves_workspace_bins() {
     }
 }
 
-// Bun omits the root workspace's `name` when the root package.json has none.
 #[test]
 fn test_root_workspace_without_name_round_trips() {
     let contents = serde_json::to_string(&json!({
@@ -3196,9 +2949,6 @@ fn test_root_workspace_without_name_round_trips() {
     assert!(BunLockfile::from_str(&pruned).is_ok());
 }
 
-// git and github entries carry an optional 4th element pinning the packed
-// checkout: [ident, INFO, bun-tag, integrity]. Dropping it silently removes
-// the content pin from the pruned lockfile.
 #[test]
 fn test_prune_preserves_git_integrity() {
     let contents = serde_json::to_string(&json!({
@@ -3268,9 +3018,6 @@ fn test_prune_preserves_git_integrity() {
     assert_eq!(reparsed.data.packages, lockfile.data.packages);
 }
 
-// Local tarballs are written as [ident, INFO, integrity?] and root
-// dependencies as [ident, { bin, binDir }]; Bun rejects either of them in the
-// registry 4-tuple shape with "Expected an object".
 #[test]
 fn test_prune_preserves_local_tarball_and_root_entry_shapes() {
     let contents = serde_json::to_string(&json!({
@@ -3349,10 +3096,6 @@ fn test_prune_preserves_local_tarball_and_root_entry_shapes() {
     assert_eq!(reparsed.data.packages, lockfile.data.packages);
 }
 
-// Bun copies a dependency's specifier verbatim into the package ident, so a git
-// URL's userinfo and a scoped tarball URL both carry `@` after the package
-// name. The name ends at the first `@` past an optional scope, not the last
-// one: split from the right, the ident names a package nothing looks up.
 #[test]
 fn test_resolves_nested_entry_whose_url_contains_at() {
     let tar_url = "https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz";
@@ -3401,9 +3144,6 @@ fn test_resolves_nested_entry_whose_url_contains_at() {
     assert_eq!(tar_resolved.version, tar_url);
 }
 
-// A nested entry whose name has no hoisted counterpart is promoted to the
-// package name during prune. Naming it from the wrong `@` renames it to the URL
-// prefix, so bun can no longer resolve it from its parent.
 #[test]
 fn test_prune_promotes_nested_entry_whose_url_contains_at() {
     let tar_url = "https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz";
@@ -3448,12 +3188,6 @@ fn test_prune_promotes_nested_entry_whose_url_contains_at() {
     );
 }
 
-// https://github.com/vercel/turborepo/issues/15145
-// npm and Bun read a bare version in a dependency entry (`"ms": "2.0.0"`) as an
-// exact pin, while Cargo's `VersionReq` reads the same string as `^2.0.0`. With
-// a workspace-scoped `ms@2.1.3` in the lockfile, the caret reading made
-// `debug@2.6.9`'s pinned `ms` resolve to `2.1.3`, dropping `ms@2.0.0` from the
-// pruned lockfile and breaking `bun install --frozen-lockfile` on the output.
 #[test]
 fn test_exact_dependency_version_is_not_a_caret_range() {
     let contents = serde_json::to_string(&json!({
@@ -3487,7 +3221,6 @@ fn test_exact_dependency_version_is_not_a_caret_range() {
         .expect("ms@2.0.0 is in the lockfile");
     assert_eq!(pinned.version, "2.0.0");
 
-    // The workspace's own `ms` range still resolves to the scoped entry.
     let scoped = lockfile
         .resolve_package("apps/web", "ms", "2.1.3")
         .unwrap()
@@ -3637,8 +3370,6 @@ fn test_artifact_identity_tracks_the_registry_checksum_and_integrity() {
         "an entry that records no artifact contributes nothing"
     );
 
-    // Git entries keep their packed-checkout integrity in a fourth element,
-    // separate from the `.bun-tag` the checksum slot holds.
     let git_package = |integrity: &str| {
         json!({
             "lockfileVersion": 1,
@@ -3754,10 +3485,6 @@ fn test_prune_does_not_loop_on_malformed_nested_package_names() {
     assert!(!reparsed.data.packages.contains_key("@scope"));
 }
 
-// A contributor-controlled lockfile can nest the same hoisted ident under
-// many sibling scopes. Searching every package for each copy's nearest
-// ancestor is quadratic in the number of copies; pruning this many nested
-// copies must stay linear.
 #[test]
 fn test_prune_many_redundant_nested_copies_stays_linear() {
     const COUNT: usize = 20_000;

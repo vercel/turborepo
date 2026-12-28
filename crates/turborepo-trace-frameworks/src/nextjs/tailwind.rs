@@ -64,7 +64,6 @@ pub struct TailwindInfo {
     pub excluded: Vec<PathBuf>,
     /// Names of `@utility` rules in the CSS entries.
     pub custom_utilities: Vec<String>,
-    /// The file-access handle used to localize paths ([`TailwindInfo::scans`]).
     #[serde(skip)]
     fs: Option<turborepo_trace_core::Fsx>,
 }
@@ -178,7 +177,6 @@ impl TailwindInfo {
             }
         }
         if !t.config_files.is_empty() {
-            // v3: `content` globs from the config; read them statically where possible.
             for c in &t.config_files {
                 let l = crate::jsconfig::load(fs, c, crate::jsconfig::LoadOptions::default());
                 let mut got = false;
@@ -228,8 +226,6 @@ impl TailwindInfo {
         if !self.enabled || self.excluded.iter().any(|e| file.starts_with(e)) {
             return false;
         }
-        // By the path below the repository root: the checkout may live below a
-        // directory of one of these names.
         let local = match &self.fs {
             Some(fs) => fs.local(file),
             None => file,
@@ -361,8 +357,6 @@ impl TokenDiff {
     }
 }
 
-/// Roots of Tailwind's core utilities (v3 and v4). A candidate's root is the
-/// part before the first `-`, `/` or `[` after variants, `!` and a leading `-`.
 const UTILITY_ROOTS: &[&str] = &[
     "accent",
     "align",
@@ -610,7 +604,6 @@ mod tests {
         assert!(!css_affected(Some(a), Some(c), None, &[]));
         let others: BTreeSet<String> = ["flex"].iter().map(|s| s.to_string()).collect();
         assert!(!css_affected(Some(a), Some(b), Some(&others), &[]));
-        // Identifiers are not utilities.
         assert!(!css_affected(
             Some(b"const a = 1"),
             Some(b"const fooBar = 1"),

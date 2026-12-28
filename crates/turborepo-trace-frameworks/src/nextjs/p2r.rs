@@ -31,7 +31,6 @@ pub struct PathPattern {
     names: Vec<String>,
 }
 
-/// Default parameter pattern.
 const DEFAULT_PAT: &str = "[^/#?]+?";
 
 fn parse(src: &str) -> Result<Vec<Tok>, String> {
@@ -49,7 +48,6 @@ fn parse(src: &str) -> Result<Vec<Tok>, String> {
         n
     };
     let read_pattern = |i: &mut usize| -> Result<String, String> {
-        // at '('
         let mut depth = 1;
         let mut p = String::new();
         *i += 1;
@@ -113,7 +111,6 @@ fn parse(src: &str) -> Result<Vec<Tok>, String> {
                     unnamed += 1;
                     (n, p)
                 };
-                // The prefix: a trailing `/` or `.` of the pending text.
                 let mut prefix = String::new();
                 if let Some(last) = text.chars().last()
                     && (last == '/' || last == '.')
@@ -174,7 +171,6 @@ fn parse(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
                 let modifier = modifier_at(&mut i);
                 if name.is_empty() {
-                    // A plain optional group of text.
                     let t = format!("{prefix}{suffix}");
                     out.push(Tok::Param {
                         name: String::new(),
@@ -312,7 +308,6 @@ pub fn compile_destination(dest: &str, params: &[(String, Option<String>)]) -> O
                 .get(i + 1)
                 .is_some_and(|c| c.is_alphanumeric() || *c == '_')
         {
-            // Skip `://` of a scheme.
             let mut j = i + 1;
             let mut name = String::new();
             while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
@@ -346,7 +341,6 @@ pub fn compile_destination(dest: &str, params: &[(String, Option<String>)]) -> O
                     }
                 }
                 None => {
-                    // Not a source parameter (for example a port `:3000`): keep the text.
                     if name.chars().all(|c| c.is_ascii_digit()) {
                         out.push(':');
                         out.push_str(&name);

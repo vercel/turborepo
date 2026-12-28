@@ -93,12 +93,7 @@ impl<T> DaemonClient<T> {
             .client
             .hello(proto::HelloRequest {
                 version: proto::VERSION.to_string(),
-                // minor version means that we need the daemon server to have at least the
-                // same features as us, but it can have more. it is unlikely that we will
-                // ever want to change the version range but we can tune it if, for example,
-                // we need to lock to a specific minor version.
                 supported_version_range: proto::VersionRange::Minor.into(),
-                // todo(arlyon): add session id
                 ..Default::default()
             })
             .await?;

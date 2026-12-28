@@ -41,10 +41,6 @@ impl<'a, W> TerminalPane<'a, W> {
     }
 
     fn footer(&self) -> Line<'static> {
-        // Selection flows replace the usual key binds with the one relevant
-        // message: how to prevent the copy while dragging, confirmation
-        // right after a copy, and the options for a selection that was kept
-        // by releasing with shift held.
         if self.terminal_output.is_selecting() {
             return footer_line(&[CANCEL_SELECTION.to_owned()]);
         }

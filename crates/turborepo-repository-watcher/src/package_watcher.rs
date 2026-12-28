@@ -1,6 +1,3 @@
-//! This module hosts the `PackageWatcher` type, which is used to watch the
-//! filesystem for changes to packages.
-
 use std::{
     collections::HashMap,
     path::Path,
@@ -54,14 +51,8 @@ pub enum PackageWatchError {
     Unavailable,
 }
 
-// If we're in an invalid state, this will be an Err with a description of the
-// reason. Typically we don't care though, as the user could be in the middle of
-// making a change.
 pub(crate) type DiscoveryData = Result<DiscoveryResponse, String>;
 
-// Version is a type that exists to stamp an asynchronous hash computation
-// with a version so that we can ignore completion of outdated hash
-// computations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Version(usize);
 
@@ -70,21 +61,13 @@ struct DiscoveryResult {
     state: PackageState,
 }
 
-/// Watches the filesystem for changes to packages and package managers.
 pub struct PackageWatcher {
-    // _exit_ch exists to trigger a close on the receiver when an instance
-    // of this struct is dropped. The task that is receiving events will exit,
-    // dropping the other sender for the broadcast channel, causing all receivers
-    // to be notified of a close.
     _exit_tx: oneshot::Sender<()>,
     _handle: tokio::task::JoinHandle<()>,
     package_discovery_lazy: CookiedOptionalWatch<DiscoveryData, ()>,
 }
 
 impl PackageWatcher {
-    /// Creates a new package watcher whose current package data can be queried.
-    /// `backup_discovery` is used to perform the initial discovery of packages,
-    /// to populate the state before we can watch.
     #[expect(
         clippy::result_large_err,
         reason = "preserve package discovery error details"
@@ -122,8 +105,6 @@ impl PackageWatcher {
     pub async fn discover_packages(&self) -> Option<Result<DiscoveryResponse, PackageWatchError>> {
         tracing::debug!("discovering packages using watcher implementation");
 
-        // this can either not have a value ready, or the sender has been dropped. in
-        // either case just report that the value is unavailable
         let mut recv = self.package_discovery_lazy.clone();
         recv.get_immediate().await.map(|resp| {
             resp.map_err(|_| PackageWatchError::Unavailable)
@@ -134,8 +115,6 @@ impl PackageWatcher {
         })
     }
 
-    // if the event that either of the dependencies will never resolve,
-    // this will still return unavailable
     pub async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, PackageWatchError> {
         let mut recv = self.package_discovery_lazy.clone();
         recv.get()
@@ -148,10 +127,6 @@ impl PackageWatcher {
     }
 }
 
-/// The underlying task that listens to file system events and updates the
-/// internal package state.
-/// Test seam for coalescing behavior: replaces real package discovery so a
-/// test can gate and count in-flight discoveries.
 #[cfg(test)]
 type DiscoveryHook = std::sync::Arc<
     dyn Fn(
@@ -164,7 +139,6 @@ type DiscoveryHook = std::sync::Arc<
 
 struct Subscriber {
     repo_root: AbsoluteSystemPathBuf,
-    // This is the list of paths that will trigger rediscovering everything.
     invalidation_paths: Vec<AbsoluteSystemPathBuf>,
     watch_scope: WatchScope,
     workspace_globs: Arc<RwLock<Option<WorkspaceGlobs>>>,
@@ -178,9 +152,6 @@ struct Subscriber {
     discovery_hook: Option<DiscoveryHook>,
 }
 
-/// PackageWatcher state. We either don't have a valid package manager,
-/// don't have valid globs, or we have both a package manager and globs
-/// and some maybe-empty set of workspaces.
 #[derive(Debug)]
 enum PackageState {
     NoPackageManager(String),
@@ -197,19 +168,11 @@ enum State {
     Pending {
         debouncer: Arc<Debouncer>,
         version: Version,
-        /// Set when invalidations arrived after the in-flight discovery's
-        /// debounce finished. The running discovery's result is then stale
-        /// and must not be published; exactly one coalesced follow-up runs
-        /// instead of one overlapping discovery per invalidation.
         rerun_after_current: bool,
     },
     Ready(Box<PackageState>),
 }
 
-// Because our package manager detection is coupled with the workspace globs, we
-// need to recheck all workspaces any time any of these files change. A change
-// in any of these might result in a different package manager being detected,
-// or going from no package manager to some package manager.
 const INVALIDATION_PATHS: &[&str] = &[
     "package.json",
     package_manager::aube::WORKSPACE_CONFIGURATION_PATH,
@@ -261,9 +224,6 @@ fn workspace_path_for_event<'a>(
         return parent;
     }
 
-    // A directory that still exists is unambiguous. For file events (including
-    // removed files), prefer the parent before testing the path itself: recursive
-    // globs such as `**` can also match the file path.
     if path.as_std_path().is_dir() && matches_workspace_glob(repo_root, workspace_globs, path) {
         return Some(path);
     }
@@ -274,10 +234,6 @@ fn workspace_path_for_event<'a>(
 }
 
 impl Subscriber {
-    /// Creates a new instance of PackageDiscovery. This will start a task that
-    /// performs the initial discovery using the `backup_discovery` of your
-    /// choice, and then listens to file system events to keep the package
-    /// data up to date.
     #[expect(
         clippy::result_large_err,
         reason = "preserve package discovery error details"
@@ -342,8 +298,6 @@ impl Subscriber {
         immediate: bool,
         package_state_tx: mpsc::Sender<DiscoveryResult>,
     ) -> (Version, Arc<Debouncer>) {
-        // Every time we're queuing rediscovery, we know our state is no longer valid,
-        // so reset it for any downstream consumers.
         self.reset_discovery_data();
         let version = Version(self.next_version.fetch_add(1, Ordering::SeqCst));
         let debouncer = if immediate {
@@ -384,8 +338,6 @@ impl Subscriber {
 
         let (version, debouncer) = self.queue_rediscovery(true, package_state_tx.clone());
 
-        // state represents the current state of this process, and is expected to be
-        // updated in place by the various handler functions.
         let mut state = State::Pending {
             debouncer,
             version,
@@ -401,12 +353,10 @@ impl Subscriber {
                 file_event = recv.recv() => {
                     match file_event {
                         Ok(Ok(event)) => self.handle_file_event(&mut state, &event, &package_state_tx).await,
-                        // if we get an error, we need to re-discover the packages
                         Ok(Err(_)) => self.bump_or_queue_rediscovery(&mut state, &package_state_tx),
                         Err(e @ RecvError::Closed) => {
                             return PackageWatcherProcessError::FilewatchingClosed(e)
                         }
-                        // if we end up lagging, warn and rediscover packages
                         Err(RecvError::Lagged(count)) => {
                             tracing::warn!("lagged behind {count} processing file watching events");
                             self.bump_or_queue_rediscovery(&mut state, &package_state_tx);
@@ -429,33 +379,21 @@ impl Subscriber {
             rerun_after_current,
             ..
         } = state
+            && package_result.version == *version
         {
-            // If this response matches an outstanding rediscovery request, write out the
-            // corresponding state to downstream consumers and update our state
-            // accordingly.
-            //
-            // Note that depending on events that we received since this request was queued,
-            // we may have a higher version number, at which point we would
-            // ignore this update, as we know it is stale.
-            if package_result.version == *version {
-                if *rerun_after_current {
-                    // Invalidations arrived while this discovery was running,
-                    // so its result is already stale. Discard it and run
-                    // exactly one coalesced follow-up rather than one
-                    // overlapping discovery per invalidation.
-                    let (new_version, new_debouncer) =
-                        self.queue_rediscovery(false, package_state_tx.clone());
-                    *state = State::Pending {
-                        version: new_version,
-                        debouncer: new_debouncer,
-                        rerun_after_current: false,
-                    };
-                    return;
-                }
-                self.update_workspace_globs(&package_result.state);
-                self.write_state(&package_result.state);
-                *state = State::Ready(Box::new(package_result.state));
+            if *rerun_after_current {
+                let (new_version, new_debouncer) =
+                    self.queue_rediscovery(false, package_state_tx.clone());
+                *state = State::Pending {
+                    version: new_version,
+                    debouncer: new_debouncer,
+                    rerun_after_current: false,
+                };
+                return;
             }
+            self.update_workspace_globs(&package_result.state);
+            self.write_state(&package_result.state);
+            *state = State::Ready(Box::new(package_result.state));
         }
     }
 
@@ -510,8 +448,6 @@ impl Subscriber {
             .iter()
             .any(|path| self.path_invalidates_everything(path))
         {
-            // root package.json changed, rediscover everything
-            //*state = self.rediscover_and_write_state().await;
             self.bump_or_queue_rediscovery(state, package_state_tx);
         } else {
             tracing::trace!("handling non-root package.json change");
@@ -521,8 +457,6 @@ impl Subscriber {
 
         tracing::trace!("updating the cookies");
 
-        // now that we have updated the state, we should bump the cookies so that
-        // people waiting on downstream cookie watchers can get the new state
         self.cookie_tx.register(
             &file_event
                 .paths
@@ -544,18 +478,11 @@ impl Subscriber {
         } = state
         {
             if debouncer.bump() {
-                // We successfully bumped the debouncer, which was already pending,
-                // so a new discovery will happen shortly.
                 return;
             }
-            // The debounce already fired, so a discovery is running right now.
-            // Coalesce all further invalidations into one follow-up run
-            // instead of launching overlapping full discoveries whose results
-            // would be discarded anyway.
             *rerun_after_current = true;
             return;
         }
-        // No rediscovery is queued, but we need one.
         let (version, debouncer) = self.queue_rediscovery(false, package_state_tx.clone());
         *state = State::Pending {
             debouncer,
@@ -564,8 +491,6 @@ impl Subscriber {
         }
     }
 
-    // Checks whether any event path identifies a workspace or a file directly in
-    // one.
     async fn handle_workspace_changes(
         &mut self,
         state: &mut State,
@@ -574,17 +499,12 @@ impl Subscriber {
     ) {
         let package_state = match state {
             State::Pending { .. } => {
-                // We can't assess this event until we have a valid package manager. To be safe,
-                // bump or queue another rediscovery, since this could race with the discovery
-                // in progress.
                 self.bump_or_queue_rediscovery(state, package_state_tx);
                 return;
             }
             State::Ready(package_state) => package_state,
         };
 
-        // If we don't have a valid package manager and workspace globs, nothing to be
-        // done here
         let PackageState::ValidWorkspaces {
             ref filter,
             ref mut workspaces,
@@ -594,10 +514,8 @@ impl Subscriber {
             return;
         };
 
-        // here, we can only update if we have a valid package state
         let mut changed = false;
         let mut rediscover = false;
-        // if a path is not a valid utf8 string, it is not a valid path, so ignore
         for path in file_event
             .paths
             .iter()
@@ -609,16 +527,12 @@ impl Subscriber {
             let Some(path_workspace) =
                 workspace_path_for_event(&self.repo_root, filter, workspaces, &path_file)
             else {
-                // Ignore paths that do not identify a workspace or a direct child of one.
                 continue;
             };
 
             tracing::debug!("handling change to workspace {path_workspace}");
             let package_json = path_workspace.join_component("package.json");
             let (package_exists, turbo_json) = join!(
-                // It's possible that an IO error could occur other than the file not existing, but
-                // we will treat it like the file doesn't exist. It's possible we'll need to
-                // revisit this, depending on what kind of errors occur.
                 tokio::fs::try_exists(&package_json).map(|result| result.unwrap_or(false)),
                 discover_turbo_config_path(path_workspace)
             );
@@ -687,8 +601,6 @@ impl Subscriber {
                     package_manager: *package_manager,
                     workspaces: workspaces.values().cloned().collect(),
                 };
-                // Note that we could implement PartialEq for DiscoveryResponse, but we
-                // would need to sort the workspace data.
                 let _ = self.package_discovery_tx.send(Some(Ok(resp)));
             }
         }
@@ -699,8 +611,6 @@ async fn discover_packages(
     repo_root: AbsoluteSystemPathBuf,
     allow_no_package_manager: bool,
 ) -> PackageState {
-    // If we're rediscovering everything, we need to rediscover the package manager.
-    // It may have changed if a lockfile changed or package.json changed.
     let repo_files = RepoFiles::new();
     let mut builder = LocalPackageDiscoveryBuilder::new(repo_root.clone(), None, None);
     builder.with_allow_no_package_manager(allow_no_package_manager);
@@ -758,9 +668,6 @@ mod test {
         .unwrap()
     }
 
-    /// Invalidations arriving while a discovery is already running must not
-    /// launch overlapping discoveries: one in-flight scan plus exactly one
-    /// coalesced follow-up per burst, then fresh state is published.
     #[tokio::test]
     async fn rediscovery_coalesces_during_in_flight_scan() {
         use std::sync::{
@@ -805,9 +712,6 @@ mod test {
             })
         };
 
-        // Drive the production handlers directly. Native watchers can deliver
-        // one burst across several scans, so filesystem sleeps cannot establish
-        // that every invalidation arrived during the gated discovery.
         let (_file_event_tx, source) = WatchSource::channel();
         let cookie_writer = CookieWriter::new(
             &repo_root.join_component("cookies"),
@@ -822,8 +726,6 @@ mod test {
         )
         .unwrap();
         subscriber.discovery_hook = Some(hook);
-        // Observe publication without discover_packages(), which writes cookie
-        // files and can itself trigger additional invalidations while pending.
         let published = subscriber.package_discovery_tx.subscribe();
         let (package_state_tx, mut package_state_rx) = mpsc::channel(256);
         let (version, debouncer) = subscriber.queue_rediscovery(true, package_state_tx.clone());
@@ -833,7 +735,6 @@ mod test {
             rerun_after_current: false,
         };
 
-        // Timeouts only guard deadlocks; channel handshakes establish ordering.
         tokio::time::timeout(Duration::from_secs(5), async {
             let (call, release_first) = started_rx.recv().await.unwrap();
             assert_eq!(call, 1);
@@ -1054,7 +955,6 @@ mod test {
             .unwrap(),
         ];
 
-        // create folders and files
         for data in &package_data {
             data.package_json().ensure_dir().unwrap();
             let name = data.workspace_root().file_name().unwrap();
@@ -1067,7 +967,6 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        // write workspaces to root
         repo_root
             .join_component("package.json")
             .create_with_contents(
@@ -1107,7 +1006,6 @@ mod test {
 
         tracing::info!("removing subpackage");
 
-        // delete package.json in foo
         repo_root
             .join_components(&["packages", "foo", "package.json"])
             .remove_file()
@@ -1127,7 +1025,6 @@ mod test {
             ]
         );
 
-        // move package bar
         repo_root
             .join_components(&["packages", "bar"])
             .rename(&repo_root.join_component("bar"))
@@ -1167,7 +1064,6 @@ mod test {
             .unwrap(),
         ];
 
-        // create folders and files
         for data in &package_data {
             data.package_json().ensure_dir().unwrap();
             let name = data.workspace_root().file_name().unwrap();
@@ -1180,7 +1076,6 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        // write workspaces to root
         repo_root
             .join_component("package.json")
             .create_with_contents(
@@ -1225,7 +1120,6 @@ mod test {
             ]
         );
 
-        // update workspaces to no longer cover packages2
         repo_root
             .join_component("package.json")
             .create_with_contents(
@@ -1251,7 +1145,6 @@ mod test {
             ]
         );
 
-        // move the packages2 workspace into package
         repo_root
             .join_components(&["packages2", "bar"])
             .rename(&repo_root.join_components(&["packages", "bar"]))
@@ -1292,9 +1185,7 @@ mod test {
             .unwrap();
 
         let workspaces_path = repo_root.join_component("pnpm-workspace.yaml");
-        // Currently we require valid state to start the daemon
         let root_package_json_path = repo_root.join_component("package.json");
-        // Start with no workspace glob
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "pnpm@7.0.0"}"#)
             .unwrap();
@@ -1326,25 +1217,21 @@ mod test {
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
         assert_eq!(resp.package_manager, JsPackageManager::pnpm());
 
-        // Remove workspaces file, verify we get an error
         workspaces_path.remove_file().unwrap();
         package_watcher
             .discover_packages_blocking()
             .await
             .unwrap_err();
 
-        // // Create an invalid workspace glob
         workspaces_path
             .create_with_contents(r#"packages: ["foo/***"]"#)
             .unwrap();
 
-        // we should still get an error since we don't have a valid glob
         package_watcher
             .discover_packages_blocking()
             .await
             .unwrap_err();
 
-        // Set it back to valid, ensure we recover
         workspaces_path
             .create_with_contents(r#"packages: ["foo/*"]"#)
             .unwrap();
@@ -1362,9 +1249,7 @@ mod test {
             .to_realpath()
             .unwrap();
 
-        // Currently we require valid state to start the daemon
         let root_package_json_path = repo_root.join_component("package.json");
-        // Start with no workspace glob
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "npm@7.0.0"}"#)
             .unwrap();
@@ -1383,7 +1268,6 @@ mod test {
 
         let package_watcher =
             PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        // expect an error, we don't have a workspaces glob
         package_watcher
             .discover_packages_blocking()
             .await
@@ -1396,25 +1280,21 @@ mod test {
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
         assert_eq!(resp.package_manager, JsPackageManager::npm());
 
-        // Remove workspaces file, verify we get an error
         root_package_json_path.remove_file().unwrap();
         package_watcher
             .discover_packages_blocking()
             .await
             .unwrap_err();
 
-        // Create an invalid workspace glob
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "npm@7.0.0", "workspaces": ["foo/***"]}"#)
             .unwrap();
 
-        // We expect an error due to invalid workspace glob
         package_watcher
             .discover_packages_blocking()
             .await
             .unwrap_err();
 
-        // Set it back to valid, ensure we recover
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "npm@7.0.0", "workspaces": ["foo/*"]}"#)
             .unwrap();
@@ -1435,9 +1315,7 @@ mod test {
         workspaces_path
             .create_with_contents(r#"packages: ["foo/*"]"#)
             .unwrap();
-        // Currently we require valid state to start the daemon
         let root_package_json_path = repo_root.join_component("package.json");
-        // Start with no workspace glob
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "pnpm@7.0.0"}"#)
             .unwrap();
@@ -1459,7 +1337,6 @@ mod test {
         assert_eq!(resp.package_manager, JsPackageManager::pnpm());
 
         workspaces_path.remove_file().unwrap();
-        // No more workspaces file, verify we're in an invalid state
         package_watcher
             .discover_packages_blocking()
             .await
@@ -1467,13 +1344,11 @@ mod test {
 
         let npm_lock_file = repo_root.join_component("package-lock.json");
         npm_lock_file.create_with_contents("").unwrap();
-        // now we have an npm lockfile, but we don't have workspaces. Still invalid
         package_watcher
             .discover_packages_blocking()
             .await
             .unwrap_err();
 
-        // update package.json to complete the transition
         root_package_json_path
             .create_with_contents(r#"{"packageManager": "npm@7.0.0", "workspaces": ["foo/*"]}"#)
             .unwrap();
@@ -1490,12 +1365,10 @@ mod test {
             .to_realpath()
             .unwrap();
 
-        // Root package.json without a `packageManager` field.
         repo_root
             .join_component("package.json")
             .create_with_contents(r#"{"name": "root"}"#)
             .unwrap();
-        // A pnpm workspace + lockfile, so pnpm can be inferred.
         repo_root
             .join_component("pnpm-workspace.yaml")
             .create_with_contents(r#"packages: ["foo/*"]"#)

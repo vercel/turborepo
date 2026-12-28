@@ -1,6 +1,3 @@
-//! Immutable, generation-owned knowledge used to plan and finalize native
-//! prune output.
-
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -124,7 +121,6 @@ pub struct PrunePlan {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// An ecosystem-specific planning failure.
     #[error(transparent)]
     Failed(Box<dyn std::error::Error + Send + Sync>),
     #[error("duplicate prune domain {0}")]
@@ -153,8 +149,6 @@ pub trait PruneDomain: Debug + Send + Sync {
     }
 }
 
-/// Prune implementations consume native lockfile names, but callers select and
-/// copy packages using graph identities.
 #[derive(Debug)]
 struct QualifiedDomain {
     inner: Arc<dyn PruneDomain>,

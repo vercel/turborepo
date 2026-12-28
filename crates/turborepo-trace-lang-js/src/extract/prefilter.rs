@@ -6,14 +6,6 @@ use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
 
-/// Trigger words. `port` covers `import` and `export` (and so `import.meta.url`
-/// assets); `require` covers `require(`, `require.resolve` and
-/// `module.require`; `reference` covers `/// <reference .../>`; `Worker` covers
-/// a global `new Worker(...)`; `__dirname`, `__filename` and `cwd()` cover path
-/// values emitted as assets without any import (see the deep pass in
-/// [`super::deep`]). Runtime file APIs need an `import`/`require` of their
-/// module. Files whose only dynamic construct is `eval` are skipped (no edge
-/// would be produced anyway).
 const TRIGGERS: [&str; 7] = [
     "port",
     "require",
@@ -34,8 +26,6 @@ pub fn may_contain_refs(src: &[u8]) -> bool {
     FINDERS.iter().any(|f| f.find(src).is_some()) || escaped_ident(src)
 }
 
-/// `\u` can spell a loader identifier (`req\u0075ire`). Any such escape is
-/// admitted; a file with none cannot hide a loader that way.
 fn escaped_ident(src: &[u8]) -> bool {
     let mut i = 0;
     while let Some(rel) = memchr::memchr(b'\\', &src[i..]) {

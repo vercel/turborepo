@@ -339,8 +339,6 @@ static TEMPORARY_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn create_temporary(directory: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..TEMPORARY_ATTEMPTS {
-        // Independent of the destination name, so a destination the filesystem
-        // accepts leaves room for it.
         let temporary = directory.join(format!(
             ".turbo-write.{}.{}.tmp",
             process::id(),
@@ -397,8 +395,6 @@ fn open_without_blocking(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-// Windows opens the target of a link as it opens any other path, and a device
-// or a pipe is refused by the handle check above.
 #[cfg(not(unix))]
 fn open_without_blocking(path: &Path) -> io::Result<File> {
     File::open(path)
@@ -458,8 +454,6 @@ mod test {
         Ok(())
     }
 
-    // A repository may commit a manifest or a configuration as a link to
-    // another file it tracks, and that keeps working.
     #[cfg(unix)]
     #[test]
     fn reads_a_link_to_a_regular_file() -> Result<(), Box<dyn std::error::Error>> {
@@ -473,8 +467,6 @@ mod test {
         Ok(())
     }
 
-    // The reported shape: a committed link to a host stream. It is refused on
-    // the opened handle, so the read never starts.
     #[cfg(unix)]
     #[test]
     fn refuses_a_link_to_a_device() -> Result<(), Box<dyn std::error::Error>> {
@@ -502,8 +494,6 @@ mod test {
         Ok(())
     }
 
-    // A name the filesystem accepts is long enough to leave no room for the
-    // same name plus a temporary suffix.
     #[test]
     fn writes_a_file_near_the_name_limit() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::with_prefix("turbo_regular_file")?;
@@ -529,8 +519,6 @@ mod test {
         Ok(())
     }
 
-    // The reported shape: a checkout commits the companion name as a link to a
-    // host file. The entry is replaced and the host file keeps its bytes.
     #[cfg(unix)]
     #[test]
     fn replaces_a_link_instead_of_writing_through_it() -> Result<(), Box<dyn std::error::Error>> {
@@ -548,8 +536,6 @@ mod test {
         Ok(())
     }
 
-    // A FIFO blocks a plain open until a writer appears; the open here asks for
-    // no blocking and the handle check refuses it.
     #[cfg(unix)]
     #[test]
     fn refuses_a_fifo() -> Result<(), Box<dyn std::error::Error>> {

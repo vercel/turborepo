@@ -1,5 +1,3 @@
-//! pnpm lockfile v13 (`lockfileVersion: '13.0'`, pnpm/rfcs#72).
-
 mod emit;
 mod implied_version;
 mod key;

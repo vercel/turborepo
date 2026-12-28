@@ -183,8 +183,6 @@ impl Sources {
                 continue;
             };
             let excluded = groups.entry(owner).or_insert_with(|| {
-                // Doctests can consume sources from documentation comments
-                // that the tracer does not index; keep doctest inputs broad.
                 if owner == Owner::Doc {
                     return std::sync::Arc::from([]);
                 }
@@ -200,8 +198,6 @@ impl Sources {
     }
 
     fn owners(&self, root: &Path, tracer: &Tracer) -> Option<BTreeMap<String, BTreeSet<Owner>>> {
-        // The analyzer confines resolved edges, but initial target paths
-        // come from manifests and could themselves point through symlinks.
         let canonical_root = dunce::canonicalize(root).ok()?;
         for (path, _) in &self.roots {
             let expected = canonical_root.join(path.strip_prefix(root).ok()?);
@@ -249,9 +245,6 @@ impl Sources {
                     if matches!(link.edge.kind, RefKind::Manifest | RefKind::Package) {
                         continue;
                     }
-                    // An unresolved or truncated embed/read could consume any
-                    // source in the crate. Keep the default globs instead of
-                    // narrowing inputs under a guess.
                     if matches!(
                         link.edge.kind,
                         RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir | RefKind::Mod
@@ -271,9 +264,6 @@ impl Sources {
                     {
                         return None;
                     }
-                    // Cargo already supplied all crate roots. Only a module
-                    // edge proves ownership. An embed or a runtime read can
-                    // make a seemingly private source a shared fixture.
                     for id in link.succ {
                         let path = tracer.path_of(id);
                         if !path.starts_with(root) {
@@ -341,7 +331,6 @@ impl Sources {
                 .ok()?
                 .to_str()?
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            // Never let a filename become a glob that excludes other files.
             if relative
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))

@@ -18,7 +18,6 @@ use std::{
 
 use turborepo_trace_core::{PackageBoundary, ResolveCx, os::OsStrExt, resolve_path::AssetRules};
 
-/// Directory names never entered by globs.
 pub(crate) const SKIP_DIRS: &[&str] = &["node_modules"];
 
 /// nft's `excludeAssetExtensions` and `excludeAssetFiles`.
@@ -43,8 +42,6 @@ pub const JS_ASSET_RULES: AssetRules = AssetRules {
     keep: keep_asset,
 };
 
-/// The directory of package `name` as Node would find it from `from_dir`: the
-/// first `<ancestor>/node_modules/<name>` that exists.
 pub(crate) fn find_package_dir(cx: &ResolveCx<'_>, from_dir: &Path, name: &str) -> Option<PathBuf> {
     let mut cur = Some(from_dir);
     while let Some(dir) = cur {

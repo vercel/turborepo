@@ -1,11 +1,3 @@
-//! The JavaScript package manager, composed from the questions it answers.
-//!
-//! [`JsPackageManager`] holds one value per question: which binary to run
-//! ([`Family`]), which lockfile format to parse ([`LockfileFormat`]), and where
-//! the workspaces are listed ([`WorkspaceSource`]). [`LockfileFormat`] owns
-//! reading, parsing, and pruning lockfiles, and [`WorkspaceSource`] owns
-//! reading the workspaces.
-
 use std::fs;
 
 use serde::Deserialize;
@@ -37,7 +29,6 @@ pub enum LockfileFormat {
 }
 
 impl LockfileFormat {
-    /// The file this format is stored in.
     pub fn lockfile_name(self) -> &'static str {
         match self {
             LockfileFormat::Pnpm(_) => pnpm::LOCKFILE,
@@ -53,7 +44,6 @@ impl LockfileFormat {
         repo_root.join_component(self.lockfile_name())
     }
 
-    /// Whether this format is in the pnpm lockfile family.
     pub const fn is_pnpm(self) -> bool {
         matches!(self, LockfileFormat::Pnpm(_))
     }
@@ -135,7 +125,6 @@ impl LockfileFormat {
             }
             LockfileFormat::Vlt => Box::new(turborepo_lockfiles::VltLockfile::load(contents)?),
             LockfileFormat::Berry => {
-                // Take ownership of yarnrc fields to avoid cloning.
                 let (catalog, catalogs, package_extensions) = yarnrc
                     .map(|y| (y.catalog, y.catalogs, y.package_extensions))
                     .unwrap_or((None, None, None));
@@ -291,20 +280,14 @@ impl From<Workspaces> for Vec<String> {
     }
 }
 
-/// One file that can list a repository's workspaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceFile {
-    /// The root `package.json`, whose `workspaces` field lists them.
     PackageJson,
-    /// A file in the repository root in `pnpm-workspace.yaml`'s format.
     PnpmWorkspace(&'static str),
-    /// `vlt.json`, then the root `package.json`, then `pnpm-workspace.yaml`,
-    /// in the shapes vlt reads. The first that declares workspaces lists them.
     Vlt,
 }
 
 impl WorkspaceFile {
-    /// The file this names, relative to the repository root.
     fn path(self) -> &'static str {
         match self {
             WorkspaceFile::PackageJson => "package.json",
@@ -313,7 +296,6 @@ impl WorkspaceFile {
         }
     }
 
-    /// The files besides the package manifests this can read.
     fn membership_paths(self) -> Vec<&'static str> {
         match self {
             WorkspaceFile::PackageJson => Vec::new(),
@@ -325,8 +307,6 @@ impl WorkspaceFile {
         }
     }
 
-    /// The files of [`Self::membership_paths`] the install reads, given the
-    /// file the source reads the workspaces from.
     fn carried_paths(self, read: &'static str) -> Vec<&'static str> {
         match self {
             WorkspaceFile::PackageJson => Vec::new(),
@@ -358,8 +338,6 @@ pub struct WorkspaceSource {
     files: &'static [WorkspaceFile],
 }
 
-/// One read of a workspace source: the configured workspace globs and any
-/// `pnpm-workspace.yaml` that read.
 #[derive(Debug)]
 pub(crate) struct WorkspaceRead {
     pub globs: Result<Option<Vec<String>>, Error>,
@@ -375,7 +353,6 @@ impl WorkspaceSource {
             pnpm::WORKSPACE_CONFIGURATION_PATH,
         )],
     };
-    /// nub reads pnpm's workspace file only when its lockfile is pnpm's.
     const NUB_OVER_PNPM: Self = Self {
         files: &[
             WorkspaceFile::PnpmWorkspace(pnpm::WORKSPACE_CONFIGURATION_PATH),
@@ -388,8 +365,6 @@ impl WorkspaceSource {
             WorkspaceFile::PackageJson,
         ],
     };
-    /// aube reads pnpm's workspace file when it has one of its own absent and
-    /// its lockfile is pnpm's.
     const AUBE_OVER_PNPM: Self = Self {
         files: &[
             WorkspaceFile::PnpmWorkspace(aube::WORKSPACE_CONFIGURATION_PATH),
@@ -401,8 +376,6 @@ impl WorkspaceSource {
         files: &[WorkspaceFile::Vlt],
     };
 
-    /// Derive the workspace source from the two questions it depends on: the
-    /// manager's family and the lockfile format it reads.
     const fn for_manager(family: Family, lockfile_format: LockfileFormat) -> Self {
         match family {
             Family::Pnpm => Self::PNPM,
@@ -484,8 +457,6 @@ impl WorkspaceSource {
             .collect()
     }
 
-    /// Read this source once: the configured workspace globs and the parsed
-    /// pnpm workspace file when one was read.
     pub(crate) fn read(
         self,
         root_path: &AbsoluteSystemPath,
@@ -538,7 +509,6 @@ impl WorkspaceSource {
     }
 }
 
-/// The workspaces a root `package.json`'s `workspaces` field lists.
 fn package_json_globs(root_path: &AbsoluteSystemPath) -> Result<Option<Vec<String>>, Error> {
     let package_json_text =
         fs::read_to_string(root_path.join_component("package.json")).map_err(|source| {
@@ -1088,7 +1058,6 @@ mod tests {
             [pnpm::WORKSPACE_CONFIGURATION_PATH]
         );
 
-        // aube's own workspace file wins over pnpm's when both are present.
         std::fs::write(
             root.join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                 .as_std_path(),
@@ -1131,7 +1100,6 @@ mod tests {
             );
         }
 
-        // nub reads package.json's workspaces when pnpm-workspace.yaml is absent.
         assert_eq!(
             JsPackageManager::nub(LockfileFormat::Pnpm(PnpmVersion::Pnpm9))
                 .workspace_source()

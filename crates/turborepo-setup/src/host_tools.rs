@@ -311,9 +311,6 @@ impl HostToolRecord {
             HostTool::Go => {
                 BTreeMap::from([(ManagedVar::Gotoolchain, VarValue::Word("local".into()))])
             }
-            // Host `rust` uses the repository's private `CARGO_HOME` for
-            // `cargo fetch --locked`, and must NOT set `RUSTUP_TOOLCHAIN` or
-            // `RUSTUP_HOME` to an uninstalled managed toolchain.
             HostTool::Rust => BTreeMap::from([(ManagedVar::CargoHome, VarValue::RepoCargoHome)]),
             HostTool::Node | HostTool::Python => BTreeMap::new(),
         };
@@ -489,10 +486,6 @@ fn probe_node(
     let version = probe_node_version(&executable)?;
     let mut executables = BTreeMap::from([("node".to_owned(), executable.clone())]);
     let mut bundled_npm_version = None;
-    // If npm is locked as bundled with Node, locate sibling host `npm` (and
-    // optional `npx`) so bundled npm commands keep working through `.turbo/bin`,
-    // and record the npm that will actually run. `validate_node` checks it
-    // against the lock.
     if let Some(npm) = lock.tools().get(AdapterId::Npm.as_str())
         && matches!(npm.installation, Installation::Bundled { ref owner } if owner == AdapterId::Node.as_str())
     {
@@ -633,8 +626,6 @@ pub fn verify_recorded(tool: HostTool, record: &HostToolRecord) -> Result<(), Er
             actual,
         });
     }
-    // `npm --version` is bundled with Node but is its own binary, so a host npm
-    // upgraded in place would otherwise escape re-verification.
     if let Some(recorded) = &record.bundled_npm_version {
         let npm = record
             .executables
@@ -730,8 +721,6 @@ fn validate_node(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
             ),
         });
     }
-    // A bundled npm is part of the locked Node identity: accepting a host Node
-    // in the same major only works if the npm it carries is the locked one.
     if let Some(npm) = lock.tools().get(AdapterId::Npm.as_str())
         && matches!(npm.installation, Installation::Bundled { ref owner } if owner == AdapterId::Node.as_str())
     {
@@ -1104,8 +1093,6 @@ fn probe_rustc_version(executable: &Path) -> Result<String, Error> {
     }
     probed.version.build = semver::BuildMetadata::EMPTY;
     let mut version = probed.display_version();
-    // Keep the commit date and rustup distribution separate. Ask this compiler
-    // for its sysroot, not a possibly unrelated rustup on PATH.
     if let Some(host) = out.lines().find_map(|line| line.strip_prefix("host: "))
         && let Ok(sysroot) = probe(&["--print", "sysroot"])
         && let Some(channel) = dated_rustup_channel(Path::new(sysroot.trim()), host)

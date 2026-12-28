@@ -50,15 +50,12 @@ use crate::{
 
 /// The neutral roots: directories whose names no pattern spells. The deep one first: it is
 /// the one differences are counted against (a checkout is rarely kept directly below `/`).
-// rustfmt's `format_strings` would change this item's string literals.
 #[rustfmt::skip]
 pub const NEUTRAL_ROOTS: [&str; 2] = [
     "/\u{1}/\u{2}/\u{3}/\u{4}/\u{5}/\u{6}/\u{7}/\u{1}\u{2}/\u{1}\u{3}/\u{1}\u{4}/\u{1}\u{5}/\u{1}\u{6}",
     "/\u{1}\u{7}",
 ];
 
-/// Stands for the repository root in a text that is not written with
-/// `<rootDir>` ([`PatternSpec::text`] of an inexact spec).
 const PLACE: &str = "\u{0}";
 
 /// One pattern of a [`DiscoverySpec`].
@@ -226,13 +223,10 @@ pub struct Written<'a> {
     pub spells_root: bool,
 }
 
-/// Whether `text` holds the path `root` where a path starts and ends:
-/// `/work/repo/src` and `x|/work/repo`, not `/work/repo2` or `/a/work/repo`.
 fn names_path(text: &str, root: &str) -> bool {
     occurrences(text, root).next().is_some()
 }
 
-/// The byte offsets where `root` occurs in `text` as a path ([`names_path`]).
 fn occurrences<'t>(text: &'t str, root: &'t str) -> impl Iterator<Item = usize> + 't {
     let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '@');
     text.match_indices(root)
@@ -244,7 +238,6 @@ fn occurrences<'t>(text: &'t str, root: &'t str) -> impl Iterator<Item = usize> 
         .map(|(i, _)| i)
 }
 
-/// `text` with [`PLACE`] for every occurrence of the path `root`.
 fn placed(text: &str, root: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -260,7 +253,6 @@ fn placed(text: &str, root: &str) -> String {
     out
 }
 
-/// `path` from `repo` (`""` for `repo` itself); `None` when it is not inside.
 fn below(repo: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(repo)
         .ok()
@@ -308,7 +300,6 @@ impl DiscoverySpec {
                 inexact.push(why);
             }
         };
-        // A repository at `/`: every absolute path would be "the root's".
         let placeable = repo_s.len() > 1;
         let root_dir = match below(w.repo, w.root_dir) {
             Some(r) => {
@@ -339,14 +330,11 @@ impl DiscoverySpec {
                     }
                     r
                 }
-                // Outside the repository: none of its files is there, at any place.
                 None => dir.to_string_lossy().into_owned(),
             })
             .collect();
         let mut pattern = |mut p: PatternSpec| -> PatternSpec {
             if p.rooted {
-                // `<rootDir>/../../x` from a root one level down: where it lands depends
-                // on what the directory of the checkout is called.
                 if has_dot_dot(&p.text) && !stays_inside(w.repo, w.root_dir, &p.text) {
                     note(format!(
                         "the pattern {} climbs above the repository with `..`",
@@ -355,8 +343,6 @@ impl DiscoverySpec {
                 }
             } else if placeable && names_path(&p.text, &repo_s) {
                 if w.spells_root {
-                    // The config's own text: matched as it is written, at every
-                    // place.
                 } else {
                     note(format!(
                         "the pattern {} is computed from where the config is (`__dirname`)",
@@ -382,8 +368,6 @@ impl DiscoverySpec {
         }
     }
 
-    /// The directory `rel` (from the repository root, or absolute) in a
-    /// checkout at `repo`.
     fn dir(repo: &Path, rel: &str) -> PathBuf {
         if rel.starts_with('/') {
             PathBuf::from(rel)
@@ -584,7 +568,6 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// The files below `dir` (repo-relative, `""` for all).
     fn below(&self, dir: &str) -> &'a [String] {
         if dir.is_empty() {
             return self.files;
@@ -595,9 +578,6 @@ impl<'a> Tree<'a> {
         &self.files[lo..lo + n]
     }
 
-    /// Whether some file's path holds the components of `repo` one after the
-    /// other (`work/repo/` in `vendor/work/repo/x.js` for a checkout at
-    /// `/work/repo`).
     fn holds_chain(&self, repo: &str) -> bool {
         *self.chain.get_or_init(|| {
             let chain = format!("{}/", repo.trim_start_matches('/'));
@@ -666,7 +646,6 @@ fn tells_apart_uncached(text: &str, starts: &[&str]) -> Option<bool> {
             sid = dfa.next_state(&mut cache, sid, b).ok()?;
             if sid.is_tagged() {
                 if sid.is_match() {
-                    // A match inside the start: the answer is the start's.
                     return Some(true);
                 }
                 if sid.is_quit() || sid.is_unknown() {
@@ -680,13 +659,9 @@ fn tells_apart_uncached(text: &str, starts: &[&str]) -> Option<bool> {
             Some(_) => {}
         }
     }
-    // The states were compared by id: only within one cache generation.
     (cache.clear_count() == 0).then_some(false)
 }
 
-/// Whether the place may decide something for `d` in a checkout at `repo`, from
-/// the patterns alone. `false`: no file's answer can differ between `repo` and
-/// a neutral root.
 fn suspected(d: &DiscoverySpec, repo: &Path, tree: &Tree<'_>) -> bool {
     let repo_s = repo.to_string_lossy();
     // jest's file map leaves out every path through a `node_modules` directory.
@@ -697,17 +672,12 @@ fn suspected(d: &DiscoverySpec, repo: &Path, tree: &Tree<'_>) -> bool {
     let neutral: Vec<String> = NEUTRAL_ROOTS.iter().map(|n| format!("{n}/")).collect();
     let mut starts: Vec<&str> = vec![here.as_str()];
     starts.extend(neutral.iter().map(String::as_str));
-    // A path that starts with the project's root directory, written by the runner:
-    // such a pattern sees the root where the file's path starts, the same at
-    // every place, unless the root's own text can be found again further on.
     let plain_root = !d.root_dir.starts_with('/')
         && !has_dot_dot(&d.root_dir)
         && repo_s
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '@' | '~'));
     let overlaps = || {
-        // The root's text, read as an expression (`.` is any character), found in
-        // itself at a later directory.
         let r = repo_s.as_bytes();
         (1..r.len()).filter(|&i| r[i] == b'/').any(|i| {
             r[i..]
@@ -722,7 +692,6 @@ fn suspected(d: &DiscoverySpec, repo: &Path, tree: &Tree<'_>) -> bool {
                 return true;
             }
             if p.glob {
-                // Anchored at the start of the path with the root, literally.
                 continue;
             }
             let once = p.text.starts_with("<rootDir>") && p.text.matches("<rootDir>").count() == 1;
@@ -732,8 +701,6 @@ fn suspected(d: &DiscoverySpec, repo: &Path, tree: &Tree<'_>) -> bool {
             continue;
         }
         if p.text.contains(PLACE) {
-            // The root where the config computed it: at the start of the pattern it is
-            // where every file's path starts, like `<rootDir>`.
             let once = p.text.starts_with(PLACE) && p.text.matches(PLACE).count() == 1;
             if !once || !plain_root {
                 return true;
@@ -776,7 +743,6 @@ pub fn differences(spec: &ProjectSpec, fell_back: bool, repo: &Path, tree: &Tree
     for d in spec.all() {
         let here = d.at(repo);
         let here_m = here.matcher().rooted(repo);
-        // The patterns that leave a file out of the file map, at a root.
         let unmapped = |all: &TestDiscovery| -> Vec<crate::pattern::CompiledPattern> {
             d.unmapped
                 .iter()
@@ -808,16 +774,12 @@ pub fn differences(spec: &ProjectSpec, fell_back: bool, repo: &Path, tree: &Tree
                     } else if tb && !ta {
                         lost.push(f.clone());
                     } else if left_out(&here_u, &a) != left_out(&there_u, &b) {
-                        // No test either way, and left out of the runner's file map at
-                        // one root only (its mocks, its modules).
                         differs = true;
                     }
                 }
             }
             if !gained.is_empty() || !lost.is_empty() || differs {
                 out.dependent = true;
-                // The lists are the applying discovery's, against the first neutral root
-                // that differs.
                 if std::ptr::eq(d, applying) && out.gained.is_empty() && out.lost.is_empty() {
                     gained.sort();
                     gained.dedup();
@@ -840,7 +802,6 @@ pub fn differences(spec: &ProjectSpec, fell_back: bool, repo: &Path, tree: &Tree
 pub fn state(spec_text: &str, repo: &Path, tree: &Tree<'_>) -> String {
     let dependent = match ProjectSpec::from_text(spec_text) {
         Some(spec) => !spec.exact() || verdict(&spec, false, repo, tree).dependent,
-        // A spec this version cannot read: the place is taken to decide.
         None => true,
     };
     if dependent {
@@ -860,8 +821,6 @@ pub fn names(spec: &DiscoverySpec, repo: &Path, file: &str) -> Vec<String> {
         let p = root.join(file);
         (m.is_test(&p), m.left_out(&p))
     };
-    // (Every pattern that leaves files out counts here: the names are for a message
-    // about one file whose answer differs.)
     let here = answer(repo);
     let parts: Vec<&std::ffi::OsStr> = repo.iter().skip(1).collect();
     let mut out = Vec::new();
@@ -977,9 +936,6 @@ mod tests {
         vec![PatternSpec::jest_regex("/node_modules/")]
     }
 
-    /// jest's defaults: the place decides nothing at an ordinary place, and
-    /// that is known from the patterns alone; below `node_modules` and
-    /// below `__tests__` it does, as in jest.
     #[test]
     fn the_defaults_depend_on_the_place_only_where_jest_does() {
         let spec = jest(&defaults(), &ignore_modules());
@@ -1000,7 +956,6 @@ mod tests {
             assert_eq!(differences(&spec, false, repo, &tree), Verdict::default());
             assert_eq!(state(&spec.to_text(), repo, &tree), "");
         }
-        // Below `node_modules`: jest finds no test.
         let tree = Tree::new(&fs);
         let v = verdict(&spec, false, Path::new("/ci/node_modules/pkg/repo"), &tree);
         assert!(v.dependent);
@@ -1014,7 +969,6 @@ mod tests {
                 "tools/x.test.js"
             ]
         );
-        // Below `__tests__`: every file is one.
         let tree = Tree::new(&fs);
         let v = verdict(&spec, false, Path::new("/ci/__tests__/repo"), &tree);
         assert!(v.dependent);
@@ -1030,10 +984,6 @@ mod tests {
         );
     }
 
-    /// The review's patterns: a directory, a wildcard, a file name. At a place
-    /// whose directories the pattern does not name, the answers are the
-    /// neutral ones (and `tools/x.test.js` is no test); below a directory
-    /// it names, they are jest's.
     #[test]
     fn a_pattern_that_can_match_above_the_root_does_so_only_where_it_does() {
         let fs = files(FILES);
@@ -1054,7 +1004,6 @@ mod tests {
             let m = d.matcher();
             assert!(m.is_test(&here.join("src/a.test.js")));
             assert!(!m.is_test(&here.join("tools/x.test.js")), "{p:?}");
-            // In a checkout below `src`, jest takes every `*.test.js`.
             let there = Path::new("/home/me/src/repo");
             let tree = Tree::new(&fs);
             let v = verdict(&spec, false, there, &tree);
@@ -1073,10 +1022,6 @@ mod tests {
         }
     }
 
-    /// An expression that names the checkout's own directory, with or without a
-    /// `/` before its wildcard (the reviewer's four expressions), finds
-    /// what jest finds: the tests in a checkout of that name, none
-    /// elsewhere.
     #[test]
     fn an_expression_that_names_the_checkout_finds_its_tests_there() {
         let fs = files(FILES);
@@ -1108,9 +1053,6 @@ mod tests {
         }
     }
 
-    /// `<rootDir>` is the same directory of the tree at every place: decided
-    /// from the patterns. An expression that counts directories or starts
-    /// at `^/` is not.
     #[test]
     fn root_dir_patterns_anchors_and_counted_directories() {
         let fs = files(FILES);
@@ -1133,11 +1075,9 @@ mod tests {
             assert!(!m.is_test(&repo.join("dist/b.test.js")));
             assert!(!m.is_test(&repo.join("fixtures/c.test.js")));
         }
-        // The tree holds the checkout's own path again: matched file by file.
         let again = files(&["src/a.test.js", "vendor/app/dist/x.test.js"]);
         let tree = Tree::new(&again);
         assert!(suspected(&spec.configured, Path::new("/app"), &tree));
-        // Two directories and then `src`: true two levels below `/` only.
         let counted = jest(
             &[PatternSpec::jest_regex("^/[^/]+/[^/]+/src/.*[.]test[.]js$")],
             &[],
@@ -1148,7 +1088,6 @@ mod tests {
         assert_eq!(v.gained, ["src/a.test.js"]);
         let tree = Tree::new(&fs);
         assert!(!verdict(&counted, false, Path::new("/work/a/repo"), &tree).dependent);
-        // One directory: the shallow neutral root has one too, the deep one differs.
         let one = jest(
             &[PatternSpec::jest_regex("^/[^/]+/src/.*[.]test[.]js$")],
             &[],
@@ -1159,8 +1098,6 @@ mod tests {
         assert!(verdict(&one, false, Path::new("/work/repo"), &tree).dependent);
     }
 
-    /// A pattern computed from the config's location is not kept exactly; one
-    /// the config spells is its own text.
     #[test]
     fn computed_and_spelled_roots() {
         let repo = Path::new("/work/repo");
@@ -1208,7 +1145,6 @@ mod tests {
                 .matcher()
                 .is_test(&repo.join("src/a.test.js"))
         );
-        // `/work/repo2` is another directory.
         assert!(!names_path("/work/repo2/src", "/work/repo"));
         assert!(names_path("x|/work/repo/src", "/work/repo"));
     }

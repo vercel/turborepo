@@ -112,7 +112,6 @@ pub(super) fn extract_zip(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
         entry.signature(0x02014b50)?;
         let flags = entry.u16(8);
         let method = entry.u16(10);
-        // Flags permit UTF-8, descriptors, and DEFLATE compression hints only.
         if flags & !0x080e != 0
             || !matches!(method, 0 | 8)
             || (method == 0 && flags & 6 != 0)
@@ -143,7 +142,6 @@ pub(super) fn extract_zip(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
         // (not content indexed), a search-indexing hint that is never applied.
         let dos = attributes & 0xffff & if host == 3 { !0xc000 } else { !0 };
         if !matches!(host, 0 | 3) || dos & !0x2037 != 0 {
-            // DOS reparse/volume/device attributes and unknown hosts are unsafe.
             return Err(Error::UnsupportedEntry);
         }
         let mode = if host == 3 { attributes >> 16 } else { 0 };
@@ -165,8 +163,6 @@ pub(super) fn extract_zip(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
             portable_path(name, directory, tree.limits)?;
         }
         extras(extra, true)?;
-        // Local records must be contiguous, unique, and in central-directory
-        // order: this rejects overlaps, hidden unindexed entries and polyglots.
         if entry.u32(42) as usize != position {
             return Err(Error::InvalidArchive);
         }
@@ -209,8 +205,6 @@ pub(super) fn extract_zip(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
         }
         let mut decoded = Vec::new();
         let data = if method == 8 {
-            // Fixed capacity includes one overflow byte; never trust a decoder
-            // to allocate from malicious sizes or expand past the shared limit.
             decoded.resize(size + 1, 0);
             let mut decoder = Decompress::new(false);
             let status = decoder
@@ -233,7 +227,6 @@ pub(super) fn extract_zip(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
             return Err(Error::InvalidArchive);
         }
         if skipped {
-            // Skipped payloads still count toward the shared decoded budget.
             tree.bytes += size;
         } else {
             tree.entry(name, directory, mode, size as u64, None, data)?;

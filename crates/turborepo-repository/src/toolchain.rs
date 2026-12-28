@@ -1,42 +1,3 @@
-//! Repository contributors: construction-time adapters for language ecosystems.
-//!
-//! A [`RepositoryContributor`] discovers ecosystem packages and contributes
-//! immutable observations. JavaScript is the first implementation
-//! (`turborepo_javascript::JavaScriptContributor`); additional producers (e.g.
-//! Cargo) register alongside it during package-graph construction. A
-//! [`PackageManifest`] declares the manifest files through which file-oriented
-//! consumers assign files to the same ecosystem's packages.
-//!
-//! # Design rules
-//!
-//! These rules keep the door open to an out-of-process plugin architecture
-//! (subprocess or WASM adapters implementing this same trait) without
-//! committing to one today:
-//!
-//! 1. Trait methods are coarse-grained and data-in/data-out: arguments and
-//!    return values are serializable-shaped (paths, strings, plain structs). No
-//!    internal graph types, no lifetime-carrying views, no callbacks.
-//! 2. [`ToolchainId`] is an open identifier, never a closed enum. A future
-//!    toolchain (or plugin) mints a new id without touching existing code.
-//! 3. Contributors are construction-scoped. Runtime consumers use immutable
-//!    knowledge retained by the completed package graph.
-//!
-//! # Known debt
-//!
-//! Some JavaScript machinery that predates this abstraction is still called
-//! directly, outside the trait, because the build phases that need it have
-//! no trait surface yet. The list below is a checklist to burn down: as the
-//! trait gains a surface for each concern, the corresponding direct access
-//! goes away. When the list is empty, JavaScript is fully behind the
-//! abstraction.
-//!
-//! - `JavaScriptContributor::package_manager` and
-//!   `JavaScriptContributor::lockfile`: package-manager resolution and the
-//!   lockfile it resolves feed workspace links and the changed-lockfile
-//!   comparison in the package graph builder.
-//! - `JavaScriptContributor::workspace_manifests`: the builder classifies the
-//!   root manifest's dependencies itself, and that rule resolves a workspace
-//!   specifier against the workspace's declared version.
 #![allow(clippy::disallowed_methods)]
 
 use std::{
@@ -71,10 +32,6 @@ use crate::{
 };
 
 /// Identifies a toolchain: the language ecosystem a package belongs to.
-///
-/// Open by design (see the module's design rules): any string can be a
-/// toolchain id, so new toolchains — including, potentially, ones loaded as
-/// plugins — do not require changes to this type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ToolchainId(Cow<'static, str>);
 
@@ -109,6 +66,11 @@ impl ToolchainId {
         &self.0
     }
 
+    /// The `futureFlags` key gating this built-in toolchain, if any.
+    pub fn future_flag(&self) -> Option<&'static str> {
+        builtin_toolchain(self.as_str()).and_then(|toolchain| toolchain.future_flag)
+    }
+
     /// This toolchain's key in a task's `command` map.
     ///
     /// `turbo.json` keys per-toolchain `command` defaults by canonical
@@ -118,6 +80,65 @@ impl ToolchainId {
     pub fn into_command_map_key(self) -> Cow<'static, str> {
         self.0
     }
+}
+
+/// Static configuration metadata for a built-in toolchain, shared by
+/// `turborepo-turbo-json` and `turborepo-ecosystems`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinToolchain {
+    pub id: &'static str,
+    pub future_flag: Option<&'static str>,
+    pub alias: Option<&'static str>,
+    pub mistake_hint: Option<(&'static str, &'static str)>,
+}
+
+/// Every built-in toolchain accepted in `turbo.json` configuration.
+pub const BUILTIN_TOOLCHAINS: &[BuiltinToolchain] = &[
+    BuiltinToolchain {
+        id: "javascript",
+        future_flag: None,
+        alias: Some("typescript"),
+        mistake_hint: None,
+    },
+    BuiltinToolchain {
+        id: "rust",
+        future_flag: Some("experimentalCargoWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("cargo", r#"Rust crates are the "rust" toolchain."#)),
+    },
+    BuiltinToolchain {
+        id: "python",
+        future_flag: Some("experimentalPythonWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("uv", r#"Python packages are the "python" toolchain."#)),
+    },
+    BuiltinToolchain {
+        id: "go",
+        future_flag: Some("experimentalGoWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("golang", r#"Go modules are the "go" toolchain."#)),
+    },
+];
+
+pub fn builtin_toolchain(id: &str) -> Option<&'static BuiltinToolchain> {
+    BUILTIN_TOOLCHAINS
+        .iter()
+        .find(|toolchain| toolchain.id == id)
+}
+
+pub fn canonical_builtin_toolchain(raw: &str) -> Option<&'static BuiltinToolchain> {
+    BUILTIN_TOOLCHAINS
+        .iter()
+        .find(|toolchain| toolchain.id == raw || toolchain.alias == Some(raw))
+}
+
+pub fn builtin_toolchain_hint(raw: &str) -> Option<&'static str> {
+    BUILTIN_TOOLCHAINS.iter().find_map(|toolchain| {
+        toolchain
+            .mistake_hint
+            .filter(|(mistake, _)| *mistake == raw)
+            .map(|(_, hint)| hint)
+    })
 }
 
 impl Default for ToolchainId {
@@ -280,28 +301,13 @@ impl ProbeEnv {
 }
 
 /// Output from native package discovery.
-///
-/// Identity and source facts feed [`crate::knowledge::RepositoryKnowledge`];
-/// producers contribute normalized relationships and tasks directly.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPackage {
-    /// Real user-facing identity, extracted by the native producer. `None`
-    /// preserves JavaScript's historical unnamed-package suppression.
     name: Option<String>,
-    /// Source provenance for the authored package name, when the producer read
-    /// the identity out of a manifest it can point back into.
     name_source: Option<Spanned<()>>,
-    /// Whether this is a real package or an execution-only aggregate scope.
     scope_kind: DiscoveredScopeKind,
-    /// Absolute path to the package's native manifest (`package.json`,
-    /// `Cargo.toml`, ...).
     manifest_path: AbsoluteSystemPathBuf,
-    /// Native relationship facts, already classified by the producer. An empty
-    /// list declares that this package has no relationships.
     native_relationships: Vec<Relationship>,
-    /// Native task facts contributed at discovery time. `None` means this scope
-    /// contributes no tasks. JavaScript, Cargo, uv, and Go fill this with their
-    /// own task facts.
     native_tasks: Option<Vec<crate::native_tasks::NativeTask>>,
     task_contract: Option<crate::task_contracts::ScopeTaskContract>,
 }
@@ -365,8 +371,6 @@ pub type DiscoveredPackagesParts = (
 );
 
 impl DiscoveredPackages {
-    /// Translate repository references only. Native command arguments, external
-    /// dependency identities and lockfile contents keep their original names.
     pub(crate) fn qualify_names(&mut self, names: &HashMap<String, String>) {
         for package in &mut self.packages {
             if let Some(name) = package.name.as_mut()
@@ -528,8 +532,6 @@ pub enum Error {
     Discovery(#[from] discovery::Error),
     #[error(transparent)]
     Descriptor(#[from] crate::package_json::Error),
-    /// A toolchain-specific failure. Boxed rather than enumerated so the
-    /// generic error surface does not accumulate a variant per toolchain.
     #[error(transparent)]
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -858,8 +860,6 @@ pub type JavaScriptContributorFactory =
     Arc<dyn Fn(JavaScriptContributorInputs) -> Arc<dyn JavaScriptToolchain> + Send + Sync>;
 
 /// A language ecosystem that contributes packages to the repository.
-///
-/// See the module docs for the design rules trait methods must follow.
 pub trait RepositoryContributor: Send + Sync {
     /// This contributor's ecosystem identifier.
     fn id(&self) -> ToolchainId;
@@ -1103,7 +1103,6 @@ fn pnpm_direct_command(
     // npm installs pnpm next to its shim. Prefer the native executable so
     // Ctrl+C does not leave cmd.exe waiting at its batch termination prompt.
     let pnpm_exe = bin_dir.join("node_modules").join("pnpm").join("pnpm.exe");
-    // Match the full template to preserve Corepack and custom launcher behavior.
     if pnpm_exe.is_file()
         && std::fs::read_to_string(package_manager_binary).is_ok_and(|shim| {
             shim.lines()
@@ -1124,17 +1123,6 @@ fn pnpm_direct_command(
     (node.is_file() && pnpm_cli.is_file()).then(|| (node, vec![pnpm_cli.into_os_string()]))
 }
 
-/// The program and leading arguments of a `.cmd` file that only forwards its
-/// arguments to files, as `turbo setup` writes one for each package manager:
-///
-/// ```text
-/// @"C:\store\trees\<tree>\root\node.exe" "C:\store\trees\<tree>\root\bin\pnpm.mjs" %*
-/// ```
-///
-/// Every word is the quoted absolute path of a file. `None` for every other
-/// file, so that cmd.exe still runs whatever this cannot read exactly. A
-/// literal argument is never read: task errors print the command, and a
-/// private shim can pass a credential.
 #[cfg(windows)]
 fn forwarded_command(
     package_manager_binary: &std::path::Path,
@@ -1162,8 +1150,6 @@ pub(crate) fn package_manager_command(
     package_manager: &JsPackageManager,
     package_manager_binary: &std::path::Path,
 ) -> (OsString, Vec<OsString>) {
-    // A managed environment's bin has a forwarder to the package manager, not
-    // the package manager's own files.
     let forwarded = forwarded_command(package_manager_binary);
     let (binary, leading) = match &forwarded {
         Some((program, args)) => (program.as_path(), args.as_slice()),
@@ -1215,7 +1201,6 @@ mod tests {
         assert_eq!(js, ToolchainId::JAVASCRIPT);
         assert_eq!(js.as_str(), "javascript");
 
-        // Any string is a valid id; no closed set to extend.
         let custom = ToolchainId::new("gleam");
         assert_ne!(custom, js);
         assert_eq!(custom.to_string(), "gleam");
@@ -1342,8 +1327,6 @@ mod tests {
         )
         .unwrap()
         .expect("script exists, command resolves");
-        // The program is the resolved npm binary (or node.exe on Windows);
-        // the invocation shape is what matters.
         assert!(
             command
                 .args
@@ -1358,11 +1341,9 @@ mod tests {
         );
         assert_eq!(command.serial_group, None);
 
-        // Missing and empty scripts are no-ops.
         assert!(!context.native_tasks().defines("lint"));
         assert!(!context.native_tasks().defines("empty"));
 
-        // Display shows the script text itself.
         assert_eq!(
             context
                 .native_tasks()
@@ -1378,10 +1359,6 @@ mod tests {
             None
         );
 
-        // A `command` override replaces the whole package-manager
-        // indirection: argv[0] is the program, nothing is prepended, cwd is
-        // the package directory. It also defines tasks no script does, and
-        // pass-through args append verbatim.
         let override_argv = vec!["vitest".to_string(), "run".to_string()];
         let cmd = override_task_command(
             &context,
@@ -1448,8 +1425,6 @@ mod tests {
         assert!(args.is_empty());
     }
 
-    /// A managed environment on Windows: each tool's files in its own
-    /// directory, and a `bin` whose `.cmd` files forward to them.
     #[cfg(windows)]
     fn forwarder(
         bin: &std::path::Path,
@@ -1483,8 +1458,6 @@ mod tests {
         }
         let bin = tempdir.path().join("envs").join("env").join("bin");
         let npm_cmd = forwarder(&bin, "npm.cmd", &[&tree.join("npm.cmd")]);
-        // The environment's `node.exe` is beside the forwarder, and npm's
-        // files are not.
         std::fs::write(bin.join("node.exe"), "").unwrap();
 
         let (program, args) = package_manager_command(&JsPackageManager::npm(), &npm_cmd);
@@ -1507,19 +1480,16 @@ mod tests {
             std::fs::write(file, "").unwrap();
         }
 
-        // pnpm as a JavaScript entry point on the managed Node.js.
         let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&node, &pnpm_cli]);
         let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
         assert_eq!(program, node.clone().into_os_string());
         assert_eq!(args, vec![pnpm_cli.clone().into_os_string()]);
 
-        // Native pnpm.
         let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&pnpm_exe]);
         let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
         assert_eq!(program, pnpm_exe.into_os_string());
         assert!(args.is_empty());
 
-        // Every package manager, not only the ones with their own shims.
         let yarn_cmd = forwarder(&bin, "yarn.cmd", &[&node, &yarn_js]);
         let (program, args) = package_manager_command(&JsPackageManager::berry(), &yarn_cmd);
         assert_eq!(program, node.into_os_string());
@@ -1534,21 +1504,15 @@ mod tests {
         std::fs::write(&node, "").unwrap();
         let node = node.display();
         for script in [
-            // A literal argument, which could be a credential.
             format!("@\"{node}\" \"--token=secret\" %*\r\n"),
             format!("@\"{node}\" dlx %*\r\n"),
-            // A file that does not exist.
             format!("@\"{node}\" \"{node}.missing\" %*\r\n"),
-            // cmd.exe would expand a variable.
             "@\"%~dp0\\node.exe\" %*\r\n".to_owned(),
             format!("@\"{node}\" \"%USERPROFILE%\\cli.js\" %*\r\n"),
-            // More than one command.
             format!("@\"{node}\" %*\r\n@echo done\r\n"),
             format!("@\"{node}\" & echo done %*\r\n"),
             format!("@\"{node}\" > log.txt %*\r\n"),
-            // Arguments that it does not pass on.
             format!("@\"{node}\"\r\n"),
-            // A program that cmd.exe would find on PATH.
             "@\"node.exe\" %*\r\n".to_owned(),
             "@node.exe %*\r\n".to_owned(),
         ] {
@@ -1606,7 +1570,6 @@ mod tests {
             let pnpm_cmd = prefix.join(shim_name);
             let pnpm_exe = prefix.join("node_modules").join("pnpm").join("pnpm.exe");
             std::fs::create_dir_all(pnpm_exe.parent().unwrap()).unwrap();
-            // Generated by npm's cmd-shim 7.0.0 for pnpm.exe.
             let shim = include_str!("fixtures/pnpm-native.cmd")
                 .replace("\r\n", "\n")
                 .replace('\n', line_ending);

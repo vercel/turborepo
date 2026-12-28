@@ -171,7 +171,6 @@ impl ActivationPlan {
         context: ExecutionContext,
         host_tools: &HostTools,
     ) -> Result<Self, Error> {
-        // Before adapter checks, so musl users get the actionable reason.
         if context.musl() {
             return Err(Error::MuslHost);
         }
@@ -192,16 +191,12 @@ impl ActivationPlan {
         {
             return Err(Error::UnsupportedAdapter);
         }
-        // Without the Go workspace flag its declarations are unread, so a
-        // locked Go selection is drift, as in setup, never activated.
         if !sources.ecosystems().go && lock.tools().contains_key(AdapterId::Go.as_str()) {
             return Err(Error::DeclarationDrift);
         }
         sources
             .check_native_coverage(Some(lock))
             .map_err(|_| Error::InvalidLock)?;
-        // Additional-tool entries are projections of the root configuration,
-        // so any difference, including a removed declaration, is drift.
         if !lock
             .matches_native(sources.declarations())
             .map_err(|_| Error::InvalidLock)?
@@ -216,7 +211,6 @@ impl ActivationPlan {
         let version =
             |tool: &Tool| semver::Version::parse(&tool.version).map_err(|_| Error::InvalidLock);
         let mut tools = Vec::new();
-        // Python- and Go-only repositories lock no Node; pnpm still requires it.
         let mut managed_node: Option<NodePlan> = None;
         let host_node = host_tools.get(AdapterId::Node.as_str());
         if let Some(locked_node) = lock.tools().get(AdapterId::Node.as_str()) {
@@ -261,7 +255,6 @@ impl ActivationPlan {
                 tools.push(tool);
             }
         }
-        // A selection holds its tools in ID order.
         let host_python = host_tools.get(AdapterId::Python.as_str());
         if lock.tools().contains_key(AdapterId::Uv.as_str()) {
             let plan = UvPlan::from_lock_with_host(lock, platform, host_python)
@@ -291,14 +284,11 @@ impl ActivationPlan {
                 tools.push(plan.inventory_tool().clone());
             }
         }
-        // A selection holds its tools in id order.
         let host_rust = host_tools.get(AdapterId::Rust.as_str());
         if let Some(tool) = lock.tools().get(AdapterId::Rust.as_str()) {
             if !lock.tools().contains_key(AdapterId::Rustup.as_str()) {
                 return Err(Error::InvalidLock);
             }
-            // Same semantic binding as setup: the exact channel and options
-            // must still satisfy the captured root toolchain file.
             let toolchain = sources.rust_toolchain()?.ok_or(Error::DeclarationDrift)?;
             if !rust_provision::satisfies(&toolchain, tool) {
                 return Err(Error::DeclarationDrift);
@@ -316,8 +306,6 @@ impl ActivationPlan {
         }
         if let Some(locked_go) = lock.tools().get(AdapterId::Go.as_str()) {
             let go_version = GoVersion::parse(&locked_go.version).ok_or(Error::InvalidLock)?;
-            // Matching provenance cannot authorize a release outside the native
-            // minimum or an exact `toolchain` preference.
             if !sources
                 .go_requirements()?
                 .is_some_and(|requirements| requirements.matches_locked(go_version))
@@ -331,9 +319,6 @@ impl ActivationPlan {
                 tools.push(go.inventory_tool().clone());
             }
         }
-        // Declared executables share the managed bin directory with the
-        // built-in exports; their paths stay relative to the full installed
-        // tree, so executable-relative resources keep resolving.
         let artifacts = ArtifactPlan::from_lock(lock, platform).map_err(|error| match error {
             artifact_provision::Error::MissingTarget { .. } => Error::AdditionalTool(error),
             _ => Error::InvalidLock,

@@ -191,7 +191,7 @@ fn missing_to_present_and_unchanged_keep_exact_expectations() {
     let absent = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
     let first = candidate(&absent, "24.0.0");
     assert_eq!(absent.commit(&first).unwrap(), WriteOutcome::Written);
-    assert_conflict(absent.commit(&first)); // Not unchanged: expected absence is stale.
+    assert_conflict(absent.commit(&first));
     let present = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
     assert_eq!(present.previous_lock().unwrap(), &first);
     let before = fs::metadata(root.path().join(LOCK_NAME)).unwrap();
@@ -255,7 +255,7 @@ fn changed_lock_bytes_and_sources_never_overwrite_new_state() {
         match change {
             "lock-whitespace" => {
                 let mut bytes = snapshot.bytes.clone().unwrap();
-                bytes.push(b' '); // Same parsed lock, different exact expected bytes.
+                bytes.push(b' ');
                 fs::write(root.path().join(LOCK_NAME), bytes).unwrap();
             }
             file if CONFIG_FILES.contains(&file) => write_file(root.path(), file,
@@ -285,7 +285,6 @@ fn changed_lock_bytes_and_sources_never_overwrite_new_state() {
         }
         let current = fs::read(root.path().join(LOCK_NAME)).unwrap();
         for version in ["24.0.0", "25.0.0"] {
-            // Even the identical candidate must conflict.
             assert_conflict(snapshot.commit(&candidate(&snapshot, version)));
             assert_eq!(fs::read(root.path().join(LOCK_NAME)).unwrap(), current);
         }
@@ -308,8 +307,6 @@ fn mismatched_candidate_and_extra_adapters_fail_before_storage_init() {
     let extra = Lock::new(document).unwrap();
     assert!(snapshot.commit(&extra).is_err());
     assert!(!root.path().join(".turbo").exists());
-    // An existing extra adapter must not be silently dropped by a native-only
-    // update.
     write_file(root.path(), LOCK_NAME, extra.canonical_bytes().unwrap());
     let snapshot = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
     assert!(snapshot.commit(&candidate(&snapshot, "24.0.0")).is_err());
@@ -485,7 +482,7 @@ fn checked_noop_and_post_publication_never_recapture_foreign_state() {
         Err(StorageError::Conflict)
     ));
     write_file(root.path(), LOCK_NAME, &before);
-    write_file(root.path(), ".nvmrc", ">=24 <30\n\n"); // Same declarations, different original source bytes.
+    write_file(root.path(), ".nvmrc", ">=24 <30\n\n");
     assert!(matches!(
         original.after_publication(&desired),
         Err(StorageError::Conflict)

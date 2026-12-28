@@ -48,10 +48,6 @@ use super::{
 pub const MAX_ALTS: usize = 48;
 const MAX_DEPTH: u32 = 80;
 const MAX_TOKENS: usize = 300_000;
-/// The most literal bytes evaluation grows a value to. A URL is far shorter,
-/// and a chain of replacements or concatenations that keeps growing a literal
-/// (`'a'`, `'a'.replaceAll('a', 'aa')`, ...) is otherwise unbounded: a value
-/// past the limit is unknown instead.
 const MAX_LIT_BYTES: usize = 4096;
 
 /// One alternative: a partially known string.
@@ -536,8 +532,6 @@ impl JsFile {
         out
     }
 
-    /// The `return` expressions of a function body `[a, b)`, skipping nested
-    /// functions.
     fn returns_in(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut k = a;
@@ -592,17 +586,14 @@ impl JsFile {
                 j += 1;
             }
             let pc = self.closer(j)?;
-            // An overload signature or a `declare function` has no body.
             let b = self.body_brace(pc + 1, limit.max(pc + 1))?;
             let c = self.closer(b)?;
             return Some(self.returns_in(b + 1, c));
         }
-        // Arrow: `(params) =>` or `x =>`, optional return type.
         let mut j = match self.kind(k) {
             TokKind::LParen => self.closer(k)? + 1,
             TokKind::Ident => k + 1,
             TokKind::Lt => {
-                // Generic arrow `<T>(...) =>`.
                 let mut j = k;
                 while j < limit && self.kind(j) != TokKind::LParen {
                     j += 1;
@@ -633,7 +624,6 @@ impl JsFile {
         Some(vec![(j + 1, e)])
     }
 
-    /// The first top-level `=` in `[a, b)`.
     fn top_assign(&self, a: usize, b: usize) -> Option<usize> {
         let mut k = a;
         while k < b {
@@ -649,8 +639,6 @@ impl JsFile {
         None
     }
 
-    /// Splits a parameter list at its commas; commas inside type arguments
-    /// (`f?: Fetcher<Data, Key>`) do not split.
     fn split_params(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let (mut s, mut k) = (a, a);
@@ -769,7 +757,6 @@ impl JsFile {
             }
         }
         let name_before = |f: &JsFile, k: usize| -> Option<(String, FnKind)> {
-            // `name = <fn>`, `name: <fn>` (property), `const name = async <fn>`.
             let mut j = k;
             if j > 0 && f.text(j - 1) == "async" {
                 j -= 1;
@@ -799,7 +786,6 @@ impl JsFile {
                     j += 1;
                 }
                 if self.kind(j) == TokKind::Lt {
-                    // Type parameters.
                     let mut d = 0;
                     while j < n {
                         match self.kind(j) {
@@ -840,10 +826,7 @@ impl JsFile {
                     block: true,
                 });
             } else if self.kind(k) == TokKind::Arrow && k > 0 {
-                // `(params): ReturnType =>`: find the `)` before the return type.
                 let mut pe = k - 1;
-                // A plain `(...) =>` or `x =>` (also a property `key: x =>`); else a return
-                // type sits between `)` and `=>`.
                 let return_type_ident = self.kind(pe) == TokKind::Ident
                     && k >= 3
                     && self.kind(k - 2) == TokKind::Colon
@@ -910,7 +893,6 @@ impl JsFile {
                 } else {
                     (k + 1, self.expr_end(k + 1, n))
                 };
-                // Type parameters before the parameter list: `<T,>(x: T) =>`.
                 let mut nstart = pstart;
                 if nstart > 0 && self.kind(nstart - 1) == TokKind::Gt {
                     let mut j = nstart - 1;
@@ -953,7 +935,6 @@ impl JsFile {
                 && self.open_of[k - 1] != u32::MAX
                 && self.kind(self.open_of[k - 1] as usize) == TokKind::LBrace
             {
-                // A method: `name(params) {` in a class body or an object literal.
                 let nm = k - 1;
                 let name = self.text(nm).trim_matches(['"', '\'']).to_string();
                 if matches!(
@@ -1026,10 +1007,6 @@ impl JsFile {
         self.funcs.sort_by_key(|f| f.start);
     }
 
-    /// The body `{` of a function whose parameter list ended before `from`:
-    /// skips a return type annotation, whose object type literals
-    /// (`Promise<{ a: string }>`) are braces too (a type literal's `}` is
-    /// followed by `>`, `|`, `&`, `[` or `,`).
     fn body_brace(&self, from: usize, limit: usize) -> Option<usize> {
         let mut b = from;
         while b < limit {
@@ -1091,7 +1068,6 @@ impl JsFile {
         let mut i = 0;
         while i < n {
             let kw = self.kw(i);
-            // `x = e` / `x += e` in statement position.
             if self.kind(i) == TokKind::Ident
                 && kw == Kw::None
                 && (self.kind(i + 1) == TokKind::Assign
@@ -1116,7 +1092,6 @@ impl JsFile {
                     });
                 }
             }
-            // Imports.
             if kw == Kw::Import && self.toks[i].depth == 0 && self.kind(i + 1) != TokKind::LParen {
                 i = self.index_import(i);
                 continue;
@@ -1136,7 +1111,6 @@ impl JsFile {
             if kw == Kw::Class && self.kind(i + 1) == TokKind::Ident {
                 self.index_class(i);
             }
-            // `x = new C(...)`
             if self.kind(i) == TokKind::Ident
                 && self.kind(i + 1) == TokKind::Assign
                 && self.kw(i + 2) == Kw::New
@@ -1146,7 +1120,6 @@ impl JsFile {
                 let c = self.text(i + 3).to_string();
                 self.var_class.entry(v).or_insert(c);
             }
-            // `x: C` (parameters, fields): a type reference to a class name.
             if self.kind(i) == TokKind::Ident
                 && self.kind(i + 1) == TokKind::Colon
                 && self.kind(i + 2) == TokKind::Ident
@@ -1170,7 +1143,6 @@ impl JsFile {
 
     fn index_import(&mut self, i: usize) -> usize {
         let n = self.toks.len();
-        // Find `from 'm'` or a bare `import 'm'`.
         let mut k = i + 1;
         let mut end = n;
         let mut module = None;
@@ -1251,7 +1223,6 @@ impl JsFile {
 
     fn index_export(&mut self, i: usize) {
         let mut k = i + 1;
-        // `export * from 'm'`, `export * as ns from 'm'`.
         if self.kind(k) == TokKind::Star {
             let (exported, from) = if self.kw(k + 1) == Kw::As {
                 (Some(self.text(k + 2).to_string()), k + 3)
@@ -1317,12 +1288,10 @@ impl JsFile {
                 )
                 && self.text(j) != "async"
             {
-                // `export default name`.
                 self.exports
                     .insert("default".into(), self.text(j).to_string());
                 return;
             }
-            // An anonymous default function: name it `default`.
             let start = k + 1;
             if let Some(fd) = self.funcs.iter_mut().find(|fd| {
                 fd.name.is_none() && (fd.start == start || fd.start == start + 1 || fd.start == j)
@@ -1401,7 +1370,6 @@ impl JsFile {
         });
     }
 
-    /// Bindings of a destructuring pattern `[open, close]`.
     fn destructure(
         &mut self,
         open: usize,
@@ -1490,7 +1458,6 @@ impl JsFile {
                     if a >= e {
                         return;
                     }
-                    // Destructured require: `const { a, b: c } = require('m')`.
                     if self.kind(k) == TokKind::LBrace
                         && self.kw(a) == Kw::Require
                         && self.kind(a + 2) == TokKind::Str
@@ -1525,7 +1492,6 @@ impl JsFile {
                         j += 1;
                     }
                     if self.kind(j) == TokKind::Colon {
-                        // Type annotation.
                         if self.kind(j + 1) == TokKind::Ident
                             && self
                                 .text(j + 1)
@@ -1586,10 +1552,8 @@ impl JsFile {
         }
     }
 
-    /// The legacy per-name indexes of `const NAME = <a..e>`.
     fn index_init(&mut self, name: String, a: usize, e: usize) {
         let n = self.toks.len();
-        // `require('m')`.
         if self.kw(a) == Kw::Require && self.kind(a + 2) == TokKind::Str {
             if let Some(module) = self.str_value(a + 2) {
                 self.imports.push(Import {
@@ -1610,7 +1574,6 @@ impl JsFile {
                 self.var_class.entry(name.clone()).or_insert(c);
             }
         }
-        // `const r = useRouter()` / `const api = axios.create()`.
         let mut c = a;
         if self.kw(c) == Kw::Await {
             c += 1;
@@ -1654,7 +1617,6 @@ impl JsFile {
                 && (fd.start == a
                     || (fd.start == a + 1 && self.text(a) == "async")
                     || (self.kind(a) == TokKind::Lt && fd.start > a && fd.start < e && {
-                        // `<T,>(x) => ...`
                         (a..fd.start).all(|k| self.kind(k) != TokKind::LParen)
                     }))
         })
@@ -1697,8 +1659,6 @@ impl JsFile {
             if at < fd.body.1
                 && let Some(pi) = fd.params.iter().position(|p| p.name == name)
             {
-                // A parameter shadows a binding of the enclosing block, and is shadowed by
-                // one in its own body.
                 consider(
                     2 * (fd.body.1 - fd.start) + 1,
                     Decl::Param {
@@ -1757,8 +1717,6 @@ impl JsFile {
         })
     }
 
-    /// The statement starting at `i`: `(content start, content end, index
-    /// after)`. A block's content is its inside.
     fn stmt_range(&self, i: usize, limit: usize) -> (usize, usize, usize) {
         if self.cond_body(i, limit).is_some() {
             let after = self.stmt_after(i, limit);
@@ -1767,7 +1725,6 @@ impl JsFile {
         self.plain_stmt(i, limit)
     }
 
-    /// The statement starting at `i`, which is not a conditional.
     fn plain_stmt(&self, i: usize, limit: usize) -> (usize, usize, usize) {
         if self.kind(i) == TokKind::LBrace
             && let Some(c) = self.closer(i).filter(|&c| c < limit)
@@ -1805,7 +1762,6 @@ impl JsFile {
         (i, limit, limit)
     }
 
-    /// The body statement of the conditional that starts at `i`.
     fn cond_body(&self, i: usize, limit: usize) -> Option<usize> {
         if self.kw(i) != Kw::If || self.kind(i + 1) != TokKind::LParen {
             return None;
@@ -1813,7 +1769,6 @@ impl JsFile {
         self.closer(i + 1).filter(|&c| c < limit).map(|c| c + 1)
     }
 
-    /// The index after the conditional statement starting at `i`.
     fn stmt_after(&self, i: usize, limit: usize) -> usize {
         let mut else_taken: Vec<bool> = Vec::new();
         let mut cur = i;
@@ -1838,8 +1793,6 @@ impl JsFile {
         }
     }
 
-    /// Whether the statements `[a, b)` always leave the function: the last one
-    /// is a `return` or a `throw`.
     fn exits(&self, a: usize, b: usize) -> bool {
         let mut last = None;
         let mut k = a;
@@ -1940,8 +1893,6 @@ impl JsFile {
                 }
                 TokKind::LBrace => {
                     if let Some(c) = self.closer(k).filter(|&c| c <= b) {
-                        // A method body inside an object literal or class is another
-                        // function.
                         let method = self.funcs.iter().any(|fd| fd.body.0 == k + 1);
                         if !method {
                             guards.push(Guard::Opaque);
@@ -1978,7 +1929,6 @@ impl JsFile {
         };
         let mut j = k + 1;
         while j < c {
-            // Skip modifiers and decorators.
             while j < c
                 && matches!(
                     self.text(j),
@@ -2036,7 +1986,6 @@ impl JsFile {
                 j = b + 1;
                 continue;
             }
-            // Field: `name (: type)? = expr`.
             let mut q2 = q;
             if self.kind(q2) == TokKind::Colon {
                 while q2 < c && !matches!(self.kind(q2), TokKind::Assign | TokKind::Semi) {
@@ -2109,7 +2058,6 @@ impl JsFile {
 
     /// The class whose body contains token `i`.
     pub fn enclosing_class(&self, i: usize) -> Option<&ClassDef> {
-        // Class bodies are recorded through their method bodies.
         self.classes.iter().find(|c| {
             c.bodies.iter().any(|(_, (a, b))| *a <= i && i < *b)
                 || c.fields.iter().any(|(_, (a, b))| *a <= i && i < *b)
@@ -2129,7 +2077,6 @@ impl ImportResolver for crate::common::SimpleResolver {
     }
 }
 
-/// `(importing file id, local name)` → `(declaring file id, local name there)`.
 type DeclMemo = HashMap<(u32, String), Option<(u32, String)>>;
 
 /// A cache of parsed files plus the import resolver.
@@ -2138,8 +2085,6 @@ pub struct Files<'r> {
     pub(crate) fs: &'r turborepo_trace_core::Fsx,
     cache: RefCell<HashMap<PathBuf, Option<Rc<JsFile>>>>,
     by_id: RefCell<Vec<Rc<JsFile>>>,
-    /// `(importing file id, local name)` → `(declaring file id, local name
-    /// there)`.
     decls: RefCell<DeclMemo>,
 }
 
@@ -2265,7 +2210,6 @@ impl<'r> Files<'r> {
             return None;
         }
         if let Some(local) = f.exports.get(name) {
-            // `import { a } from './x'; export { a }`.
             if f.module_binding(local).is_none()
                 && f.module_fn(local).is_none()
                 && f.class(local).is_none()
@@ -2384,11 +2328,8 @@ const MAX_STEPS: u32 = 200_000;
 
 type Memo = HashMap<(u64, u32, usize, Vec<String>), Vec<Tpl>>;
 
-/// Leaf expression `(file id, first token, end token)` → where its value comes
-/// from.
 type SourceMemo = HashMap<(u32, usize, usize), Source>;
 
-/// Binding `(file id, name token)` → the value an update of it sees.
 type Overrides = Vec<((u32, usize), Vec<Tpl>)>;
 
 /// The evaluator.
@@ -2402,27 +2343,18 @@ pub struct Eval<'a, 'r> {
     pub symbolic: bool,
     steps: Rc<Cell<u32>>,
     visiting: Rc<RefCell<Vec<(u32, usize)>>>,
-    /// Values of bindings and parameters per activation: `(frame id, file id,
-    /// token or parameter, field path)`.
     memo: Rc<RefCell<Memo>>,
     frame_ids: Rc<Cell<u64>>,
-    /// Values of bindings while one of their updates (`x = x.replace(..)`) is
-    /// evaluated: the update sees the value so far.
     overrides: Rc<RefCell<Overrides>>,
-    /// Evaluation steps allowed per [`Eval::eval`].
     budget: u32,
-    /// Sources of leaf expressions: `(file id, first token, end token)`.
     srcs: Rc<RefCell<SourceMemo>>,
 }
 
-/// What a piece means for a URL pattern: unknown parts with the same properties
-/// are the same.
 fn piece_class(p: &Piece) -> String {
     match p {
         Piece::Lit(s) => format!("L{s}"),
         Piece::Wild { multi, reason, src } => format!(
             "W{}{}{}{}{}",
-            // Unknown parts supplied from outside the code stay apart from computed ones.
             if src.outside() { src.name() } else { "" },
             u8::from(*multi),
             u8::from(super::urlpat::reason_is_origin(reason)),
@@ -2436,8 +2368,6 @@ fn piece_class(p: &Piece) -> String {
 fn cap(mut v: Vec<Tpl>) -> Vec<Tpl> {
     v.dedup();
     if v.len() > 4 {
-        // Alternatives that differ only in the names of their unknown parts, or after
-        // the start of a query string, are one.
         let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
         v.retain(|t| {
             let mut key = Vec::with_capacity(t.len());
@@ -2481,9 +2411,6 @@ fn wild_from(reason: &str, src: Source) -> Vec<Tpl> {
     vec![vec![Piece::wild_from(reason, src)]]
 }
 
-/// The unknown that stands in for the all-unknown value `v` of `reason`: an
-/// unknown that may hold `/` keeps spanning segments. A wrapper such as a
-/// template interpolation or `String(x)` does not narrow the value it wraps.
 fn unknown_of(reason: &str, v: &[Tpl], src: Source) -> Vec<Tpl> {
     if v.iter()
         .flatten()
@@ -2499,8 +2426,6 @@ fn unknown_of(reason: &str, v: &[Tpl], src: Source) -> Vec<Tpl> {
     }
 }
 
-/// The unknown value that stands in for a value past [`MAX_LIT_BYTES`]. An
-/// unknown of unbounded length may hold `/` anywhere, so it spans segments.
 fn too_large(src: Source) -> Tpl {
     vec![Piece::Wild {
         multi: true,
@@ -2551,7 +2476,6 @@ fn concat(a: &[Tpl], b: &[Tpl]) -> Vec<Tpl> {
     out
 }
 
-/// The literal bytes of an alternative.
 fn lit_bytes(t: &Tpl) -> usize {
     t.iter()
         .map(|p| match p {
@@ -2561,9 +2485,6 @@ fn lit_bytes(t: &Tpl) -> usize {
         .sum()
 }
 
-/// Whether the literal bytes `t` would hold after `hits` replacements of `from`
-/// by `to` stay within [`MAX_LIT_BYTES`]. Checked before anything is allocated:
-/// a chain of replacements that grows a literal doubles its size at every step.
 fn replacement_fits(t: &Tpl, hits: usize, from: &str, to: &str) -> bool {
     let Some(gone) = hits.checked_mul(from.len()) else {
         return false;
@@ -2577,7 +2498,6 @@ fn replacement_fits(t: &Tpl, hits: usize, from: &str, to: &str) -> bool {
         .is_some_and(|n| n <= MAX_LIT_BYTES)
 }
 
-/// The literal text of a fully known alternative.
 fn full_lit(t: &Tpl) -> Option<String> {
     let mut s = String::new();
     for p in t {
@@ -2589,10 +2509,7 @@ fn full_lit(t: &Tpl) -> Option<String> {
     Some(s)
 }
 
-/// Whether the string `t` stands for starts with `s`, if that is decided.
 fn tpl_starts_with(t: &Tpl, s: &str) -> Option<bool> {
-    // A value that starts with an origin (`${process.env.API_URL}/v2/x`,
-    // `${baseUrl}/x`) is an absolute URL: it does not start with a path.
     if s.starts_with('/')
         && let Some(Piece::Wild { reason, .. }) = t
             .iter()
@@ -2621,7 +2538,6 @@ fn tpl_starts_with(t: &Tpl, s: &str) -> Option<bool> {
     }
 }
 
-/// Whether the string `t` stands for ends with `s`, if that is decided.
 fn tpl_ends_with(t: &Tpl, s: &str) -> Option<bool> {
     let mut tail = String::new();
     let mut complete = true;
@@ -2643,8 +2559,6 @@ fn tpl_ends_with(t: &Tpl, s: &str) -> Option<bool> {
     }
 }
 
-/// `t.replace(from, to)` (the first occurrence; every one with `all`). An
-/// occurrence inside an unknown part is not seen.
 fn tpl_replace(t: &Tpl, from: &str, to: &str, all: bool) -> Tpl {
     if from.is_empty() {
         return t.clone();
@@ -2678,8 +2592,6 @@ fn tpl_replace(t: &Tpl, from: &str, to: &str, all: bool) -> Tpl {
     out
 }
 
-/// A placeholder needle with an unknown name: `(prefix, suffix)` of `{${key}}`
-/// or `:${key}`. The prefix is never empty.
 fn placeholder_shape(t: &Tpl) -> Option<(String, String)> {
     match t.as_slice() {
         [Piece::Lit(pre), w, Piece::Lit(suf)] if !matches!(w, Piece::Lit(_)) && !pre.is_empty() => {
@@ -2692,9 +2604,6 @@ fn placeholder_shape(t: &Tpl) -> Option<(String, String)> {
     }
 }
 
-/// Replaces every `<pre>name<suf>` placeholder in the known parts of `t` by an
-/// unknown segment part. Each iteration advances only past a found prefix, so
-/// an empty one matches at every offset and leaves nothing to substitute.
 fn subst_placeholders(t: &Tpl, pre: &str, suf: &str) -> Tpl {
     if pre.is_empty() {
         return t.clone();
@@ -2778,8 +2687,6 @@ enum Prop {
     Shorthand(usize),
 }
 
-/// The property `key` of the object literal opened at `open`: the last
-/// definition, the spread sources, and whether the literal has computed keys.
 fn obj_prop(f: &JsFile, open: usize, key: &str) -> (Option<Prop>, Vec<(usize, usize)>, bool) {
     let mut found = None;
     let mut spreads = Vec::new();
@@ -2888,8 +2795,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         }
     }
 
-    /// Where the value of the leaf expression `[a, b)` comes from
-    /// ([`super::source`]).
     fn src(&self, f: &JsFile, a: usize, b: usize) -> Source {
         if a >= b {
             return Source::Code;
@@ -2903,13 +2808,10 @@ impl<'a, 'r> Eval<'a, 'r> {
         s
     }
 
-    /// The unknown value of the leaf expression `[a, b)`, named `text`.
     fn unk(&self, f: &JsFile, a: usize, b: usize, text: &str) -> Vec<Tpl> {
         wild_from(text, self.src(f, a, b))
     }
 
-    /// The unknown value of `name` (resolved at token `at`) or of its field
-    /// `path`.
     fn unk_name(&self, f: &JsFile, name: &str, at: usize, path: &[String], text: &str) -> Vec<Tpl> {
         wild_from(text, super::source::of_name(self.files, f, name, at, path))
     }
@@ -2937,8 +2839,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         self.field_of_expr(f, a, b, path, 0)
     }
 
-    /// Strips `await`, wrapping parens, and trailing `!` / `as T` / `satisfies
-    /// T`.
     pub(crate) fn strip(&self, f: &JsFile, mut a: usize, mut b: usize) -> (usize, usize) {
         loop {
             if a < b && (f.kw(a) == Kw::Await || f.kw(a) == Kw::Void) {
@@ -2970,7 +2870,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         (a, b)
     }
 
-    /// The top-level `?`, `+`, `||`/`??` and `&&` operators of `[a, b)`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn top_ops(
         &self,
@@ -2991,7 +2890,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                     }
                 }
                 TokKind::Arrow => {
-                    // A function value: its body is not this expression's operators.
                     return (None, Vec::new(), Vec::new(), Vec::new());
                 }
                 TokKind::Question if q.is_none() => q = Some(k),
@@ -3008,7 +2906,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         (q, plus, orr, and)
     }
 
-    /// The `:` of the conditional whose `?` is at `qi`.
     pub(crate) fn ternary_colon(&self, f: &JsFile, qi: usize, b: usize) -> Option<usize> {
         let mut k = qi + 1;
         let mut nest = 0;
@@ -3045,7 +2942,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         if a >= b {
             return wild("");
         }
-        // An immediately invoked function: `(() => { ... })()`.
         if f.kind(a) == TokKind::LParen
             && let Some(c) = f.closer(a)
             && f.kind(c + 1) == TokKind::LParen
@@ -3078,7 +2974,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             return cap(v);
         }
         if let Some(&last) = and.last() {
-            // `cond && value`: the value, or nothing.
             return self.ev(f, last + 1, b, depth + 1);
         }
         if !plus.is_empty() {
@@ -3096,7 +2991,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             return cap(acc);
         }
-        // Literals.
         match f.kind(a) {
             TokKind::Str if b == a + 1 => {
                 return vec![vec![Piece::Lit(f.str_value(a).unwrap_or_default())]];
@@ -3114,7 +3008,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             _ => {}
         }
-        // `new URL(x, base)` / `new URL(x).pathname`.
         if f.kw(a) == Kw::New && f.text(a + 1) == "URL" && f.kind(a + 2) == TokKind::LParen {
             let c = f.closer(a + 2).unwrap_or(b);
             let args = f.split_commas(a + 3, c);
@@ -3128,11 +3021,9 @@ impl<'a, 'r> Eval<'a, 'r> {
                 }
             }
         }
-        // Member / call chains.
         if let Some(v) = self.chain(f, a, b, depth) {
             return v;
         }
-        // Fallback: the shared evaluator.
         let consts = HashMap::new();
         let sc = Scope {
             src: &f.src,
@@ -3148,7 +3039,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         }
     }
 
-    /// `[a, b, c].join('/')`, with an optional `.filter(Boolean)` before.
     fn array_join(&self, f: &Rc<JsFile>, a: usize, b: usize, depth: u32) -> Option<Vec<Tpl>> {
         let c = f.closer(a)?;
         let mut k = c + 1;
@@ -3250,14 +3140,12 @@ impl<'a, 'r> Eval<'a, 'r> {
 
     fn ident(&self, f: &Rc<JsFile>, i: usize, depth: u32) -> Vec<Tpl> {
         let name = f.text(i);
-        // No value: drops out of alternatives (`cond ? url : null` SWR keys).
         if matches!(name, "null" | "undefined") {
             return Vec::new();
         }
         self.ident_field(f, i, name, &[], depth)
     }
 
-    /// The value of `name` (resolved at token `at`), or of its field `path`.
     fn ident_field(
         &self,
         f: &Rc<JsFile>,
@@ -3335,8 +3223,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                     }
                     None => Vec::new(),
                 };
-                // React state holds what its setter is given: unknown parts of the value
-                // come from there too.
                 if super::source::is_state(f, name, bi) && !v.is_empty() {
                     let s = super::source::of_binding(self.files, f, name, bi);
                     for p in v.iter_mut().flatten() {
@@ -3399,7 +3285,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             Some(Decl::Import(ii)) => {
                 let imp = &f.imports[ii];
                 if imp.imported == Imported::Namespace {
-                    // `ns.CONST`.
                     if let Some((first, rest)) = path.split_first()
                         && let Some(g) = self.files.imported_namespace(f, name)
                         && let Some((h, n)) = self.files.resolve_export(&g, first)
@@ -3427,9 +3312,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         }
     }
 
-    /// The value of a parameter (or of its field `path`): the caller's argument
-    /// if the function is active in the environment, else symbolic or
-    /// unknown.
     fn param_value(
         &self,
         f: &Rc<JsFile>,
@@ -3482,11 +3364,9 @@ impl<'a, 'r> Eval<'a, 'r> {
                 if v.is_empty()
                     && let Some((a, b)) = p.default
                 {
-                    // `undefined`: the default value.
                     return self.field_of_expr(f, a, b, path, depth + 1);
                 }
                 if v.is_empty() && !full.is_empty() && x.args.get(p.index as usize).is_none() {
-                    // A field of a missing argument with a whole-parameter default (`opts = {}`).
                     return Vec::new();
                 }
                 return v;
@@ -3506,7 +3386,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         wild_from(&name, src)
     }
 
-    /// The value of the field `path` of the expression `[a, b)`.
     fn field_of_expr(
         &self,
         f: &Rc<JsFile>,
@@ -3603,7 +3482,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                     full.extend_from_slice(path);
                     return self.ident_field(f, a, &links[0].name, &full, depth);
                 }
-                // A field of a call's result: `const { url } = build(path)`.
                 if let Some(links) = self.links(f, a, b)
                     && links.len() == 1
                     && let Some((x, y)) = links[0].args
@@ -3684,7 +3562,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         if f.kind(a) == TokKind::Bang {
             return self.cond(f, a + 1, b, depth + 1).map(|x| !x);
         }
-        // `x === 'lit'`, `x !== 'lit'`.
         let mut k = a;
         while k < b {
             match f.kind(k) {
@@ -3711,7 +3588,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             k += 1;
         }
-        // `x.startsWith('lit')`, `x.endsWith('lit')`.
         if let Some(links) = self.links(f, a, b)
             && links.len() >= 2
             && let Some(last) = links.last()
@@ -3740,7 +3616,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             return res;
         }
-        // Truthiness of a plain name or member: a known non-empty string, or no value.
         if let Some(links) = self.links(f, a, b)
             && links.iter().all(|l| l.args.is_none())
         {
@@ -3788,7 +3663,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         self.fn_results_field(g, fi, &[], depth)
     }
 
-    /// [`Eval::fn_results`] for the field `path` of the results.
     fn fn_results_field(&self, g: &Rc<JsFile>, fi: usize, path: &[String], depth: u32) -> Vec<Tpl> {
         let fd = &g.funcs[fi];
         if !fd.block {
@@ -3866,8 +3740,6 @@ impl<'a, 'r> Eval<'a, 'r> {
         None
     }
 
-    /// Parses `root(.name | ['name'] | (args) | <T> | !)*` over exactly `[a,
-    /// b)`.
     fn links(&self, f: &JsFile, a: usize, b: usize) -> Option<Vec<Link>> {
         if f.kind(a) != TokKind::Ident || f.kw(a) == Kw::New {
             return None;
@@ -3916,14 +3788,12 @@ impl<'a, 'r> Eval<'a, 'r> {
                     }
                     let last = names.last_mut()?;
                     if last.args.is_some() {
-                        // A call of a call result.
                         return None;
                     }
                     last.args = Some((k + 1, c));
                     k = c + 1;
                 }
                 TokKind::Lt => {
-                    // Type arguments before a call.
                     let g = f.type_args_end(k).filter(|&g| g < b)?;
                     k = g + 1;
                 }
@@ -3935,7 +3805,6 @@ impl<'a, 'r> Eval<'a, 'r> {
 
     fn chain(&self, f: &Rc<JsFile>, a: usize, b: usize, depth: u32) -> Option<Vec<Tpl>> {
         let mut names = self.links(f, a, b)?;
-        // Strip trailing `.toString()`, `.pathname`, `.href`.
         while names.len() > 1 {
             let l = names.last()?;
             let strip = matches!(l.name.as_str(), "toString" | "trim" | "valueOf")
@@ -3946,7 +3815,6 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             names.pop();
         }
-        // String methods on the value before them.
         if names.len() >= 2
             && let Some(last) = names.last()
             && let Some((x, y)) = last.args
@@ -3963,7 +3831,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                     let to = (to.len() == 1).then(|| full_lit(&to[0])).flatten();
                     let (p, q) = args[0];
                     if q == p + 1 && f.kind(p) == TokKind::Regex {
-                        // Slash trimming: `/^\//`, `/^\/+/`, `/\/$/`, `/\/+$/`.
                         let re = f.text(p);
                         let re = re.rsplit_once('/').map_or(re, |x| x.0);
                         let lead = matches!(re, "/^\\/" | "/^\\/+" | "/^\\/*");
@@ -3986,9 +3853,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                         return None;
                     }
                     let from = self.ev(f, p, q, depth + 1);
-                    // A placeholder with an unknown name (`{${key}}`, `:${key}`): path
-                    // parameter substitution. Every such placeholder becomes an unknown
-                    // segment part.
                     if let [t] = from.as_slice()
                         && let Some((pre, suf)) = placeholder_shape(t)
                     {
@@ -4007,9 +3871,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                                 .collect(),
                         );
                     }
-                    // A computed replacement: known when the receiver starts with the
-                    // needle (`url.replace('https://host', base)`), unchanged when a fully
-                    // known receiver does not contain it.
                     let to = self.ev(f, args[1].0, args[1].1, depth + 1);
                     let mut out = Vec::new();
                     for t in &recv {
@@ -4066,10 +3927,8 @@ impl<'a, 'r> Eval<'a, 'r> {
         let root_args = &names[0].args;
         if names.len() == 1 {
             let Some(args) = root_args.as_ref() else {
-                // `x.toString()`, `x.href`.
                 return Some(self.ident(f, a, depth));
             };
-            // Pass-through helpers.
             let lower = root.to_ascii_lowercase();
             if matches!(
                 root.as_str(),
@@ -4103,8 +3962,6 @@ impl<'a, 'r> Eval<'a, 'r> {
                     v
                 });
             }
-            // `useMemo(() => value, deps)`, `useCallback(fn, deps)`: the function's
-            // results.
             if matches!(root.as_str(), "useMemo")
                 && let Some((x, y)) = first_arg(&Some(*args))
                 && let Some(fi) = f.fn_at(x, y)
@@ -4133,14 +3990,12 @@ impl<'a, 'r> Eval<'a, 'r> {
             }
             return None;
         }
-        // `this.x(...)` inside a class.
         if root == "this" {
             let cls = f.enclosing_class(a).map(|c| c.name.clone())?;
             let m = &names[1].name;
             if names.len() == 2 {
                 return self.class_method(f, &cls, m, depth);
             }
-            // `this.page.goto` etc. are not values.
             return None;
         }
         if root_args.is_none() {
@@ -4210,14 +4065,12 @@ impl<'a, 'r> Eval<'a, 'r> {
                 _ => {}
             }
         }
-        // `obj.method(...)` on a page object.
         if names.len() == 2
             && let Some(cls) = f.var_class.get(root)
         {
             let m = &names[1].name;
             return self.class_method(f, cls, m, depth);
         }
-        // `X.method()` on a class (static) or a namespace import.
         if names.len() == 2 {
             let m = &names[1].name;
             if let Some(v) = self.class_method(f, root, m, depth) {
@@ -4307,9 +4160,7 @@ pub fn call_sites(f: &JsFile) -> Vec<CallSite> {
         if f.kind(i) != TokKind::LParen || i == 0 {
             continue;
         }
-        // Walk back over `ident(.ident)*` and type args.
         let mut j = i - 1;
-        // `>`, or `>>` / `>>>` closing nested type arguments.
         let closers = |k: usize| -> i32 {
             match f.kind(k) {
                 TokKind::Gt => 1,
@@ -4326,7 +4177,6 @@ pub fn call_sites(f: &JsFile) -> Vec<CallSite> {
         };
         if closers(j) > 0 {
             let mut d = 0;
-            // Brackets inside the type arguments (`<{ a: T[] } | null>`), walking back.
             let mut nest = 0;
             let mut steps = 0;
             loop {
@@ -4370,9 +4220,7 @@ pub fn call_sites(f: &JsFile) -> Vec<CallSite> {
         {
             start -= 2;
         }
-        // A call result receiver (`useRouter().push(`) is not followed here.
         if start >= 1 && matches!(f.kind(start - 1), TokKind::Dot | TokKind::OptChain) {
-            // `x().push(` or `foo.bar().baz(`: record with an unknown receiver.
             let method = f.text(end).to_string();
             out.push(CallSite {
                 module: None,
@@ -4396,7 +4244,6 @@ pub fn call_sites(f: &JsFile) -> Vec<CallSite> {
             k += 2;
         }
         let is_new = start >= 1 && f.kw(start - 1) == Kw::New;
-        // Declarations are not calls.
         if start >= 1
             && (f.kw(start - 1) == Kw::Function
                 || f.kind(start - 1) == TokKind::Ident
@@ -4461,7 +4308,6 @@ mod tests {
     use super::*;
     use crate::common::SimpleResolver;
 
-    /// The value of the argument of the call of `needle` in `code`.
     fn eval_call(code: &str, needle: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
         let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
@@ -4503,7 +4349,6 @@ mod tests {
         assert!(returns(&body).is_empty());
     }
 
-    /// The alternatives of the argument of the first call of `needle`.
     fn alts(path: &str, code: &str, needle: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
         let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
@@ -4525,7 +4370,6 @@ mod tests {
         assert_eq!(full_lit(&v[0]).as_deref(), Some("a-b"));
     }
 
-    /// 64 literal doublings would be 2^64 bytes if the literal were grown.
     #[test]
     fn chained_replacements_stay_unknown() {
         let code = format!(
@@ -4536,8 +4380,6 @@ mod tests {
         assert!(all_unknown(&v), "{v:?}");
     }
 
-    /// Regression: the substitution used to loop forever on a receiver that
-    /// does not begin with an identifier character.
     #[test]
     fn replace_with_a_lone_unknown_interpolation_is_unknown() {
         let v = alts(
@@ -4564,9 +4406,6 @@ mod tests {
         );
     }
 
-    /// 13 literal doublings would be 8192 bytes if the literal were grown. The
-    /// chain is short enough that evaluation reaches `a0` instead of stopping
-    /// at a depth limit, so the assertion is about the size guard.
     #[test]
     fn a_string_wrapper_keeps_an_oversized_value_spanning_segments() {
         let code = format!(

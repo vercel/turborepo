@@ -90,7 +90,6 @@ impl ChildHandle {
         let pty = match PtyHandle::new(child) {
             Ok(pty) => pty,
             Err(err) => {
-                // The handle is not constructed, so clean up the process scope here.
                 scope.kill();
                 return Err(err);
             }

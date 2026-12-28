@@ -17,7 +17,6 @@ use std::{
 
 use turbopath::RelativeUnixPathBuf;
 
-/// Number of completed entries to retain, ranked by hashing duration.
 const TOP_N_COMPLETED: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -34,10 +33,7 @@ pub struct SlowestFile {
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// Files currently being hashed, keyed by the id held by their guard.
     live: HashMap<u64, (RelativeUnixPathBuf, Instant)>,
-    /// Top-N completed files by hashing duration, descending so the cheapest
-    /// (the eviction candidate) is last.
     completed: Vec<(RelativeUnixPathBuf, Duration)>,
 }
 
@@ -88,9 +84,6 @@ impl SlowestFiles {
         };
         let elapsed = started.elapsed();
 
-        // `completed` is kept descending by duration, so the cheapest (the
-        // eviction candidate) is last and can be dropped with an O(1) pop.
-        // Skip entirely if we're full and this file isn't slower than it.
         if inner.completed.len() == TOP_N_COMPLETED {
             match inner.completed.last() {
                 Some((_, min)) if elapsed <= *min => return,
@@ -99,7 +92,6 @@ impl SlowestFiles {
                 }
             }
         }
-        // Insert in the sorted (descending) location.
         let pos = inner.completed.partition_point(|(_, d)| *d > elapsed);
         inner.completed.insert(pos, (path, elapsed));
     }
@@ -126,7 +118,6 @@ impl SlowestFiles {
                 in_flight: false,
             }))
             .collect();
-        // Sort purely by duration.
         files.sort_by_key(|f| Reverse(f.duration));
         files
     }
@@ -173,12 +164,10 @@ mod test {
 
     #[test]
     fn longest_running_in_flight_file_ranks_first() {
-        // A file that has been hashing for a while should outrank a fast
-        // completed one, on duration alone.
         let sf = SlowestFiles::new();
         let _slow = sf.start(p("slow"));
         std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(sf.start(p("fast"))); // completes near-instantly
+        drop(sf.start(p("fast")));
         let snap = sf.snapshot();
         assert_eq!(snap[0].path, p("slow"));
         assert!(snap[0].in_flight);
@@ -186,13 +175,11 @@ mod test {
 
     #[test]
     fn slow_completed_file_outranks_fresh_in_flight() {
-        // A genuinely slow completed file should not be displaced by a small
-        // file that merely happens to be mid-hash at snapshot time.
         let sf = SlowestFiles::new();
         let slow = sf.start(p("slow"));
         std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(slow); // completes with ~20ms recorded
-        let _fresh = sf.start(p("fresh")); // just started, ~0ms elapsed
+        drop(slow);
+        let _fresh = sf.start(p("fresh"));
         let snap = sf.snapshot();
         assert_eq!(snap[0].path, p("slow"));
         assert!(!snap[0].in_flight);

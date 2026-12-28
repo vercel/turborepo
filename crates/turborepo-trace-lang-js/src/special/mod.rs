@@ -95,7 +95,6 @@ pub type FileCase = shared::FileCase<NpmAction>;
 use NpmAction::{OptionalDeps, PackageDir};
 use shared::Action::{Dep, Dir, File, Glob, Lang};
 
-/// How the shared common actions become edges for JS.
 const CASE_CONFIG: CaseConfig = CaseConfig {
     rules: JS_ASSET_RULES,
     dep_kind: RefKind::Require,
@@ -174,7 +173,6 @@ pub const FILE_CASES: &[FileCase] = &[
         suffix: "sharp/lib/index.js",
         actions: &[Lang(OptionalDeps { nested: true })],
     },
-    // sharp >= 0.35 ships its entry points in `dist/`.
     FileCase {
         package: "sharp",
         suffix: "sharp/dist/index.cjs",
@@ -185,8 +183,6 @@ pub const FILE_CASES: &[FileCase] = &[
         suffix: "sharp/dist/index.mjs",
         actions: &[Lang(OptionalDeps { nested: true })],
     },
-    // Ours: better-sqlite3 >= 12 locates its addon itself (`lib/binding.js`): a prebuild
-    // for the platform, else node-gyp's build directories. Older versions use `bindings`.
     FileCase {
         package: "better-sqlite3",
         suffix: "better-sqlite3/lib/binding.js",
@@ -262,9 +258,6 @@ pub const FILE_CASES: &[FileCase] = &[
     },
 ];
 
-/// `bindings`' search locations below the module root (`bindings.js`
-/// `defaults.try`), with `{os}`/`{arch}` for the target and `*` for unknown
-/// parts (Node version, ABI).
 const BINDINGS_DIRS: &[&str] = &[
     "build",
     "build/Debug",
@@ -287,12 +280,10 @@ pub struct Special {
     platform: Platform,
 }
 
-/// nft's `getPackageBase` (see [`PackageBoundary::package_root`]).
 fn package_base(path: &Path) -> Option<PathBuf> {
     PackageBoundary::NODE_MODULES.package_root(path)
 }
 
-/// Expands `{os}`, `{arch}` and `{libc_os}` (`linuxmusl` on musl, else the OS).
 fn subst(s: &str, p: &Platform) -> String {
     let libc_os = if p.libc == Libc::Musl {
         "linuxmusl"
@@ -309,8 +300,6 @@ fn read_json(cx: &ResolveCx<'_>, path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The root directory of the package containing `file`: its `node_modules`
-/// package base, or else the nearest directory with a `package.json`.
 fn module_root(cx: &ResolveCx<'_>, file: &Path) -> Option<PathBuf> {
     if let Some(b) = package_base(file) {
         return Some(b);
@@ -345,7 +334,6 @@ impl Special {
         let Some(root) = module_root(cx, cx.from_path) else {
             return Vec::new();
         };
-        // The loader's own files do not load addons for themselves.
         if root.ends_with(loader) {
             return Vec::new();
         }
@@ -372,7 +360,6 @@ impl Special {
                 globs.extend(["build/Release/*.node".into(), "build/Debug/*.node".into()]);
             }
             _ => {
-                // node-pre-gyp family: the `binary` config in the package's package.json.
                 let package_json = root.join("package.json");
                 match read_json(cx, &package_json).map(|pj| pregyp::module_pattern(&pj, p)) {
                     Some(Ok(m)) => {
@@ -386,7 +373,6 @@ impl Special {
                         globs.push(m.pattern);
                     }
                     no_pattern => {
-                        // No usable `binary` config: search the conventional location.
                         globs.push("lib/binding/*.node".into());
                         partial = Some(match no_pattern {
                             Some(Err(pregyp::NoPattern::TooLarge)) => format!(
@@ -414,7 +400,6 @@ impl Special {
             let Some(found) = JS_ASSET_RULES.glob(&parts, Path::new("/"), cx, keep_all) else {
                 continue;
             };
-            // `*` in eval globs spans directories; the loaders look in exact directories.
             let depth = g.split('/').count();
             let found = self.only_platform(found, |f| {
                 is_node_file(f)
@@ -486,16 +471,12 @@ impl Special {
         out
     }
 
-    /// Where `node-gyp-build` looks: `build/Release`, `build/Debug`, then
-    /// `prebuilds/<os>-<arch>/`.
     fn gyp_build_globs(&self) -> Vec<String> {
         let mut v = vec![
             "build/Release/*.node".into(),
             "build/Debug/*.node".into(),
             format!("prebuilds/{}/*.node", self.platform.os_arch()),
         ];
-        // prebuildify's libc-tagged directories (`prebuilds/linuxglibc-x64`,
-        // `prebuilds/linuxmusl-arm64`), used by `@datadog/pprof` and others.
         let libc = match self.platform.libc {
             Libc::Glibc => Some("glibc"),
             Libc::Musl => Some("musl"),
@@ -511,8 +492,6 @@ impl Special {
         v
     }
 
-    /// Drops matches whose file names are for another platform or libc
-    /// (`node.napi.musl.node` on glibc) or that fail `keep`.
     fn only_platform(&self, mut g: GlobOut, keep: impl Fn(&Path) -> bool) -> GlobOut {
         g.matches.retain(|m| {
             keep(m)
@@ -522,9 +501,6 @@ impl Special {
         g
     }
 
-    /// Installed `optionalDependencies` of the package at `root` that match the
-    /// platform, as package directories (siblings in the same
-    /// `node_modules`, or nested).
     fn optional_dep_dirs(&self, cx: &ResolveCx<'_>, root: &Path, nested: bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for (dir, _) in self.optional_deps_of(cx, root) {
@@ -532,7 +508,6 @@ impl Special {
                 out.push(dir.clone());
             }
             if nested {
-                // nft: resolve(realpath(dir), '..', '..', innerDep).
                 let real = cx.fs.canonicalize(&dir).path;
                 for (inner, _) in self.optional_deps_of(cx, &real) {
                     if !out.contains(&inner) {
@@ -544,10 +519,6 @@ impl Special {
         out
     }
 
-    /// `(dir, name)` of each installed optional dependency of the package at
-    /// `root` whose name matches the platform. Dependencies are looked up
-    /// next to the package (`<root>/../<name>`, scoped roots one level
-    /// higher) and below it.
     fn optional_deps_of(&self, cx: &ResolveCx<'_>, root: &Path) -> Vec<(PathBuf, String)> {
         let Some(pj) = read_json(cx, &root.join("package.json")) else {
             return Vec::new();
@@ -604,7 +575,6 @@ impl Special {
     fn npm_action(&self, pkg: &str, a: &NpmAction, cx: &ResolveCx<'_>, out: &mut Vec<ExtraEdge>) {
         match *a {
             OptionalDeps { nested } => {
-                // The triggering package's root (`<root>/lib/index.js`).
                 let Some(root) = package_base(cx.from_path) else {
                     return;
                 };
@@ -629,12 +599,6 @@ impl Special {
         }
     }
 
-    /// Prisma's generated client (`node_modules/.prisma/client`, or a custom
-    /// `output` directory): a parsed file next to `schema.prisma` and query
-    /// engine files emits the schema and the engines for the target
-    /// platform. Prisma's own code references them with literal
-    /// `path.join(__dirname, ...)` calls, but only for the platform it was
-    /// generated on and behind environment checks.
     fn prisma(&self, cx: &ResolveCx<'_>, out: &mut Vec<ExtraEdge>) {
         let Some(name) = cx.from_path.file_name().and_then(|n| n.to_str()) else {
             return;
@@ -715,7 +679,6 @@ impl Special {
     }
 }
 
-/// An asset-directory edge.
 fn dir_edge(dir: &Path, cx: &ResolveCx<'_>, label: String) -> ExtraEdge {
     JS_ASSET_RULES.dir_edge(dir, cx, label)
 }

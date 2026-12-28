@@ -1,6 +1,3 @@
-//! `cargo test` adapter tests on `fixtures/rust/{basic,registry}`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(feature = "rust")]
 
@@ -91,8 +88,6 @@ fn package_inputs_and_discovery() {
             Target::Path(root.join("app/build.rs"))
         )]
     );
-    // No library yet: adding `src/lib.rs` would link one into every integration
-    // test.
     assert!(p.global.probes.contains(&root.join("app/src/lib.rs")));
     let tests: Vec<_> = p
         .discovery
@@ -130,7 +125,6 @@ fn build_script_without_rerun_if_changed_watches_the_package() {
     assert_eq!(ci.build_memberships[0].pattern, "**");
     assert_eq!(ci.tests, [(TargetKind::Lib, d.join("src/lib.rs"))]);
 
-    // A computed path is uncertain and also falls back to the whole package.
     std::fs::write(
         d.join("build.rs"),
         "fn main() { println!(\"cargo:rerun-if-changed={}\", p); }\n",
@@ -178,7 +172,6 @@ fn dev_dependency_identities_from_cargo_lock() {
             (TargetKind::Bin, "src/cli.rs".to_owned()),
         ]
     );
-    // Identity of a file inside an opaque registry crate.
     let file = root
         .join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/dep-a-0.2.0/src/lib.rs");
     let id = model.identity(&file).unwrap();

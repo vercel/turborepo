@@ -189,8 +189,6 @@ mod tests {
         assert_eq!(first.task, "build");
         assert_ne!(first.package, "pkg");
         assert_ne!(definition.package, "pkg");
-        // Both execution errors share the execution event under the task's
-        // package event.
         assert_eq!(first.id, second.id);
         assert_eq!(first.parent_id.as_ref(), Some(&definition.id));
         assert_eq!(
@@ -198,7 +196,6 @@ mod tests {
             Some(run_parent_id.as_str())
         );
 
-        // Other run events do not become telemetry errors.
         logger.run_event(&RunEvent::TaskStarted {
             task: "pkg#build".to_string(),
         });
@@ -226,7 +223,6 @@ mod tests {
             },
             error: TrackedErrors::UnknownChildExit,
         });
-        // Builders created from a disabled channel stay empty.
         let parent = GenericEventBuilder::new(Telemetry::Disabled);
         assert!(parent.get_id().is_empty());
     }

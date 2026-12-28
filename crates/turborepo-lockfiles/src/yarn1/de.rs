@@ -12,31 +12,16 @@ use nom::{
 use regex::regex;
 use serde_json::Value;
 
-/// A document may nest this many levels. A yarn v1 lockfile nests three
-/// (`entry` -> `dependencies` -> `name "version"`), and the parser recurses a
-/// stack frame per level, so deep enough nesting overflows the thread that
-/// parses it.
 const MAX_DEPTH: usize = 64;
 
-/// Bytes one parsed value costs on top of the bytes it holds. Counting values
-/// says nothing about an entry that carries a half megabyte string, which a
-/// multi-key line duplicates as heavily as a million small ones.
 pub(super) const VALUE_COST: usize = 32;
 
-/// Bytes a document may duplicate per byte of itself. A multi-key line gives
-/// every key on it its own copy of the value, so nesting them duplicates a
-/// subtree once per key per level: two keys over forty levels is a trillion
-/// values out of a few hundred bytes. Duplicating is charged against this
-/// budget, so a document of any size parses in memory proportional to that
-/// size.
 const EXPANSION_BUDGET_FACTOR: usize = 32;
 
 pub(crate) fn parse_syml(input: &str) -> Result<Value, super::Error> {
     let budget = Budget::of(input);
     match all_consuming(property_statements(0, &budget))(input) {
         Ok((_, value)) => Ok(value),
-        // nom reports a refusal as a plain parse failure, so which bound the
-        // document passed is read back from the budget.
         Err(e) => Err(match budget.refusal() {
             Some(Refusal::Nesting) => super::Error::Nests {
                 max_depth: MAX_DEPTH,
@@ -47,8 +32,6 @@ pub(crate) fn parse_syml(input: &str) -> Result<Value, super::Error> {
     }
 }
 
-/// The bound the parser keeps on a document, and the one it passed if it
-/// stopped because of it.
 pub(super) struct Budget {
     limit: usize,
     spent: Cell<usize>,
@@ -57,9 +40,7 @@ pub(super) struct Budget {
 
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
-    /// A value nested [`MAX_DEPTH`] levels deep.
     Nesting,
-    /// More bytes duplicated than the budget allows.
     Expansion { spent: usize, limit: usize },
 }
 
@@ -72,7 +53,6 @@ impl Budget {
         }
     }
 
-    /// False for a value nested [`MAX_DEPTH`] levels deep.
     fn nest(&self, level: usize) -> bool {
         if level < MAX_DEPTH {
             return true;
@@ -81,7 +61,6 @@ impl Budget {
         false
     }
 
-    /// False once `bytes` more duplicated bytes would pass the budget.
     pub(super) fn charge(&self, bytes: usize) -> bool {
         let spent = self.spent.get().saturating_add(bytes);
         self.spent.set(spent);
@@ -106,8 +85,6 @@ impl Budget {
     }
 }
 
-/// Bytes the parsed tree occupies, which is what a multi-key line duplicates
-/// per key.
 fn value_bytes(value: &Value) -> usize {
     match value {
         Value::Object(map) => {
@@ -123,7 +100,6 @@ fn value_bytes(value: &Value) -> usize {
     }
 }
 
-/// The failure every refusal turns into.
 fn too_large<T>(input: &str) -> IResult<&str, T> {
     Err(nom::Err::Failure(nom::error::Error::new(
         input,
@@ -131,7 +107,6 @@ fn too_large<T>(input: &str) -> IResult<&str, T> {
     )))
 }
 
-// Array and map types
 fn item_statements<'a>(
     level: usize,
     budget: &'a Budget,
@@ -186,7 +161,6 @@ fn property_statement<'a>(
                 ),
                 |entry| vec![entry],
             ),
-            // legacy names
             map(
                 preceded(
                     indent(level),
@@ -194,7 +168,6 @@ fn property_statement<'a>(
                 ),
                 |entry| vec![entry],
             ),
-            // legacy prop without colon
             map(
                 preceded(
                     indent(level),
@@ -225,8 +198,6 @@ fn multikey_property_statement<'a>(
         let (i, _) = wrapped_colon(i)?;
         let (i, value) = expression(level, budget)(i)?;
 
-        // Every key past the first gets its own copy of the value, so charge
-        // the bytes those copies take before making them.
         if !budget.charge(
             others
                 .len()
@@ -274,8 +245,6 @@ fn indent(level: usize) -> impl Fn(&str) -> IResult<&str, ()> {
         Ok((i, ()))
     }
 }
-
-// Simple types
 
 fn name(i: &str) -> IResult<&str, String> {
     alt((string, pseudostring))(i)
@@ -329,8 +298,6 @@ fn pseudostring_legacy_inner(i: &str) -> IResult<&str, ()> {
     Ok((i, ()))
 }
 
-// String parsing
-
 fn null(i: &str) -> IResult<&str, &str> {
     tag("null")(i)
 }
@@ -366,7 +333,6 @@ fn syml_chars(i: &str) -> IResult<&str, String> {
     )(i)
 }
 
-// Spaces
 fn blankspace(i: &str) -> IResult<&str, &str> {
     space1(i)
 }
@@ -446,7 +412,6 @@ mod test {
 
     #[test]
     fn refuses_a_document_that_expands_past_its_budget() {
-        // Forty levels of two-key maps is 2^40 values out of under a kilobyte.
         let mut input: String = (0..=40).fold(String::new(), |mut input, level| {
             input.push_str(&" ".repeat(level * 2));
             input.push_str(&format!("k{level}a, k{level}b:\n"));
@@ -463,9 +428,6 @@ mod test {
 
     #[test]
     fn refuses_a_document_that_duplicates_one_long_value() {
-        // A value costs its length, not its shape: one key holding a long
-        // string duplicates the whole string, so a wide enough line over it is
-        // refused even though the document holds few values.
         let keys: Vec<String> = (0..1_000).map(|key| format!("k{key}")).collect();
         let input = format!("{}:\n  name: {}\n", keys.join(", "), "x".repeat(1 << 17));
 
@@ -478,8 +440,6 @@ mod test {
 
     #[test]
     fn refuses_a_document_that_nests_past_its_depth() {
-        // Single-key maps duplicate nothing, so only the depth bound stops
-        // them before the recursion overflows the stack.
         let mut input: String = (0..=MAX_DEPTH).fold(String::new(), |mut input, level| {
             input.push_str(&" ".repeat(level * 2));
             input.push_str(&format!("k{level}:\n"));

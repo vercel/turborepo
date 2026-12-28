@@ -181,9 +181,6 @@ fn cdup_bytes_to_path(raw: Vec<u8>) -> Result<PathBuf, Error> {
     }
 }
 
-/// Resolve a path git printed against `base`, the directory its command ran
-/// in, and normalize it so a caller can compare it with a path of its own that
-/// it normalized the same way.
 pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     if raw.is_empty() {
@@ -198,9 +195,6 @@ pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
     Some(normalize_path(&path))
 }
 
-/// Resolve symlinks and `.`/`..` on the deepest existing ancestor, then append
-/// any still-missing components lexically. A path that does not exist yet then
-/// keeps the same spelling as when it appears, including symlinked parents.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut suffix = Vec::new();
     let mut ancestor = path;

@@ -185,8 +185,6 @@ impl Framework for Pytest {
     }
 }
 
-// ---- Rootdir and config discovery ----
-
 /// Whether `path` is a pytest config file (by name and, for shared files, by
 /// section).
 pub fn is_pytest_config(fs: &Fsx, path: &Path) -> bool {
@@ -201,7 +199,6 @@ pub fn is_pytest_config(fs: &Fsx, path: &Path) -> bool {
     }
 }
 
-/// The pytest section of a config file's text, if present.
 fn section_of(name: &str, text: &str) -> Option<Vec<(String, IniValue)>> {
     match name {
         "pyproject.toml" => {
@@ -245,7 +242,6 @@ pub fn rootdir_for(fs: &Fsx, test: &Path) -> (PathBuf, Option<PathBuf>) {
     (start, None)
 }
 
-/// The default configuration for `rootdir`.
 fn defaults(rootdir: &Path, config: Option<&Path>) -> PytestConfig {
     PytestConfig {
         rootdir: rootdir.to_path_buf(),
@@ -428,15 +424,12 @@ fn uncertainty(
     }
 }
 
-// ---- Inputs ----
-
 /// The [`FrameworkInputs`] of a configuration.
 pub fn inputs_of(fs: &Fsx, cfg: &PytestConfig) -> FrameworkInputs {
     let root = &cfg.rootdir;
     let mut global = GlobalInputs::default();
     if let Some(c) = &cfg.config_file {
         global.config_files.push(c.clone());
-        // A config file of higher precedence created next to this one would replace it.
         let name = c.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let dir = c.parent().unwrap_or(root);
         for n in CONFIG_NAMES.iter().take_while(|n| **n != name) {
@@ -593,7 +586,6 @@ pub fn test_inputs_of(fs: &Fsx, cfg: &PytestConfig, test: &Path, src: &[u8]) -> 
         ..TestInputs::default()
     };
     let test_dir = test.parent().unwrap_or(Path::new("/"));
-    // conftest.py from confcutdir down to the test's directory.
     let mut dirs: Vec<&Path> = Vec::new();
     for d in test_dir.ancestors() {
         dirs.push(d);
@@ -617,7 +609,6 @@ pub fn test_inputs_of(fs: &Fsx, cfg: &PytestConfig, test: &Path, src: &[u8]) -> 
             out.probes.push(c);
         }
     }
-    // Package __init__.py files above the test; the first missing one is a probe.
     let mut d = test_dir;
     loop {
         let init = d.join("__init__.py");
@@ -688,7 +679,6 @@ pub fn pytest_plugins(src: &[u8]) -> (Vec<String>, Option<u32>) {
         if rest.starts_with('=') {
             continue;
         }
-        // The value may continue over following lines until the brackets close.
         let start = text
             .lines()
             .take(lineno)

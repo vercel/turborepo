@@ -3,10 +3,6 @@ use std::{collections::HashSet, sync::Arc};
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     query: String,
-    // We use Rc<str> instead of String here for two reasons:
-    // - Rc for cheap clones since elements in `matches` will always be in `tasks` as well
-    // - Rc<str> implements Borrow<str> meaning we can query a `HashSet<Rc<str>>` using a `&str`
-    // We do not modify the provided task names so we do not need the capabilities of String.
     tasks: Vec<Arc<str>>,
     matches: HashSet<Arc<str>>,
 }

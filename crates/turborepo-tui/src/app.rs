@@ -81,8 +81,6 @@ impl<W> App<W> {
         let pane_cols = size.pane_cols_with_sidebar(preferences.is_task_list_visible());
         let tasks = Tasks::new(pane_rows, pane_cols, tasks, scrollback_len)?;
 
-        // Attempt to load the previous selection. Only a task that is still in
-        // the list can be selected.
         let selected_task = preferences
             .active_task()
             .filter(|active_task| tasks.contains(active_task))
@@ -209,8 +207,6 @@ impl<W> App<W> {
     }
 
     pub(super) fn update_task_selection_pinned_state(&mut self) -> Result<(), Error> {
-        // Preferences assume a pinned state when there is an active task.
-        // This `None` creates "un-pinned-ness" on the next TUI startup.
         self.preferences.set_active_task(None);
         Ok(())
     }
@@ -226,7 +222,6 @@ impl<W> App<W> {
     }
 
     pub(crate) fn get_full_task_mut(&mut self) -> Result<&mut TerminalOutput<W>, Error> {
-        // Clippy is wrong here, we need this to avoid a borrow checker error
         #[allow(clippy::unnecessary_to_owned)]
         let active_task = self.active_task()?.to_owned();
         self.tasks
@@ -272,16 +267,12 @@ impl<W> App<W> {
                     .names_in_displayed_order()
                     .skip(self.selected_index() + 1),
             )
-            .or_else(|| {
-                // Wrap around to first match
-                results.first_match(self.tasks.names_in_displayed_order())
-            })
+            .or_else(|| results.first_match(self.tasks.names_in_displayed_order()))
             .map(str::to_owned);
 
         if let Some(task) = next_task
             && let Some(index) = self.tasks.index_of(&task)
         {
-            // Safe to ignore error as we're in a navigation flow
             let _ = self.select_task_at(index);
         }
     }
@@ -297,16 +288,12 @@ impl<W> App<W> {
                     .rev()
                     .skip(num_rows - self.selected_index()),
             )
-            .or_else(|| {
-                // Wrap around to last match
-                results.first_match(self.tasks.names_in_displayed_order().rev())
-            })
+            .or_else(|| results.first_match(self.tasks.names_in_displayed_order().rev()))
             .map(str::to_owned);
 
         if let Some(task) = prev_task
             && let Some(index) = self.tasks.index_of(&task)
         {
-            // Safe to ignore error as we're in a navigation flow
             let _ = self.select_task_at(index);
         }
     }
@@ -402,7 +389,6 @@ impl<W> App<W> {
         self.log_scroll_momentum.reset();
         let pane_rows = self.size.pane_rows();
         let task = self.get_full_task_mut()?;
-        // Scroll by the height of the terminal pane
         task.scroll_by(direction, usize::from(pane_rows))?;
 
         Ok(())
@@ -410,7 +396,6 @@ impl<W> App<W> {
 
     pub(crate) fn enter_search(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
-        // Ensure task list is visible when searching
         if !self.preferences.is_task_list_visible() {
             self.preferences.set_is_task_list_visible(Some(true));
         }
@@ -419,7 +404,6 @@ impl<W> App<W> {
             previous_selection: self.active_task()?.to_string(),
             results: SearchResults::new(self.tasks.names_in_displayed_order()),
         };
-        // We set scroll as we want to keep the current selection
         self.pin_selection();
         Ok(())
     }
@@ -431,10 +415,7 @@ impl<W> App<W> {
         match prev_focus {
             LayoutSections::Search {
                 previous_selection, ..
-            } if restore_scroll && self.select_task(&previous_selection).is_err() =>
-            // If the task that was selected is no longer in the task list we reset
-            // scrolling.
-            {
+            } if restore_scroll && self.select_task(&previous_selection).is_err() => {
                 self.reset_scroll()
             }
             _ => {}
@@ -500,8 +481,6 @@ impl<W> App<W> {
             return;
         };
 
-        // if currently selected task is in results stay on it
-        // if not we go forward looking for a task in results
         if let Some(result) = results
             .first_match(
                 self.tasks
@@ -533,13 +512,10 @@ impl<W> App<W> {
     #[tracing::instrument(skip(self, output_logs))]
     pub(crate) fn start_task(&mut self, task: &str, output_logs: OutputLogs) -> Result<(), Error> {
         debug!("starting {task}");
-        // Name of currently highlighted task.
-        // We will use this after the order switches.
         let highlighted_task = self.active_task()?.to_string();
 
         self.tasks.start(task, output_logs)?;
 
-        // If user hasn't interacted, keep highlighting top-most task in list.
         self.select_task(&highlighted_task)?;
 
         Ok(())
@@ -553,13 +529,10 @@ impl<W> App<W> {
     #[tracing::instrument(skip(self, result))]
     pub(crate) fn finish_task(&mut self, task: &str, result: TaskResult) -> Result<(), Error> {
         debug!("finishing task {task}");
-        // Name of currently highlighted task.
-        // We will use this after the order switches.
         let highlighted_task = self.active_task()?.to_string();
 
         self.tasks.finish(task, result)?;
 
-        // Find the highlighted task from before the list movement in the new list.
         self.select_task(&highlighted_task)?;
 
         Ok(())
@@ -592,8 +565,6 @@ impl<W> App<W> {
         let (rows, cols) = self.output_size();
         self.tasks.replace(tasks, rows, cols)?;
 
-        // The task the user pinned may have been removed: go back to the top of
-        // the list then.
         if self.selected_task.is_some() && !self.is_task_selection_pinned() {
             trace!("selected task was removed from list");
             self.reset_scroll();
@@ -705,8 +676,6 @@ impl<W> App<W> {
         let output = entry.output_mut();
         output.status = Some(status);
         output.cache_result = Some(result);
-        // Cache hits finish without ever starting, so `StartTask` cannot be
-        // relied on to deliver the output verbosity before persistence.
         output.output_logs = Some(output_logs);
         Ok(())
     }
@@ -757,9 +726,6 @@ impl<W> App<W> {
             self.cancel_selection_drag();
         }
 
-        // Releasing the left button ends a selection wherever the cursor is,
-        // so handle it before any hit-testing. Whatever was selected gets
-        // copied to the clipboard automatically.
         if matches!(
             event.kind,
             crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left)
@@ -783,9 +749,6 @@ impl<W> App<W> {
             };
             self.selection_drag_task = None;
             self.selection_autoscroll = None;
-            // Shift prevents the automatic copy, leaving the selection in
-            // place so the user can still copy it with `c` or dismiss it by
-            // clicking.
             if should_copy {
                 self.copy_selection()?;
             }
@@ -822,8 +785,6 @@ impl<W> App<W> {
         let pane_left_padding = self.size.pane_left_padding_with_sidebar(has_sidebar);
         let pane_rows = self.size.pane_rows();
         debug!("original mouse event: {event:?}, table_width: {table_width}");
-        // Mouse-down events must start in the content. Drags may reach the pane titles
-        // to scroll.
         if event.column >= table_width && (event.row > 0 || is_selection_drag) {
             let selection_scroll = if is_selection_drag && event.row == 0 {
                 Some(Direction::Up)
@@ -833,7 +794,6 @@ impl<W> App<W> {
                 None
             };
             event.row = event.row.saturating_sub(1).min(pane_rows.saturating_sub(1));
-            // Subtract the width of the table and the pane's link-safe left padding.
             event.column = event
                 .column
                 .saturating_sub(table_width.saturating_add(pane_left_padding));
@@ -896,15 +856,12 @@ impl<W> App<W> {
     /// header, the key-binds footer, or empty space below the last task leave
     /// the selection unchanged.
     fn handle_task_list_click(&mut self, clicked_row: u16) {
-        // Row 0 is the table header.
         let Some(row_in_list) = clicked_row.checked_sub(1) else {
             return;
         };
         if row_in_list >= self.size.task_list_visible_task_rows() {
             return;
         }
-        // The table scrolls when tasks overflow the screen, so translate the
-        // clicked row into an index in the full task list.
         let index = self.task_list_scroll.offset() + usize::from(row_in_list);
         if index >= self.tasks.len() {
             return;
@@ -920,7 +877,6 @@ impl<W> App<W> {
             return Ok(());
         };
         super::copy_to_clipboard(&text);
-        // The selection has served its purpose; drop the highlight.
         task.clear_selection()?;
         self.clipboard_notice_expiry = Some(Instant::now() + CLIPBOARD_NOTICE_DURATION);
         Ok(())
@@ -1098,13 +1054,9 @@ mod test {
 
     #[test]
     fn replay_offset_resumes_from_watermark_when_buffer_grows() {
-        // No prior excursion: start from the beginning.
         assert_eq!(replay_offset(0, 10), 0);
-        // Buffer grew past the watermark: resume from the watermark.
         assert_eq!(replay_offset(4, 10), 4);
-        // Buffer unchanged: nothing new to replay.
         assert_eq!(replay_offset(10, 10), 10);
-        // Buffer shrank (logs cleared): replay everything remaining.
         assert_eq!(replay_offset(10, 3), 0);
     }
 
@@ -1136,19 +1088,14 @@ mod test {
         app.start_task("a", OutputLogs::Full)?;
         app.process_output("a", b"hello\r\n")?;
 
-        // First excursion replays all of task "a"'s output and records the
-        // watermark. Task "b" hasn't started, so nothing of it was emitted.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(7));
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(0));
 
-        // More output arrives; the next excursion advances the watermark by
-        // exactly the new bytes (no re-replay of the earlier history).
         app.process_output("a", b"world\r\n")?;
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(14));
 
-        // No new output: the watermark holds steady.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(14));
 
@@ -1185,13 +1132,10 @@ mod test {
         app.process_output("a", b"a-history\r\n")?;
         app.process_output("b", b"b-history\r\n")?;
 
-        // Streaming only task "a" must not advance task "b"'s watermark:
-        // "b"'s bytes never reached the screen.
         app.replay_to_sink(&sink, Some("a"));
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(11));
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(0));
 
-        // A later stream-all excursion still replays task "b"'s full backlog.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(11));
 
@@ -1294,7 +1238,6 @@ mod test {
         );
         app.next();
         app.next();
-        // Start all tasks
         app.start_task("b", OutputLogs::Full)?;
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("c", OutputLogs::Full)?;
@@ -1313,7 +1256,6 @@ mod test {
             "a is second (done), b is last (done)"
         );
 
-        // Restart b
         app.restart_tasks(vec!["b".to_string()])?;
         app.start_task("b", OutputLogs::Full)?;
         assert_eq!(
@@ -1322,7 +1264,6 @@ mod test {
             "b is second (running), c is first (running)"
         );
 
-        // Restart a
         app.restart_tasks(vec!["a".to_string()])?;
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(
@@ -1357,7 +1298,6 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(2), "selected c");
         assert_eq!(app.tasks.name_at(2)?, "c", "selected c");
-        // start c which moves it to "running" which is before "planned"
         app.start_task("c", OutputLogs::Full)?;
         assert_eq!(
             app.task_list_scroll.selected(),
@@ -1372,9 +1312,6 @@ mod test {
             "selection stays on c"
         );
         assert_eq!(app.tasks.name_at(0)?, "c", "selected c");
-        // c
-        // a
-        // b <-
         app.next();
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(2), "selected b");
@@ -1382,9 +1319,6 @@ mod test {
         app.finish_task("a", TaskResult::Success)?;
         assert_eq!(app.task_list_scroll.selected(), Some(1), "b stays selected");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // c <-
-        // b
-        // a
         app.previous();
         app.finish_task("c", TaskResult::Success)?;
         assert_eq!(app.task_list_scroll.selected(), Some(2), "c stays selected");
@@ -1410,17 +1344,14 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(1), "selected b");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // start c which moves it to "running" which is before "planned"
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
         app.insert_stdin("a", Some(Vec::new())).unwrap();
         app.insert_stdin("b", Some(Vec::new())).unwrap();
 
-        // Interact and type "hello"
         app.interact()?;
         app.forward_input(b"hello!").unwrap();
 
-        // Exit interaction and move up
         app.interact()?;
         app.previous();
         app.interact()?;
@@ -1500,7 +1431,6 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(1), "selected b");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // set status for a
         app.set_status(
             "a".to_string(),
             "building".to_string(),
@@ -1535,7 +1465,6 @@ mod test {
             2048,
         );
 
-        // Cache hits finish without ever starting: planned -> finished.
         app.finish_task("a", TaskResult::CacheHit)?;
         assert_eq!(
             app.tasks.get("a").unwrap().state(),
@@ -1544,11 +1473,8 @@ mod test {
             },
             "task should be finished"
         );
-        // Persistence on TUI exit covers finished tasks, so the replayed
-        // logs of a never-started cache hit still land in the terminal.
         assert!(app.tasks.started_names().contains(&"a".to_string()));
 
-        // Unknown tasks remain a hard error.
         assert!(app.finish_task("missing", TaskResult::Success).is_err());
         Ok(())
     }
@@ -1939,7 +1865,6 @@ mod test {
         app.enter_search()?;
         app.search_enter_char('b')?;
         assert_eq!(app.active_task()?, "ab");
-        // Remove selected task ab
         app.update_tasks(vec!["a".into(), "abc".into()])?;
         assert_eq!(app.active_task()?, "abc");
         Ok(())
@@ -1968,7 +1893,6 @@ mod test {
         assert_eq!(app.active_task()?, "ab");
         app.start_task("ab", OutputLogs::Full)?;
         assert_eq!(app.active_task()?, "ab");
-        // Restart ab
         app.restart_tasks(vec!["ab".into()])?;
         assert_eq!(app.active_task()?, "ab");
         Ok(())
@@ -1994,7 +1918,6 @@ mod test {
             2048,
         );
 
-        // Enter search mode and type query
         app.enter_search()?;
         assert!(matches!(app.section_focus, LayoutSections::Search { .. }));
         app.search_enter_char('a')?;
@@ -2002,14 +1925,12 @@ mod test {
         app.search_enter_char('p')?;
         assert_eq!(app.active_task()?, "app-a");
 
-        // Lock the search
         app.lock_search();
         assert!(
             matches!(app.section_focus, LayoutSections::SearchLocked { .. }),
             "search should be locked"
         );
 
-        // Verify we're still on the same task
         assert_eq!(app.active_task()?, "app-a");
 
         Ok(())
@@ -2039,7 +1960,6 @@ mod test {
             2048,
         );
 
-        // Enter search and lock with "app" query
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -2047,7 +1967,6 @@ mod test {
         assert_eq!(app.active_task()?, "app-a");
         app.lock_search();
 
-        // Navigate down should only go to next matching task (app-b)
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -2055,7 +1974,6 @@ mod test {
             "should skip to next matching task"
         );
 
-        // Navigate down again should wrap to first match
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -2063,7 +1981,6 @@ mod test {
             "should wrap around to first matching task"
         );
 
-        // Navigate up should wrap to last match
         app.previous();
         assert_eq!(
             app.active_task()?,
@@ -2071,7 +1988,6 @@ mod test {
             "should wrap to last matching task"
         );
 
-        // Navigate up should go to previous match
         app.previous();
         assert_eq!(app.active_task()?, "app-a");
 
@@ -2102,7 +2018,6 @@ mod test {
             2048,
         );
 
-        // Search for "build" - tasks are sorted alphabetically so build-api comes first
         app.enter_search()?;
         app.search_enter_char('b')?;
         app.search_enter_char('u')?;
@@ -2112,7 +2027,6 @@ mod test {
         assert_eq!(app.active_task()?, "build-api");
         app.lock_search();
 
-        // Navigate through all tasks - should only hit "build" tasks
         let mut visited = vec![app.active_task()?.to_string()];
         app.next();
         visited.push(app.active_task()?.to_string());
@@ -2152,7 +2066,6 @@ mod test {
             2048,
         );
 
-        // Enter search, lock it
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -2163,18 +2076,15 @@ mod test {
             LayoutSections::SearchLocked { .. }
         ));
 
-        // Exit should go back to normal task list
         app.exit_search(false);
         assert!(
             matches!(app.section_focus, LayoutSections::TaskList),
             "should exit to task list"
         );
 
-        // Navigation should now go through all tasks
         app.next();
         app.next();
         app.next();
-        // Starting from app-a, should cycle through app-b, pkg-a, back to app-a
         assert_eq!(app.active_task()?, "app-a");
 
         Ok(())
@@ -2203,7 +2113,6 @@ mod test {
             2048,
         );
 
-        // Search for unique string
         app.enter_search()?;
         app.search_enter_char('u')?;
         app.search_enter_char('n')?;
@@ -2214,7 +2123,6 @@ mod test {
         assert_eq!(app.active_task()?, "unique");
         app.lock_search();
 
-        // Navigate should stay on the same task
         app.next();
         assert_eq!(app.active_task()?, "unique", "should stay on single match");
         app.previous();
@@ -2246,7 +2154,6 @@ mod test {
             2048,
         );
 
-        // Lock search for "app"
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -2254,10 +2161,8 @@ mod test {
         app.lock_search();
         assert_eq!(app.active_task()?, "app-a");
 
-        // Start a task
         app.start_task("app-a", OutputLogs::Full)?;
 
-        // Navigation should still only show "app" tasks
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -2291,13 +2196,11 @@ mod test {
             2048,
         );
 
-        // Search for something that doesn't match anything
         app.enter_search()?;
         app.search_enter_char('x')?;
         app.search_enter_char('y')?;
         app.search_enter_char('z')?;
 
-        // Try to scroll - should not panic or change selection
         let initial_task = app.active_task()?.to_string();
         app.search_scroll(Direction::Down)?;
         assert_eq!(app.active_task()?, initial_task);
@@ -2330,14 +2233,11 @@ mod test {
             2048,
         );
 
-        // Hide the task list
         app.preferences.set_is_task_list_visible(Some(false));
         assert!(!app.preferences.is_task_list_visible());
 
-        // Enter search mode
         app.enter_search()?;
 
-        // Task list should now be visible
         assert!(
             app.preferences.is_task_list_visible(),
             "task list should be visible after entering search"
@@ -2348,9 +2248,6 @@ mod test {
 
     #[test]
     fn test_persist_tasks_called_on_cache_hit_only() -> Result<(), Error> {
-        // This test verifies that persist_tasks works correctly for cached tasks.
-        // When all tasks are cache hits, the TUI terminal is never started,
-        // but persist_tasks should still output the task logs.
         let repo_root_tmp = tempdir().map_err(|source| {
             crate::Error::Io(turbopath::IoError::new(
                 "test_persist_tasks_called_on_cache_hit_only",
@@ -2368,8 +2265,6 @@ mod test {
             2048,
         );
 
-        // Simulate a full cache hit scenario:
-        // 1. Set status as cache hit (this doesn't start the task in running state)
         app.set_status(
             "a".to_string(),
             "cached".to_string(),
@@ -2383,13 +2278,11 @@ mod test {
             OutputLogs::Full,
         )?;
 
-        // 2. Start and finish tasks with CacheHit result
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
         app.finish_task("a", TaskResult::CacheHit)?;
         app.finish_task("b", TaskResult::CacheHit)?;
 
-        // 3. Get the list of started tasks - this should include both tasks
         let tasks_started = app.tasks.started_names();
         assert_eq!(
             tasks_started.len(),
@@ -2399,7 +2292,6 @@ mod test {
         assert!(tasks_started.contains(&"a".to_string()));
         assert!(tasks_started.contains(&"b".to_string()));
 
-        // 4. Verify persist_tasks doesn't error (it writes to the task's output)
         app.persist_tasks().map_err(|source| {
             crate::Error::Io(turbopath::IoError::new(
                 "test_persist_tasks_called_on_cache_hit_only",
@@ -2431,28 +2323,22 @@ mod test {
             2048,
         );
 
-        // Start a task so we have something to interact with
         app.start_task("app-a", OutputLogs::Full)?;
 
-        // Get the task list width when visible
         let table_width_visible = app.size.task_list_width();
         assert!(
             table_width_visible > 0,
             "task list should have non-zero width"
         );
 
-        // Test with sidebar visible - mouse at column 0 should be ignored
-        // because it's within the task list area
         let mouse_event_col_0 = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,
             row: 1,
             modifiers: crossterm::event::KeyModifiers::empty(),
         };
-        // This should not error, and should not crash
         app.handle_mouse(mouse_event_col_0)?;
 
-        // Test with sidebar visible - mouse at column >= table_width should work
         let mouse_event_in_pane = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: table_width_visible,
@@ -2461,11 +2347,9 @@ mod test {
         };
         app.handle_mouse(mouse_event_in_pane)?;
 
-        // Now hide the sidebar using the toggle function (which also resizes terminals)
         app.update_sidebar_toggle();
         assert!(!app.preferences.is_task_list_visible());
 
-        // Verify terminal outputs were resized to full width
         let full_pane_cols = app.size.pane_cols_with_sidebar(false);
         assert!(
             full_pane_cols > table_width_visible as u16,
@@ -2479,19 +2363,14 @@ mod test {
             );
         }
 
-        // With sidebar hidden, mouse at column 0 should now be processed
-        // (it's in the pane area, not the task list)
         let mouse_event_col_0_hidden = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,
             row: 1,
             modifiers: crossterm::event::KeyModifiers::empty(),
         };
-        // This should work without error - previously this would have been
-        // incorrectly ignored because the column check would fail
         app.handle_mouse(mouse_event_col_0_hidden)?;
 
-        // Test dragging at column 5 with sidebar hidden
         let mouse_event_drag_hidden = MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
             column: 5,
@@ -2500,11 +2379,9 @@ mod test {
         };
         app.handle_mouse(mouse_event_drag_hidden)?;
 
-        // Toggle sidebar back to visible
         app.update_sidebar_toggle();
         assert!(app.preferences.is_task_list_visible());
 
-        // Verify terminal outputs were resized back
         let sidebar_pane_cols = app.size.pane_cols_with_sidebar(true);
         for (name, entry) in app.tasks.iter() {
             let (_, cols) = entry.output().size();
@@ -2549,12 +2426,10 @@ mod test {
             modifiers: KeyModifiers::empty(),
         };
 
-        // Row 0 is the header; clicking it leaves the selection alone.
         app.handle_mouse(click(0))?;
         assert_eq!(app.active_task()?, "a");
         assert!(!app.is_task_selection_pinned());
 
-        // Rows 1..=3 map to the three tasks.
         app.handle_mouse(click(2))?;
         assert_eq!(app.active_task()?, "b");
         assert_eq!(app.task_list_scroll.selected(), Some(1));
@@ -2567,12 +2442,9 @@ mod test {
         app.handle_mouse(click(3))?;
         assert_eq!(app.active_task()?, "c");
 
-        // Clicking empty space below the last task leaves the selection alone.
         app.handle_mouse(click(4))?;
         assert_eq!(app.active_task()?, "c");
 
-        // Clicks at or right of the table edge belong to the pane, not the
-        // task list.
         app.start_task("a", OutputLogs::Full)?;
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2598,7 +2470,6 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
-        // 6 rows on screen: header, 3 task rows, 2 footer rows.
         let mut app: App<()> = App::new_for_test(
             6,
             100,
@@ -2615,15 +2486,12 @@ mod test {
             modifiers: KeyModifiers::empty(),
         };
 
-        // Scrolled down two rows, so the first visible task row is task-2.
         *app.task_list_scroll.offset_mut() = 2;
         app.handle_mouse(click(1))?;
         assert_eq!(app.active_task()?, "task-2");
         app.handle_mouse(click(3))?;
         assert_eq!(app.active_task()?, "task-4");
 
-        // Rows 4 and 5 are the key-binds footer; clicking there leaves the
-        // selection alone even though more tasks exist below the fold.
         app.handle_mouse(click(4))?;
         assert_eq!(app.active_task()?, "task-4");
         app.handle_mouse(click(5))?;
@@ -2734,14 +2602,11 @@ mod test {
             pane_column + 4,
             KeyModifiers::empty(),
         ))?;
-        // Releasing the button copies the selection, clears the highlight,
-        // and shows the notice.
         assert!(app.clipboard_notice_expiry.is_some());
         assert!(!app.get_full_task()?.has_selection());
         assert!(!app.get_full_task()?.is_selecting());
         assert!(!app.clear_expired_clipboard_notice());
 
-        // Once the deadline passes the notice clears and requests a rerender.
         app.clipboard_notice_expiry = Some(Instant::now() - Duration::from_millis(1));
         assert!(app.clear_expired_clipboard_notice());
         assert!(app.clipboard_notice_expiry.is_none());
@@ -2797,12 +2662,9 @@ mod test {
             pane_column + 4,
             KeyModifiers::SHIFT,
         ))?;
-        // No automatic copy, but the selection is kept so it can still be
-        // copied with `c`.
         assert!(app.clipboard_notice_expiry.is_none());
         assert!(app.get_full_task()?.has_selection());
 
-        // `c` copies the held selection, then drops the highlight.
         app.copy_selection()?;
         assert!(app.clipboard_notice_expiry.is_some());
         assert!(!app.get_full_task()?.has_selection());
@@ -2851,8 +2713,6 @@ mod test {
         ))?;
         assert!(app.get_full_task()?.is_selecting());
 
-        // The user held shift and released: the terminal swallowed the
-        // shifted release, so the next thing we see is a hover event.
         app.handle_mouse(mouse(MouseEventKind::Moved, pane_column + 4))?;
         assert!(!app.get_full_task()?.is_selecting());
         assert!(app.get_full_task()?.has_selection());
@@ -3212,14 +3072,10 @@ mod test {
             2048,
         );
 
-        // Start task a normally (planned -> running)
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(running(&app), 1);
         assert_eq!(planned(&app), 1);
 
-        // Call start_task again while a is already running. This can happen
-        // when a concurrent watch run sends StartTask for a task that hasn't
-        // been fully stopped yet. Should not error.
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(
             running(&app),
@@ -3249,15 +3105,11 @@ mod test {
             2048,
         );
 
-        // Run task a to completion
         app.start_task("a", OutputLogs::Full)?;
         app.finish_task("a", TaskResult::Success)?;
         assert_eq!(finished(&app), 1);
         assert_eq!(running(&app), 0);
 
-        // Call start_task on the finished task. This happens when a watch
-        // rebuild starts a task that completed in a prior run but wasn't
-        // moved back to planned via restart_tasks. Should move it to running.
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(running(&app), 1, "finished task should move to running");
         assert_eq!(finished(&app), 0, "task should no longer be in finished");
@@ -3328,7 +3180,6 @@ mod test {
         app.lock_search();
         assert_eq!(app.active_task()?, "app-a");
 
-        // Watch update removes the currently selected task while keeping other matches.
         app.update_tasks(vec![
             "app-b".to_string(),
             "app-c".to_string(),

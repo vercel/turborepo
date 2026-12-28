@@ -1,9 +1,3 @@
-//! Playwright configs that come from a factory in a workspace package
-//! (`fixtures/frameworks/playwright-factory`): `defineConfig(__dirname)` of
-//! `@acme/browser-kit/preset`. The factory is followed for Playwright only;
-//! jest and vitest keep treating a package's `defineConfig(x)` as `x`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -41,7 +35,6 @@ fn specs(root: &Path, inputs: &FrameworkInputs) -> Vec<String> {
         .collect()
 }
 
-/// Every uncertainty of the config and its projects.
 fn uncertainties(inputs: &FrameworkInputs) -> Vec<&FrameworkUncertainty> {
     inputs
         .uncertainties
@@ -50,7 +43,6 @@ fn uncertainties(inputs: &FrameworkInputs) -> Vec<&FrameworkUncertainty> {
         .collect()
 }
 
-/// The uncertainties about what decides which files are specs.
 fn discovery_uncertainties(inputs: &FrameworkInputs) -> Vec<&FrameworkUncertainty> {
     uncertainties(inputs)
         .into_iter()
@@ -91,7 +83,6 @@ fn factory_of_a_workspace_package_is_followed() {
     let (inputs, _) =
         playwright::load_config(&new_fs(), &root.join("apps/docs/playwright.config.ts"));
 
-    // The specs are the e2e files; the vitest test is not one.
     assert_eq!(
         specs(&root, &inputs),
         [
@@ -103,10 +94,6 @@ fn factory_of_a_workspace_package_is_followed() {
         discovery_uncertainties(&inputs),
         Vec::<&FrameworkUncertainty>::new()
     );
-    // What is left is what the environment decides elsewhere (`CI`,
-    // `WIDE_VIEWPORT`, the base URL): notes on the factory's files, none on a
-    // field, each one once (the factory is evaluated for the import and again
-    // for the call).
     let all = uncertainties(&inputs);
     for (i, u) in all.iter().enumerate() {
         assert!(!all[..i].contains(u), "twice: {u:?}");
@@ -120,8 +107,6 @@ fn factory_of_a_workspace_package_is_followed() {
         );
     }
 
-    // The factory's projects. `testDir: './'` is the config file's directory. What
-    // the environment decides (`E2E_SUITE`) is united.
     let names: Vec<&str> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["chromium", "firefox", "webkit"]);
     for p in &inputs.projects {
@@ -141,7 +126,6 @@ fn factory_of_a_workspace_package_is_followed() {
         ["**/*.e2e.ts", "**/*.spec.ts"]
     );
 
-    // `join(__dirname, '..', 'src/hooks/start.ts')` is relative to the factory.
     let entries = &inputs.projects[0].global.entries;
     let entry = |role: InputRole| {
         entries
@@ -162,7 +146,6 @@ fn factory_of_a_workspace_package_is_followed() {
         ))
     );
 
-    // The factory and what it imports are inputs of the config.
     assert_eq!(
         files(&root, &inputs),
         [
@@ -186,7 +169,6 @@ fn spread_of_the_factory_result_overrides_fields() {
     for p in &inputs.projects {
         assert_eq!(p.root_dir, root.join("apps/shop/spec"), "{}", p.name);
     }
-    // A project without its own `testMatch` gets the overridden one.
     assert_eq!(inputs.projects[1].name, "firefox");
     assert_eq!(
         globs(&inputs.projects[1].discovery.include),
@@ -212,20 +194,16 @@ fn unknown_test_match_of_a_factory_is_reported() {
     let root = fixture();
     let (inputs, _) =
         playwright::load_config(&new_fs(), &root.join("apps/opaque/playwright.config.ts"));
-    // `testMatch: specPattern(dir)`, a call into an installed package.
     let unc = discovery_uncertainties(&inputs);
     assert_eq!(unc.len(), 1, "{unc:?}");
     assert_eq!(unc[0].field.as_deref(), Some("testMatch"));
     assert!(unc[0].detail.contains("specPattern(dir)"), "{unc:?}");
-    // Not no specs, and not silently: Playwright's default pattern, next to the
-    // report.
     assert_eq!(inputs.projects.len(), 1);
     assert_eq!(
         globs(&inputs.projects[0].discovery.include),
         [DEFAULT_TEST_MATCH]
     );
     assert_eq!(specs(&root, &inputs), ["apps/opaque/app/search.spec.ts"]);
-    // The rest of the factory's config is read.
     assert_eq!(inputs.projects[0].root_dir, root.join("apps/opaque"));
     assert_eq!(
         files(&root, &inputs),
@@ -241,7 +219,6 @@ fn define_config_of_an_installed_package_is_the_identity() {
     let root = fixture();
     let (inputs, _) =
         playwright::load_config(&new_fs(), &root.join("apps/plain/playwright.config.ts"));
-    // `node_modules/@playwright/test` is a real directory there: never evaluated.
     assert_eq!(specs(&root, &inputs), ["apps/plain/e2e/login.e2e.ts"]);
     assert_eq!(uncertainties(&inputs), Vec::<&FrameworkUncertainty>::new());
     assert_eq!(files(&root, &inputs), ["apps/plain/playwright.config.ts"]);
@@ -255,7 +232,6 @@ fn define_config_of_an_installed_package_is_the_identity() {
 #[test]
 fn factory_that_cannot_be_found_is_reported() {
     let root = fixture();
-    // No `node_modules` link: `defineConfig(__dirname)` is `__dirname`, a string.
     let (inputs, _) =
         playwright::load_config(&new_fs(), &root.join("apps/unlinked/playwright.config.ts"));
     let unc = uncertainties(&inputs);
@@ -266,7 +242,6 @@ fn factory_that_cannot_be_found_is_reported() {
     );
 }
 
-/// The config object of `file` and the files read, relative to the fixture.
 fn loaded(root: &Path, file: &str, follow_factories: bool) -> (Vec<String>, Vec<String>, usize) {
     let l = jsconfig::load(
         &new_fs(),
@@ -287,8 +262,6 @@ fn loaded(root: &Path, file: &str, follow_factories: bool) -> (Vec<String>, Vec<
 #[test]
 fn jest_and_vitest_do_not_follow_factories() {
     let root = fixture();
-    // `defineProject(x)` of the workspace package adds `passWithNoTests`. The
-    // default (jest, vitest): the package is not read and the call is `x`.
     assert_eq!(
         loaded(&root, "apps/legacy/jest.config.ts", false),
         (
@@ -297,7 +270,6 @@ fn jest_and_vitest_do_not_follow_factories() {
             0
         )
     );
-    // The opt-in is what makes the difference.
     assert_eq!(
         loaded(&root, "apps/legacy/jest.config.ts", true),
         (
@@ -333,9 +305,6 @@ fn jest_and_vitest_do_not_follow_factories() {
 
 #[test]
 fn workspace_reached_through_a_link_keeps_the_callers_paths() {
-    // A workspace whose root is named through a symlink (`/tmp` on macOS, a linked
-    // checkout): the factory's files are reported under the root as the caller
-    // names it.
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().join("real");
     let write = |p: &str, s: &str| {

@@ -92,8 +92,6 @@ pub(super) struct GoListPackage {
     directory: String,
     #[serde(rename = "Name")]
     name: String,
-    // Keep Go's *Files and *EmbedPatterns families, including ignored sources
-    // and internal/external test inputs, without duplicating its file taxonomy.
     #[serde(flatten)]
     details: HashMap<String, serde_json::Value>,
 }
@@ -110,7 +108,6 @@ pub(super) struct GoListModule {
     pub(super) go_mod_sum: String,
     #[serde(default, rename = "Main")]
     pub(super) main: bool,
-    // Used for membership validation only, never a portable external identity.
     #[serde(rename = "Dir")]
     pub(super) directory: Option<String>,
     #[serde(rename = "Replace")]
@@ -432,8 +429,6 @@ pub(super) fn module_package_inputs(
         COMMAND,
         probe_env,
     )?;
-    // Native inference is optional. Unknown package/source classification must
-    // not cause us to exclude a potentially real input from task hashes.
     if !output.status.success() {
         return Ok((None, None));
     }
@@ -481,9 +476,6 @@ pub(super) fn module_package_inputs(
                         && !value.contains('/')
                         && value.contains(['*', '?', '[', '\\'])
                     {
-                        // Patterns may match a binary that does not exist yet.
-                        // Conservatively preserve both names instead of emulating
-                        // Go's pattern language or trusting only current matches.
                         root_source_inputs = None;
                     } else if let Some(inputs) = &mut root_source_inputs {
                         inputs.insert(value.to_string());
@@ -605,9 +597,6 @@ pub(super) fn module_imports(
 pub(super) fn tracked_source_files(
     repo_root: &AbsoluteSystemPath,
 ) -> Option<HashSet<AbsoluteSystemPathBuf>> {
-    // One read-only index query for the entire workspace, never one per module.
-    // Index membership is stable across missing, restored, or mutated binaries.
-    // If Git/index knowledge is unavailable, retain all potential source inputs.
     let output = Command::new("git")
         .args(["ls-files", "--cached", "-z", "--"])
         .current_dir(repo_root.as_std_path())
@@ -790,8 +779,6 @@ pub(super) fn local_replacement_target(
     let resolved_module = go_mod_edit_json(repo_root, &resolved, probe_env)?;
     let resolved_module_path =
         required_module_path(&resolved_module, &resolved.join_component(GO_MOD))?.to_string();
-    // A matching module name (or a symlinked go.mod) is not proof that
-    // we track the source directory Go actually builds.
     let resolved_directory = resolved.to_realpath()?;
     for module in modules {
         let Some(member_directory) = module.manifest_path.parent() else {
@@ -939,9 +926,6 @@ impl MemberProbe {
         member_dir: &AbsoluteSystemPath,
         probe_env: &ProbeEnv,
     ) -> Self {
-        // File hashing does not follow a member reached through an
-        // in-repository symlink, so its sources would be missing from the
-        // task hash. Infer nothing rather than cache its build.
         let probeable = !member_resolves_elsewhere(repo_root, member_dir);
         let package_inputs = probeable.then(|| module_package_inputs(member_dir, probe_env));
         let imports = match module_imports(member_dir, probe_env) {
@@ -993,10 +977,6 @@ pub(super) fn discover_workspace_with_env(
         None
     };
 
-    // Every member's commands only read that member's directory, so probe them
-    // all at once instead of paying one subprocess round trip per member on
-    // every plan. The loop below still validates members in `go.work` order and
-    // reports the same first error a serial probe would.
     let probes = {
         use rayon::prelude::*;
 
@@ -1311,11 +1291,6 @@ pub(super) fn discover_workspace_with_env(
                 }
             }
             ImportsProbe::Incomplete => {
-                // Without a complete import list, treat every other member as
-                // a source dependency for hashing and affectedness. Input-only
-                // relationships avoid inventing task ordering cycles; large
-                // workspaces route through the workspace aggregate instead of
-                // materializing a quadratic edge set.
                 if member_paths.len() > 64 {
                     let name = GO_WORKSPACE_NAME.to_string();
                     if seen.insert(name.clone()) {

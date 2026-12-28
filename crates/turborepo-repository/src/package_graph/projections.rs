@@ -1,5 +1,3 @@
-//! Typed, consumer-oriented projections of normalized package relationships.
-
 use std::{collections::HashMap, sync::Arc};
 
 use super::PackageName;
@@ -60,7 +58,6 @@ struct RelationshipIndex {
 
 impl RelationshipIndex {
     fn build(repository: &RepositoryKnowledge, relationships: &RelationshipKnowledge) -> Self {
-        // Root is the always-present Turbo task namespace, not PackageNode::Root.
         let mut names = vec![PackageName::Root];
         names.extend(
             repository
@@ -84,9 +81,6 @@ impl RelationshipIndex {
         let mut prune_all = vec![Vec::new(); names.len()];
         let mut prune_production = vec![Vec::new(); names.len()];
 
-        // Peer declarations use package.json names, not graph IDs. Build the
-        // index only when a required peer is encountered. Native namesakes
-        // are never installable JavaScript peers.
         let mut peer_workspaces = None;
         for group in relationships.groups() {
             let Some(source) = lookup_identity(&non_root_lookup, root, group.source()) else {
@@ -101,12 +95,6 @@ impl RelationshipIndex {
             let mut required_peers = Vec::new();
 
             for relationship in group.relationships() {
-                // Existing prune semantics intentionally use the required peer's
-                // declaration name, independently of classification and ordinary
-                // declaration precedence. This retains an authoritative same-name
-                // workspace even when the peer specifier was classified external
-                // or a duplicate dev declaration won the graph projection.
-                // Optional peers are never retained here.
                 if relationship.kind() == (DependencyKind::Peer { optional: false }) {
                     let peers = peer_workspaces.get_or_insert_with(|| {
                         repository
@@ -378,7 +366,6 @@ fn closure_members(adjacency: &Adjacency, seeds: &[ScopeId]) -> Vec<bool> {
     while let Some(current) = stack.pop() {
         for target in &adjacency[current.index()] {
             if !visited[target.index()] {
-                // Mark on enqueue so duplicate paths cannot grow the stack.
                 visited[target.index()] = true;
                 stack.push(*target);
             }
@@ -542,8 +529,6 @@ impl FilteringRelationships {
 pub struct AffectedRelationships(Arc<RelationshipIndex>);
 
 impl AffectedRelationships {
-    /// Extend only this affectedness query with conservative manifest inputs.
-    /// The authoritative relationship index and task ordering remain unchanged.
     pub(crate) fn affected_by_with_inputs(
         &self,
         packages: &[PackageName],
@@ -822,10 +807,6 @@ mod tests {
                         "optional-peer",
                         DependencyKind::Peer { optional: true },
                     ),
-                    // The same-name dev declaration wins graph precedence, but
-                    // production prune still retains the authoritative workspace
-                    // by the required peer's declaration name. Its incompatible
-                    // specifier/classification is intentionally irrelevant.
                     Relationship::new(
                         "required-peer",
                         DependencyKind::Peer { optional: false },

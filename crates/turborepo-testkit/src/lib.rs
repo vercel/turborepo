@@ -81,8 +81,6 @@ macro_rules! check_json_output {
                 );
 
                 let mut query_output: serde_json::Value = serde_json::from_str(&stdout)?;
-                // `turbo query` embeds the CLI version as the first key. Verify
-                // it, then drop it so snapshots stay stable across releases.
                 if $command == "query" {
                     let object = query_output
                         .as_object_mut()

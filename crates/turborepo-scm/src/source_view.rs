@@ -72,17 +72,10 @@ impl SourceView for RepoGitIndex {
     }
 }
 
-/// A [`SourceView`] that answers one package from per-package Git commands.
-///
-/// Selected files and the paths passed to the hashing questions are relative
-/// to the Git root. The view loads its package once, for one select-and-hash
-/// pass; a caller that needs another package builds another view.
 pub(crate) struct GitPackageView<'a> {
     root: &'a AbsoluteSystemPath,
     package: RelativeUnixPathBuf,
-    /// Clean tracked files, keyed by Git-root-relative paths.
     tracked: GitHashes,
-    /// Dirty and untracked paths that must not reuse a recorded hash.
     stale: HashSet<RelativeUnixPathBuf>,
     files: Vec<RelativeUnixPathBuf>,
 }
