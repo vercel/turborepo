@@ -785,6 +785,7 @@ impl RepositoryQuery {
                 base,
                 head,
                 &legacy_packages,
+                &mut HashSet::new(),
             )?;
             project_affected_task_packages(tasks, &legacy_packages, |reason| {
                 self.convert_change_reason(reason)
@@ -833,8 +834,17 @@ impl RepositoryQuery {
         filter: Option<PackagePredicate>,
         task_filter: Option<task::TaskPredicate>,
     ) -> Result<ChangedTasks, Error> {
-        let task_level_results =
-            affected_tasks::calculate_affected_tasks(&self.run, base.clone(), head.clone())?;
+        let affected_packages = self
+            .run
+            .calculate_affected_packages(base.clone(), head.clone())?;
+        let mut spared = HashSet::new();
+        let task_level_results = affected_tasks::calculate_affected_tasks_with_packages(
+            &self.run,
+            base,
+            head,
+            &affected_packages,
+            &mut spared,
+        )?;
         let mut reasons: HashMap<_, _> = task_level_results
             .into_iter()
             .map(|affected| (affected.task_id, affected.reason))
@@ -882,13 +892,19 @@ impl RepositoryQuery {
             }
         }
         if !task_level_affected {
-            let affected_packages: HashSet<_> = self
-                .run
-                .calculate_affected_packages(base, head)?
-                .into_keys()
-                .collect();
+            // Package fallback must not undo the graph's exclusion of an
+            // inferred command or a task reached only through that command.
+            let mut pending: Vec<_> = spared.iter().cloned().collect();
+            while let Some(id) = pending.pop() {
+                for dependent in self.run.task_dependents(&id) {
+                    if !reasons.contains_key(&dependent) && spared.insert(dependent.clone()) {
+                        pending.push(dependent);
+                    }
+                }
+            }
             for task_id in self.run.task_ids().into_iter().filter(|task_id| {
-                affected_packages.contains(&PackageName::from(task_id.package.as_str()))
+                !spared.contains(task_id)
+                    && affected_packages.contains_key(&PackageName::from(task_id.package.as_str()))
             }) {
                 reasons.entry(task_id).or_insert_with(|| {
                     affected_tasks::TaskChangeReason::AllTasksChanged {

@@ -2164,6 +2164,33 @@ fn workspace_tests_follow_source_consumers_across_mixed_edits() {
     assert_eq!(workspace_test_command(dir), code);
     assert!(selected().iter().any(|t| t.starts_with("acme#test")));
 
+    // Mirror a package-level CI query: a native build feeds a separate
+    // command and the workspace test inherits unrelated explicit inputs.
+    fs::write(&app, "fn main() {}\n").unwrap();
+    fs::write(dir.join("turbo.json"), json!({
+        "futureFlags":{"experimentalCargoWorkspaces":true,"experimentalTaskCommand":true},
+        "tasks":{
+            "acme#test":{"tags":["ci"], "inputs":["$TURBO_DEFAULT$", "$TURBO_ROOT$/version.txt"]},
+            "app#verify":{"tags":["ci"],"command":["echo", "verify"],"dependsOn":["lib-a#build"],"inputs":["version.txt"]}
+        }
+    }).to_string()).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, "pub fn value() -> u32 { 1 }\n").unwrap();
+    let prose = selected();
+    assert!(
+        !prose
+            .iter()
+            .any(|t| t.starts_with("acme#test") || t == "app#verify"),
+        "{prose:?}"
+    );
+    fs::write(&lib, "pub fn value() -> u32 { 2 }\n").unwrap();
+    let changed = selected();
+    assert!(changed.iter().any(|t| t == "app#verify"), "{changed:?}");
+    assert!(
+        changed.iter().any(|t| t.starts_with("acme#test")),
+        "{changed:?}"
+    );
+
     // Configured inputs and command overrides are separate contracts, even
     // if the task name happens to match the inferred workspace command.
     fs::write(&app, "fn main() {}\n").unwrap();
