@@ -350,12 +350,7 @@ pub(crate) fn effects(
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.packages.push(PackageChange {
-                        package: *p,
-                        importers: all_first.clone(),
-                        source: c.path.clone(),
-                        reason: "lockfile changed, governance uncertain",
-                    });
+                    fx.unscoped_packages.push(*p);
                 }
             }
             fx.notes.push(format!(
@@ -511,12 +506,7 @@ pub(crate) fn effects(
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.packages.push(PackageChange {
-                        package: *p,
-                        importers: importers.clone(),
-                        source: c.path.clone(),
-                        reason: "lockfile changed, no base",
-                    });
+                    fx.unscoped_packages.push(*p);
                 }
             }
             // With a base revision, the cause is a side that is missing or does not parse.
