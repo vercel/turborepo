@@ -41,8 +41,6 @@ fn runnable() -> Fixture {
     .unwrap();
     fs::write(f.owned.root().join("turbo.json"),
         r#"{"futureFlags":{"experimentalSetup":true},"tasks":{"build":{"cache":false}},"noUpdateNotifier":true}"#).unwrap();
-    // Managed Node trap doubles as a harmless fixture runtime. pnpm's shim must
-    // dispatch through THIS executable; no host language runtime is required.
     let prefix = f.lock["tools"]["node"]["installation"]["artifacts"]
         .as_object()
         .unwrap()
@@ -85,7 +83,6 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
     )
     .unwrap()
     .run_builder_input();
-    // CI exports Remote Cache credentials; these fixtures must stay offline.
     input.opts.api_auth = None;
     input
 }
@@ -273,11 +270,9 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
         .unwrap()
         .is_none()
     );
-    assert!(select(&f).is_err()); // Lock exists, but setup never prepared evidence.
+    assert!(select(&f).is_err());
     assert!(!f.owned.home().join("repos").exists());
     assert!(!f.owned.root().join(".turbo").exists());
-    // A managed lock on a musl host gets musl guidance, not `turbo setup`,
-    // before any user state is read.
     let musl = || {
         use turborepo_platform::{Architecture, OperatingSystem, Platform};
         turborepo_setup::execution_identity::ExecutionContext::new(
@@ -294,7 +289,6 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
     let error = error.err().unwrap().to_string();
     assert!(error.contains("not supported on musl"), "{error}");
     assert!(!error.contains("run turbo setup"), "{error}");
-    // Cargo repositories are no longer refused; they need the same setup.
     fs::write(
         f.owned.root().join("Cargo.toml"),
         "[workspace]\nmembers = []\n",
@@ -316,7 +310,7 @@ fn managed_overrides_do_not_modify_host_environment_and_damage_never_falls_back(
     let before: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
     let tools = select(&f).unwrap().unwrap();
     let environment = tools.revalidate().unwrap();
-    assert_eq!(environment.len(), 1); // PATH only; no unrelated host env exposed.
+    assert_eq!(environment.len(), 1);
     let current = Installed::open(&f.owned).current().unwrap().unwrap();
     fs::remove_file(current.bin.join("pnpm")).unwrap();
     assert!(tools.revalidate().is_err());
@@ -326,7 +320,6 @@ fn managed_overrides_do_not_modify_host_environment_and_damage_never_falls_back(
         before
     );
     assert_eq!(u.hits(), 3);
-    // Explicit setup renders the shims again from the sealed trees.
     f.run(&u, FROZEN).unwrap();
     assert!(!execute(&f, "strict", select(&f).unwrap().unwrap()).is_empty());
     assert_eq!(u.hits(), 3);
@@ -341,7 +334,6 @@ fn guidance_says_whether_setup_repairs_tools_or_updates_the_lock() {
     for ci in [false, true] {
         let drift = Error::Plan(Plan::DeclarationDrift).guidance(ci);
         assert!(drift.starts_with("tool declarations no longer match turbo.lock; "));
-        // CI setup is frozen, so CI is sent back to a local lock update.
         assert_eq!(
             drift.contains("run turbo setup locally and commit the updated turbo.lock"),
             ci
@@ -361,13 +353,11 @@ fn guidance_says_whether_setup_repairs_tools_or_updates_the_lock() {
             let text = error.guidance(ci);
             assert!(text.ends_with(repair) && !text.contains("commit"), "{text}");
         }
-        // Setup rejects an invalid lock too, so it is never the whole answer.
         let invalid = Error::Plan(Plan::InvalidLock).guidance(ci);
         assert!(
             invalid.contains("restore the committed turbo.lock, or delete it and run turbo setup"),
             "{invalid}"
         );
-        // Unsupported inputs keep their own next action.
         assert_eq!(
             Error::Plan(Plan::UnsupportedAdapter).guidance(ci),
             Plan::UnsupportedAdapter.to_string()
@@ -392,8 +382,7 @@ fn deleted_shims_and_declaration_drift_never_download_and_setup_recovers() {
         error.contains("run turbo setup to repair the installation"),
         "{error}"
     );
-    assert_eq!(u.hits(), hits); // Run never downloads.
-    // The recommended setup also works in CI: frozen setup repairs from the lock.
+    assert_eq!(u.hits(), hits);
     f.run(&u, FROZEN).unwrap();
     assert!(select(&f).unwrap().is_some());
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
@@ -404,11 +393,8 @@ fn deleted_shims_and_declaration_drift_never_download_and_setup_recovers() {
         select(&f).err().unwrap(),
         Error::Plan(Plan::DeclarationDrift).guidance(turborepo_ci::is_ci())
     );
-    // Frozen setup refuses the stale lock, matching the CI guidance, while
-    // local setup updates it so the next run is ready instead of looping.
     assert!(f.run(&u, FROZEN).is_err());
     assert_eq!(u.hits(), hits);
-    // Only Node is re-resolved; pnpm keeps its locked bytes.
     let mut routes = super::first_lock::routes(&f, "24.0.0", "10.0.0");
     routes.retain(|(path, _)| path.starts_with("/dist/"));
     let integrity = super::first_lock::base64(&sha2::Sha512::digest(&f.pnpm));
@@ -474,7 +460,6 @@ fn no_lock_task_hashes_never_match_the_same_tools_under_a_committed_lock() {
     let current = Installed::open(&f.owned).current().unwrap().unwrap();
     let selection = current.record.unwrap();
     fs::write(f.owned.root().join("turbo.lock"), selection.bytes()).unwrap();
-    // Setup from that lock records its digest for the same generation.
     let empty = LoopbackServer::new([], |_| {}).unwrap();
     f.run(&empty, NO_LOCK).unwrap();
     assert_eq!(empty.hits(), 0);
@@ -498,13 +483,11 @@ fn no_lock_run_fails_closed_with_clone_local_guidance() {
         match case {
             0 => fs::write(root.join(".nvmrc"), "24.1.0\n").unwrap(),
             1 => fs::remove_dir_all(current.bin.parent().unwrap()).unwrap(),
-            // A record for another directory at this path is not this clone's.
             2 => records().for_each(|record| {
                 let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
                 value["inode"] = json!(0);
                 fs::write(record, value.to_string()).unwrap();
             }),
-            // Removing the clone-local record is the opt-out.
             _ => records().for_each(|record| fs::remove_file(record).unwrap()),
         }
         match select(&f) {

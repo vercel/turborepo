@@ -1,26 +1,16 @@
-//! Structured types for Bun lockfile data.
-//!
-//! This module provides strongly-typed representations of Bun lockfile concepts
-//! to replace error-prone string parsing throughout the codebase.
-
 use std::fmt;
 
-/// Represents a package key in the Bun lockfile's packages section.
-///
-/// Package keys can take several forms:
-/// - Simple: `"lodash"` - top-level package
-/// - Scoped: `"@babel/core"` - scoped package
-/// - Nested: `"parent/dep"` - nested under parent
-/// - ScopedNested: `"@scope/parent/dep"` - nested under scoped parent
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum PackageKey {
-    /// Top-level package (e.g., "lodash")
     Simple(String),
-    /// Scoped package (e.g., "@babel/core")
-    Scoped { scope: String, name: String },
-    /// Nested under parent (e.g., "parent/dep")
-    Nested { parent: String, name: String },
-    /// Nested under scoped parent (e.g., "@scope/parent/dep")
+    Scoped {
+        scope: String,
+        name: String,
+    },
+    Nested {
+        parent: String,
+        name: String,
+    },
     ScopedNested {
         scope: String,
         parent: String,
@@ -29,7 +19,6 @@ pub(crate) enum PackageKey {
 }
 
 impl PackageKey {
-    /// Parse a package key string into its structured form.
     pub(crate) fn parse(s: &str) -> Self {
         let slash_count = s.bytes().filter(|b| *b == b'/').count();
         if s.starts_with('@') && slash_count == 1 {
@@ -63,7 +52,6 @@ impl PackageKey {
         }
     }
 
-    /// Returns the package name component.
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Simple(name) => name,
@@ -73,8 +61,6 @@ impl PackageKey {
         }
     }
 
-    /// Returns true if this key is workspace-prefixed (nested under a workspace
-    /// name).
     #[cfg(test)]
     pub(crate) fn is_workspace_prefixed(
         &self,
@@ -89,23 +75,14 @@ impl PackageKey {
         }
     }
 
-    /// Remove workspace prefix, returning the dealiased key.
-    ///
-    /// For example, `"workspace/package"` becomes `"package"`.
-    /// For `"@babel/workspace/package"` becomes `"package"` (not
-    /// `"@babel/package"`). Returns `None` if this key is not
-    /// workspace-prefixed.
     pub(crate) fn dealias(&self) -> Option<Self> {
         match self {
             Self::Nested { name, .. } => Some(Self::Simple(name.clone())),
-            // For ScopedNested, the scope is part of the workspace name,
-            // so we just return the bare package name
             Self::ScopedNested { name, .. } => Some(Self::Simple(name.clone())),
             _ => None,
         }
     }
 
-    /// Returns the parent component if this is a nested key.
     pub(crate) fn parent(&self) -> Option<String> {
         match self {
             Self::Nested { parent, .. } => Some(parent.clone()),
@@ -114,8 +91,6 @@ impl PackageKey {
         }
     }
 
-    /// Returns true if this key is a valid top-level package name, either a
-    /// non-empty unscoped name or a `@scope/name` with both parts non-empty.
     pub(crate) fn is_top_level(&self) -> bool {
         match self {
             Self::Simple(name) => !name.is_empty() && !name.starts_with('@'),
@@ -137,7 +112,6 @@ fn split_nested_key(s: &str) -> Option<(&str, &str)> {
     Some((&s[..slash_pos], &s[slash_pos + 1..]))
 }
 
-/// End offset of the first package-name segment in `rest`.
 fn segment_end(rest: &str) -> usize {
     if rest.starts_with('@') {
         match rest.find('/') {
@@ -149,7 +123,6 @@ fn segment_end(rest: &str) -> usize {
     }
 }
 
-/// Number of package-name segments in an install key (`@a/b/c` is two).
 pub(super) fn install_depth(key: &str) -> usize {
     if key.is_empty() {
         return 0;
@@ -167,7 +140,6 @@ pub(super) fn install_depth(key: &str) -> usize {
     depth
 }
 
-/// Immediate parent install key as a slice of `key`, or `""` for a root key.
 pub(super) fn install_parent(key: &str) -> &str {
     let mut start = 0;
     let mut i = 0;
@@ -182,7 +154,6 @@ pub(super) fn install_parent(key: &str) -> &str {
     if start == 0 { "" } else { &key[..start - 1] }
 }
 
-/// Install scopes to search from `key`, nearest first, ending at the root.
 pub(super) fn install_ancestors(key: &str) -> Vec<&str> {
     if key.is_empty() {
         return vec![""];
@@ -237,34 +208,36 @@ impl From<String> for PackageKey {
     }
 }
 
-/// Represents a package identifier in the format `name@version` or
-/// `name@protocol:details`.
-///
-/// Package idents can be:
-/// - Registry: `"react@18.0.0"` - npm registry package
-/// - Workspace: `"@repo/ui@workspace:packages/ui"` - workspace package
-/// - Git: `"pkg@git+https://github.com/user/repo"` - git package
-/// - Other protocols: link, file, tarball, root
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PackageIdent {
-    /// Registry package: name@version
-    Registry { name: String, version: String },
-    /// Workspace package: name@workspace:path
-    Workspace { name: String, path: String },
-    /// Git package: name@git+url or name@github:user/repo
+    Registry {
+        name: String,
+        version: String,
+    },
+    Workspace {
+        name: String,
+        path: String,
+    },
     Git {
         name: String,
         url: String,
         rev: Option<String>,
     },
-    /// Link package: name@link:path
-    Link { name: String, path: String },
-    /// File package: name@file:path
-    File { name: String, path: String },
-    /// Tarball package: name@./local.tgz or name@https://host/remote.tgz
-    Tarball { name: String, url: String },
-    /// Root package: name@root:
-    Root { name: String },
+    Link {
+        name: String,
+        path: String,
+    },
+    File {
+        name: String,
+        path: String,
+    },
+    Tarball {
+        name: String,
+        url: String,
+    },
+    Root {
+        name: String,
+    },
 }
 
 /// Split a `name@specifier` ident at the `@` that ends the package name.
@@ -281,10 +254,8 @@ pub(super) fn split_ident(s: &str) -> Option<(&str, &str)> {
 }
 
 impl PackageIdent {
-    /// Parse a package ident string.
     pub(crate) fn parse(s: &str) -> Self {
         if let Some((name, rest)) = split_ident(s) {
-            // Handle workspace protocol
             if let Some(path) = rest.strip_prefix("workspace:") {
                 return Self::Workspace {
                     name: name.to_string(),
@@ -292,7 +263,6 @@ impl PackageIdent {
                 };
             }
 
-            // Handle git protocols
             if rest.starts_with("git+") || rest.starts_with("github:") {
                 return Self::Git {
                     name: name.to_string(),
@@ -301,7 +271,6 @@ impl PackageIdent {
                 };
             }
 
-            // Handle link protocol
             if let Some(path) = rest.strip_prefix("link:") {
                 return Self::Link {
                     name: name.to_string(),
@@ -309,7 +278,6 @@ impl PackageIdent {
                 };
             }
 
-            // Handle file protocol
             if let Some(path) = rest.strip_prefix("file:") {
                 return Self::File {
                     name: name.to_string(),
@@ -327,20 +295,17 @@ impl PackageIdent {
                 };
             }
 
-            // Handle root
             if rest == "root:" || rest.is_empty() && s.ends_with("@root:") {
                 return Self::Root {
                     name: name.to_string(),
                 };
             }
 
-            // Default to registry package
             Self::Registry {
                 name: name.to_string(),
                 version: rest.to_string(),
             }
         } else {
-            // No @ found, treat as simple name with unknown version
             Self::Registry {
                 name: s.to_string(),
                 version: String::new(),
@@ -348,7 +313,6 @@ impl PackageIdent {
         }
     }
 
-    /// Returns the package name.
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Registry { name, .. }
@@ -361,7 +325,6 @@ impl PackageIdent {
         }
     }
 
-    /// Returns the version for registry packages.
     #[cfg(test)]
     pub(crate) fn version(&self) -> Option<&str> {
         match self {
@@ -370,7 +333,6 @@ impl PackageIdent {
         }
     }
 
-    /// Returns the workspace path if this is a workspace ident.
     pub(crate) fn workspace_path(&self) -> Option<&str> {
         match self {
             Self::Workspace { path, .. } => Some(path),
@@ -378,7 +340,6 @@ impl PackageIdent {
         }
     }
 
-    /// Returns true if this is a workspace ident.
     pub(crate) fn is_workspace(&self) -> bool {
         matches!(self, Self::Workspace { .. })
     }
@@ -426,29 +387,16 @@ impl From<String> for PackageIdent {
     }
 }
 
-/// Represents a version specification from package.json dependencies.
-///
-/// Version specs can be:
-/// - Semver: `"^1.0.0"`, `"~2.3.4"`, `">=1.0.0 <2.0.0"`
-/// - Catalog: `"catalog:"` (default) or `"catalog:group"` (named)
-/// - Workspace: workspace path reference
-/// - Tag: `"latest"`, `"next"`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum VersionSpec {
-    /// Semver version or range
     Semver(String),
-    /// Catalog reference: None = default catalog, Some(name) = named catalog
     Catalog { catalog: Option<String> },
-    /// Workspace path
     Workspace(String),
-    /// Tag (e.g., "latest", "next")
     Tag(String),
 }
 
 impl VersionSpec {
-    /// Parse a version spec string.
     pub(crate) fn parse(s: &str) -> Self {
-        // Handle catalog references
         if let Some(rest) = s.strip_prefix("catalog:") {
             return Self::Catalog {
                 catalog: if rest.is_empty() {
@@ -459,7 +407,6 @@ impl VersionSpec {
             };
         }
 
-        // Check if it looks like a semver version
         if s.starts_with('^')
             || s.starts_with('~')
             || s.starts_with('=')
@@ -470,26 +417,21 @@ impl VersionSpec {
             return Self::Semver(s.to_string());
         }
 
-        // Check for workspace path (contains slash but not a URL)
         if s.contains('/') && !s.contains(':') {
             return Self::Workspace(s.to_string());
         }
 
-        // Check for known tags
         if matches!(s, "latest" | "next" | "canary" | "beta" | "alpha") {
             return Self::Tag(s.to_string());
         }
 
-        // Default to semver for anything else
         Self::Semver(s.to_string())
     }
 
-    /// Returns true if this is a catalog reference.
     pub(crate) fn is_catalog(&self) -> bool {
         matches!(self, Self::Catalog { .. })
     }
 
-    /// Returns the catalog name if this is a catalog reference.
     #[cfg(test)]
     pub(crate) fn catalog_name(&self) -> Option<&str> {
         match self {
@@ -498,7 +440,6 @@ impl VersionSpec {
         }
     }
 
-    /// Returns the workspace path if this is a workspace reference.
     pub(crate) fn workspace_path(&self) -> Option<&str> {
         match self {
             Self::Workspace(path) => Some(path),
@@ -506,7 +447,6 @@ impl VersionSpec {
         }
     }
 
-    /// Returns true if this is a workspace reference.
     #[cfg(test)]
     pub(crate) fn is_workspace(&self) -> bool {
         matches!(self, Self::Workspace(_))
@@ -660,8 +600,6 @@ mod tests {
             Some(PackageKey::Simple("package".to_string()))
         );
 
-        // For ScopedNested, the scope is part of the workspace name,
-        // so dealiasing returns just the package name
         let key = PackageKey::parse("@scope/workspace/package");
         assert_eq!(
             key.dealias(),

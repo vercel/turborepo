@@ -25,7 +25,6 @@ pub enum Error {
     WorkspacePackageOutsideRepo(String),
 }
 
-// WorkspaceGlobs is suitable for finding package.json files via globwalk
 #[derive(Clone)]
 pub struct WorkspaceGlobs {
     directory_matcher: Matcher,
@@ -60,7 +59,6 @@ impl fmt::Debug for WorkspaceGlobs {
 
 impl PartialEq for WorkspaceGlobs {
     fn eq(&self, other: &Self) -> bool {
-        // Use the literals for comparison, not the compiled globs
         self.raw_inclusions == other.raw_inclusions && self.raw_exclusions == other.raw_exclusions
     }
 }
@@ -227,7 +225,6 @@ mod test {
                 );
             }
         }
-        // Repeated globstars are normalized before compilation.
         WorkspaceGlobs::new(vec!["packages/**/**"], vec![]).unwrap();
         WorkspaceGlobs::new(vec![], vec!["packages/**/**"]).unwrap();
     }
@@ -373,9 +370,6 @@ mod test {
         );
     }
 
-    // Regression tests for https://github.com/vercel/turborepo/issues/2517
-    // Workspace packages behind symlinked directories must be discovered by
-    // get_package_jsons().
     #[cfg(unix)]
     mod symlink_workspace_discovery {
         use std::collections::HashSet;
@@ -389,11 +383,9 @@ mod test {
             let tmp = tempfile::TempDir::with_prefix("ws-symlink").unwrap();
             let root = tmp.path();
 
-            // Real package
             std::fs::create_dir_all(root.join("apps/web")).unwrap();
             std::fs::write(root.join("apps/web/package.json"), r#"{"name": "web"}"#).unwrap();
 
-            // Symlinked package: widgets/widget-a -> ../submodules/widget-a
             std::fs::create_dir_all(root.join("submodules/widget-a")).unwrap();
             std::fs::write(
                 root.join("submodules/widget-a/package.json"),
@@ -429,7 +421,6 @@ mod test {
             let tmp = tempfile::TempDir::with_prefix("ws-symlink-dstar").unwrap();
             let root = tmp.path();
 
-            // Symlinked nested package
             std::fs::create_dir_all(root.join("external/nested/deep-pkg")).unwrap();
             std::fs::write(
                 root.join("external/nested/deep-pkg/package.json"),

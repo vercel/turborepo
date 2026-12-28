@@ -12,10 +12,6 @@ use crate::{
     wait_for_success,
 };
 
-/// Sorted list of (path, hash) pairs from `git ls-tree`. Uses a `Vec` instead
-/// of `BTreeMap` because git output is already sorted by pathname, giving us
-/// free insertion order with better cache locality for the `partition_point`
-/// range lookups performed in `RepoGitIndex::get_package_hashes`.
 pub(crate) type SortedGitHashes = Vec<(RelativeUnixPathBuf, OidHash)>;
 
 pub(crate) struct GitPathList {
@@ -133,7 +129,6 @@ fn read_null_terminated_paths_with_unsupported<R: Read>(
         })?
         != 0
     {
-        // Trim trailing null
         if buffer.last() == Some(&b'\0') {
             buffer.pop();
         }
@@ -174,7 +169,6 @@ fn nom_parse_ls_tree(i: &[u8]) -> nom::IResult<&[u8], LsTreeEntry<'_>> {
     let (i, hash) = nom::bytes::complete::take(40usize)(i)?;
     let (i, _) = nom::bytes::complete::take(1usize)(i)?;
     let (i, filename) = nom::bytes::complete::is_not("\0")(i)?;
-    // We explicitly support a missing terminator
     let (i, _) = nom::combinator::opt(nom::bytes::complete::tag(b"\0"))(i)?;
     Ok((i, LsTreeEntry { filename, hash }))
 }
@@ -204,12 +198,10 @@ mod tests {
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // missing nul byte
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tpackage.json",
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // We aren't attempting to use octal escapes here, it just looks like it
                 #[allow(clippy::octal_escapes)]
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\t\000100644 blob \
                  e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\"\000100644 blob \

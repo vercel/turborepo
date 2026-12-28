@@ -9,13 +9,11 @@ pub(crate) fn message(text: &str) -> Result<(), UpdateNotifierError> {
     let size = Term::stdout().size_checked();
     let lines: Vec<&str> = text.split('\n').map(|line| line.trim()).collect();
 
-    // get the display width of each line so we can center it within the box later
     let lines_display_width = lines
         .iter()
         .map(|line| measure_text_width(line))
         .collect::<Vec<_>>();
 
-    // find the longest line to determine layout
     let longest_line = lines_display_width
         .iter()
         .max()
@@ -23,7 +21,6 @@ pub(crate) fn message(text: &str) -> Result<(), UpdateNotifierError> {
         .unwrap_or_default();
     let full_message_width = longest_line + DEFAULT_PADDING;
 
-    // create a curried render function to reduce verbosity when calling
     let render_at_layout = |layout: utils::Layout, width: usize| {
         utils::render_message(
             layout,
@@ -34,9 +31,7 @@ pub(crate) fn message(text: &str) -> Result<(), UpdateNotifierError> {
         )
     };
 
-    // render differently depending on viewport
     if let Some((_, num_cols)) = size {
-        // if possible, pad this value slightly
         let term_width = if num_cols > 2 {
             usize::from(num_cols) - 2
         } else {

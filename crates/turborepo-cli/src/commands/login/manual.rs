@@ -33,19 +33,15 @@ pub(crate) async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Er
         .then(ManualLoginOptions::default)
         .unwrap_or_else(|| ManualLoginOptions::from(base.api_client_opts()));
     let mut api_client = base.api_client()?;
-    // fill in the missing information via prompts
     let ResolvedManualLoginOptions {
         api_url,
         team_identifier,
         token,
     } = manual_login_opts.resolve()?;
-    // Check credentials
     api_client.with_base_url(api_url);
     let token = Token::new(token);
     check_credentials(&api_client, &token, &team_identifier).await?;
-    // update global config with token (manual login has no OAuth token set)
     write_token(token, None)?;
-    // ensure api url & team id/slug are present in turbo.json
     let turbo_json_path = base.root_turbo_json_path()?;
     write_remote(&turbo_json_path, api_client.base_url(), team_identifier)?;
     Ok(())
@@ -54,13 +50,10 @@ pub(crate) async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Er
 impl<'a> From<&'a APIClientOpts> for ManualLoginOptions<'a> {
     fn from(value: &'a APIClientOpts) -> Self {
         let api_url = Some(value.api_url.as_str())
-            // We ignore the default value for api_url
             .filter(|api_url| *api_url != crate::config::ResolvedConfig::default().api_url());
         let team_id = value.team_id.as_deref().map(TeamIdentifier::Id);
         let team_slug = value.team_slug.as_deref().map(TeamIdentifier::Slug);
         let team_identifier = team_id.or(team_slug);
-        // We always ask for a token even if one is present as the user probably wants a
-        // new token when they run `turbo login`.
         let token = None;
         ManualLoginOptions {
             api_url,
@@ -96,7 +89,6 @@ impl ManualLoginOptions<'_> {
             Some(TeamIdentifier::Id(id)) => TeamIdentifier::Id(id.to_string()),
             Some(TeamIdentifier::Slug(slug)) => TeamIdentifier::Slug(slug.to_string()),
             None => {
-                // figure out
                 let ask_for_team_id = dialoguer::Select::new()
                     .with_prompt("How do you want to specify your team?")
                     .items(["id", "slug"])

@@ -32,22 +32,15 @@ pub struct RepositoryIgnore {
 
 struct RepositoryState {
     ignore: IgnoreSnapshot,
-    /// Paths git tracks, relative to the Turbo root, and the directories that
-    /// hold them.
     tracked: HashSet<PathBuf>,
     tracked_ancestors: HashSet<PathBuf>,
     control_paths: HashSet<PathBuf>,
     derived_controls: HashSet<PathBuf>,
 }
 
-/// Where git reports the files that decide which ignore rules apply. Writing to
-/// one of them is an event the watcher turns into a refresh.
 #[derive(Clone)]
 struct GitContext {
     index: Option<PathBuf>,
-    /// Config files can change core.excludesFile and core.worktree. They are
-    /// also useful controls in linked worktrees, where the administrative
-    /// directory is outside the worktree.
     config: HashSet<PathBuf>,
 }
 
@@ -116,11 +109,6 @@ impl RepositoryIgnore {
         Ok((previous_controls, changed))
     }
 
-    /// Classify one event's paths and refresh the snapshot when they touch
-    /// ignore rules or their controls.
-    ///
-    /// The new snapshot loads on a blocking thread and is installed here on
-    /// the awaiting event loop.
     pub(crate) async fn refresh_for_event(
         &self,
         paths: &[PathBuf],
@@ -243,8 +231,6 @@ impl WatchIgnore for RepositoryIgnore {
 
 impl RepositoryState {
     fn load(root: &Path, git: Option<&GitCli>) -> Self {
-        // Re-discovering the snapshot makes an explicit refresh observe changes
-        // to core.excludesFile and core.worktree.
         let ignore = IgnoreSnapshot::load_with(git, root, |global_exclude| {
             global_exclude_is_watchable(root, global_exclude)
         });
@@ -320,10 +306,6 @@ impl GitContext {
         paths
     }
 
-    /// Control paths that only matter through state a refresh re-derives: the
-    /// index through the tracked set, and the config files through the ignore
-    /// sources they name. Comparing the refreshed state is exact, so a write
-    /// that leaves it alone is not a reason to invalidate consumers.
     fn derived_controls(&self) -> HashSet<PathBuf> {
         let mut paths = self.config.clone();
         paths.extend(self.index.iter().cloned());
@@ -331,9 +313,6 @@ impl GitContext {
     }
 }
 
-/// The watcher can only honor a global excludes file whose changes it can
-/// observe. The macOS backend cannot watch a file on another device, so rules
-/// it holds would stop applying with no event to say so.
 fn global_exclude_is_watchable(root: &Path, global_exclude: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -964,9 +943,6 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        // A temporary directory can sit behind a symlink, and every located
-        // path is normalized, so give the child one canonical spelling and a
-        // separate symlinked spelling for XDG_CONFIG_HOME.
         let root = fs::canonicalize(temp.path()).unwrap();
         let repo = root.join("repo");
         fs::create_dir_all(&repo).unwrap();

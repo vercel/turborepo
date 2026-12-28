@@ -41,10 +41,6 @@ fn managed_run_requirement(
     root: &AbsoluteSystemPath,
     ui: ColorConfig,
 ) -> Result<Option<turborepo_shim::capabilities::Requirement>, cli::Error> {
-    // Without a root lock, or a `turbo setup --no-lock` selection in its
-    // place, the repository is unmanaged: keep existing routing, including
-    // a local CLI's own argument diagnostics. Unreadable inventory is left
-    // to managed selection to report.
     let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
     if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
@@ -57,8 +53,6 @@ fn managed_run_requirement(
         Ok(Some(args)) => args,
         Ok(None) => return Ok(None),
         Err(_) => {
-            // Never hand unparseable arguments to an unvalidated local CLI.
-            // Args::new reports them exactly like the normal CLI, then exits.
             cli::Args::new(words);
             unreachable!("Args::new exits for arguments that fail to parse");
         }
@@ -193,7 +187,6 @@ fn read_no_update_notifier_from_turbo_json(
 
 fn set_miette_hook(color_config: ColorConfig) {
     if color_config.should_strip_ansi() {
-        // Let's not crash just because we failed to set up the hook
         let _ = miette::set_hook(Box::new(|_| {
             Box::new(
                 miette::MietteHandlerOpts::new()
@@ -241,8 +234,6 @@ fn try_check_for_updates(env: &Env, update: &UpdateCheck) {
 /// turbo kills it and everything it started: on Unix this process becomes it,
 /// and on Windows it runs in a kill-on-close job object.
 fn hand_off(command: std::process::Command, kind: HandOffKind) -> Result<i32, Error> {
-    // On Unix, turbo's spawner returns only if the other turbo cannot start:
-    // this process became it, so signals, Ctrl+C, and the status are its own.
     let exit_status = turborepo_process::hand_off(command)
         .map_err(|error| Error::Shim(kind.process_error(error)))?;
     Ok(exit_status.code().unwrap_or_else(|| {
@@ -275,8 +266,6 @@ pub(crate) fn run(
     env: &Env,
     invocation: Invocation<'_>,
 ) -> Result<i32, Error> {
-    // The startup arguments come from the one scan of the command line, so
-    // verbosity and color are read from the same grammar the CLI parses with.
     let invocation_dir = AbsoluteSystemPathBuf::cwd().map_err(turborepo_shim::Error::from)?;
     let args = ShimArgs::new(
         invocation_dir,
@@ -286,8 +275,6 @@ pub(crate) fn run(
     )
     .map_err(turborepo_shim::Error::from)?;
 
-    // Setup and the shell hook must not write profiles, even for help or
-    // rejected task-only flags.
     let is_global = invocation.is_global_command();
     #[cfg(feature = "heap-dhat")]
     if !is_global && let Some(heap_profile_file) = args.heap_profile_file() {
@@ -304,8 +291,6 @@ pub(crate) fn run(
     let color_config = args.color_config();
     let subscriber = TurboSubscriber::new_with_verbosity(args.verbosity, &color_config);
 
-    // Enable chrome tracing as early as possible so that repo inference,
-    // config resolution, and CLI parsing are all captured in profiles.
     if !is_global && let Some((ref file_path, include_args)) = args.profile_file_and_include_args()
     {
         let _ = subscriber.enable_chrome_tracing(file_path, include_args);
@@ -313,10 +298,6 @@ pub(crate) fn run(
 
     let _span = tracing::info_span!("shim_run").entered();
 
-    // Resolve the config-directory overrides once, before anything reads them,
-    // and install the resolved value process-wide instead of normalizing the
-    // environment in two places. Spawned CLIs get the same value through an
-    // explicit `Command::env`.
     let config_dirs = ConfigDirs::resolve();
     config_dirs.clone().install();
     set_miette_hook(color_config);
@@ -330,7 +311,6 @@ pub(crate) fn run(
             Err(PlanError::Cli(error)) => return Err(Error::Cli(error)),
         };
 
-    // The update notice must print before a hand-off replaces this process.
     if let Some(update_check) = plan.update_check() {
         try_check_for_updates(env, update_check);
     }
@@ -344,8 +324,6 @@ pub(crate) fn run(
             update_check: _,
         } => {
             if let Some(invocation_dir) = invocation_dir {
-                // cli::run checks for this env var, rather than an arg, so that we can support
-                // calling old versions without passing unknown flags.
                 #[allow(clippy::disallowed_methods)]
                 unsafe {
                     std::env::set_var(
@@ -675,9 +653,6 @@ mod tests {
         }
         ; "verbosity equals 3"
     )]
-    // `--verbosity` wins over `-v` because the CLI's own `Verbosity` says so,
-    // so the subscription that renders a parse error reads the same level the
-    // parse did. The shim used to read whichever spelling came last.
     #[test_case(
         &["turbo", "--verbosity=3", "-vv"],
         ExpectedArgs {
@@ -736,8 +711,6 @@ mod tests {
         }
         ; "check for update"
     )]
-    // The grammar drops a value attached to a switch, so it reads the switch as
-    // set, and the word travels on for the parse that rejects it.
     #[test_case(
         &["turbo", "--check-for-update=true"],
         ExpectedArgs {
@@ -861,7 +834,6 @@ mod tests {
                 &["turbo", "run", "build", "--anon-profile=anon.trace"],
                 Some(("anon.trace".to_string(), false)),
             ),
-            // After `--` it belongs to the tasks.
             (
                 &["turbo", "run", "build", "--", "--profile=out.trace"],
                 None,
@@ -892,14 +864,11 @@ mod tests {
     fn fallback_rejects_invalid_global_configuration_placement() {
         let tmp = TempDir::new().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        // `global` without `futureFlags.globalConfiguration` is invalid.
         root.join_component("turbo.json")
             .create_with_contents(r#"{"global": {"noUpdateNotifier": true}}"#)
             .unwrap();
         assert!(!read_no_update_notifier_from_turbo_json(&root, None));
 
-        // Top-level `noUpdateNotifier` with `futureFlags.globalConfiguration` is
-        // invalid.
         root.join_component("turbo.json")
             .create_with_contents(
                 r#"{
@@ -932,8 +901,6 @@ mod tests {
         ]);
         assert!(!super::no_update_notifier(&env_override, &root, None));
 
-        // Break the global config file so the pipeline errors and falls back to
-        // reading root turbo.json via RootConfig.
         let global_dir = config_dir.join_component("turborepo");
         global_dir.create_dir_all().unwrap();
         global_dir

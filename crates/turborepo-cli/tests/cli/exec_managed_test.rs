@@ -106,7 +106,6 @@ impl Repo {
         )
         .unwrap();
         assert_eq!(code, 0);
-        // Host tools of the same name would leave a marker if exec fell back.
         let host = owned.home().join("host-bin");
         fs::create_dir(&host).unwrap();
         symlink(which::which("git").unwrap(), host.join("git")).unwrap();
@@ -191,7 +190,6 @@ fn print_env_json_is_the_environment_exec_gives_the_program() {
     for (key, value) in &printed {
         assert_eq!(seen.get(key), Some(value), "{key}");
     }
-    // `bin` is the repository's stable link to the same environment.
     let (output, _) = repo.exec("", &["exec", "--print-env=bin"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let bin = String::from_utf8(output.stdout).unwrap();
@@ -202,7 +200,6 @@ fn print_env_json_is_the_environment_exec_gives_the_program() {
         Path::new(bin.trim_end()).canonicalize().unwrap(),
         first.canonicalize().unwrap()
     );
-    // Printing never installs, downloads or runs a managed tool.
     assert_eq!(repo.state(), before);
     assert_eq!(repo.upstream.hits(), hits);
     assert!(!repo.owned.home().join("host-ran").exists());
@@ -233,7 +230,6 @@ fn exec_runs_managed_tools_from_root_nested_and_cwd_without_installing() {
         assert!(in_store(&repo, lines[1]), "{}", lines[1]);
         assert_eq!(&lines[2..], ["a b", "", "--", "--cwd", "*"]);
     }
-    // Managed pnpm dispatches through the managed Node runtime.
     let (output, record) = repo.exec("apps/web", &["exec", "--", "pnpm", "--version"]);
     assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
     let lines: Vec<_> = record.lines().collect();
@@ -440,7 +436,6 @@ esac
                     let mut process =
                         CapturedProcess::spawn(&mut command(&repo, &launcher, entry, &words));
                     process.track_task(wait_for(&home.join("ready")));
-                    // Let the npm wrapper finish starting before signaling.
                     thread::sleep(Duration::from_millis(200));
                     let target = Pid::from_raw(process.child.id() as i32);
                     if group {
@@ -448,7 +443,6 @@ esac
                     } else {
                         kill(target, signal).unwrap();
                     }
-                    // finish() also waits until the managed command itself is gone.
                     let output = process.finish(TIMEOUT);
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     assert_eq!(
@@ -498,7 +492,6 @@ esac
                 let pid = wait_for(&home.join("ready"));
                 process.track_task(pid);
                 let entrypoint = process.child.id() as i32;
-                // The wrapper is a Node parent; its native turbo became the command.
                 let exec = match entry {
                     Entrypoint::NpmWrapper => parent(pid),
                     _ => pid,
@@ -506,7 +499,6 @@ esac
                 let case = format!("{entry:?} handoff={handoff}");
                 assert_eq!(exec, entrypoint, "{case}: exec is not the command");
                 kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
-                // finish() also waits until the managed command itself is gone.
                 let output = process.finish(TIMEOUT);
                 assert_eq!(output.status.signal(), Some(9), "{case}");
                 assert_eq!(take(&home.join("signals")), "", "{case}");

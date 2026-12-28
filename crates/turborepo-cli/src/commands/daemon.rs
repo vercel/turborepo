@@ -204,7 +204,6 @@ pub(crate) async fn daemon_server(
         &paths.log_folder,
         &paths.log_file,
     )) {
-        // error here is not fatal, just log it
         tracing::error!("failed to set file logger: {}", e);
     }
 

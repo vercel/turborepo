@@ -133,8 +133,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Generate the JSON Schema for turbo.json (both root and workspace schemas)
 fn generate_schema() -> RootSchema {
-    // Generate schema for RawTurboJson which is the complete turbo.json structure
-    // This includes both root-level and workspace-level configurations
     let mut schema = schema_for!(RawTurboJson);
 
     // Add allowComments and allowTrailingCommas to the root schema
@@ -160,7 +158,6 @@ fn generate_typescript() -> String {
 fn write_output(content: &str, path: Option<&PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     match path {
         Some(path) => {
-            // Ensure parent directory exists
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -179,7 +176,6 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let existing = fs::read_to_string(path)?;
     let generated = serde_json::to_string_pretty(&generate_schema())?;
 
-    // Normalize both for comparison (parse and re-serialize)
     let existing_value: serde_json::Value = serde_json::from_str(&existing)?;
     let generated_value: serde_json::Value = serde_json::from_str(&generated)?;
 
@@ -202,7 +198,6 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
     let existing = fs::read_to_string(path)?;
     let generated = generate_typescript();
 
-    // Simple string comparison (could be smarter about whitespace)
     if existing.trim() == generated.trim() {
         turborepo_stdio::stderrln!("TypeScript verification passed: {}", path.display());
         Ok(true)
@@ -380,8 +375,6 @@ mod cli_tests {
             object_definitions.insert(name.clone());
             let schema_keys = properties.keys().cloned().collect::<BTreeSet<_>>();
             let ts_keys = match name.as_str() {
-                // Boundary `tags` are root-only, so the workspace interface
-                // omits them while the root interface extends it with `tags`.
                 "BoundariesConfig" => {
                     let workspace_keys = typescript_keys("BoundariesConfig", &interfaces);
                     let expected_workspace_keys = schema_keys
@@ -396,8 +389,6 @@ mod cli_tests {
                     );
                     typescript_keys("RootBoundariesConfig", &interfaces)
                 }
-                // TypeScript narrows the structured input by mode, while the
-                // schema keeps one shared object shape.
                 "StructuredInput" => ["StartupInput", "JitInput", "DependencyOutputsInput"]
                     .into_iter()
                     .flat_map(|interface| typescript_keys(interface, &interfaces))

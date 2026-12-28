@@ -1,23 +1,3 @@
-//! Extraction of cross-file facts ([`crate::xfile::facts`]) with the engine in
-//! symbolic mode ([`super::sym`]).
-//!
-//! One pass over the syntax tree of a file collects:
-//!
-//! - its import declarations, and for every imported binding whether the file
-//!   uses it other than by calling it (an escape);
-//! - re-exports, and the values of its own exports;
-//! - every call whose callee is an imported binding, a hole or the result of
-//!   such a call, with the values of the arguments;
-//! - the sites that kept a parameter-origin record, and the resolved sites that
-//!   read a lookup table with a key that depends on holes, as expressions over
-//!   holes;
-//! - lookup tables and how they are read;
-//! - for every function those expressions mention: how its callers are known.
-//!
-//! Everything is an over-approximation of what the file can do: a use that is
-//! not recognized as a direct call is an escape, a value that cannot be
-//! evaluated is unknown.
-
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use oxc_allocator::Allocator;
@@ -45,44 +25,25 @@ use crate::{
     },
 };
 
-/// A site of the recognizer that the value-flow pass evaluated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SiteIn {
     pub kind: RefKind,
     pub rule: BaseRule,
-    /// The expression whose value the site uses.
     pub expr: CoreSpan,
-    /// `expr` only marks where the expression starts.
     pub open_end: bool,
-    /// `expr` is a call asked about as a load ([`super::Ask::Load`]): its value
-    /// is not the value of an expression other files could supply, so it is
-    /// no sink.
     pub load: bool,
-    /// The span of the site's uncertainty record.
     pub arg_span: CoreSpan,
-    /// The span of the site's references.
     pub span: CoreSpan,
-    /// The site kept a record whose value other files decide (origin parameter,
-    /// call or imported binding).
     pub param: bool,
 }
 
-/// Calls recorded per file.
 const MAX_CALLS: usize = 20_000;
-/// Functions described per file.
 const MAX_FNS: usize = 2_000;
-/// Nodes of one expression.
 const MAX_X: usize = 4_000;
-/// Nodes of a callee named next to a read ([`X::Changed`]).
 const MAX_CALLEE_X: usize = 24;
-/// Distinct calls a value is handed to before it counts as handed to unknown
-/// code: more than this is not worth tracking in full.
 const MAX_HANDOFFS: usize = 16;
-/// Nodes of the value of `module.exports` (a route table is one big literal).
 const MAX_EXPORT_X: usize = 60_000;
 
-/// The facts of a file, or `None` when it cannot be analyzed (it does not
-/// parse, is too large or too deeply nested, or uses `eval` / `with`).
 pub(crate) fn extract(
     src: &[u8],
     dialect: Dialect,
@@ -145,7 +106,6 @@ fn analyze(
             exported: false,
         };
         if !cx.index() {
-            // `eval` and `with` can rebind anything.
             return None;
         }
         let facts = cx.eng.facts();
@@ -154,9 +114,6 @@ fn analyze(
             any: facts.writes_any_prop(),
             arrays: facts.array_mutation(),
         };
-        // Every call is evaluated before any value is described: a value handed to a
-        // callee can be changed by it, which is part of the description of every read
-        // through that value.
         cx.eval_calls();
         cx.imports_and_exports();
         cx.record_unrecorded();
@@ -169,22 +126,16 @@ fn analyze(
     None
 }
 
-/// What a site's expression is.
 enum Target<'a> {
     Arg(&'a Argument<'a>),
     Expr(&'a Expression<'a>),
     New(&'a NewExpression<'a>),
 }
 
-/// How a reference uses a binding.
 enum Use {
-    /// The callee of a call or `new` (through the member path, for namespaces).
     Call,
-    /// A value: the binding itself (empty path) or a member of it.
     Value(Option<String>),
-    /// Exported under this name.
     Export(String),
-    /// A type position.
     Type,
 }
 
@@ -192,55 +143,27 @@ struct Cx<'a, 's> {
     eng: Engine<'a, 's>,
     lines: LineIndex,
     out: FileFacts,
-    /// Functions by the offset where they start.
     fns: HashMap<u32, (FnRef<'a>, NodeId)>,
-    /// Class symbols with the class's constructor (`None`: the implicit one).
     classes: HashMap<SymbolId, Option<u32>>,
-    /// Imported bindings: index into `out.imports` and the export path
-    /// (`default`, a name, `*`).
     imports: HashMap<SymbolId, (usize, String)>,
-    /// Site expressions by start offset.
     targets: HashMap<u32, Target<'a>>,
-    /// Expression nodes already converted.
     memo: HashMap<u32, (X, usize)>,
-    /// Nodes the expression being converted may still take ([`Cx::value`]).
     room: usize,
-    /// The file has `import` / `export` syntax.
     module: bool,
-    /// The calls of the file with their values ([`Cx::eval_calls`]), described
-    /// later ([`Cx::calls`]).
     pending: Vec<Pending<'a>>,
-    /// Callees of calls that are not recorded although they start at an
-    /// imported binding.
     unrecorded: Vec<&'a Expression<'a>>,
-    /// The calls (start offsets) that are recorded ([`Pending::record`]).
     recorded: HashSet<u32>,
-    /// The file has more calls than are recorded.
     calls_overflow: bool,
-    /// Nodes handed to a recorded call: `(index into pending, argument
-    /// position)`, at most [`MAX_HANDOFFS`] entries; more moves the node to
-    /// [`Cx::taint_unknown`].
     taints: HashMap<u32, Vec<(usize, u32)>>,
-    /// Nodes handed to code that is not described.
     taint_unknown: HashSet<u32>,
-    /// Handoffs gathered from [`Cx::taints`] and [`Cx::taint_unknown`], by the
-    /// function of the parameter ([`Cx::handoffs`]).
     handoff_index: Option<HashMap<u32, Vec<RawHandoff>>>,
-    /// The callees of pending calls as expressions.
     callee_memo: HashMap<usize, X>,
     callee_busy: Vec<usize>,
-    /// The value being described is an export: every container in it is
-    /// reachable by other code of the file (through `module.exports`),
-    /// whatever its own trust says.
     exported: bool,
 }
 
-/// A parameter with the pending calls it is handed to (index, argument
-/// position) and whether it is also handed to code that is not described, or
-/// to more calls than are tracked.
 type RawHandoff = (u32, Vec<(usize, u32)>, bool);
 
-/// The slot of the parameter `param` in `raw`, adding it when missing.
 fn raw_slot(raw: &mut Vec<RawHandoff>, param: u32) -> usize {
     match raw.iter().position(|r| r.0 == param) {
         Some(i) => i,
@@ -251,15 +174,11 @@ fn raw_slot(raw: &mut Vec<RawHandoff>, param: u32) -> usize {
     }
 }
 
-/// What a pending call calls.
 enum PCallee<'a> {
-    /// The constructor of a class of the file.
     Ctor(u32),
-    /// An imported binding, a hole, the result of a call.
     Val(V<'a>),
 }
 
-/// A call that will be recorded.
 struct Pending<'a> {
     callee: PCallee<'a>,
     args: Vec<V<'a>>,
@@ -267,20 +186,10 @@ struct Pending<'a> {
     line: u32,
     new: bool,
     within: Option<u32>,
-    /// Whether the call is one of the file's [`Call`]s (its callee can be a
-    /// function of another file); otherwise it only says what its arguments
-    /// are handed to.
     record: bool,
-    /// The callee is the callback of an array method. When it is the result of
-    /// a call (`xs.map(merge(spec))`), it is described without that call's
-    /// arguments: they are often what the callback is handed, and their
-    /// description would name this callee again.
     shallow: bool,
 }
 
-/// Globals whose calls do not change their arguments in a way the file-wide
-/// scan of writes does not see (`Object.assign` and the like are part of that
-/// scan).
 const QUIET_GLOBALS: &[&str] = &[
     "console",
     "JSON",
@@ -341,7 +250,6 @@ const QUIET_GLOBALS: &[&str] = &[
     "import",
 ];
 
-/// Methods that add to their receiver: part of the file-wide scan of writes.
 const ADDER_METHODS: &[&str] = &[
     "push",
     "unshift",
@@ -369,8 +277,6 @@ impl<'a> Cx<'a, '_> {
         self.lines.line_col(offset).line
     }
 
-    /// Indexes functions, classes and site expressions. `false`: the file uses
-    /// `eval` or `with`.
     fn index(&mut self) -> bool {
         let nodes = self.eng.nodes;
         for node in nodes.iter() {
@@ -456,9 +362,6 @@ impl<'a> Cx<'a, '_> {
         true
     }
 
-    /// Whether the reference `node` to the global `module` or `exports` is the
-    /// target of one of the assignments [`Cx::cjs_export`] records:
-    /// `module.exports = v`, `module.exports.name = v`, `exports.name = v`.
     fn listed_export(&self, node: NodeId, name: &str) -> bool {
         let span = self.eng.nodes.kind(node).span();
         let assigned = |id: NodeId, mspan: oxc_span::Span| {
@@ -493,12 +396,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    // ---- values ----
-
-    /// What can have changed the object the node `base` stands for before a
-    /// read of `prop` (`None`: any property or element) through it: a write of
-    /// the file itself (unknown), or a callee the object, or one it was reached
-    /// through, is handed to ([`X::Changed`]: the callee's facts decide).
     fn changed(&mut self, base: u32, prop: Option<&Prop>, depth: u32) -> Option<X> {
         if self.out.writes.hits(prop) {
             return Some(unknown("written elsewhere in the file"));
@@ -539,8 +436,6 @@ impl<'a> Cx<'a, '_> {
             .into_iter()
             .map(|(i, pos)| (self.pending_callee(i, depth), pos))
             .collect();
-        // A callee that takes a large expression to describe is not worth asking: the
-        // read is repeated at every use of the object.
         if by
             .iter()
             .any(|(c, _)| matches!(c, X::Const(JsVal::Unknown(_))) || size(c) > MAX_CALLEE_X)
@@ -553,12 +448,10 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// The callee of the pending call `i` as an expression.
     fn pending_callee(&mut self, i: usize, depth: u32) -> X {
         if let Some(x) = self.callee_memo.get(&i) {
             return x.clone();
         }
-        // A callee that is itself read through an object it is handed (`o.fix()`).
         if self.callee_busy.contains(&i) {
             return unknown("callee");
         }
@@ -584,12 +477,6 @@ impl<'a> Cx<'a, '_> {
         x
     }
 
-    /// The callback `v` of an array method as a callee ([`Pending::shallow`]):
-    /// the result of a call is that call with unknown arguments. What the
-    /// call returns is then evaluated with unknown arguments: that decides
-    /// the function when the callee returns one whatever it is passed (a
-    /// curried function), and is an unknown callee (one that can change
-    /// anything) otherwise.
     fn callback_x(&mut self, v: &V<'a>, depth: u32) -> X {
         let mut alts: Vec<X> = Vec::new();
         for l in v.leaves() {
@@ -630,8 +517,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// `read` (a property or element of the node `base`) with what can have
-    /// changed it.
     fn read_x(&mut self, base: u32, prop: Option<&Prop>, read: X, depth: u32) -> X {
         match self.changed(base, prop, depth) {
             Some(c) => X::Alts(vec![read, c]),
@@ -640,8 +525,6 @@ impl<'a> Cx<'a, '_> {
     }
 
     fn node_x(&mut self, id: u32, depth: u32) -> X {
-        // Nodes are shared (a DAG); an expression is a tree. Every copy counts against
-        // the size bound, so a deeply shared node cannot unfold exponentially.
         if let Some((x, n)) = self.memo.get(&id) {
             if *n > self.room {
                 self.room = 0;
@@ -694,7 +577,6 @@ impl<'a> Cx<'a, '_> {
                         })
                         .collect(),
                 };
-                // Each of the reads on the way can see something that was changed.
                 let mut alts = vec![x];
                 let kinds: Vec<Option<Prop>> = match &alts[0] {
                     X::Reach { steps, .. } => steps
@@ -707,8 +589,6 @@ impl<'a> Cx<'a, '_> {
                         .collect(),
                     _ => Vec::new(),
                 };
-                // Asked of every node of the walk that the file hands on: they are parts
-                // of what the walk reads.
                 let mut family: Vec<u32> = vec![id];
                 let mut tainted: Vec<u32> = self.taints.keys().copied().collect();
                 tainted.extend(self.taint_unknown.iter().copied());
@@ -753,7 +633,6 @@ impl<'a> Cx<'a, '_> {
                 rest: rest.map(|r| Box::new(self.value_x(&r, d))),
             },
         };
-        // A truncated conversion is not reused.
         if self.room > 0 {
             let n = size(&x);
             self.memo.insert(id, (x.clone(), n));
@@ -779,8 +658,6 @@ impl<'a> Cx<'a, '_> {
         }
         match j {
             JsVal::Alts(vs) => X::Alts(vs.iter().map(|v| self.js_x(v, depth + 1)).collect()),
-            // Builtin objects and functions, a path next to a resolved package: never a
-            // value another file can use.
             JsVal::Resolved(..) | JsVal::Obj(_) | JsVal::Func(_) | JsVal::Arr(_) => {
                 unknown("not a string")
             }
@@ -788,7 +665,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// The engine value `v` as an expression.
     fn value_x(&mut self, v: &V<'a>, depth: u32) -> X {
         if depth > 48 {
             return unknown("value too deep");
@@ -809,7 +685,6 @@ impl<'a> Cx<'a, '_> {
                 }
                 let mut open = o.open.as_ref().map(|x| Box::new(self.value_x(x, d)));
                 if o.map && open.is_none() {
-                    // A `Map`: its elements are entries, which the object form does not show.
                     open = Some(Box::new(unknown("map entries")));
                 }
                 let facts = self.eng.facts();
@@ -854,12 +729,10 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// `v` as an expression, bounded in size.
     fn value(&mut self, v: &V<'a>) -> X {
         self.value_max(v, MAX_X)
     }
 
-    /// `v` as an expression of at most `max` nodes.
     fn value_max(&mut self, v: &V<'a>, max: usize) -> X {
         self.room = max;
         let x = self.value_x(v, 0);
@@ -869,7 +742,6 @@ impl<'a> Cx<'a, '_> {
         x
     }
 
-    /// The value of the binding `sym` (a class is its constructor).
     fn symbol_x(&mut self, sym: SymbolId) -> X {
         if let Some(ctor) = self.classes.get(&sym) {
             return match ctor {
@@ -881,9 +753,6 @@ impl<'a> Cx<'a, '_> {
         self.value(&v)
     }
 
-    // ---- uses of bindings ----
-
-    /// How the reference at `node` uses its binding.
     fn use_of(&self, node: NodeId, read: bool, write: bool) -> Use {
         if !read {
             return if write { Use::Value(None) } else { Use::Type };
@@ -926,8 +795,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether the binding `sym` is used as a value (other than called or
-    /// exported), and the names it is exported under.
     fn uses(&self, sym: SymbolId) -> (bool, Vec<String>) {
         let mut escapes = false;
         let mut exported = Vec::new();
@@ -940,8 +807,6 @@ impl<'a> Cx<'a, '_> {
         }
         (escapes, exported)
     }
-
-    // ---- imports and exports ----
 
     fn imports_and_exports(&mut self) {
         let nodes = self.eng.nodes;
@@ -994,8 +859,6 @@ impl<'a> Cx<'a, '_> {
                         }
                         ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => continue,
                         other => match other.as_expression() {
-                            // An imported binding exported again is a re-export (recorded
-                            // with the import's uses).
                             Some(Expression::Identifier(id))
                                 if self
                                     .symbol_of(id)
@@ -1030,8 +893,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// `module.exports = v` (the export named `module.exports`: what `require`
-    /// returns), `module.exports.name = v` and `exports.name = v`.
     fn cjs_export(&mut self, a: &'a AssignmentExpression<'a>) {
         if a.operator != AssignmentOperator::Assign {
             return;
@@ -1058,8 +919,6 @@ impl<'a> Cx<'a, '_> {
                 _ => return,
             }
         };
-        // The exported value is reachable through `module.exports` from now on: the
-        // file's untracked writes apply to it.
         self.exported = true;
         let value = match self.eng.site(&a.right) {
             Some(v) => self.value_max(&v.shared(), MAX_EXPORT_X),
@@ -1120,7 +979,6 @@ impl<'a> Cx<'a, '_> {
                 }
             };
             let Some(sym) = sym else {
-                // A binding that cannot be followed: anything may happen to the module.
                 push_unique(&mut imp.escapes, "*".to_owned());
                 imp.writes = true;
                 continue;
@@ -1134,8 +992,6 @@ impl<'a> Cx<'a, '_> {
                 .collect();
             for (node, read, write) in refs {
                 match self.use_of(node, read, write) {
-                    // Calling an export is the module's own code at work; a builtin
-                    // method that changes its receiver is not (`list.push(x)`).
                     Use::Call => imp.writes |= self.changes_receiver(node),
                     Use::Type => {}
                     Use::Export(n) => reexported.push((path.clone(), n)),
@@ -1166,9 +1022,6 @@ impl<'a> Cx<'a, '_> {
         self.out.imports.push(imp);
     }
 
-    /// Whether the reference `node` is the receiver of a call of a builtin
-    /// method that changes its receiver (`binding.push(x)`,
-    /// `binding.sort()`).
     fn changes_receiver(&self, node: NodeId) -> bool {
         let span = self.eng.nodes.kind(node).span();
         match self.eng.parent(node) {
@@ -1257,7 +1110,6 @@ impl<'a> Cx<'a, '_> {
                                 value,
                             });
                         }
-                        // Destructured exports: names the facts do not describe.
                         _ => self.out.exports_open = true,
                     }
                 }
@@ -1302,8 +1154,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    // ---- sinks ----
-
     fn sinks(&mut self, sites: &[SiteIn]) {
         for s in sites {
             if s.load {
@@ -1320,7 +1170,6 @@ impl<'a> Cx<'a, '_> {
             if !s.open_end && end != s.expr.end {
                 continue;
             }
-            // The argument as an expression, for the conditions around the site.
             let arg: Option<&'a Expression<'a>> = match t {
                 Target::Arg(a) => {
                     let a: &'a Argument<'a> = a;
@@ -1339,8 +1188,6 @@ impl<'a> Cx<'a, '_> {
                 Target::New(n) => self.eng.site_new(n),
             };
             let Some(v) = v else { continue };
-            // Only the alternatives that depend on holes: the others are the file's own
-            // references.
             let mut alts = Vec::new();
             let mut unknowns = Vec::new();
             for l in v.leaves() {
@@ -1350,8 +1197,6 @@ impl<'a> Cx<'a, '_> {
                         alts.push(x);
                     }
                 } else if partly_unknown(&x) {
-                    // A value with an unknown part: the site's record can stand for it
-                    // too, so the record has to stay.
                     let x = match x {
                         X::Const(JsVal::Unknown(_)) => x,
                         _ => unknown("a partly unknown value"),
@@ -1364,11 +1209,7 @@ impl<'a> Cx<'a, '_> {
             if alts.is_empty() {
                 continue;
             }
-            // An unknown alternative of the file itself stays part of the value: it can be
-            // what the symbolic evaluation gave up on (a recursion through a parameter
-            // that does not settle), and then the alternatives above are not all there is.
             alts.extend(unknowns);
-            // A resolved site is only worth binding when a key selects among its values.
             if !s.param && !alts.iter().any(has_index) {
                 continue;
             }
@@ -1395,12 +1236,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    // ---- tests for a string ----
-
-    /// Whether the binding `sym` holds one value for as long as it lives: a
-    /// parameter or a `const`, declared once and never assigned (a
-    /// parameter of a function that uses `arguments` can be assigned
-    /// through it).
     fn fixed_binding(&mut self, sym: SymbolId) -> bool {
         let scoping = self.eng.scoping;
         if !scoping.symbol_redeclarations(sym).is_empty()
@@ -1416,8 +1251,6 @@ impl<'a> Cx<'a, '_> {
                 AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const
             ),
             AstKind::FormalParameter(_) => {
-                // The function the parameter belongs to: an arrow function has no
-                // `arguments` of its own.
                 for k in nodes.ancestor_kinds(decl) {
                     match k {
                         AstKind::ArrowFunctionExpression(_) => return true,
@@ -1433,7 +1266,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether `e` is `typeof <sym> === 'string'` (either order, `==` too).
     fn typeof_string(&self, e: &Expression<'a>, sym: SymbolId) -> bool {
         let Expression::BinaryExpression(b) = e.get_inner_expression() else {
             return false;
@@ -1459,7 +1291,6 @@ impl<'a> Cx<'a, '_> {
         pair(&b.left, &b.right) || pair(&b.right, &b.left)
     }
 
-    /// The conjuncts of the condition `e` (`a && b && c`).
     fn conjuncts(e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
         match e.get_inner_expression() {
             Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
@@ -1470,11 +1301,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// What is known about the argument `e` of a site from the conditions
-    /// around the site ([`Sink::string_only`], [`Sink::string_tests`]). The
-    /// argument has to be a binding with one value ([`Cx::fixed_binding`]):
-    /// the test then holds whenever the site runs, also inside a function
-    /// made behind the test.
     fn string_guards(&mut self, e: &'a Expression<'a>) -> (bool, Vec<(X, u32)>) {
         let none = (false, Vec::new());
         let Expression::Identifier(id) = e.get_inner_expression() else {
@@ -1492,7 +1318,6 @@ impl<'a> Cx<'a, '_> {
         }
         let within =
             |outer: oxc_span::Span| outer.start <= id.span.start && id.span.end <= outer.end;
-        // The conditions that hold where the site is.
         let nodes = self.eng.nodes;
         let mut conds: Vec<&'a Expression<'a>> = Vec::new();
         let mut cur = node;
@@ -1530,7 +1355,6 @@ impl<'a> Cx<'a, '_> {
             if call.optional {
                 continue;
             }
-            // The binding as a plain argument, with no spread before it.
             let mut pos = None;
             for (i, a) in call.arguments.iter().enumerate() {
                 let Some(a) = a.as_expression() else { break };
@@ -1551,12 +1375,7 @@ impl<'a> Cx<'a, '_> {
         (only, tests)
     }
 
-    /// The position of the parameter that `f` tests for a string
-    /// ([`FnFact::tests_string`]): `f` is a plain function whose body is one
-    /// returned expression with the conjunct `typeof <parameter> ===
-    /// 'string'`.
     fn tests_string(&mut self, f: FnRef<'a>) -> Option<u32> {
-        // The one expression a body returns.
         fn single<'a>(body: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
             match body.statements.as_slice() {
                 [Statement::ReturnStatement(r)] => r.argument.as_ref(),
@@ -1586,7 +1405,6 @@ impl<'a> Cx<'a, '_> {
         let mut conds = Vec::new();
         Self::conjuncts(returned, &mut conds);
         for (i, p) in params.items.iter().enumerate() {
-            // A parameter with a default is not what the caller passed.
             if p.initializer.is_some() {
                 continue;
             }
@@ -1611,9 +1429,6 @@ impl<'a> Cx<'a, '_> {
         None
     }
 
-    // ---- calls ----
-
-    /// The innermost function containing `node`.
     fn within(&self, node: NodeId) -> Option<u32> {
         let nodes = self.eng.nodes;
         let mut id = node;
@@ -1630,9 +1445,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether the callee `e` can be something other than a function of the
-    /// file or a global: its root identifier is a binding that is not a
-    /// function declaration.
     fn callee_candidate(&self, e: &'a Expression<'a>) -> bool {
         let mut e = e.get_inner_expression();
         loop {
@@ -1655,8 +1467,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether the callee value `v` can be a function of another file: an
-    /// imported binding, a hole, or the result of calling one.
     fn external(&self, v: &V<'a>) -> bool {
         v.leaves().iter().any(|l| match l {
             V::Import(_) => true,
@@ -1670,9 +1480,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// Whether the callee value `v` is something only binding can know: an
-    /// imported binding or any value read from a hole or a call result (a
-    /// method of an object a caller passes).
     fn symbolic(&self, v: &V<'a>) -> bool {
         v.leaves().iter().any(|l| match l {
             V::Import(_) => true,
@@ -1681,11 +1488,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// Whether the value of the expression at `node` (spanning `span`) can only
-    /// end up as the argument of a site, or nowhere (a test, a dropped
-    /// value): through a path builder, a local name, or a local set or list
-    /// that is only filled and iterated. `out` gets the argument spans of
-    /// the sites.
     fn sunk(
         &self,
         node: NodeId,
@@ -1715,7 +1517,6 @@ impl<'a> Cx<'a, '_> {
         let is = |e: &Expression<'a>| e.get_inner_expression().span() == span;
         let up = |out: &mut Vec<[u32; 2]>| self.sunk(pid, pk.span(), sites, depth + 1, out);
         match pk {
-            // Tested or dropped.
             AstKind::IfStatement(s) if is(&s.test) => true,
             AstKind::ConditionalExpression(c) if is(&c.test) => true,
             AstKind::UnaryExpression(u)
@@ -1740,7 +1541,6 @@ impl<'a> Cx<'a, '_> {
             {
                 true
             }
-            // Part of a larger value.
             AstKind::ConditionalExpression(_)
             | AstKind::LogicalExpression(_)
             | AstKind::TemplateLiteral(_) => up(out),
@@ -1754,7 +1554,6 @@ impl<'a> Cx<'a, '_> {
                     return false;
                 }
                 match c.callee.get_inner_expression() {
-                    // `join(dir, v)`, `path.resolve(v)`: the result carries the value.
                     Expression::Identifier(id)
                         if matches!(id.name.as_str(), "join" | "resolve" | "normalize") =>
                     {
@@ -1767,7 +1566,6 @@ impl<'a> Cx<'a, '_> {
                     {
                         up(out)
                     }
-                    // `set.add(v)`, `list.push(v)` on a local container.
                     Expression::StaticMemberExpression(m)
                         if matches!(m.property.name.as_str(), "add" | "push") =>
                     {
@@ -1799,7 +1597,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether the variable declarator `decl` is part of an `export`.
     fn exported_declarator(&self, decl: NodeId) -> bool {
         let list = self.eng.nodes.parent_id(decl);
         matches!(
@@ -1810,7 +1607,6 @@ impl<'a> Cx<'a, '_> {
         )
     }
 
-    /// [`Cx::sunk`] for every use of the binding `sym`.
     fn refs_sunk(
         &self,
         sym: SymbolId,
@@ -1830,9 +1626,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// Whether the elements of the local set or list `sym` only end up at
-    /// sites: it is filled, asked for its size or membership, and iterated
-    /// with `for…of`.
     fn container_sunk(
         &self,
         sym: SymbolId,
@@ -1892,8 +1685,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// Lookup tables: object literals bound to a name that is read with a
-    /// computed key.
     fn tables(&mut self, sites: &[SiteIn]) {
         const MAX_TABLES: usize = 32;
         let nodes = self.eng.nodes;
@@ -1913,12 +1704,10 @@ impl<'a> Cx<'a, '_> {
             let Some(sym) = id.symbol_id.get() else {
                 continue;
             };
-            // An exported table can be read whole by other files.
             let list = nodes.parent_id(node.id());
             let mut keyed_only = !matches!(nodes.parent_kind(list), AstKind::ExportDeclaration(_));
             let mut key_exprs: Vec<&'a Expression<'a>> = Vec::new();
             let mut keys: Vec<X> = Vec::new();
-            // Where the values read by key end up.
             let mut sinks: Vec<[u32; 2]> = Vec::new();
             for r in self.eng.scoping.get_resolved_references(sym) {
                 if !r.is_read() {
@@ -1992,16 +1781,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// A call that is not recorded although its callee starts at an imported
-    /// binding (the evaluation ran out of budget, or the binding is used in
-    /// a way that hides it): that import may be used in a way the facts do
-    /// not show.
-    ///
-    /// A member of the result of a call that is recorded (`load(x).filter(f)`)
-    /// is no such use: the binding is used by the recorded call, and what
-    /// its result holds is a value of the module (a function the module
-    /// hands out in a result is used as a value there, so its unknown
-    /// callers are at home in the module).
     fn mark_unrecorded(&mut self, callee: &'a Expression<'a>) {
         let mut e = callee.get_inner_expression();
         let mut member = false;
@@ -2034,23 +1813,17 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Applies what [`Cx::eval_calls`] found about calls that are not recorded
-    /// (the imports are known only now).
     fn record_unrecorded(&mut self) {
         for callee in std::mem::take(&mut self.unrecorded) {
             self.mark_unrecorded(callee);
         }
         if self.calls_overflow {
-            // Unrecorded calls: every imported binding may be used in a way the facts
-            // do not show.
             for i in &mut self.out.imports {
                 push_unique(&mut i.escapes, "*".to_owned());
             }
         }
     }
 
-    /// Marks every node inside `v` (also inside its containers) as handed to
-    /// the pending call `by` (`None`: to code that is not described).
     fn taint(&mut self, v: &V<'a>, by: Option<(usize, u32)>, depth: u32) {
         if depth > 6 {
             return;
@@ -2111,8 +1884,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Whether the root of the callee `e` is a global whose calls change
-    /// nothing the file-wide scan of writes does not see.
     fn quiet_global(&self, e: &'a Expression<'a>) -> bool {
         let mut e = e.get_inner_expression();
         loop {
@@ -2124,16 +1895,12 @@ impl<'a> Cx<'a, '_> {
                     return self.symbol_of(id).is_none()
                         && QUIET_GLOBALS.contains(&id.name.as_str());
                 }
-                // `import(x)`, `super(...)`, a literal: nothing that keeps an argument.
                 Expression::ImportExpression(_) | Expression::Super(_) => return true,
                 _ => return false,
             }
         }
     }
 
-    /// Whether the root identifier of the callee `e` is a function declaration
-    /// of the file (its parameters are aliases of the arguments, which the
-    /// engine follows).
     fn declared_function(&self, e: &'a Expression<'a>) -> bool {
         match e.get_inner_expression() {
             Expression::Identifier(id) => self.symbol_of(id).is_some_and(|sym| {
@@ -2146,19 +1913,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// A builtin that calls a function with the elements of a list
-    /// (`list.forEach(fix)`, `[{ inner: spec }].map(fix)`,
-    /// `Array.from(list, fix)`) or with the value of a promise (`p.
-    /// then(fix)`): the elements, and what they hold, are handed to that
-    /// function. A function written in the file is part of the file-wide scan
-    /// of writes; one that comes from elsewhere (a parameter, an import,
-    /// the result of a call) is a callee like any other, and what it does
-    /// to its arguments is in its facts.
-    ///
-    /// The list is often a copy (`[...list]`, `new Set(list)`,
-    /// `list.filter(Boolean)`, `Object.values(table)`), whose value says
-    /// nothing about where its elements come from, so everything the
-    /// expression of the list mentions counts as handed ([`mentioned`]).
     fn element_callback(&mut self, c: &'a CallExpression<'a>) {
         let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
             return;
@@ -2169,9 +1923,6 @@ impl<'a> Cx<'a, '_> {
                 m.object.get_inner_expression(),
                 Expression::Identifier(i) if i.name == "Array" && self.symbol_of(i).is_none()
             );
-        // The positions of the elements (and of the list itself) among the arguments of
-        // the function, the position of the function among the arguments of the call,
-        // and the expression of the list.
         let (positions, at, list): (&[u32], usize, Option<&'a Expression<'a>>) = match name {
             "from" if array_from => (&[0], 1, c.arguments.first().and_then(|a| a.as_expression())),
             "map" | "filter" | "forEach" | "find" | "findLast" | "findIndex" | "findLastIndex"
@@ -2193,7 +1944,6 @@ impl<'a> Cx<'a, '_> {
             return;
         }
         let cbv = self.eng.site_args(&c.arguments).0.into_iter().nth(at);
-        // A function of the file (also: no value at all, the call throws).
         if cbv
             .as_ref()
             .is_some_and(|v| v.leaves().iter().all(|l| matches!(l, V::Func(_))))
@@ -2222,7 +1972,6 @@ impl<'a> Cx<'a, '_> {
                     shallow: true,
                 });
             }
-            // Not something binding can ask: code that is not described.
             _ => {
                 for h in &handed {
                     self.taint(h, None, 0);
@@ -2231,9 +1980,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Evaluates every call of the file: the ones to record ([`Cx::calls`]) are
-    /// kept, and every value handed to a callee that is not a function of
-    /// the file or a quiet builtin is marked ([`Cx::changed`]).
     fn eval_calls(&mut self) {
         let nodes = self.eng.nodes;
         for node in nodes.iter() {
@@ -2250,7 +1996,6 @@ impl<'a> Cx<'a, '_> {
             if let Some(c) = call {
                 self.element_callback(c);
             }
-            // `new C(...)` of a class of the file.
             let local_ctor = match callee.get_inner_expression() {
                 Expression::Identifier(id) if new => self
                     .symbol_of(id)
@@ -2258,15 +2003,12 @@ impl<'a> Cx<'a, '_> {
                     .flatten(),
                 _ => None,
             };
-            // Whether argument `i` is handed to something that can change it.
             let pure = |cx: &Self, i: usize| call.is_some_and(|c| cx.eng.pure_callee(c, i));
-            // Whether the call is one to record ([`Cx::calls`]).
             let mut record = true;
             let pc = match local_ctor {
                 Some(ctor) => PCallee::Ctor(ctor),
                 None => {
                     if !self.callee_candidate(callee) {
-                        // A global, or a function declaration of the file.
                         if !self.quiet_global(callee) && !self.declared_function(callee) {
                             let (vals, rest) = self.eng.site_args(args);
                             for (i, v) in vals.iter().enumerate() {
@@ -2284,15 +2026,9 @@ impl<'a> Cx<'a, '_> {
                     record = v.as_ref().is_some_and(|v| self.external(v));
                     let symbolic = v.as_ref().is_some_and(|v| self.symbolic(v));
                     if symbolic && !record {
-                        // A method of an object read from a hole: not a call to record,
-                        // but what it is handed is.
                         self.unrecorded.push(callee);
                     }
                     if !symbolic {
-                        // A member of a builtin module is what it is, a function of the
-                        // file gets aliases; anything else can keep or change what it is
-                        // handed, and if it starts at an imported binding it is a use
-                        // the facts do not show.
                         let (builtin, local) = match &v {
                             Some(v) => (
                                 v.leaves().iter().all(|l| {
@@ -2341,10 +2077,6 @@ impl<'a> Cx<'a, '_> {
                     self.taint(r, Some((ix, vals.len() as u32)), 0);
                 }
             }
-            // A method called on an object (`o.fix()`) gets it as `this` and can change it;
-            // a function that was merely read from an object (`const { before } = opts;
-            // before(cb)`) does not. Builtin readers and adders are part of the file-wide
-            // scan of writes.
             let method = match callee.get_inner_expression() {
                 Expression::StaticMemberExpression(m) => {
                     let name = m.property.name.as_str();
@@ -2381,7 +2113,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Describes the calls [`Cx::eval_calls`] kept.
     fn calls(&mut self) {
         for i in 0..self.pending.len() {
             if !self.pending[i].record {
@@ -2389,7 +2120,6 @@ impl<'a> Cx<'a, '_> {
             }
             let callee = self.pending_callee(i, 0);
             let callee = match &callee {
-                // Not described as a callee (it was being described when it was needed).
                 X::Const(JsVal::Unknown(_)) => match &self.pending[i].callee {
                     PCallee::Val(v) => {
                         let v = v.clone();
@@ -2415,9 +2145,6 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    // ---- functions ----
-
-    /// The call `c` as a value: `callee(args)`.
     fn call_x(&mut self, c: &'a CallExpression<'a>) -> Option<X> {
         let v = self.eng.site(&c.callee)?;
         if !self.external(&v) {
@@ -2432,9 +2159,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// How the result of the call at `node` is used: bound to a name that is
-    /// only called or exported, called at once, or dropped (`false`);
-    /// anything else escapes.
     fn result_escapes(&self, node: NodeId, span: oxc_span::Span) -> bool {
         match self.eng.parent(node) {
             (_, AstKind::VariableDeclarator(d)) => match &d.id {
@@ -2463,7 +2187,6 @@ impl<'a> Cx<'a, '_> {
         let source = match &*reach {
             Reach::Named { name: n, .. } => {
                 name = n.to_string();
-                // The bindings that name the function.
                 let mut syms: Vec<SymbolId> = Vec::new();
                 if let FnRef::Function(func) = f {
                     syms.extend(func.id.as_ref().and_then(|i| i.symbol_id.get()));
@@ -2477,7 +2200,6 @@ impl<'a> Cx<'a, '_> {
                             }
                             _ => false,
                         },
-                        // An immediately invoked function.
                         AstKind::CallExpression(c) => {
                             c.callee.get_inner_expression().span() == f.span()
                         }
@@ -2486,9 +2208,7 @@ impl<'a> Cx<'a, '_> {
                 if !named_position {
                     Source::Unseen
                 } else {
-                    let escapes = syms.iter().any(|s| self.uses(*s).0)
-                        // Top-level functions of a classic script are globals.
-                        || !self.module;
+                    let escapes = syms.iter().any(|s| self.uses(*s).0) || !self.module;
                     Source::Named { escapes }
                 }
             }
@@ -2516,7 +2236,6 @@ impl<'a> Cx<'a, '_> {
                 self.ctor_source(pid, pk)
             }
         };
-        // What it returns, for functions other files can call.
         let mut returns = None;
         if matches!(source, Source::Named { .. }) {
             let info = self.eng.fn_info(f);
@@ -2540,7 +2259,6 @@ impl<'a> Cx<'a, '_> {
                 returns = Some(x);
             }
         }
-        // Parameters used other than as the callee of a direct call.
         let mut param_escapes = Vec::new();
         for (i, p) in params.items.iter().enumerate() {
             let escapes = match &p.pattern {
@@ -2572,8 +2290,6 @@ impl<'a> Cx<'a, '_> {
         })
     }
 
-    /// The parameter `(function, index)` that the node `id` is, or is read
-    /// from.
     fn root_param(&self, mut id: u32) -> Option<(u32, u32)> {
         for _ in 0..64 {
             match self.eng.sym_node(id)? {
@@ -2586,8 +2302,6 @@ impl<'a> Cx<'a, '_> {
         None
     }
 
-    /// What the function `func` hands its parameters, or objects reached
-    /// through them, to.
     fn handoffs(&mut self, func: u32) -> Vec<Handoff> {
         if self.handoff_index.is_none() {
             let index = self.gather_handoffs();
@@ -2623,9 +2337,6 @@ impl<'a> Cx<'a, '_> {
         out
     }
 
-    /// Every tainted node's handoffs, grouped by the function of the parameter
-    /// it is read from. [`Cx::taints`] and [`Cx::taint_unknown`] are final once
-    /// [`Cx::eval_calls`] has run.
     fn gather_handoffs(&self) -> HashMap<u32, Vec<RawHandoff>> {
         let mut out: HashMap<u32, Vec<RawHandoff>> = HashMap::new();
         let mut ids: Vec<u32> = self.taints.keys().copied().collect();
@@ -2663,8 +2374,6 @@ impl<'a> Cx<'a, '_> {
         out
     }
 
-    /// The source of a function that is not reached through a name: a
-    /// constructor is reached through its class.
     fn ctor_source(&self, pid: NodeId, pk: AstKind<'a>) -> Source {
         let AstKind::MethodDefinition(m) = pk else {
             return Source::Unseen;
@@ -2672,7 +2381,6 @@ impl<'a> Cx<'a, '_> {
         if m.kind != MethodDefinitionKind::Constructor {
             return Source::Unseen;
         }
-        // Method → class body → class.
         let body = self.eng.nodes.parent_id(pid);
         let class_id = self.eng.nodes.parent_id(body);
         let AstKind::Class(c) = self.eng.nodes.kind(class_id) else {
@@ -2699,16 +2407,11 @@ impl<'a> Cx<'a, '_> {
         }
     }
 
-    /// Describes every function the facts mention as a hole or export, and the
-    /// functions those return; drops calls of constructors nothing refers
-    /// to.
     fn functions(&mut self) {
         let mut todo: Vec<u32> = Vec::new();
         let mut holes: Vec<u32> = Vec::new();
         for s in &self.out.sinks {
             hole_funcs(&s.value, &mut holes);
-            // The callees that guard the site: a function of the file is asked whether
-            // it is a test for a string.
             for (callee, _) in &s.string_tests {
                 callee.funcs(&mut todo);
             }
@@ -2722,8 +2425,6 @@ impl<'a> Cx<'a, '_> {
             if let Some(r) = &c.rest {
                 hole_funcs(r, &mut holes);
             }
-            // Functions handed to a callee (a `merge` option, a callback): the callee may
-            // call them with an object, and what they do to it is in their facts.
             c.args.iter().for_each(|a| a.funcs(&mut todo));
         }
         for e in &self.out.exports {
@@ -2756,11 +2457,6 @@ impl<'a> Cx<'a, '_> {
     }
 }
 
-/// The expressions whose values the list expression `e` can take its elements
-/// from: `e` itself, the receiver and the arguments of the calls in it
-/// (`list.filter(f)`, `Object.values(table)`, `new Set(list)`), the elements
-/// and spreads of an array literal, the values of an object literal, the
-/// branches of a condition.
 fn mentioned<'a>(e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>, depth: u32) {
     if depth > 8 || out.len() >= 32 {
         return;
@@ -2824,7 +2520,6 @@ fn mentioned<'a>(e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>, depth
     }
 }
 
-/// Whether the constant `x` has an unknown part.
 fn partly_unknown(x: &X) -> bool {
     fn js(j: &JsVal) -> bool {
         match j {
@@ -2851,7 +2546,6 @@ fn push_unique(v: &mut Vec<String>, s: String) {
     }
 }
 
-/// The functions whose parameters `x` mentions.
 fn hole_funcs(x: &X, out: &mut Vec<u32>) {
     match x {
         X::Param { func, .. } => {
@@ -2890,7 +2584,6 @@ fn hole_funcs(x: &X, out: &mut Vec<u32>) {
     }
 }
 
-/// Whether `x` reads a table by key.
 fn has_index(x: &X) -> bool {
     match x {
         X::Index { .. } => true,
@@ -2914,7 +2607,6 @@ fn has_index(x: &X) -> bool {
     }
 }
 
-/// Number of nodes of `x`.
 fn size(x: &X) -> usize {
     1 + match x {
         X::Const(_) | X::Void | X::Param { .. } | X::Func(_) | X::Import { .. } => 0,

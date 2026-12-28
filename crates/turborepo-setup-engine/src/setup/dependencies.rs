@@ -235,7 +235,6 @@ impl Adapter {
             }
             Self::Cargo => {
                 let cargo = env.program("cargo")?;
-                // Activation exposes this same home to tasks as CARGO_HOME.
                 let home = cargo_prefetch::cargo_home(&env.cargo_home)?;
                 step.spin();
                 let mut diagnostics = Vec::new();
@@ -265,7 +264,6 @@ impl Adapter {
                 step.spin();
                 match prefetch.run() {
                     Ok(()) => Ok(None),
-                    // go's output is captured; show its diagnostic tail.
                     Err(
                         error @ (go_prefetch::Error::Failed { code, .. }
                         | go_prefetch::Error::Offline { code, .. }),
@@ -341,8 +339,6 @@ impl Dependencies {
                 None => Schedule::Parallel,
             },
         };
-        // Offline setup needs the committed lock anyway; without one, or with
-        // a stale one, the offline tool path reports that instead.
         if dependencies.offline
             && request.mode == super::Mode::Provision
             && let Some(lock) = snapshot.previous_lock()
@@ -492,12 +488,10 @@ impl Dependencies {
                 operation: "install",
                 source,
             })?;
-        // The lock and installation that provisioning just published.
         let sources = Snapshot::capture_with(root, ecosystems)?;
         let lock = sources
             .previous_lock()
             .ok_or(turborepo_setup::activation::Error::MissingLock)?;
-        // Rechecked against the lock that provisioning used.
         let blocked = self.offline.then(|| self.blocked(root, lock));
         if let Some(blocked) = blocked.filter(|blocked| !blocked.is_empty()) {
             return Err(Error::OfflineUnsupported(blocked.join("\n")));
@@ -654,7 +648,6 @@ fn javascript(root: &Path, snapshot: &Snapshot) -> Result<Step, Error> {
 }
 
 fn python(root: &Path, snapshot: &Snapshot) -> Result<Step, Error> {
-    // uv syncs with the managed uv only, so it needs a uv declaration.
     if !snapshot.declarations().contains_key("uv") {
         let reason = "no managed uv; declare tool.uv.required-version or uv.toml";
         return Ok(Step::Skip(reason.into()));
@@ -666,7 +659,6 @@ fn python(root: &Path, snapshot: &Snapshot) -> Result<Step, Error> {
 }
 
 fn rust(root: &Path, snapshot: &Snapshot) -> Result<Step, Error> {
-    // Cargo fetches with the managed toolchain only, so it needs a toolchain file.
     if !snapshot.declarations().contains_key("rust") {
         let reason = "no managed Rust toolchain; declare one in rust-toolchain.toml";
         return Ok(Step::Skip(reason.into()));

@@ -78,7 +78,6 @@ impl AbsoluteSystemPathBuf {
     /// Takes in a system path of unknown type. If it's absolute, returns the
     /// path, If it's relative, appends it to the base after cleaning it.
     pub fn from_unknown(base: &AbsoluteSystemPath, unknown: impl Into<Utf8PathBuf>) -> Self {
-        // we have an absolute system path and an unknown kind of system path.
         let unknown: Utf8PathBuf = unknown.into();
         if unknown.is_absolute() {
             Self(unknown)

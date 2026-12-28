@@ -75,8 +75,6 @@ pub struct PackageScope<'a> {
 
 impl PackageScope<'_> {
     fn is_boundary_checkable(&self) -> bool {
-        // Boundary analysis consumes JavaScript package import semantics;
-        // the scope's contract owns that classification.
         self.kind == PackageGraphNodeKind::Package && self.task_contract.is_package_json_scope()
     }
 }
@@ -240,9 +238,7 @@ pub enum BoundariesDiagnostic {
          `{source_package_name}`"
     )]
     NoTagInAllowlist {
-        // The package that is declaring the allowlist
         source_package_name: PackageName,
-        // The package that is either a dependency or dependent of the source package
         package_name: PackageName,
         #[label("tag not found here")]
         span: Option<SourceSpan>,
@@ -394,10 +390,6 @@ fn is_valid_package_name(package_name: &str) -> bool {
 /// Maximum number of warnings to show
 const MAX_WARNINGS: usize = 16;
 
-// Report completed work in batches so worker threads do not synchronize with
-// the progress bar after every package. This retains frequent visible feedback
-// while making progress reporting proportional to batches rather than package
-// count.
 const PROGRESS_UPDATE_BATCH_SIZE: usize = 16;
 
 #[derive(Default)]
@@ -490,9 +482,6 @@ fn extract_imports<'a>(
         .imports
         .retain(|import| import.specifier.as_literal().is_some());
 
-    // A CommonJS `require` belongs to its enclosing variable declaration for
-    // `@boundaries-ignore`: a comment above a multiline declaration must attach
-    // to the declaration, not to the call on its last line.
     let require_spans = require_statement_spans(&parsed.program.body);
     for import in &mut found.imports {
         if import.kind == RefKind::Require
@@ -632,8 +621,6 @@ impl<'a> IgnoredComments<'a> {
         source_text: &'a str,
         newline_offsets: &'a [usize],
     ) -> Self {
-        // Comments are collected in source order, so each comment's reason
-        // only depends on the previous one.
         let mut reasons: Vec<Option<&'a str>> = Vec::with_capacity(comments.len());
         for (index, comment) in comments.iter().enumerate() {
             let content = &source_text
@@ -710,11 +697,6 @@ impl BoundariesChecker {
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
         let bytes = contents.as_bytes();
 
-        // A diagnostic span can start anywhere on its line (an import's
-        // specifier, the `require` of a call), but a comment can only go on a
-        // line of its own. Map each patch to the start of the line containing
-        // its span, sorting in source order and keeping one ignore comment per
-        // line.
         let mut patches_by_line = BTreeMap::new();
         for (span, reason) in file_patches {
             let start = line_start(&contents, span.offset());
@@ -734,8 +716,6 @@ impl BoundariesChecker {
 
         let mut last_idx = 0;
         for (line_start, reason) in patches_by_line {
-            // Everything up to the start of the line, including the newline
-            // that ends the previous one.
             file.write_all(&bytes[last_idx..line_start])
                 .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
 
@@ -831,10 +811,6 @@ impl BoundariesChecker {
 
         let package_results: Vec<Result<BoundariesResult, Error>> = {
             let _span = info_span!("check_all_packages", count = packages_to_check.len()).entered();
-            // Packages are checked independently so Rayon can balance them
-            // across all workers. Progress is still reported per batch: the
-            // package that completes a batch (or the last package) advances
-            // the bar, so the final position is exactly the package count.
             let total = packages_to_check.len();
             let completed = AtomicUsize::new(0);
             turborepo_blocking::block_in_place(|| {
@@ -916,7 +892,6 @@ impl BoundariesChecker {
         )?;
         result.merge(file_result);
 
-        // Only check package tags if turbo.json exists for this package
         if ctx.turbo_json_provider.has_turbo_json(package_name) {
             let _span = info_span!("check_package_tags", package = %package_name).entered();
             let package_tags = ctx.turbo_json_provider.package_tags(package_name);
@@ -997,7 +972,6 @@ impl BoundariesChecker {
             files.retain(|file| unignored_files.contains(file.as_std_path()));
         }
 
-        // We assume the tsconfig.json is at the root of the package
         let tsconfig_path = package_root.join_component("tsconfig.json");
         let resolver = PackageResolver::new(
             tsconfig_path.exists().then(|| tsconfig_path.as_ref()),
@@ -1094,10 +1068,6 @@ impl BoundariesChecker {
         dependency_locations: DependencyLocations<'_>,
         resolver: &PackageResolver<'_>,
     ) -> Result<(Vec<BoundariesDiagnostic>, Vec<String>), Error> {
-        // Read the file once and share it across every diagnostic it
-        // produces. Each emitted error keeps an Arc clone instead of a fresh
-        // copy of the whole source, so retained memory scales with the file
-        // size rather than file size times error count.
         let file_content: Arc<str> = file_path
             .read_to_string()
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?
@@ -1405,8 +1375,6 @@ mod tests {
 
     #[test]
     fn comments_after_the_import_are_not_considered() {
-        // An import at the top of a file with many trailing comments must
-        // only inspect the comments that precede it.
         let trailing: String = (0..50)
             .map(|i| format!("// trailing comment {i}\n"))
             .collect();
@@ -1513,7 +1481,6 @@ mod tests {
         assert_eq!(result.diagnostics.len(), 1);
     }
 
-    // Minimal mock providers for integration tests
     struct MockGraph {
         packages: Vec<PackageName>,
         aggregates: HashSet<PackageName>,
@@ -1633,7 +1600,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
 
-        // Create two packages, each with one JS file containing a local import
         for pkg in &["pkg-a", "pkg-b"] {
             let pkg_dir = repo_root.join_components(&["packages", pkg]);
             std::fs::create_dir_all(pkg_dir.as_std_path()).unwrap();
@@ -1686,7 +1652,6 @@ mod tests {
 
         assert_eq!(result.packages_checked, 2);
         assert_eq!(result.files_checked, 2);
-        // Local imports (./local) should not produce diagnostics
         assert!(
             result.diagnostics.is_empty(),
             "local imports should not produce diagnostics, got: {:?}",
@@ -2154,7 +2119,6 @@ mod tests {
         let original = "const x = 1;\r\n  import { foo } from \"undeclared\";\r\n";
         path.create_with_contents(original).unwrap();
 
-        // Span pointing to the specifier `"undeclared"` mid-line.
         let offset = original.find("\"undeclared\"").unwrap();
         let span = SourceSpan::new(offset.into(), "\"undeclared\"".len());
         BoundariesChecker::patch_file(&path, vec![(span, "line1\nline2".into())]).unwrap();
@@ -2207,8 +2171,6 @@ mod tests {
         )
         .unwrap();
 
-        // A require() diagnostic points at the specifier, which starts partway
-        // through its line.
         let specifier = "const first = 1;\nconst missing = require(".len();
         BoundariesChecker::patch_file(
             &path,

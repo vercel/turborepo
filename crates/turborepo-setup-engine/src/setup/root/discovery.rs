@@ -22,8 +22,6 @@ pub struct SourceEligibility {
     go: bool,
 }
 
-// Pre-factor accessors for the future locked executor; no adapters enabled
-// here.
 impl SourceEligibility {
     fn from_flags(flags: FutureFlags) -> Self {
         Self {
@@ -58,8 +56,6 @@ fn config_scope(
     root: &SetupRoot,
     explicit_config: Option<&AbsoluteSystemPath>,
 ) -> Result<ConfigScope, Error> {
-    // Inference canonicalizes explicit configs. Keep the original selector in
-    // scope validation too: a custom symlink name is not a Snapshot input.
     if let Some(config) = explicit_config
         && (!turborepo_types::CONFIG_FILES
             .iter()
@@ -125,7 +121,6 @@ pub struct Discovery {
     git: Arc<dyn Git>,
 }
 
-// Do not expose config contents, invocation paths, or policy in debug output.
 impl fmt::Debug for Discovery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Discovery").finish_non_exhaustive()
@@ -152,7 +147,6 @@ impl Discovery {
             || invocation.to_owned(),
             |cwd| AbsoluteSystemPathBuf::from_unknown(invocation, cwd),
         );
-        // Global --root-turbo-json remains relative to the invocation, NOT --cwd.
         let config =
             root_turbo_json.map(|path| AbsoluteSystemPathBuf::from_unknown(invocation, path));
         let root = infer(&cwd, explicit_cwd, config.as_deref())?;

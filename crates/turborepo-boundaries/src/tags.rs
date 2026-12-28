@@ -79,10 +79,6 @@ where
     G: PackageGraphProvider,
     T: TurboJsonProvider,
 {
-    // We allow "punning" the package name as a tag, so if the allow list contains
-    // the package name, then we have a tag in the allow list
-    // Likewise, if the allow list is empty, then we vacuously have a tag in the
-    // allow list
     let matching_name = |list: &Spanned<HashSet<String>>| {
         package_names(ctx.pkg_dep_graph, relation_package_name).find(|name| list.contains(*name))
     };
@@ -342,10 +338,6 @@ where
     let _span = info_span!("check_package_tags", package = %pkg.as_package_name()).entered();
     let mut diagnostics = Vec::new();
 
-    // Compute transitive dependencies and ancestors once, then reuse across
-    // all tag rules for this package. Each call to `dependencies()` /
-    // `ancestors()` does a full DFS — caching them here avoids O(tags * (V+E))
-    // redundant traversals.
     let cached_deps: Vec<PackageName> =
         if needs_dependencies(ctx, &pkg, current_package_tags, tags_rules) {
             let _span =
@@ -370,7 +362,6 @@ where
         ancestors: &cached_ancestors,
     };
 
-    // Load boundaries config for this package (matches original behavior)
     let package_boundaries = ctx
         .turbo_json_provider
         .boundaries_config(pkg.as_package_name());
@@ -401,8 +392,6 @@ where
     }
 
     if let Some(tags_rules) = tags_rules {
-        // We don't allow tags to share the same name as the package
-        // because we allow package names to be used as a tag
         diagnostics.extend(check_if_package_name_is_tag(
             ctx.pkg_dep_graph,
             tags_rules,
@@ -438,7 +427,6 @@ mod tests {
     use super::*;
     use crate::{BoundariesConfig, BoundariesContext, PackageGraphProvider, TurboJsonProvider};
 
-    // Minimal mock graph that tracks packages, dependencies, and ancestors.
     struct MockGraph {
         packages: Vec<(PackageName, turbopath::AnchoredSystemPathBuf)>,
         contract: ScopeTaskContract,
@@ -744,8 +732,6 @@ mod tests {
         assert_eq!(text.name(), "packages/pkg-a/package.json");
     }
 
-    // -- needs_dependencies / needs_ancestors tests --
-
     #[test]
     fn needs_traversal_false_when_no_rules() {
         let graph = MockGraph::new();
@@ -875,14 +861,8 @@ mod tests {
         assert!(need_anc);
     }
 
-    // -- DFS caching / check_package_tags tests --
-
     #[test]
     fn cached_deps_used_across_multiple_tag_rules() {
-        // Graph: pkg-a -> pkg-b, pkg-a -> pkg-c
-        // pkg-b has tag "lib", pkg-c has tag "util"
-        // pkg-a has two tags: "tag1" (allow deps with "lib") and "tag2" (allow deps
-        // with "util") Both rules should see the same cached dependency set.
         let mut graph = MockGraph::new();
         graph.add_package("pkg-a");
         graph.add_package("pkg-b");
@@ -905,7 +885,6 @@ mod tests {
             filtered_pkgs: &filtered,
         };
 
-        // tag1 allows only "lib", tag2 allows only "util"
         let tag_rules: ProcessedRulesMap = [
             (
                 "tag1".into(),
@@ -937,9 +916,6 @@ mod tests {
 
         let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
 
-        // tag1 allows "lib": pkg-b has "lib" (ok), pkg-c has "util" (violation)
-        // tag2 allows "util": pkg-c has "util" (ok), pkg-b has "lib" (violation)
-        // So we expect 2 NoTagInAllowlist diagnostics
         let allowlist_violations: Vec<_> = diagnostics
             .iter()
             .filter(|d| matches!(d, BoundariesDiagnostic::NoTagInAllowlist { .. }))
@@ -954,9 +930,6 @@ mod tests {
 
     #[test]
     fn no_dfs_when_no_rules_need_it() {
-        // If no rules require dependency/ancestor checks, the DFS should be skipped.
-        // We verify by giving pkg-a dependencies but no rules that would trigger
-        // checking.
         let mut graph = MockGraph::new();
         graph.add_package("pkg-a");
         graph.add_package("pkg-b");
@@ -975,7 +948,6 @@ mod tests {
             filtered_pkgs: &filtered,
         };
 
-        // Tag rule has no dependencies or dependents fields
         let tag_rules: ProcessedRulesMap = [(
             "my-tag".into(),
             ProcessedRule {
@@ -991,7 +963,6 @@ mod tests {
 
         let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
 
-        // No dependency/dependent rules → no violations possible from tag checking
         let tag_violations: Vec<_> = diagnostics
             .iter()
             .filter(|d| {
@@ -1028,8 +999,6 @@ mod tests {
             deny: None,
         };
 
-        // Shared relationship views omit the structural root sentinel but still
-        // expose the root Turbo namespace as a package relationship.
         let cached_deps = vec![PackageName::Root];
         let mut diagnostics = Vec::new();
 

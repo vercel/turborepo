@@ -46,20 +46,11 @@ impl<'a> Invocation<'a> {
     /// reported, and the startup flags after it are still read.
     pub fn scan(args: &'a [OsString]) -> Self {
         let separator = args.iter().position(|word| word == "--");
-        // Scan the line the strict parse reads, rewrites and all: the trace
-        // gate first, then the words `Args::new` reads, so a flag it reads in one
-        // of those shapes (`--profile` before the command, on a task named
-        // `trace`, in a trailing `config` question) is one this scan reads too.
         let words = Args::trace_is_a_task_without_the_gate(args.to_vec());
         let words = Args::normalized_words(words).words;
 
         let mut argv: Vec<&OsStr> = words.iter().skip(1).map(OsString::as_os_str).collect();
         let mut scan = Self::read(&argv);
-        // The words before the first one this build cannot place name the
-        // command: a word this build refuses must not put a command behind it in
-        // place. That word is then dropped from this copy and the scan starts
-        // again, so the startup flags behind it are still read. The words
-        // themselves are untouched, so the unknown flag is still forwarded.
         let command = scan.command;
         let default_command_start = scan.default_command_start;
         while let Some(unplaced) = scan.unplaced.take() {
@@ -100,8 +91,6 @@ impl<'a> Invocation<'a> {
         let mut parser = usage::Parser::new(Args::command(), argv);
         while let Some(event) = parser.next_event() {
             match event {
-                // The first command is the one that was typed; a nested one
-                // (`turbo query ls`) is a subcommand of it.
                 Ok(usage::Event::Command(named)) => {
                     if scan.command.is_none() {
                         scan.command = Some(named.name);
@@ -114,8 +103,6 @@ impl<'a> Invocation<'a> {
                     "cwd" => scan.globals.cwd = value.map(text),
                     "root-turbo-json" => scan.globals.root_turbo_json = value.map(text),
                     "heap" => scan.globals.heap = value.map(text),
-                    // `--profile` and `--anon-profile` take an optional value,
-                    // so the grammar answers an empty one for a bare flag.
                     "profile" => {
                         scan.globals.profile = Some(value.map_or_else(String::new, text));
                     }
@@ -137,8 +124,6 @@ impl<'a> Invocation<'a> {
                     scan.unplaced = Some(token.to_vec());
                     break;
                 }
-                // A line turbo itself rejects. The strict parse reports it, and
-                // the flags read so far still answer.
                 Err(_) => break,
             }
         }
@@ -358,7 +343,6 @@ mod tests {
 
     #[test]
     fn a_word_the_grammar_cannot_place_ends_the_scan_without_an_error() {
-        // A flag a newer `turbo` declares is still a word this build forwards.
         let args = words(&["turbo", "--not-a-flag", "setup"]);
         let invocation = Invocation::scan(&args);
         assert_eq!(invocation.command(), None);
@@ -368,8 +352,6 @@ mod tests {
 
     #[test]
     fn the_stripped_single_package_flag_does_not_hide_the_command() {
-        // The strict parse removes `--single-package` before the grammar reads
-        // the words, so a `setup` or `hook` behind it is that command here too.
         assert_eq!(
             command(&["turbo", "--single-package", "hook", "bash"]),
             Some("hook")
@@ -384,7 +366,6 @@ mod tests {
             "hook",
             "bash"
         ]));
-        // After `--` the word is a forwarded task argument, not this flag.
         assert_eq!(
             command(&["turbo", "run", "build", "--", "--single-package"]),
             Some("run")
@@ -393,23 +374,15 @@ mod tests {
 
     #[test]
     fn the_startup_flags_behind_a_word_this_build_cannot_place_are_still_read() {
-        // A global `turbo` can be older than the repository's copy. The word it
-        // cannot place is forwarded untouched, and the flags behind it are still
-        // start-up's to answer.
         let args = words(&["turbo", "--concurrency=5", "--no-color", "config"]);
         assert!(Invocation::scan(&args).globals().no_color);
         let args = words(&["turbo", "--not-a-flag", "--skip-infer", "run", "build"]);
         assert!(Invocation::scan(&args).globals().skip_infer);
-        // The command a refusal hides the way to is not put back in place.
         assert_eq!(Invocation::scan(&args).command(), None);
     }
 
     #[test]
     fn the_configuration_question_reads_the_profile_it_is_given() {
-        // `turbo --concurrency=5 --profile=out.trace config` asks for the
-        // configuration the run would use. The parse sets the trailing `config`
-        // aside so the run flags are in scope, and start-up reads that same
-        // line, so the profile is written.
         let args = words(&["turbo", "--concurrency=5", "--profile=out.trace", "config"]);
         let invocation = Invocation::scan(&args);
         assert_eq!(invocation.globals().profile.as_deref(), Some("out.trace"));
@@ -418,9 +391,6 @@ mod tests {
 
     #[test]
     fn a_task_named_trace_reads_the_profile_it_is_given() {
-        // With the gate off, `turbo trace` is a task named trace and the strict
-        // parse rewrites the line before reading it. Start-up reads the same
-        // line, or the profile it was asked for is never written.
         if crate::commands::trace::enabled() {
             return;
         }
@@ -432,8 +402,6 @@ mod tests {
 
     #[test]
     fn a_bare_invocation_named_config_scans_to_nothing() {
-        // `exec -a config turbo` names the program `config` and passes nothing
-        // else, which the scan must read rather than index past.
         let args = words(&["config"]);
         let invocation = Invocation::scan(&args);
         assert_eq!(invocation.command(), None);
@@ -512,9 +480,6 @@ mod tests {
             (vec!["turbo", "-vvv"], 3),
             (vec!["turbo", "--verbosity=3"], 3),
             (vec!["turbo", "--verbosity", "3"], 3),
-            // A line that names both is a parse error the CLI reports; reading
-            // it here answers what the CLI's own `Verbosity` answers, so the
-            // subscription that renders that error matches the parse.
             (vec!["turbo", "--verbosity=3", "-vv"], 3),
             (vec!["turbo", "-vv", "--verbosity=3"], 3),
         ] {
@@ -528,8 +493,6 @@ mod tests {
 
     #[test]
     fn a_run_flag_before_the_command_is_scanned_where_the_strict_parse_reads_it() {
-        // The strict parse inserts the default command for a leading run flag,
-        // so `--profile` is in scope and start-up still writes the profile.
         let args = words(&["turbo", "--profile=out.trace", "build"]);
         let invocation = Invocation::scan(&args);
         assert_eq!(invocation.command(), Some("run"));
@@ -545,7 +508,6 @@ mod tests {
             ),
             (vec!["turbo", "run", "build", "--profile"], Some("")),
             (vec!["turbo", "run", "build", "--anon-profile"], Some("")),
-            // After `--` it belongs to the tasks.
             (vec!["turbo", "run", "build", "--", "--profile=x"], None),
         ] {
             let scanned = words(&args);

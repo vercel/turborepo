@@ -24,8 +24,6 @@ struct ConfigOutput<'a> {
     upload_timeout: u64,
     enabled: bool,
     ui: UIMode,
-    // Absent for a pure Cargo workspace, which has no JavaScript package
-    // manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     package_manager: Option<&'static str>,
     daemon: Option<bool>,

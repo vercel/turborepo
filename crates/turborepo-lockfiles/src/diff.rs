@@ -53,11 +53,8 @@ pub enum ViewTarget {
 /// One outgoing dependency edge.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewEdge {
-    /// Dependency name.
     pub name: String,
-    /// Dependency kind.
     pub kind: ViewDepKind,
-    /// Resolution target.
     pub target: ViewTarget,
     /// Declared range or specifier, where recorded.
     pub specifier: Option<String>,
@@ -66,9 +63,7 @@ pub struct ViewEdge {
 /// Install flags recorded for a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct ViewFlags {
-    /// Only reachable through optional dependencies.
     pub dev: bool,
-    /// Only reachable through dev dependencies.
     pub optional: bool,
     /// npm `peer: true`.
     pub peer: bool,
@@ -79,22 +74,16 @@ pub struct ViewFlags {
 /// Platform constraints recorded for a package.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
 pub struct ViewPlatform {
-    /// `os` values.
     pub os: Vec<String>,
-    /// `cpu` values.
     pub cpu: Vec<String>,
-    /// `libc` values.
     pub libc: Vec<String>,
 }
 
 /// One normalized locked package.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ViewPackage {
-    /// Package id.
     pub id: String,
-    /// Package name.
     pub name: String,
-    /// Package version.
     pub version: String,
     /// Content hash.
     pub integrity: Option<String>,
@@ -102,11 +91,8 @@ pub struct ViewPackage {
     pub resolution: Option<String>,
     /// Patch hash.
     pub patch: Option<String>,
-    /// Outgoing edges.
     pub dependencies: Vec<ViewEdge>,
-    /// Install flags.
     pub flags: ViewFlags,
-    /// Platform constraints.
     pub platform: ViewPlatform,
 }
 
@@ -133,11 +119,8 @@ impl ViewPackage {
 /// One normalized workspace importer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ViewImporter {
-    /// Importer path.
     pub path: String,
-    /// Package name.
     pub name: Option<String>,
-    /// Direct dependencies.
     pub dependencies: Vec<ViewEdge>,
 }
 
@@ -167,7 +150,6 @@ pub struct ViewMeta {
     pub overrides: BTreeMap<String, String>,
     /// pnpm catalogs.
     pub catalogs: BTreeMap<String, BTreeMap<String, ViewCatalogEntry>>,
-    /// Patched dependencies.
     pub patched_dependencies: BTreeMap<String, String>,
 }
 
@@ -181,8 +163,6 @@ pub struct LockfileView {
 }
 
 impl LockfileView {
-    /// Creates a view, normalizing order and merging duplicate package ids and
-    /// importer paths.
     pub(crate) fn from_parts(
         mut packages: Vec<ViewPackage>,
         mut importers: Vec<ViewImporter>,
@@ -221,12 +201,10 @@ impl LockfileView {
         &self.descriptors
     }
 
-    /// Lockfile-level metadata.
     pub fn meta(&self) -> &ViewMeta {
         &self.meta
     }
 
-    /// The package with `id`.
     pub fn package(&self, id: &str) -> Option<&ViewPackage> {
         self.packages
             .binary_search_by(|p| p.id.as_str().cmp(id))
@@ -301,9 +279,6 @@ fn normalize_edges(edges: &mut Vec<ViewEdge>) {
     edges.dedup_by(|a, b| a.name == b.name && a.kind == b.kind && a.target == b.target);
 }
 
-/// Normalizes an importer path: `""`, `"."` and `"./"` become `"."`; `./a/b/`
-/// becomes `a/b`; backslashes become slashes; `.` and `..` components are
-/// folded.
 pub(crate) fn normalize_importer_path(path: &str) -> String {
     let b = path.as_bytes();
     let already_normal = !b.is_empty()
@@ -410,7 +385,6 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
-/// Reads a lockfile implementation into its normalized view.
 pub fn view(lockfile: &dyn Lockfile) -> Result<LockfileView, Error> {
     let any = lockfile as &dyn Any;
     if let Some(lockfile) = any.downcast_ref::<PnpmLockfile>() {
@@ -440,19 +414,14 @@ bitflags! {
     /// Which fields of a package with the same id differ.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ChangedFields: u8 {
-        /// `version`.
         const VERSION = 1;
-        /// `integrity`.
         const INTEGRITY = 1 << 1;
-        /// `resolution`.
         const RESOLUTION = 1 << 2;
-        /// `patch`.
         const PATCH = 1 << 3;
         /// Outgoing dependency edges.
         const DEPENDENCIES = 1 << 4;
         /// Flags or platform constraints.
         const METADATA = 1 << 5;
-        /// `name`.
         const NAME = 1 << 6;
     }
 }
@@ -464,18 +433,14 @@ pub struct PackageChange {
     pub id: String,
     /// Package name in the new view.
     pub name: String,
-    /// Old version.
     pub old_version: String,
-    /// New version.
     pub new_version: String,
-    /// What differs.
     pub fields: ChangedFields,
 }
 
 /// Per package name: versions removed and added.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionChange {
-    /// Package name.
     pub name: String,
     /// Versions present only in the old view.
     pub removed: Vec<String>,
@@ -488,7 +453,6 @@ pub struct VersionChange {
 pub struct DirectDep {
     /// Declared kind.
     pub kind: ViewDepKind,
-    /// Resolution target.
     pub target: ViewTarget,
     /// Resolved version when the target is a package.
     pub version: Option<String>,
@@ -497,7 +461,6 @@ pub struct DirectDep {
 /// A direct dependency whose resolution changed, or that was added or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectDepChange {
-    /// Dependency name.
     pub name: String,
     /// Old resolution (`None`: added).
     pub old: Option<DirectDep>,
@@ -519,9 +482,7 @@ pub enum ImporterStatus {
 /// Changes for one importer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImporterDiff {
-    /// Importer path.
     pub path: String,
-    /// Presence.
     pub status: ImporterStatus,
     /// Direct dependencies whose resolution changed, were added or removed.
     pub changed: Vec<DirectDepChange>,
@@ -563,7 +524,6 @@ impl LockDiff {
         &self.affected
     }
 
-    /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
         self.added.is_empty()
             && self.removed.is_empty()
@@ -669,8 +629,6 @@ fn class_edges<'l>(
         .collect()
 }
 
-// Worklist refinement. `None` when the graph would force more than a linear
-// amount of work; the caller then treats every closure as changed.
 fn classes<'l>(old: &'l LockfileView, new: &'l LockfileView, ids: &Identities) -> Option<Classes> {
     let old_by_id: HashMap<&str, u32> = old
         .packages
@@ -800,7 +758,6 @@ fn classes<'l>(old: &'l LockfileView, new: &'l LockfileView, ids: &Identities) -
     Some(Classes { old, new })
 }
 
-/// Computes the diff from `old` to `new`.
 pub fn diff_views(old: &LockfileView, new: &LockfileView) -> LockDiff {
     let ids = identities(old, new);
     let mut out = LockDiff::default();
@@ -875,7 +832,6 @@ pub fn diff_views(old: &LockfileView, new: &LockfileView) -> LockDiff {
     }
 }
 
-/// Computes the per-package diff from two lockfile implementations.
 pub fn diff(old: &dyn Lockfile, new: &dyn Lockfile) -> Result<LockDiff, Error> {
     let old = view(old)?;
     let new = view(new)?;

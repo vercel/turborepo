@@ -25,12 +25,8 @@ static DO_NOT_TRACK_ENV_VAR: &str = "DO_NOT_TRACK";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct TelemetryConfigContents {
-    // whether or not telemetry is enabled
     telemetry_enabled: bool,
-    // randomized and salted machine id - used for linking events together
     telemetry_id: String,
-    // private salt used to anonymize event data (telemetry_id, task names, package names, etc.) -
-    // this is generated on first run and never leaves the machine
     telemetry_salt: String,
 }
 
@@ -70,10 +66,6 @@ impl TelemetryConfig {
         settings = settings.add_source(File::new(config_path.as_str(), FileFormat::Json));
         let settings = settings.build();
 
-        // If this is a FileParse error, we assume something corrupted the file or
-        // its structure. In this case, because the telemetry config is intentionally
-        // isolated from other turborepo config, try to remove the entire config
-        // file and write a new one, otherwise return the error
         let config = match settings {
             Ok(settings) => settings.try_deserialize::<TelemetryConfigContents>()?,
             Err(err @ ConfigError::FileParse { .. }) => {
@@ -83,7 +75,6 @@ impl TelemetryConfig {
                 write_new_config(&config_path)?;
                 return Err(err);
             }
-            // Propagate other errors
             Err(err) => return Err(err),
         };
 
@@ -105,10 +96,6 @@ impl TelemetryConfig {
     }
 
     pub fn one_way_hash(input: &str) -> String {
-        // The salt is generated once and then never changes for the lifetime
-        // of the config file, so read it once per process instead of
-        // re-reading and re-parsing the config file on every call — this
-        // runs several times per task during a run.
         static CONFIG_SALT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let salt = CONFIG_SALT.get_or_init(|| {
             TelemetryConfig::with_default_config_path()
@@ -159,7 +146,6 @@ fn default_config_path() -> Result<AbsoluteSystemPathBuf, ConfigError> {
         .ok_or(ConfigError::Message(
             "Unable to find telemetry config directory".to_string(),
         ))?;
-    // stored as a sibling to the turbo global config
     Ok(config_dir.join_components(&["turborepo", "telemetry.json"]))
 }
 
@@ -167,12 +153,10 @@ fn write_new_config(file_path: &AbsoluteSystemPath) -> Result<(), ConfigError> {
     let serialized = serde_json::to_string_pretty(&TelemetryConfigContents::default())
         .map_err(|e| ConfigError::Message(e.to_string()))?;
 
-    // Create the directory if it doesn't exist
     file_path
         .ensure_dir()
         .map_err(|_| ConfigError::Message("Failed to create directory".to_string()))?;
 
-    // Write the file
     file_path
         .create_with_contents(serialized)
         .map_err(|e| ConfigError::Message(e.to_string()))?;

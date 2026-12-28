@@ -62,8 +62,6 @@ impl EventBuilder for CommandEventBuilder {
     }
 }
 
-// events
-
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
 pub enum LoginMethod {
     SSO,
@@ -109,7 +107,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // args
     pub fn track_arg_usage(&self, arg: &str, is_set: bool) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -136,7 +133,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // ui
     pub fn track_ui_mode(&self, val: impl Display) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -150,7 +146,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // telemetry
     pub fn track_telemetry_config(&self, enabled: bool) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -164,7 +159,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // gen
     pub fn track_generator_option(&self, option: &str) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -191,7 +185,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // login
     pub fn track_login_method(&self, method: LoginMethod) -> &Self {
         if self.telemetry.is_disabled() {
             return self;
@@ -209,7 +202,6 @@ impl CommandEventBuilder {
         self
     }
 
-    // Successful/Failed logins
     pub fn track_login_success(&self, succeeded: bool) -> &Self {
         if self.telemetry.is_disabled() {
             return self;

@@ -20,7 +20,6 @@ const MAX_RELEASE_FILES: usize = 256;
 const METADATA_ORIGIN: &str = "https://go.dev";
 // go.dev/dl redirects here; downloads never follow redirects.
 pub(crate) const ARTIFACT_ORIGIN: &str = "https://dl.google.com";
-// Same qualified artifact set as Node: no official musl claim.
 pub(crate) const PLATFORMS: [Platform; 6] = crate::node_resolution::PLATFORMS;
 
 #[derive(Debug, thiserror::Error)]
@@ -245,7 +244,6 @@ pub fn resolve(requirements: &GoRequirements, index: &[u8]) -> Result<Tool, Erro
 
 pub struct GoTransport {
     pub(crate) client: DownloadClient,
-    // Test transports change only origins; lock provenance stays official.
     metadata: String,
     pub(crate) artifacts: String,
 }

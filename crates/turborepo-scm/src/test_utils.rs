@@ -1,8 +1,3 @@
-//! Shared test helpers for creating temporary git repos with known state.
-//!
-//! These helpers are used across multiple test modules to avoid duplicating
-//! the boilerplate of setting up git repos for testing.
-
 use std::process::Command;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};

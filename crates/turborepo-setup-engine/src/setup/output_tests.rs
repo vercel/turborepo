@@ -253,7 +253,6 @@ fn the_final_line_and_lock_reminder_are_set_apart_by_blank_lines() {
         ),
     ] {
         if let Some(lock) = &lock {
-            // Only the `!` is styled.
             let colored = render_lock_reminder(lock, style(true));
             let (mark, text) = colored.split_once(' ').unwrap();
             assert!(mark.contains('\x1b'), "{colored:?}");

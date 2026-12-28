@@ -1,5 +1,3 @@
-//! Manifest-derived package inputs, separate from authoritative task knowledge.
-
 use std::collections::HashMap;
 
 use globwalk::PatternSet;

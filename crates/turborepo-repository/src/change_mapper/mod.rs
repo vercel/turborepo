@@ -1,6 +1,3 @@
-//! Maps changed files to changed packages in a repository.
-//! Used for both `--filter` and for isolated builds.
-
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
@@ -31,8 +28,6 @@ pub fn is_default_global_file(file: &str, managed_setup: bool) -> bool {
     DEFAULT_GLOBAL_DEPS.contains(&file) || (managed_setup && file == "turbo.lock")
 }
 
-// We may not be able to load the lockfile contents, but we
-// still want to be able to express a generic change.
 pub enum LockfileChange {
     Empty,
     ChangedPackages(HashSet<turborepo_lockfiles::Package>),
@@ -48,7 +43,6 @@ pub struct ChangedResolutionFile {
     pub previous_contents: Vec<u8>,
 }
 
-/// This describes the state of a change to a lockfile.
 pub enum LockfileContents {
     /// Changes resolved from two explicit SCM snapshots.
     Resolved(Vec<ExternalDependencyChange>),
@@ -126,8 +120,6 @@ pub fn merge_changed_packages<T: Hash + Eq>(
     }
 }
 
-/// Adds packages whose external resolution fingerprints read `file` as an
-/// input, keeping package-ownership matches and avoiding duplicate names.
 fn external_packages(
     file: &AnchoredSystemPath,
     external: &[WorkspacePackage],
@@ -262,10 +254,8 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             ));
         }
 
-        // get filtered files and add the packages that contain them
         let filtered_changed_files = self.filter_ignored_files(changed_files.iter())?;
 
-        // calculate lockfile_change here based on changed_files
         let (mut changed_pkgs, root_dependency_changed) =
             match self.get_changed_packages(filtered_changed_files.into_iter()) {
                 FileChanges::All(reason) => return Ok(PackageChanges::All(reason)),
@@ -276,10 +266,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             };
         let mut changes = match lockfile_contents {
             LockfileContents::Changed(changed) => {
-                // Every changed resolution file contributes. A file whose
-                // comparison cannot be resolved leaves the whole change
-                // undetermined, so one ecosystem's precise comparison never
-                // hides another's.
                 let resolved = changed
                     .iter()
                     .map(|file| {
@@ -293,7 +279,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 self.apply_lockfile_changes(changed_pkgs, Ok(changes))
             }
 
-            // We don't have the actual contents, so just invalidate everything
             LockfileContents::UnknownChange => {
                 // this can happen in a blobless checkout
                 debug!(
@@ -305,7 +290,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 ))
             }
 
-            // We don't know if the lockfile changed or not, so we can't assume anything
             LockfileContents::Unchanged => {
                 debug!("the lockfile did not change");
                 if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
@@ -331,7 +315,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         mut changed_pkgs: HashMap<WorkspacePackage, PackageInclusionReason>,
         changes: Result<Vec<ExternalDependencyChange>, ChangeMapError>,
     ) -> Result<PackageChanges, ChangeMapError> {
-        // if we run into issues, don't error, just assume all packages have changed
         let Ok(lockfile_changes) = changes else {
             debug!("unable to determine lockfile changes, assuming all packages changed");
             return Ok(PackageChanges::All(
@@ -365,7 +348,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             .collect())
     }
 
-    // note: this could probably be optimized by using a hashmap of package paths
     fn get_changed_packages<'b>(
         &self,
         files: impl Iterator<Item = &'b AnchoredSystemPathBuf>,
@@ -377,8 +359,6 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         for file in files {
             let mapping = self.package_detector.detect_package(file);
             let mapping = match (mapping, self.external_file_inputs.get(file)) {
-                // A global file (for example a patch listed in
-                // globalDependencies) still invalidates every package.
                 (PackageMapping::All(reason), _) => PackageMapping::All(reason),
                 (PackageMapping::Packages(packages), Some(external)) => {
                     PackageMapping::Packages(external_packages(file, external, packages))

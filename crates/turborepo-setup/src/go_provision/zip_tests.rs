@@ -23,7 +23,6 @@ fn archive(gofmt: bool) -> Vec<u8> {
             &b"compile image"[..],
         ),
         ("go/src/fmt/print.go", &b"package fmt\n"[..]),
-        // As in the official zips; the name is not portable, so a write fails.
         (
             "go/test/fixedbugs/issue27836.dir/\u{de}foo.go",
             &b"package p\n"[..],
@@ -90,7 +89,6 @@ async fn windows_zips_skip_go_test_and_promote_only_on_native_x64() {
         assert_eq!(executables["gofmt"], "bin/gofmt.exe".into());
         let server = LoopbackServer::new([(route(platform), bytes)], |_| {}).unwrap();
         let transport = GoTransport::loopback_http_for_tests(server.origin()).unwrap();
-        // Every host verifies and extracts the zip without writing `go/test`.
         let prepared = plan.download(&transport).await.unwrap();
         let tree = prepared.tree.root_path();
         assert!(tree.join("bin/go.exe").is_file() && tree.join("bin/gofmt.exe").is_file());
@@ -126,7 +124,6 @@ async fn windows_zips_skip_go_test_and_promote_only_on_native_x64() {
                 .is_file()
         );
         assert!(!installed.join("test").exists());
-        // A healthy tree is reused without another download.
         let again = plan.prepare(&store, &desired, &transport, Preparation::IfNeeded);
         assert!(again.await.unwrap().is_none());
         assert_eq!(server.hits(), 2);

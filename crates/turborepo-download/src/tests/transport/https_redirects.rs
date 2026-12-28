@@ -32,7 +32,6 @@ async fn verified_downloads_follow_https_redirects_to_unapproved_origins() -> Te
             .as_bytes(),
         b"abc"
     );
-    // The digest still binds the final bytes.
     let wrong = ExpectedSha256::from_hex(&"0".repeat(64))?;
     assert_eq!(
         client
@@ -41,7 +40,6 @@ async fn verified_downloads_follow_https_redirects_to_unapproved_origins() -> Te
             .err(),
         Some(Error::DigestMismatch)
     );
-    // Unverified metadata never follows an unapproved redirect.
     assert_eq!(
         client.read_metadata(&url, limits(3)?).await,
         Err(Error::RedirectRejected)

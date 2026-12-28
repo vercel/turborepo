@@ -1,11 +1,3 @@
-//! Ecosystem-owned comparison of a changed external-resolution file.
-//!
-//! A [`ResolutionDiff`] answers one question for one ecosystem: given a
-//! resolution file's contents at the start of a run and the same file on disk
-//! now, which packages' external resolution changed? Core dispatches on the
-//! file a diff declares, so the package graph names no ecosystem and a new one
-//! adds a diff without editing core.
-
 use std::fmt::Debug;
 
 use turbopath::AbsoluteSystemPath;
@@ -316,9 +308,6 @@ mod test {
         ));
     }
 
-    /// The written rule: a resolution domain without a comparison cannot
-    /// narrow a changed file to particular members, so every package the
-    /// domain owns is selected.
     #[tokio::test]
     async fn domain_without_comparison_selects_all_its_own_packages() {
         let tmp = tempfile::tempdir().unwrap();
@@ -378,9 +367,6 @@ mod test {
         }
     }
 
-    /// File ownership comes from the resolution file's domain, not a path
-    /// match alone. A comparison that declares another domain, or another
-    /// file, must not intercept it.
     #[tokio::test]
     async fn resolution_file_only_uses_its_owning_domains_comparison() {
         let tmp = tempfile::tempdir().unwrap();

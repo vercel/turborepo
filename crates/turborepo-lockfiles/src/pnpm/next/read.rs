@@ -1,8 +1,3 @@
-//! Port of pnpm v12.20.0 `next_format/read.rs`, `read/choose.rs` and
-//! `read/scope.rs`: matching every reference to one snapshot, every peer
-//! binding to its provider, and rebuilding each snapshot's peer-suffixed key.
-//! Function names and tie-breaks follow pnpm so the two can be diffed.
-
 mod keys;
 mod unbound;
 

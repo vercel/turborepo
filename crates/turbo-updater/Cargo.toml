@@ -32,6 +32,4 @@ update-informer = { git = "https://github.com/nicholaslyang/update-informer.git"
 
 [dev-dependencies]
 httpmock = { workspace = true }
-# The client test exercises the certificate policy, so the test build asks for
-# `rustls-tls` and for the loopback chain that proves it.
 turborepo-http = { workspace = true, features = ["rustls-tls", "test-support"] }

@@ -1,5 +1,3 @@
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-// do.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -303,11 +301,6 @@ mod test {
         }
     }
 
-    /// A pnpm lockfile declares each workspace's external versions. The
-    /// JavaScript resolution comparator compares a changed lockfile against the
-    /// graph's own resolution: membership and internal edges come from the
-    /// manifests, a bumped external version selects only the workspace whose
-    /// closure moved, and an unchanged lockfile selects nothing.
     #[tokio::test]
     async fn javascript_lockfile_change_is_scoped_to_its_affected_workspaces() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -527,9 +520,6 @@ snapshots:
 
     #[test]
     fn pnpm_v9_patched_dependencies_only_affect_consumers() {
-        // (patch, expected changed workspaces): a direct patch affects only
-        // its direct consumer, a transitive patch affects only the workspace
-        // that reaches it, and editing a patch keeps the same scope.
         let cases = [
             (None, Some(("function-bind", "aaaa")), vec!["b"]),
             (None, Some(("inner", "aaaa")), vec!["a"]),
@@ -595,8 +585,6 @@ snapshots:
         }
     }
 
-    // `overrides` is the lockfile's override map. `function_bind` and `inner`
-    // are the versions pnpm resolved after applying it.
     fn pnpm_v9_lockfile_with_overrides(
         overrides: &[(&str, &str)],
         function_bind: &str,
@@ -666,11 +654,6 @@ snapshots:
     #[test]
     fn pnpm_v9_overrides_only_affect_consumers() {
         let base = pnpm_v9_lockfile_with_overrides(&[], "1.1.1", "1.0.0");
-        // (lockfile after the override change, expected changed workspaces): a
-        // scoped override of a direct dependency affects only that workspace,
-        // an override of a transitive dependency affects only the workspace
-        // that reaches it, and an override that changes no resolution affects
-        // nothing.
         let cases = [
             (
                 pnpm_v9_lockfile_with_overrides(&[("b>function-bind", "1.1.2")], "1.1.2", "1.0.0"),
@@ -767,9 +750,6 @@ snapshots:
         );
     }
 
-    // The workspaces `changed_packages_from_lockfile` reports, sorted, when the
-    // lockfile_aware_caching fixture's pnpm v9 lockfile changes from `before`
-    // to `after`.
     fn pnpm_v9_changed_packages(before: &str, after: &str) -> Vec<PackageName> {
         let tempdir = tempfile::tempdir().unwrap();
         setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
@@ -809,8 +789,6 @@ snapshots:
                 .changed_packages_from_lockfile(previous.as_ref())
                 .unwrap(),
         );
-        // Comparing two refs' lockfiles directly must agree with comparing
-        // against the checkout.
         let between_refs = names(
             graph
                 .changed_packages_from_lockfile_snapshots(
@@ -826,10 +804,6 @@ snapshots:
         changed
     }
 
-    // `a` reaches both `inner@1.0.0` and `inner@2.0.0` no matter which one
-    // `mid` gets, so moving `mid` between them leaves `a`'s package set as is.
-    // `b` reaches `inner` but not `mid`. `root` is the root importer's entry
-    // and `mid_dependency` is `mid`'s single dependency line.
     fn pnpm_v9_lockfile_with_installed_override(
         overrides: &str,
         root: &str,
@@ -911,11 +885,6 @@ snapshots:
         let no_root = " {}";
         let root_with_has_symbols = "\n    devDependencies:\n      has-symbols:\n        \
                                      specifier: ^1.0.3\n        version: 1.0.3";
-        // (lockfile before, lockfile after the override change, expected
-        // changed workspaces): a scoped override that rewires `mid` to an
-        // installed `inner` affects the workspace that reaches `mid`, also
-        // when the root reaches it or the override is an `npm:` alias, and an
-        // unscoped override affects every workspace that reaches its target.
         let cases = [
             (
                 lockfile("", no_root, "inner: 1.0.0"),
@@ -1560,20 +1529,11 @@ snapshots:
         );
     }
 
-    /// A contributor with an open toolchain id whose full discovery reports
-    /// an external-resolution domain that is unavailable or partial. A loaded
-    /// member must carry a consumer-scoped fallback fingerprint — hashed from
-    /// the domain's declared fallback inputs — so a JavaScript package hashing
-    /// a commandless native transit task invalidates when the native files
-    /// change, while the repo-wide hash stays unperturbed: a native domain's
-    /// availability must not move an unrelated task's hash.
     struct FallbackDomainContributor {
         root: AbsoluteSystemPathBuf,
-        /// What full discovery reports for the domain.
         full: FullDomainData,
     }
 
-    /// The terminal data an observation reports for the test domain.
     #[derive(Clone, Copy)]
     enum FullDomainData {
         Resolved,
@@ -1670,8 +1630,6 @@ snapshots:
                     ],
                 },
             };
-            // An open domain id: core reserves only the JavaScript domain,
-            // and this test contributes a custom one.
             let domain = ExternalResolutionDomain::new(
                 ExternalResolutionDomainId::new("fallback-native"),
                 turborepo_repository::toolchain::ToolchainId::new("fallback-native"),
@@ -1691,9 +1649,6 @@ snapshots:
         }
     }
 
-    /// The inventory graph carries the native scope as exact identity with no
-    /// resolution claims: an inventory is scope metadata, never a pretend
-    /// catalogue of authoritative facts.
     #[tokio::test]
     async fn inventory_scope_makes_no_resolution_claims() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1745,13 +1700,6 @@ snapshots:
         );
     }
 
-    /// A loaded toolchain whose full discovery still cannot resolve its
-    /// domain (an invalid native lockfile) must route the failure
-    /// per-consumer — the member carries the conservative fingerprint — so
-    /// the domain's availability cannot move an unrelated JavaScript task's
-    /// hash. The core JavaScript lockfile domain, attempted and failed in the
-    /// same graph, keeps its historical behavior: no member fingerprint and
-    /// the global file fallback.
     #[tokio::test]
     async fn loaded_unavailable_native_domain_is_routed_per_consumer() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1784,8 +1732,6 @@ snapshots:
         let loaded = plan.load(&native).await.unwrap();
         let loaded_states = loaded.package_resolution_states();
 
-        // The contributor-supplied domain's member carries the conservative
-        // fingerprint, never a stable empty one.
         match loaded_states.get("native-pkg") {
             Some(PackageResolutionState::Unavailable { fallback, .. }) => assert!(
                 fallback.is_some(),
@@ -1793,8 +1739,6 @@ snapshots:
             ),
             other => panic!("expected an unavailable state, got {other:?}"),
         }
-        // The core lockfile domain keeps its historical semantics: no member
-        // fingerprint, delivered globally instead.
         match loaded_states.get(ROOT_PKG_NAME) {
             Some(PackageResolutionState::Unavailable { fallback, .. }) => assert!(
                 fallback.is_none(),
@@ -1802,8 +1746,6 @@ snapshots:
             ),
             other => panic!("expected an unavailable state, got {other:?}"),
         }
-        // The repo-wide fallback contains the core domain's inputs but never
-        // the contributor-supplied domain's.
         let global_fallback = loaded.external_resolution_fallback_inputs();
         assert!(
             global_fallback.as_ref().is_some_and(|paths| {
@@ -1819,13 +1761,6 @@ snapshots:
         );
     }
 
-    /// A loaded toolchain whose full discovery resolves its domain only
-    /// partially must route the partial fallback per-consumer too: the
-    /// member's fingerprint combines its partial exact resolution with the
-    /// declared fallback files, and the domain contributes nothing to the
-    /// repo-wide hash — so an unrelated co-selected JavaScript task's hash is
-    /// unaffected while consumers of the member see lock/source changes.
-    /// Partial cache eligibility is unchanged: still not eligible.
     #[tokio::test]
     async fn loaded_partial_native_domain_is_routed_per_consumer() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1879,8 +1814,6 @@ snapshots:
             }
             other => panic!("expected a partial resolved state, got {other:?}"),
         };
-        // No global contribution: the core lockfile inputs stay, the
-        // contributor-supplied partial domain's never appear.
         let global_fallback = loaded.external_resolution_fallback_inputs();
         assert!(
             global_fallback.as_ref().is_none_or(|paths| {
@@ -1895,8 +1828,6 @@ snapshots:
              contributor-supplied partial domain; got {global_fallback:?}"
         );
 
-        // The member hash tracks the fallback files: a changed lockfile
-        // changes what every consumer of this member hashes.
         fs::write(&lockfile, b"lock-v2").unwrap();
         let loaded = build_and_load().await;
         let states = loaded.package_resolution_states();
@@ -1958,15 +1889,12 @@ snapshots:
         .await
         .unwrap();
 
-        // Package graph cycles are intentionally allowed (#2559) — only task
-        // graph cycles block execution (checked in the engine builder).
         assert!(pkg_graph.validate().is_ok());
 
         let foo_node = PackageNode::Workspace("foo".into());
         let bar_node = PackageNode::Workspace("bar".into());
         let baz_node = PackageNode::Workspace("baz".into());
 
-        // transitive_closure starting from any cycle member includes all members
         let closure = pkg_graph.transitive_closure(Some(&foo_node));
         assert!(
             closure.contains(&foo_node)
@@ -1975,14 +1903,12 @@ snapshots:
             "transitive_closure on a cycle member should include all cycle members: {closure:?}"
         );
 
-        // dependencies of a cycle member includes the other cycle members
         let deps = pkg_graph.dependencies(&foo_node);
         assert!(
             deps.contains(&bar_node) && deps.contains(&baz_node),
             "dependencies on a cycle member should include other cycle members: {deps:?}"
         );
 
-        // ancestors of a cycle member includes the other cycle members
         let anc = pkg_graph.ancestors(&foo_node);
         assert!(
             anc.contains(&bar_node) && anc.contains(&baz_node),
@@ -2018,14 +1944,10 @@ snapshots:
         .await
         .unwrap();
 
-        // Package graph self-dependencies are intentionally allowed (#2559) —
-        // if this causes a task-level cycle it will be caught by the engine
-        // builder.
         assert!(pkg_graph.validate().is_ok());
 
         let foo_node = PackageNode::Workspace("foo".into());
 
-        // Self-dep doesn't cause infinite loops in traversal methods
         let closure = pkg_graph.transitive_closure(Some(&foo_node));
         assert!(
             closure.contains(&foo_node),
@@ -2092,7 +2014,6 @@ snapshots:
 
         let cycle = &cycles[0];
         assert_eq!(cycle.len(), 3, "cycle should contain 3 packages: {cycle:?}");
-        // Rotated so lexicographically smallest name comes first
         assert_eq!(cycle[0], PackageName::from("bar"));
         let members: HashSet<_> = cycle.iter().collect();
         assert!(members.contains(&PackageName::from("foo")));
@@ -2111,7 +2032,6 @@ snapshots:
         .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
-            // Cycle 1: a -> b -> a
             map.insert(
                 root.join_components(&["package_a", "package.json"]),
                 PackageJson::from_value(json!({
@@ -2128,7 +2048,6 @@ snapshots:
                 }))
                 .unwrap(),
             );
-            // Cycle 2: x -> y -> x
             map.insert(
                 root.join_components(&["package_x", "package.json"]),
                 PackageJson::from_value(json!({
@@ -2159,7 +2078,6 @@ snapshots:
             "expected two independent cycles: {cycles:?}"
         );
 
-        // Sorted by first element: "a" < "x"
         let first_members: HashSet<_> = cycles[0].iter().collect();
         assert!(first_members.contains(&PackageName::from("a")));
         assert!(first_members.contains(&PackageName::from("b")));
@@ -2241,7 +2159,6 @@ snapshots:
 
     #[tokio::test]
     async fn test_find_cycles_complex_scc() {
-        // a -> b -> c -> a and b -> d -> c creates one large SCC {a, b, c, d}
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let pkg_graph = turborepo_javascript::graph_builder(
@@ -2297,9 +2214,6 @@ snapshots:
             "overlapping cycles should form one SCC: {cycles:?}"
         );
 
-        // The traced path covers a representative cycle within the SCC.
-        // It must contain at least 2 members (it's a cycle) and all members
-        // must be from the SCC.
         let all_scc_members: HashSet<PackageName> = ["a", "b", "c", "d"]
             .iter()
             .map(|s| PackageName::from(*s))
@@ -2313,7 +2227,6 @@ snapshots:
             traced.is_subset(&all_scc_members),
             "all traced members should be in the SCC: {traced:?}"
         );
-        // First element is lexicographic min of traced members
         let min_traced = traced.iter().min().unwrap();
         assert_eq!(&cycles[0][0], min_traced);
     }

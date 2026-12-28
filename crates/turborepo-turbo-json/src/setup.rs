@@ -306,12 +306,9 @@ impl SetupPolicy {
 
 /// The workspace flag that gates `toolchain`, when it is disabled.
 fn missing_flag(toolchain: &ToolchainId, flags: &FutureFlags) -> Option<&'static str> {
-    match toolchain.as_str() {
-        "rust" if !flags.experimental_cargo_workspaces => Some("experimentalCargoWorkspaces"),
-        "python" if !flags.experimental_python_workspaces => Some("experimentalPythonWorkspaces"),
-        "go" if !flags.experimental_go_workspaces => Some("experimentalGoWorkspaces"),
-        _ => None,
-    }
+    toolchain
+        .future_flag()
+        .filter(|flag| !flags.is_enabled(flag))
 }
 
 fn check_dependencies(

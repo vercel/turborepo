@@ -103,8 +103,6 @@ impl AffectedTests for CargoAffectedTests {
                                     .is_some_and(|(name, _)| contract.includes_tests(name))
                             });
                             let result = narrow_cargo_test(&crates, &selected);
-                            // A full selection has nothing to replace. Keep the
-                            // same graph and hashes as a clean workspace run.
                             if matches!(&result, Narrowed::Args(args) if args.is_empty()) {
                                 continue;
                             }
@@ -276,7 +274,6 @@ mod tests {
             narrow_cargo_test(&crates, &packages(&["b"])),
             Narrowed::Args(argv("--exclude a --exclude c --exclude d"))
         );
-        // Every crate is selected: nothing to add.
         assert_eq!(
             narrow_cargo_test(&crates, &packages(&["a", "b", "c", "d"])),
             Narrowed::Args(Vec::new())

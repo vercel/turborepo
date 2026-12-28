@@ -53,7 +53,6 @@ pub struct Snapshot {
     incomplete: BTreeMap<String, CatalogRequest>,
 }
 
-// Raw manifests may contain unrelated secrets. Never print snapshot contents.
 impl fmt::Debug for Snapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Snapshot").finish_non_exhaustive()
@@ -69,8 +68,6 @@ fn inputs(root: &Path, ecosystems: Ecosystems) -> io::Result<Inputs> {
     SOURCES
         .into_iter()
         .chain(GO_SOURCES.into_iter().filter(|_| ecosystems.go))
-        // Preserve flags/policy and inactive declarations without interpreting
-        // config or enabling an adapter. Presence changes also invalidate CAS.
         .chain(
             turborepo_types::CONFIG_FILES
                 .map(|file| (file, crate::node_discovery::MAX_MANIFEST_BYTES)),
@@ -155,8 +152,6 @@ impl Snapshot {
             unresolved,
             incomplete,
         } = project_additional(&root, &captured, previous.as_ref())?;
-        // Fail closed on a change observed during unlocked read-only capture.
-        // Publication validates again under the stable writer guard.
         if same_file::Handle::from_path(&root).map_err(|source| {
             crate::lock::io::StorageError::Io {
                 operation: "capture_with",
@@ -402,8 +397,6 @@ impl Snapshot {
     }
 
     fn matches(&self, guard: &WriterStorage) -> Result<bool, StorageError> {
-        // Compare the pinned guard before reading its lock: equal bytes alone
-        // cannot authorize a different repository, even when both locks are absent.
         Ok(guard.matches_root(&self.root_identity).map_err(|source| {
             crate::lock::io::StorageError::Io {
                 operation: "matches",
@@ -485,7 +478,6 @@ impl Snapshot {
             return Err(StorageError::Conflict);
         }
         let mut published = self.clone();
-        // An equivalent lock was left as is, so its exact bytes stay expected.
         let bytes = candidate.canonical_bytes()?;
         if !records(self.bytes.as_deref(), &bytes) {
             published.bytes = Some(bytes);
@@ -499,8 +491,6 @@ impl Snapshot {
         &self,
         candidate: Option<&Lock>,
     ) -> Result<(), StorageError> {
-        // Only canonical native IDs and these fixed input files are covered.
-        // Refuse to publish or silently remove aliases/extra sources.
         let python = self.ecosystems.python;
         let covered = |file: &str| {
             SOURCES.iter().any(|(source, _)| file == *source)
@@ -607,7 +597,6 @@ fn project_additional(
         (Some((file, bytes)), None) => {
             additional::project(root, file, bytes, previous).ok_or(StorageError::Declarations)
         }
-        // turbo rejects ambiguous root configuration.
         (Some(_), Some(_)) => Err(StorageError::Declarations),
     }
 }

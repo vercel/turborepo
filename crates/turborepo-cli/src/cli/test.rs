@@ -625,7 +625,6 @@ fn exec_rejects_missing_programs_and_turbo_controls() {
             "required arguments were not provided",
         ),
         (vec!["--", ""], "`turbo exec` requires a command after `--`"),
-        // The separator is required, so the program is never read as turbo input.
         (vec!["node"], "can only be given after '--'"),
         (
             vec!["node", "--", "--version"],
@@ -636,7 +635,6 @@ fn exec_rejects_missing_programs_and_turbo_controls() {
         assert!(error.to_string().contains(expected), "{tail:?}: {error}");
     }
     for tail in [
-        // No setup, installation, or lock controls.
         vec!["--plan", "--", "node"],
         vec!["--check", "--", "node"],
         vec!["--force", "--", "node"],
@@ -646,14 +644,12 @@ fn exec_rejects_missing_programs_and_turbo_controls() {
         vec!["--tools-only", "--", "node"],
         vec!["--no-lock", "--", "node"],
         vec!["--update-lock", "--", "node"],
-        // No task selection or run controls.
         vec!["--filter", "web", "--", "node"],
         vec!["-F", "web", "--", "node"],
         vec!["--affected", "--", "node"],
         vec!["--dry", "--", "node"],
         vec!["--env-mode=strict", "--", "node"],
         vec!["--force", "config"],
-        // Existing global option validation still applies before the separator.
         vec!["--color=true", "--", "node"],
         vec!["--cwd", "a", "--cwd", "b", "--", "node"],
     ] {
@@ -677,8 +673,6 @@ fn exec_is_a_command_distinct_from_tasks_and_aliases() {
         assert_eq!(execution_args.tasks, tasks, "{words:?}");
         assert_eq!(execution_args.pass_through_args, pass_through, "{words:?}");
     }
-    // A named command keeps its own flag scope; leading run flags do not
-    // turn it into a task.
     assert!(parse_args(["turbo", "-F", "web", "exec", "--", "node"]).is_err());
     for alias in ["g", "gen", "generate"] {
         assert!(matches!(
@@ -690,7 +684,6 @@ fn exec_is_a_command_distinct_from_tasks_and_aliases() {
             exec(&[alias])
         );
     }
-    // Exec follows the normal local CLI handoff, unlike global-only setup.
     let words: Vec<_> = ["turbo", "exec", "--", "setup"]
         .into_iter()
         .map(OsString::from)
@@ -862,11 +855,9 @@ fn trace_parses_its_subcommands() {
             command: Some(TraceCommand::Lint { json: true }),
         })
     );
-    // The explicit file list replaces git; the explanation replaces the list.
     assert!(trace(&["affected", "--changed", "a.ts", "--base", "main"]).is_err());
     assert!(trace(&["affected", "--explain", "a.test.ts", "--json"]).is_err());
     assert!(trace(&["affected", "--explain", "a.test.ts", "--exit-code"]).is_err());
-    // `why` takes the changes as `affected` does, or one file, or neither.
     assert_eq!(
         trace(&["why", "a.test.ts", "--base", "main", "--json"]).unwrap(),
         Some(Command::Trace {
@@ -943,7 +934,6 @@ impl CommandTestCase {
         let global_args_len = global_args.len();
         let command_args_len = self.command_args.len();
 
-        // Iterate through all the different permutations of args
         for global_args_permutation in global_args.into_iter().permutations(global_args_len) {
             let command_args = self.command_args.clone();
             for command_args_permutation in command_args.into_iter().permutations(command_args_len)
@@ -1613,7 +1603,6 @@ use crate::cli::{Args, Command};
     } ;
     "profile_no_value"
 	)]
-// remote-only flag tests
 #[test_case::test_case(
 		&["turbo", "run", "build"],
     Args {
@@ -2487,13 +2476,10 @@ fn test_gen_explicit_tag_is_preserved() {
 
 #[test]
 fn test_profile_usage() {
-    // Without a filename, profile should still be accepted
     assert!(parse_args(["turbo", "build", "--profile"]).is_ok());
     assert!(parse_args(["turbo", "build", "--anon-profile"]).is_ok());
-    // With a filename, profile should be accepted
     assert!(parse_args(["turbo", "build", "--profile", "foo.json"]).is_ok());
     assert!(parse_args(["turbo", "build", "--anon-profile", "foo.json"]).is_ok());
-    // Both flags simultaneously should be rejected
     assert!(
         parse_args([
             "turbo",
@@ -2627,9 +2613,6 @@ fn test_single_package_removal(test: SinglePackageTestCase) {
 
 #[test]
 fn a_program_named_config_has_no_configuration_question() {
-    // `exec -a config turbo` hands one word: the program name. The trailing
-    // `config` question needs a word before it, and start-up must answer that
-    // rather than indexing past the end of the line.
     let normalized = Args::normalized_words(vec![OsString::from("config")]);
     assert!(!normalized.trailing_config);
     assert_eq!(normalized.words, [OsString::from("config")]);
@@ -3096,8 +3079,6 @@ fn the_npm_wrapper_reads_its_flag_sets_from_the_same_grammar() {
         .flat_map(|meta| meta.flags.iter().copied())
         .collect();
     let mut run = WrapperFlagCategories::from_flags(run_flags.iter().copied());
-    // Native parsing strips `--single-package` before identifying a command, so
-    // the wrapper must not treat a bare `--single-package` as selecting `run`.
     assert!(
         run.switches.remove("--single-package"),
         "`--single-package` is no longer a run switch; revisit the npm wrapper's omission"
@@ -3138,7 +3119,6 @@ fn a_switch_refuses_a_value_wherever_it_is_declared() {
             "{words:?}"
         );
     }
-    // A flag that reads a value keeps reading it.
     for words in [
         vec!["turbo", "run", "build", "--force=false"],
         vec!["turbo", "run", "build", "--framework-inference=false"],
@@ -3169,7 +3149,6 @@ fn the_config_word_asks_for_configuration_only_when_the_run_configures() {
             "{words:?}"
         );
     }
-    // A run flag that selects tasks leaves `config` the task name it is.
     for words in [
         vec!["turbo", "build", "config"],
         vec!["turbo", "build", "--filter", "web", "config"],

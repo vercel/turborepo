@@ -237,16 +237,12 @@ async fn run_inner(
         )
         .into());
     };
-    // Relative paths in the arguments are relative to where the user invoked
-    // turbo (or `--cwd`), as for `turbo exec`.
     let cwd: AbsoluteSystemPathBuf = exec::invocation_cwd(args, |key| env::var_os(key))?;
 
     let filtered = matches!(&command, TraceCommand::Affected(a) if !a.filter.is_empty());
     let scm_base = base.opts.scm_base().map(str::to_owned);
     let scm_head = base.opts.scm_head().map(str::to_owned);
 
-    // `affected` reads its changes through turbo's SCM layer once the run is
-    // built: the same queries start now, while turbo builds its package graph.
     let prefetch = match &command {
         TraceCommand::Affected(args) => turborepo_trace::prefetch_requests(
             &base.repo_root,
@@ -260,10 +256,6 @@ async fn run_inner(
         ),
         _ => Vec::new(),
     };
-    // The trace needs turbo's package graph, SCM and cache, not its task graph
-    // and not the file hashes: no task is run or hashed. A `--filter` that
-    // selects by task (a tag, `filterUsingTasks`) is the exception: its
-    // packages come from the task graph, as for `turbo ls`.
     let builder = RunBuilder::new(base.discovery_builder_input()?, None)?
         .skip_repo_index_and_scm_state()
         .do_not_validate_engine()
@@ -275,17 +267,12 @@ async fn run_inner(
     };
     let (run, cache_handle) = builder.plan_with_cache(telemetry).await?;
 
-    // What the library needs of the plan. The plan itself (the package graph,
-    // the lockfile, the task graph) is dropped before the trace's heavy phase;
-    // the cache handle stays for the session's graph transport.
     let root = run.repo_root().to_owned();
     let packages = Packages::new(run.pkg_dep_graph());
     let scm = run.scm().clone();
     let cache_opts = run.opts().cache_opts.clone();
     let cache_dir = AbsoluteSystemPathBuf::from_unknown(&root, cache_opts.cache_dir.clone());
     let root_turbo_json = run.opts().repo_opts.root_turbo_json_path.clone();
-    // `--filter` narrows the output only: selection always sees the whole
-    // repository.
     let filtered_packages = filtered.then(|| {
         let mut names: Vec<String> = run
             .filtered_pkgs()
@@ -305,9 +292,6 @@ async fn run_inner(
         cache_dir: &cache_dir,
     };
 
-    // `affected` starts from the graph of a nearby commit in turbo's cache when
-    // the repository has none, and CI puts the graph it built back
-    // (`turborepo_trace::transport`). Neither can fail the command.
     let session = Session::new(repo).with_cache(cache_handle.async_cache(), &cache_opts);
     let changes = match &command {
         TraceCommand::Affected(args) => {

@@ -1,5 +1,3 @@
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-// do.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,8 +30,6 @@ mod tests {
     static GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
         ExternalResolutionDomainId::from_static("go");
 
-    /// A Cargo contributor with a root package at the repository root and one
-    /// nested library package.
     struct RootNativeContributor {
         root: AbsoluteSystemPathBuf,
     }
@@ -96,8 +92,6 @@ mod tests {
         child_manifest.ensure_dir()?;
         child_manifest.create_with_contents(r#"{"name":"child"}"#)?;
 
-        // Parent first reproduces the observation order that used to make it
-        // incorrectly claim the child's files.
         let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
                 JsPackageManager::npm(),
@@ -123,11 +117,6 @@ mod tests {
         Ok(())
     }
 
-    /// A root-directory `package.json` scope must not claim files during
-    /// change mapping: the root JavaScript package is the synthetic `//`
-    /// namespace, and a separate package.json scope at the repository root
-    /// would steal root-level files from the root fallback. Native root
-    /// packages are distinct and own root-level files.
     #[tokio::test]
     async fn root_directory_package_does_not_claim_files() -> Result<(), anyhow::Error> {
         let repo_root = tempdir()?;
@@ -159,7 +148,6 @@ mod tests {
         let detector = GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>())?;
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
-        // A change in a real package maps to that package alone.
         let result = change_mapper.changed_packages(
             [AnchoredSystemPathBuf::try_from(
                 ["packages", "lib-a", "index.js"].join(std::path::MAIN_SEPARATOR_STR),
@@ -174,8 +162,6 @@ mod tests {
         let names: Vec<&str> = packages.keys().map(|p| p.name.as_ref()).collect();
         assert_eq!(names, vec!["lib-a"]);
 
-        // A root-level file falls through to the root fallback; it must not
-        // be attributed to the root-directory package.
         let result = change_mapper.changed_packages(
             [AnchoredSystemPathBuf::try_from("README.md")?]
                 .into_iter()
@@ -323,9 +309,6 @@ mod tests {
 
         let root_source =
             AnchoredSystemPathBuf::try_from(["src", "lib.rs"].join(std::path::MAIN_SEPARATOR_STR))?;
-        // The default mapper (both repository API modes) must keep the
-        // conservative fallback for every root-level file while the root is
-        // shared with the root JavaScript namespace.
         let default_mapper = DefaultPackageChangeMapper::new(&graph);
         let lockfile_mapper = DefaultPackageChangeMapperWithLockfile::new(&graph);
         let conservative_files = [
@@ -350,8 +333,6 @@ mod tests {
             }
         }
 
-        // Global deps handling attributes root files to the root namespace and
-        // the co-located native root package.
         let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
         let mapper = ChangeMapper::new(&graph, vec![], detector);
         for file in &conservative_files {
@@ -537,7 +518,6 @@ mod tests {
                         );
                     }
                 }
-                // Co-location does not let parents claim a deeper package's files.
                 let file = AnchoredSystemPathBuf::try_from("packages/shared/child/src/file.txt")?;
                 let PackageChanges::Some(packages) =
                     mapper.changed_packages([file].into(), LockfileContents::Unchanged)?
@@ -623,8 +603,6 @@ mod tests {
         Ok(())
     }
 
-    /// A changed path that *is* a package directory must still map to that
-    /// package (directory-level change events rely on this).
     #[tokio::test]
     async fn package_directory_path_maps_to_package() -> Result<(), anyhow::Error> {
         let repo_root = tempdir()?;
@@ -680,8 +658,6 @@ mod tests {
             LockfileContents::Unchanged,
         )?;
 
-        // We should return All because we don't have global deps and
-        // therefore must be conservative about changes
         assert_eq!(
             package_changes,
             PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged {
@@ -700,8 +676,6 @@ mod tests {
             LockfileContents::Unchanged,
         )?;
 
-        // We only get a root workspace change since we have global deps specified and
-        // README.md is not one of them
         assert_eq!(
             package_changes,
             PackageChanges::Some(
@@ -733,8 +707,6 @@ mod tests {
         let detector = GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>())?;
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
-        // root package.json is not in the global hash when a lockfile exists,
-        // so it should only affect the root workspace — not all packages.
         let result = change_mapper.changed_packages(
             [AnchoredSystemPathBuf::try_from("package.json")?]
                 .into_iter()
@@ -773,8 +745,6 @@ mod tests {
         let detector = GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>())?;
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
-        // turbo.json task definitions are part of every task hash,
-        // so it must remain a global trigger.
         let result = change_mapper.changed_packages(
             [AnchoredSystemPathBuf::try_from("turbo.json")?]
                 .into_iter()
@@ -866,7 +836,6 @@ mod tests {
         .build()
         .await?;
 
-        // Users can opt-in to the old behavior via globalDependencies.
         let detector =
             GlobalDepsPackageChangeMapper::new(&pkg_graph, ["package.json"].into_iter())?;
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
@@ -888,9 +857,6 @@ mod tests {
         Ok(())
     }
 
-    /// Configured global dependencies are part of every task hash, so they must
-    /// invalidate every package even when the file is a lockfile or lives
-    /// inside a package.
     #[tokio::test]
     async fn global_deps_take_precedence_over_lockfile_and_package_owner()
     -> Result<(), anyhow::Error> {
@@ -925,7 +891,6 @@ mod tests {
             );
         }
 
-        // A non-global file in the same package stays scoped to it.
         let other = AnchoredSystemPathBuf::try_from(
             ["packages", "a", "index.js"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
@@ -940,10 +905,6 @@ mod tests {
         Ok(())
     }
 
-    /// The written rule: a native resolution file without a registered
-    /// `ResolutionDiff` (such as a Go module's `go.sum`) selects every package
-    /// its resolution domain owns instead of falling through to another
-    /// ecosystem's comparison or keeping only its owning-package seed.
     #[tokio::test]
     async fn uncompared_native_resolution_file_selects_all_domain_packages()
     -> Result<(), anyhow::Error> {
