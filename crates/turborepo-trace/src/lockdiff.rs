@@ -371,21 +371,24 @@ pub(crate) fn effects(
             // importer and the file stays a change.
             let mut n = 0usize;
             let mut unscoped = Vec::new();
+            let mut scoped_remaining = 4096usize;
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
                 }
                 for (_, p) in list {
                     n += 1;
-                    if eco == "npm" {
-                        unscoped.push(*p);
-                    } else {
+                    if eco != "npm" && !all_first.is_empty() && scoped_remaining >= all_first.len()
+                    {
+                        scoped_remaining -= all_first.len();
                         fx.packages.push(PackageChange {
                             package: *p,
                             importers: all_first.clone(),
                             source: c.path.clone(),
                             reason: "lockfile changed, governance uncertain",
                         });
+                    } else {
+                        unscoped.push(*p);
                     }
                 }
             }
@@ -509,6 +512,7 @@ pub(crate) fn effects(
             };
             let mut n = 0usize;
             let mut unscoped = Vec::new();
+            let mut scoped_remaining = 4096usize;
             for id in &ids {
                 let Some((name, version)) = new.package_name_version(id) else {
                     continue;
@@ -520,15 +524,19 @@ pub(crate) fn effects(
                     if *v == version || v.trim_start_matches('v') == version.trim_start_matches('v')
                     {
                         n += 1;
-                        if eco == "npm" {
-                            unscoped.push(*p);
-                        } else {
+                        if eco != "npm"
+                            && !importers.is_empty()
+                            && scoped_remaining >= importers.len()
+                        {
+                            scoped_remaining -= importers.len();
                             fx.packages.push(PackageChange {
                                 package: *p,
                                 importers: importers.clone(),
                                 source: c.path.clone(),
                                 reason: "lockfile diff",
                             });
+                        } else {
+                            unscoped.push(*p);
                         }
                     }
                 }
@@ -556,21 +564,24 @@ pub(crate) fn effects(
         } else {
             let mut n = 0usize;
             let mut unscoped = Vec::new();
+            let mut scoped_remaining = 4096usize;
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
                 }
                 for (_, p) in list {
                     n += 1;
-                    if eco == "npm" {
-                        unscoped.push(*p);
-                    } else {
+                    if eco != "npm" && !importers.is_empty() && scoped_remaining >= importers.len()
+                    {
+                        scoped_remaining -= importers.len();
                         fx.packages.push(PackageChange {
                             package: *p,
                             importers: importers.clone(),
                             source: c.path.clone(),
                             reason: "lockfile changed, no base",
                         });
+                    } else {
+                        unscoped.push(*p);
                     }
                 }
             }
