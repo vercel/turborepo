@@ -236,12 +236,18 @@ fn normalize_fallback_url(
         .join(normalized_path)
         .map_err(|e| format!("Invalid path for fallback URL: {e}"))?;
 
-    // Security check: verify the host hasn't changed
+    // Security check: verify the authority hasn't changed
     // This prevents attacks using absolute URLs or protocol-relative URLs in the
     // path
     let final_host = final_url.host().ok_or("Final URL must have a host")?;
     if final_host != original_host {
         return Err("Path must not change the fallback host".into());
+    }
+    if final_url.scheme() != base_url.scheme() {
+        return Err("Path must not change the fallback scheme".into());
+    }
+    if final_url.port_or_known_default() != base_url.port_or_known_default() {
+        return Err("Path must not change the fallback port".into());
     }
 
     Ok(final_url.to_string())
@@ -356,6 +362,49 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Path must not change the fallback host")
+        );
+    }
+
+    #[test]
+    fn test_normalize_fallback_url_rejects_authority_change() {
+        // Network-relative paths that keep the hostname but select another port
+        let result = normalize_fallback_url("http://localhost:8080", "//localhost:3001/secret");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback port")
+        );
+
+        // Explicit ports that differ from the configured effective port
+        let result = normalize_fallback_url("https://example.com", "//example.com:8443/attack");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback port")
+        );
+
+        // Scheme downgrade with the same host and port
+        let result = normalize_fallback_url("https://example.com", "http://example.com/attack");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback scheme")
+        );
+
+        // Same effective destination stays allowed
+        assert_eq!(
+            normalize_fallback_url("http://localhost", "//localhost:80/docs").unwrap(),
+            "http://localhost/docs"
+        );
+        assert_eq!(
+            normalize_fallback_url("https://example.com", "//example.com:443/docs").unwrap(),
+            "https://example.com/docs"
         );
     }
 
