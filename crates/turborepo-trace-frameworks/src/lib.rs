@@ -55,6 +55,7 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
+mod backtrack;
 #[cfg(feature = "rust")]
 pub mod cargotest;
 pub mod common;

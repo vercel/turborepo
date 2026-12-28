@@ -55,8 +55,7 @@ regex-automata = { version = "0.4", default-features = false, features = [
   "hybrid",
 ] }
 # JS regexes with lookaround or backreferences (patterns in runner configs), which `regex`
-# leaves out.
-fancy-regex = { version = "0.20", default-features = false, features = ["std"] }
+# leaves out, run on the crate's own backtracking matcher (`src/backtrack.rs`).
 serde = { workspace = true }
 serde_json = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }

@@ -3,11 +3,11 @@
 //!
 //! - [`JsRegex`]: a JS regex source plus flags. Translation handles `\/`, the
 //!   `i`, `s`, `m` flags and named groups. Lookaround and backreferences, which
-//!   the `regex` crate leaves out, run on `fancy-regex` (a backtracking engine
-//!   with the same syntax otherwise), so `^#/(?!generated/)(.*)$` matches what
-//!   it matches in JS. A regex neither engine compiles is [not
-//!   supported](JsRegex::is_supported): it never matches, and adapters report
-//!   it as an uncertainty.
+//!   the `regex` crate leaves out, run on a step-bounded backtracking matcher
+//!   ([`crate::backtrack`]) with the same syntax otherwise, so
+//!   `^#/(?!generated/)(.*)$` matches what it matches in JS. A regex neither
+//!   engine compiles is [not supported](JsRegex::is_supported): it never
+//!   matches, and adapters report it as an uncertainty.
 //! - Globs ([`glob_to_regex`]): the picomatch subset runners use: `*`, `?`,
 //!   `**`, `[...]`, `{a,b}` (nested), extglobs `?(...)`, `*(...)`, `+(...)`,
 //!   `@(...)`, plain groups `(a|b)`, and a leading `./` (stripped). `*` matches
@@ -21,7 +21,7 @@ use regex::Regex;
 use serde::{Serialize, Serializer};
 pub use turborepo_trace_core::glob_regex::{glob_is_exact, glob_to_regex};
 
-use crate::inputs::TestPattern;
+use crate::{backtrack::Backtrack, inputs::TestPattern};
 
 /// A JS regex.
 #[derive(Clone, Debug)]
@@ -37,8 +37,8 @@ enum Engine {
     /// The `regex` crate (linear time): everything without lookaround or
     /// backreferences.
     Plain(Regex),
-    /// `fancy-regex` (backtracking): lookaround and backreferences.
-    Fancy(Box<fancy_regex::Regex>),
+    /// The backtracking matcher: lookaround and backreferences.
+    Fancy(Backtrack),
 }
 
 /// One match of a [`JsRegex`]: its byte range and groups.
@@ -97,9 +97,9 @@ impl JsRegex {
                 let t = translate(&self.source, &self.flags);
                 match Regex::new(&t) {
                     Ok(r) => Some(Engine::Plain(r)),
-                    Err(_) => fancy_regex::Regex::new(&t)
+                    Err(_) => Backtrack::new(&self.source, &self.flags)
                         .ok()
-                        .map(|r| Engine::Fancy(Box::new(r))),
+                        .map(Engine::Fancy),
                 }
             })
             .as_ref()
@@ -110,12 +110,12 @@ impl JsRegex {
         self.engine().is_some()
     }
 
-    /// `regex.test(s)`. A match the backtracking engine gives up on (its step
-    /// limit) counts as no match.
+    /// `regex.test(s)`. A match the backtracking matcher gives up on (its step
+    /// budget) counts as no match.
     pub fn is_match(&self, s: &str) -> bool {
         match self.engine() {
             Some(Engine::Plain(r)) => r.is_match(s),
-            Some(Engine::Fancy(r)) => r.is_match(s).unwrap_or(false),
+            Some(Engine::Fancy(r)) => r.find(s, 0).is_some(),
             None => false,
         }
     }
@@ -136,16 +136,8 @@ impl JsRegex {
                 })
             }
             Engine::Fancy(r) => {
-                let c = r.captures_from_pos(s, from).ok()??;
-                let m = c.get(0)?;
-                Some(RegexMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    groups: c
-                        .iter()
-                        .map(|g| g.map(|g| g.as_str().to_string()))
-                        .collect(),
-                })
+                let (start, end, groups) = r.find(s, from)?;
+                Some(RegexMatch { start, end, groups })
             }
         }
     }
@@ -803,7 +795,7 @@ mod tests {
         assert!(JsRegex::new(r"[\-a]", "").is_match("-"));
     }
 
-    /// Lookaround and backreferences run on the backtracking engine, with JS
+    /// Lookaround and backreferences run on the backtracking matcher, with JS
     /// semantics.
     #[test]
     fn js_regexes_with_lookaround() {
