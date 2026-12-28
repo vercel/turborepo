@@ -3,13 +3,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const JS_TEST_IGNORED_PREFIXES = [
   "crates/",
   "packages/turbo-repository/",
   "turborepo-tests/",
   "docs/",
-  "apps/docs/content/",
   "examples/",
   "benchmark/",
   "scripts/"
@@ -30,7 +30,6 @@ const JS_TEST_IGNORED_FILES = new Set([
 
 const JS_NATIVE_IGNORED_PREFIXES = [
   "docs/",
-  "apps/docs/content/",
   "examples/",
   "turborepo-tests/",
   "benchmark/",
@@ -191,27 +190,59 @@ function affectsJsNative(file, napiCratePrefixes) {
 function affectsRust(file) {
   return !(
     ["README.md", "CONTRIBUTING.md", "AGENTS.md"].includes(file) ||
-    file.startsWith("apps/docs/content/") ||
     file.startsWith("docs/link-checker/") ||
     /^packages\/(?!turbo-repository\/)[^/]+\/src\/.+\.tsx?$/.test(file)
   );
 }
 
+const DOCS_MANIFEST = "apps/docs/package.json";
+const DOCS_SOURCE = /^apps\/docs\/(app|components|lib)\/.+\.(tsx?|mjs|css)$/;
+
+// Dependency and install hook changes can affect the whole workspace. Only
+// exempt edits confined to the docs test command, using the same refs as diff.
+function onlyDocsTestChanged(base) {
+  const read = (ref) =>
+    JSON.parse(
+      execFileSync("git", ["show", `${ref}:${DOCS_MANIFEST}`], {
+        encoding: "utf8"
+      })
+    );
+  const before = read(base);
+  const after = read("HEAD");
+  if (
+    !before.scripts ||
+    typeof after.scripts?.test !== "string" ||
+    !after.scripts.test.trim() ||
+    before.scripts.test === after.scripts.test
+  ) {
+    return false;
+  }
+  before.scripts.test = after.scripts.test;
+  return isDeepStrictEqual(before, after);
+}
+
 const ALL_JOBS = { runJsTests: true, runJsNative: true, runRust: true };
 
-export function classifyPrJobs(changedFiles, napiCratePrefixes) {
+export function classifyPrJobs(changedFiles, napiCratePrefixes, base) {
   if (!changedFiles?.length) return ALL_JOBS;
+  const inputs = changedFiles.filter(
+    (file) =>
+      !file.startsWith("apps/docs/content/") &&
+      !DOCS_SOURCE.test(file) &&
+      !(file === DOCS_MANIFEST && base && onlyDocsTestChanged(base))
+  );
   return {
-    runJsTests: changedFiles.some(affectsJsTests),
-    runJsNative: changedFiles.some((file) =>
+    runJsTests: inputs.some(affectsJsTests),
+    runJsNative: inputs.some((file) =>
       affectsJsNative(file, napiCratePrefixes)
     ),
-    runRust: changedFiles.some(affectsRust)
+    runRust: inputs.some(affectsRust)
   };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   let jobs = ALL_JOBS;
+  let runDocsTests = true;
   try {
     // GitHub can regenerate the merge ref after the event. A depth-two
     // checkout contains its parents, but not necessarily the event's base.
@@ -232,12 +263,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     )
       .split("\0")
       .filter(Boolean);
-    jobs = classifyPrJobs(files, computeNapiCratePrefixes(process.cwd()));
+    runDocsTests =
+      !files.length ||
+      files.some((file) => DOCS_SOURCE.test(file) || file === DOCS_MANIFEST);
+    jobs = classifyPrJobs(files, computeNapiCratePrefixes(process.cwd()), base);
   } catch (error) {
     console.error(
       `::warning::PR job classification failed, running all jobs: ${error.message}`
     );
   }
+  if (runDocsTests) console.log("run-docs-tests=true");
   console.log(`run-js-tests=${jobs.runJsTests}`);
   console.log(`run-js-native=${jobs.runJsNative}`);
   console.log(`run-rust=${jobs.runRust}`);

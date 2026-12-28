@@ -155,6 +155,34 @@ test("Windows splits only the CLI suite, keeping other tests and features", () =
   assert.deepEqual(shards({ crates: ["a"] }), ["-p a", SKIP, SKIP, SKIP]);
 });
 
+test("Windows keeps the two longest crate suites apart without dropping packages", () => {
+  const crates = [
+    "turborepo-cli",
+    "turborepo-repository",
+    "turborepo-shim",
+    "turborepo-process",
+    "turborepo-setup-catalog",
+    "turborepo-scm",
+    "turborepo-run",
+    "turborepo-go"
+  ];
+  const shards = [3, 4].map((shard) =>
+    cargoShardArgs({
+      platform: "win32",
+      shard,
+      total: 4,
+      crates: ["turbo", ...crates]
+    })
+      .split("-p ")
+      .slice(1)
+      .map((name) => name.trim())
+  );
+  assert.deepEqual(shards.flat().sort(), [...crates].sort());
+  const cli = shards.find((names) => names.includes("turborepo-cli"));
+  assert.ok(!cli.includes("turborepo-repository"));
+  assert.ok(!cli.includes("turborepo-shim"));
+});
+
 test("only passes the integration targets owned by this shard", () => {
   const task = {
     taskId: "turborepo-crates#test",
