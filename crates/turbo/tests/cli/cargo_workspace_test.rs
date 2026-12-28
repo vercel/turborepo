@@ -2081,6 +2081,118 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_tests_follow_source_consumers_across_mixed_edits() {
+    use serde_json::json;
+
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"tags":["ci"]},"app#build":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let app = dir.join("crates/app/src/main.rs");
+    let lib = dir.join("crates/lib-a/src/lib.rs");
+    fs::write(&lib, "// header\npub fn value() -> u32 { 1 }\n").unwrap();
+    fs::write(&app, "fn main() {}\n").unwrap();
+    commit_changes(dir);
+    let selected = || {
+        let out = inferred_test_run(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+        );
+        assert_command_success(&out, "query affected tasks");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["fullName"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    fs::write(&app, "fn main() { panic!() }\n").unwrap();
+    let code = workspace_test_command(dir);
+    let tasks = selected();
+    assert!(code.contains("--exclude lib-a"), "{code}");
+    assert!(
+        tasks.iter().any(|t| t.starts_with("acme#test")),
+        "{tasks:?}"
+    );
+    fs::write(&lib, "pub fn value() -> u32 { 1 }\n").unwrap();
+    assert_eq!(workspace_test_command(dir), code);
+    assert_eq!(selected(), tasks);
+    fs::write(&app, "fn main() {}\n").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    let prose = selected();
+    assert!(
+        !prose.iter().any(|t| t.starts_with("acme#test")),
+        "{prose:?}"
+    );
+    #[cfg(not(windows))]
+    {
+        let out = run_turbo_with_env(
+            dir,
+            &[
+                "trace",
+                "affected",
+                "--base",
+                "HEAD",
+                "--tests",
+                "cargo-test",
+                "--json",
+            ],
+            &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+        );
+        assert_command_success(&out, "trace source edit");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["affectedTests"]["length"], 0, "{json}");
+    }
+    fs::write(
+        &app,
+        "fn main() { let _ = include_str!(\"../../lib-a/src/lib.rs\"); }\n",
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(&lib, "// new header\npub fn value() -> u32 { 1 }\n").unwrap();
+    assert_eq!(workspace_test_command(dir), code);
+    assert!(selected().iter().any(|t| t.starts_with("acme#test")));
+
+    // Configured inputs and command overrides are separate contracts, even
+    // if the task name happens to match the inferred workspace command.
+    fs::write(&app, "fn main() {}\n").unwrap();
+    for task in [
+        json!({"tags":["ci"], "inputs":["crates/**/*.rs"]}),
+        json!({"tags":["ci"], "command":["echo", "custom"]}),
+    ] {
+        let config = json!({
+            "futureFlags":{
+                "experimentalCargoWorkspaces":true,
+                "affectedUsingTaskInputs":true,
+                "experimentalTaskCommand":true
+            },
+            "tasks":{"acme#test":task}
+        });
+        fs::write(dir.join("turbo.json"), config.to_string()).unwrap();
+        commit_changes(dir);
+        let mut text = fs::read_to_string(&lib).unwrap();
+        text.push_str("// prose\n");
+        fs::write(&lib, text).unwrap();
+        let tasks = selected();
+        assert!(
+            tasks.iter().any(|t| t.starts_with("acme#test")),
+            "{config}: {tasks:?}"
+        );
+    }
+}
+
+#[test]
 fn workspace_test_inputs_follow_harnesses() {
     let temp = cargo_tempdir();
     let dir = temp.path();

@@ -342,6 +342,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         }
     }
 
+    crate::test_selection::narrow(&**run, &mut affected, &changed_files, base, head);
+
     let mut visited: HashSet<QueryTaskId> = affected.keys().cloned().collect();
     let mut queue: VecDeque<QueryTaskId> = affected.keys().cloned().collect();
 
@@ -2369,7 +2371,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 names,
-                expected.iter().map(|(name, _)| *name).collect(),
+                expected
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<HashSet<_>>(),
                 "{package}"
             );
             for (name, command) in expected {

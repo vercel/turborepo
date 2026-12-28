@@ -81,6 +81,13 @@ pub type TaskHashesFuture<'a> = Pin<
     Box<dyn Future<Output = Result<Arc<HashMap<QueryTaskId, QueryTaskHash>>, Error>> + Send + 'a>,
 >;
 
+/// Inputs from the resolved run, never reconstructed from the query process.
+pub struct TestTraceContext<'a> {
+    pub config: &'a turbopath::AbsoluteSystemPath,
+    pub cache_dir: turbopath::AbsoluteSystemPathBuf,
+    pub probe_env: turborepo_repository::toolchain::ProbeEnv,
+}
+
 /// The interface that the query layer requires from a run context.
 ///
 /// Repository data is exposed through `Workspace`, while engine data is
@@ -88,6 +95,10 @@ pub type TaskHashesFuture<'a> = Pin<
 /// engine's built-state type and graph implementation out of the interface.
 pub trait QueryRun: Send + Sync + 'static {
     fn workspace(&self) -> &Workspace;
+
+    fn test_trace_context(&self) -> Option<TestTraceContext<'_>> {
+        None
+    }
 
     /// Package labels from the package's loaded turbo.json, not task labels.
     /// Returns an empty list when no configuration or tags can be loaded.

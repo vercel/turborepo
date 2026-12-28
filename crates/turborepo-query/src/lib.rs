@@ -9,6 +9,7 @@ mod package;
 mod package_graph;
 mod server;
 mod task;
+mod test_selection;
 
 use std::{
     collections::{HashMap, HashSet},

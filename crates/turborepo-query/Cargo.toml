@@ -26,12 +26,14 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
+turborepo-cargo = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-query-api = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-stdio = { workspace = true }
+turborepo-trace = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
 turborepo-types = { workspace = true }
@@ -39,7 +41,6 @@ webbrowser = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-turborepo-cargo = { workspace = true }
 turborepo-go = { workspace = true }
 turborepo-javascript = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
