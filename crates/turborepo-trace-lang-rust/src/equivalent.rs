@@ -133,13 +133,9 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
 
 fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
+    let mut attr_paren = None;
     let mut i = 0;
-    let mut skip = 0usize;
     while i < t.len() {
-        if i < skip {
-            i += 1;
-            continue;
-        }
         let token = t[i];
         if token.is_punct(b'#') {
             let inner = t.get(i + 1).is_some_and(|x| x.is_punct(b'!'));
@@ -149,9 +145,9 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
                 if attr_visible(src, t, open + 1, close, mates) {
                     return true;
                 }
-                skip = skip.max(close + 1);
-                i += 1;
-                continue;
+                if word(open + 1).is_some() && t.get(open + 2).is_some_and(|x| x.is_punct(b'(')) {
+                    attr_paren = Some(open + 2);
+                }
             }
         }
         let name = word(i);
@@ -169,6 +165,11 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
             return true;
         }
         if token.is_punct(b'(') {
+            if attr_paren == Some(i) {
+                attr_paren = None;
+                i += 1;
+                continue;
+            }
             let prev_word = i.checked_sub(1).and_then(word);
             let fn_definition = prev_word.is_some() && i >= 2 && word(i - 2) == Some(b"fn");
             if fn_definition {
