@@ -469,6 +469,10 @@ mod tests {
     #[test]
     fn macro_calls_are_never_text_only() {
         assert!(!runtime_equivalent("m!(); /// old\n", "m!(); /// new\n"));
+        assert!(!runtime_equivalent(
+            "#[export_name = concat!(\"a\", line!())]\npub fn f() {}",
+            "#[export_name = concat!(\"a\",  line!())]\npub fn f() {}"
+        ));
     }
 
     #[test]
