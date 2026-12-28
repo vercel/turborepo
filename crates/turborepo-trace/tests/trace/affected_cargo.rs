@@ -494,6 +494,47 @@ fn test_only_source_readers_do_not_reach_their_consumers() {
 }
 
 #[test]
+fn comment_only_test_module_edits_keep_test_only_byte_readers_in_test_builds() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/other/src/lib.rs";
+    let original = "#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+        #[cfg(test)] mod tests {
+            const SOURCE: &str = include_str!("../../other/src/lib.rs");
+        }"#,
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        file,
+        "#[cfg(test)] mod checks { fn old() { /* prose */ } }\n",
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["lib-a", "other"],
+        "a byte reader in a test build must not seed production consumers"
+    );
+}
+
+#[test]
 fn a_library_without_a_test_harness_still_narrows_its_doctests() {
     let (_tmp, root) = temp_repo();
     workspace(

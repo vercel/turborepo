@@ -53,8 +53,19 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         if old.len() as u64 > MAX_CONFIG_FILE_BYTES {
             continue;
         }
+        let (readers, attrs) = engine.reverse().neighbors(n);
+        let test_reader = readers
+            .iter()
+            .zip(attrs)
+            .any(|(_, attr)| attr.kind() == RefKind::Embed && attr.is_test());
         let effect = if old != text && runtime_equivalent(&old, &text) {
-            SourceEdit::Text
+            // A test-only reader observes the bytes in its test build; keep
+            // that seed in test scope instead of promoting it to production.
+            if test_reader {
+                SourceEdit::Tests
+            } else {
+                SourceEdit::Text
+            }
         } else if only_test_module_changed(&old, &text) {
             SourceEdit::Tests
         } else {
@@ -62,7 +73,6 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         };
         changes.source_edits.insert(n, effect);
         changes.spared.push((path.to_owned(), vec![n]));
-        let (readers, attrs) = engine.reverse().neighbors(n);
         for (&reader, attr) in readers.iter().zip(attrs) {
             if effect == SourceEdit::Tests && attr.kind() == RefKind::Embed && attr.is_test() {
                 continue;

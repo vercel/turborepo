@@ -86,13 +86,27 @@ fn analyze(src: &str) -> Option<Source<'_>> {
     Some(Source { tokens: code, docs })
 }
 
+fn code_line(line: &str) -> bool {
+    line.contains("```")
+        || line.contains("~~~")
+        || line.starts_with("    ")
+        || line.trim_start_matches(' ').starts_with('\t')
+}
+
 fn possible_code(comment: &str) -> bool {
+    let block = comment.starts_with("/**") || comment.starts_with("/*!");
     let body = &comment[3..];
+    let body = if block {
+        body.strip_suffix("*/").unwrap_or(body)
+    } else {
+        body
+    };
     body.lines().any(|line| {
-        line.contains("```")
-            || line.contains("~~~")
-            || line.starts_with("    ")
-            || line.trim_start_matches(' ').starts_with('\t')
+        code_line(line)
+            || (block
+                && line.trim_start().strip_prefix('*').is_some_and(|rest| {
+                    code_line(rest) || rest.strip_prefix(' ').is_some_and(code_line)
+                }))
     })
 }
 
@@ -110,23 +124,47 @@ fn balanced(t: &[Tok]) -> bool {
     st.is_empty()
 }
 
+fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
+    matches!(tok.kind, TokKind::Ident | TokKind::RawIdent).then(|| tok.bytes(src))
+}
+
 fn sensitive(src: &[u8], t: &[Tok]) -> bool {
-    let w = |i: usize| {
-        t.get(i)
-            .filter(|x| x.kind == TokKind::Ident)
-            .map(|x| x.bytes(src))
-    };
-    t.iter().enumerate().any(|(i, x)| {
-        (x.kind == TokKind::Ident && x.bytes(src) == b"track_caller")
-            || (matches!(w(i), Some(b"line") | Some(b"column"))
+    let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
+    let mut aliases: Vec<&[u8]> = Vec::new();
+    for i in 0..t.len() {
+        if !matches!(word(i), Some(b"line") | Some(b"column"))
+            || !word(i + 1).is_some_and(|w| w == b"as")
+        {
+            continue;
+        }
+        let Some(alias) = word(i + 2) else {
+            continue;
+        };
+        if alias == b"_" {
+            continue;
+        }
+        let in_use = (0..i)
+            .rev()
+            .take_while(|&j| !t[j].is_punct(b';') && !t[j].is_punct(b'}'))
+            .any(|j| word(j) == Some(b"use"));
+        if in_use {
+            aliases.push(alias);
+        }
+    }
+    t.iter().enumerate().any(|(i, _)| {
+        let name = word(i);
+        let positional = matches!(name, Some(b"line") | Some(b"column"))
+            || name.is_some_and(|name| aliases.contains(&name));
+        name == Some(b"track_caller")
+            || (positional
                 && t.get(i + 1).is_some_and(|y| y.is_punct(b'!'))
                 && !t
                     .get(i + 2)
                     .is_some_and(|y| y.is_punct(b'=') && t[i + 1].end == y.start))
-            || (w(i) == Some(b"Location")
+            || (name == Some(b"Location")
                 && t.get(i + 1).is_some_and(|y| y.is_punct(b':'))
                 && t.get(i + 2).is_some_and(|y| y.is_punct(b':'))
-                && w(i + 3) == Some(b"caller"))
+                && word(i + 3) == Some(b"caller"))
     })
 }
 
@@ -276,6 +314,18 @@ mod tests {
             "/// Example:\n///\n///     panic!();\nfn f() {}",
             "fn f() {}"
         ));
+        assert!(!runtime_equivalent(
+            "/**\n * Example:\n *\n *     assert_eq!(1, 1);\n */\npub fn f() {}\n",
+            "/**\n * Example:\n *\n *     assert_eq!(1, 2);\n */\npub fn f() {}\n"
+        ));
+        assert!(!runtime_equivalent(
+            "/*!\n * ```\n * assert_eq!(1, 1);\n * ```\n */\nfn f() {}\n",
+            "fn f() {}\n"
+        ));
+        assert!(runtime_equivalent(
+            "/**\n * old prose\n */\npub fn f() {}\n",
+            "/**\n * new prose\n */\npub fn f() {}\n"
+        ));
         assert!(!runtime_equivalent("m!{/// old\nfn f(){}}", "m!{fn f(){}}"));
         assert!(!runtime_equivalent(
             "#[derive(MyDerive)]\n/// old\nstruct S;\n",
@@ -306,6 +356,38 @@ mod tests {
         assert!(!runtime_equivalent(
             "fn f() { let x = line!(); }",
             "fn f() {\n    let x = line!();\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "fn f() { let x = r#line!(); }",
+            "fn f() {\n    let x = r#line!();\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "fn f() { let x = r#column!(); }",
+            "fn f() {\n    let x = r#column!();\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "use std::line as source_line; pub fn value() -> u32 { source_line!() }",
+            "use std::line as source_line; pub fn value() -> u32 {\n\n    source_line!()\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "use core::column as source_column; fn f() -> u32 { source_column!() }",
+            "use core::column as source_column;\nfn f() -> u32 {\n    source_column!()\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "use std::{line as source_line}; fn f() -> u32 { source_line!() }",
+            "use std::{line as source_line};\nfn f() -> u32 {\n    source_line!()\n}"
+        ));
+        assert!(!runtime_equivalent(
+            "use std::line as r#source_line; fn f() -> u32 { r#source_line!() }",
+            "use std::line as r#source_line;\nfn f() -> u32 {\n    r#source_line!()\n}"
+        ));
+        assert!(runtime_equivalent(
+            "use std::line as source_line;\nfn f() {}",
+            "use std::line as source_line; fn f() {}"
+        ));
+        assert!(runtime_equivalent(
+            "use std::line as source_line;\nfn f() { let _ = source_line != 2; }",
+            "use std::line as source_line;\nfn f() { let _ = source_line!=2; }"
         ));
         assert!(!runtime_equivalent(
             "fn f() { let x = Location::caller(); }",
