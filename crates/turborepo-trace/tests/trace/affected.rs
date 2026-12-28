@@ -396,6 +396,7 @@ fn lockfile_diffs_mark_packages() {
     pkg(r, "dep-d", "1.0.0");
     write(r, "test/a.test.js", "require('dep-a');\n");
     write(r, "test/c.test.js", "require('dep-c');\n");
+    write(r, "test/free.test.js", "test('free', () => {});\n");
     git(r, &["init", "-q", "-b", "main"]);
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "base"]);
@@ -417,6 +418,24 @@ fn lockfile_diffs_mark_packages() {
         ],
     );
     assert_eq!(lines(&o), ["test/a.test.js", "test/c.test.js"]);
+    // A current lockfile that does not parse fails closed: every workspace
+    // package changes, including for an import-free test.
+    write(r, "package-lock.json", "{");
+    let o = ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "package-lock.json",
+        ],
+    );
+    assert_eq!(
+        lines(&o),
+        ["test/a.test.js", "test/c.test.js", "test/free.test.js"]
+    );
+    write(r, "package-lock.json", &lock("1.1.0", "1.0.0"));
     // The same with --changed-from and --since (the harness's selector template).
     write(r, "changes.txt", "M\tpackage-lock.json\n");
     let o = ok(
