@@ -54,12 +54,11 @@ pub fn load(fs: &Fsx, path: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 return Some(from_json(&v));
             }
-            if ext.is_empty() {
-                if let Some(v) = std::str::from_utf8(&bytes).ok().and_then(parse_yaml)
-                    && matches!(v, ConfigVal::Obj(_))
-                {
-                    return Some(v);
-                }
+            if ext.is_empty()
+                && let Some(v) = std::str::from_utf8(&bytes).ok().and_then(parse_yaml)
+                && matches!(v, ConfigVal::Obj(_))
+            {
+                return Some(v);
             }
             load_js_json(fs, path)
         }

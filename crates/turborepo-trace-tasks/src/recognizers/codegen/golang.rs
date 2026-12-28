@@ -1020,26 +1020,26 @@ impl Recognizer for OapiCodegen {
                     {
                         output = Some(cmd.path(&o));
                     }
-                    if let Some(t) = get_path(&v, &["output-options", "user-templates"]) {
-                        if let Ok(es) = entries(&t) {
-                            for (_, x) in es {
-                                if let Some(s) = as_str(&x)
-                                    && !s.contains('\n')
-                                    && !s.contains("{{")
-                                {
-                                    if config::is_url(&s) {
-                                        unknown(
-                                            out,
-                                            &dir,
-                                            UncertaintyKind::EnvDependent,
-                                            format!(
-                                                "oapi-codegen remote template `{}`",
-                                                crate::spec::redact_location(&s)
-                                            ),
-                                        );
-                                    } else {
-                                        out.input(cmd.path(&s));
-                                    }
+                    if let Some(t) = get_path(&v, &["output-options", "user-templates"])
+                        && let Ok(es) = entries(&t)
+                    {
+                        for (_, x) in es {
+                            if let Some(s) = as_str(&x)
+                                && !s.contains('\n')
+                                && !s.contains("{{")
+                            {
+                                if config::is_url(&s) {
+                                    unknown(
+                                        out,
+                                        &dir,
+                                        UncertaintyKind::EnvDependent,
+                                        format!(
+                                            "oapi-codegen remote template `{}`",
+                                            crate::spec::redact_location(&s)
+                                        ),
+                                    );
+                                } else {
+                                    out.input(cmd.path(&s));
                                 }
                             }
                         }

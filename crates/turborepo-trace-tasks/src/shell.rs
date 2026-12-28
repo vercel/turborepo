@@ -809,10 +809,10 @@ impl Lexer {
         }
         let end = self.i;
         w.dynamic |= opaque;
-        if let Some(name) = assign.as_ref().filter(|_| opaque) {
-            if let Some(a) = self.arrays.get_mut(name) {
-                *a = None;
-            }
+        if let Some(name) = assign.as_ref().filter(|_| opaque)
+            && let Some(a) = self.arrays.get_mut(name)
+        {
+            *a = None;
         }
         self.assignment_value = previous_assignment_value;
         match assign {
