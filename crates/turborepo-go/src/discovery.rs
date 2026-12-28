@@ -1201,7 +1201,6 @@ pub(super) fn discover_workspace_with_env(
             }
         }
     }
-    let mut synthetic_remaining = 65536usize;
     let mut module_order = (0..modules.len()).collect::<Vec<_>>();
     module_order.sort_by(|&left, &right| {
         modules[left]
@@ -1287,20 +1286,26 @@ pub(super) fn discover_workspace_with_env(
                     }
                 }
                 if incomplete {
-                    for other in &member_paths {
-                        if other == &module.module_path {
-                            continue;
-                        }
-                        let name = package_name(other).to_string();
+                    if member_paths.len() > 64 {
+                        let name = GO_WORKSPACE_NAME.to_string();
                         if seen.insert(name.clone()) {
-                            if synthetic_remaining == 0 {
-                                break;
-                            }
-                            synthetic_remaining -= 1;
                             relationships.push(Relationship::internal_input(
                                 name,
                                 DependencyKind::Production,
                             ));
+                        }
+                    } else {
+                        for other in &member_paths {
+                            if other == &module.module_path {
+                                continue;
+                            }
+                            let name = package_name(other).to_string();
+                            if seen.insert(name.clone()) {
+                                relationships.push(Relationship::internal_input(
+                                    name,
+                                    DependencyKind::Production,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1308,22 +1313,29 @@ pub(super) fn discover_workspace_with_env(
             ImportsProbe::Incomplete => {
                 // Without a complete import list, treat every other member as
                 // a source dependency for hashing and affectedness. Input-only
-                // relationships avoid inventing task ordering cycles, and the
-                // fixed budget keeps total memory independent of workspace size.
-                for other in &member_paths {
-                    if other == &module.module_path {
-                        continue;
-                    }
-                    let name = package_name(other).to_string();
+                // relationships avoid inventing task ordering cycles; large
+                // workspaces route through the workspace aggregate instead of
+                // materializing a quadratic edge set.
+                if member_paths.len() > 64 {
+                    let name = GO_WORKSPACE_NAME.to_string();
                     if seen.insert(name.clone()) {
-                        if synthetic_remaining == 0 {
-                            break;
-                        }
-                        synthetic_remaining -= 1;
                         relationships.push(Relationship::internal_input(
                             name,
                             DependencyKind::Production,
                         ));
+                    }
+                } else {
+                    for other in &member_paths {
+                        if other == &module.module_path {
+                            continue;
+                        }
+                        let name = package_name(other).to_string();
+                        if seen.insert(name.clone()) {
+                            relationships.push(Relationship::internal_input(
+                                name,
+                                DependencyKind::Production,
+                            ));
+                        }
                     }
                 }
             }
