@@ -329,6 +329,12 @@ fn lock_candidates_skip_repository_contained_roots() {
             Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
         ]
     );
-    let store = lock_store_from_candidates(&canonical, &candidates).unwrap();
+    let fallback = tempfile::tempdir().unwrap();
+    let fallback_root = fallback.path().join("locks");
+    let store =
+        lock_store_from_candidates(&canonical, &[candidates[0].clone(), fallback_root.clone()])
+            .unwrap();
+    assert_eq!(store.root(), fs::canonicalize(&fallback_root).unwrap());
     assert!(!store.root().starts_with(&canonical));
+    assert!(!candidates[0].exists());
 }
