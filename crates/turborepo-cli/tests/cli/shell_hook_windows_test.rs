@@ -17,6 +17,8 @@ use std::{
 use turborepo_testkit as common;
 use turborepo_tool_install::Tool;
 
+// A duplicate entry proves the hook removes only what it added, and a
+// non-ASCII entry that a console code page cannot corrupt it.
 const BASE_PATH: &str = "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\\
                          WindowsPowerShell\\v1.0;C:\\Windows\\System32;C:\\J\u{fc}rgen\u{2019}s \
                          tools";
@@ -53,6 +55,7 @@ fn repo(dir: &Path, flagged: bool, store: Option<&Path>) -> Option<PathBuf> {
     };
     let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
     let installed = common::setup::install_tools(&root, store, vec![node], None, |_, tree| {
+        // A real PE image stands in for node.exe so running it is observable.
         fs::copy(system32.join("cmd.exe"), tree.join("node.exe")).map_err(|source| {
             turborepo_tool_install::Error::Io {
                 operation: "install_tools",
@@ -115,12 +118,16 @@ fn journey(shell: &str) {
     // Like a profile under a non-ASCII user name. PowerShell itself would
     // close a single-quoted literal at the typographic quote.
     let temp = dir.path().join("J\u{fc}rgen\u{2019}s");
+    // Outside every repository, and found by the hook through the variable.
     let store = dir.path().join("store");
     let a = repo(&temp.join("a"), true, Some(&store)).unwrap();
     let b = repo(&temp.join("b"), true, Some(&store)).unwrap();
+    // The same selection shares one environment, which the removal step
+    // deletes under b.
     assert_eq!(a, b);
     let remove = b.parent().unwrap().to_owned();
     let (a, b) = (a.display().to_string(), b.display().to_string());
+    // Nested, flagged, never set up: untrusted. Flag off: ignored even if set up.
     repo(&temp.join(r"a\vendor\c"), true, None);
     repo(&temp.join("off"), false, Some(&store));
     fs::create_dir(temp.join("plain")).unwrap();
@@ -131,6 +138,7 @@ fn journey(shell: &str) {
         turbo.display()
     );
     for step in STEPS {
+        // Nothing to run where the hook activates nothing.
         if refused && (step.starts_with("Show node") || step.starts_with("Show npm")) {
             continue;
         }
@@ -193,6 +201,7 @@ fn journey(shell: &str) {
     assert_eq!(value("restored"), format!("{a};{start}"));
     assert_eq!(value("b"), format!("{b};{start}"));
     assert_eq!(value("stale"), format!("{b};{start}"));
+    // Notices appear once on entering or changing state, never every prompt.
     assert_eq!(stderr.matches("turbo:").count(), 4, "{stderr}");
     assert_eq!(
         stderr.matches("need .CMD in PATHEXT").count(),
@@ -226,6 +235,7 @@ fn posix_shell_hooks_are_unsupported_on_native_windows() {
                 && stderr.contains("turbo hook powershell"),
             "{stderr}"
         );
+        // A hook function installed by an older turbo changes nothing.
         let export = Command::new(&turbo)
             .args(["hook", shell, "--export"])
             .output()

@@ -88,6 +88,7 @@ impl LocalTurboState {
                                 PathBuf::from(root_path.as_path().as_str()).join("node_modules");
                             let resolved = node_modules.join(&link_target);
 
+                            // Get the parent directory (should be .pnpm/turbo@1.0.0/node_modules)
                             resolved
                                 .parent()
                                 .and_then(|parent| AbsoluteSystemPathBuf::try_from(parent).ok())
@@ -104,11 +105,15 @@ impl LocalTurboState {
         }
     }
 
+    // The unplugged directory doesn't have a fixed path.
     fn get_unplugged_base_path(root_path: &AbsoluteSystemPath) -> Utf8PathBuf {
         let yarn_rc_filename =
             env::var("YARN_RC_FILENAME").unwrap_or_else(|_| String::from(".yarnrc.yml"));
         let yarn_rc_filepath = root_path.as_path().join(yarn_rc_filename);
 
+        // The rc file comes from the checkout, so it is read as a regular file
+        // under a byte bound: a committed link to a device or a FIFO is ignored
+        // instead of read until memory runs out.
         let yarn_rc_yaml_string =
             match read_regular_file_bounded(&yarn_rc_filepath, MAX_CONFIG_FILE_BYTES) {
                 Ok(contents) => contents,
@@ -201,9 +206,20 @@ impl LocalTurboState {
         })
     }
 
+    // We support twelve per-platform packages (six scoped `@turbo/{platform}`
+    // and six legacy `turbo-{platform}`) and one `turbo` package which handles
+    // indirection. We identify the per-platform package and execute the
+    // appropriate binary directly. We can choose to operate this aggressively
+    // because the _worst_ outcome is that we run global `turbo`.
+    //
+    // In spite of that, the only known unsupported local invocation is
+    // Yarn/Berry < 2.1 PnP
     pub(crate) fn infer(root_path: &AbsoluteSystemPath) -> Option<Self> {
         let binary_name = TurboState::binary_name();
 
+        // Prefer scoped `@turbo/{platform}` over legacy `turbo-{platform}`.
+        // Scoped packages are the canonical format going forward; legacy is
+        // retained for backward compatibility.
         let scoped_path: &[&str] = &[
             TurboState::scoped_platform_package_scope(),
             TurboState::scoped_platform_package_dir(),
@@ -211,12 +227,19 @@ impl LocalTurboState {
         let legacy_path: &[&str] = &[TurboState::platform_package_name()];
         let package_paths: &[&[&str]] = &[scoped_path, legacy_path];
 
+        // Ordered cheap-to-expensive: hoisted/nested are pure path joins,
+        // linked requires symlink resolution, unplugged requires directory
+        // scanning. Detecting the package manager is more expensive than
+        // exhaustive search.
         let search_functions = [
             Self::generate_hoisted_path,
             Self::generate_nested_path,
             Self::generate_linked_path,
         ];
 
+        // For each root, try all package formats before moving to the next
+        // (more expensive) strategy. This avoids redundant filesystem work
+        // compared to exhausting all roots per format.
         for root in search_functions
             .iter()
             .filter_map(|search_function| search_function(root_path))
@@ -228,6 +251,10 @@ impl LocalTurboState {
             }
         }
 
+        // Unplugged strategy (Berry 2.1+): directory scanning is
+        // package-name-aware because Berry encodes the identity in the
+        // directory name. Read the unplugged base path once to avoid
+        // re-parsing .yarnrc.yml.
         let unplugged_base_path = Self::get_unplugged_base_path(root_path);
         for package_path in package_paths {
             // Berry unplugged dirs use `{name}-npm-{version}-{hash}`.
@@ -318,11 +345,15 @@ impl Default for YarnRc {
 
 pub fn turbo_version_has_shim(version: &str) -> bool {
     if let Ok(version) = Version::parse(version) {
+        // only need to check major and minor (this will include canaries)
         if version.major == 1 {
             return version.minor >= 7;
         }
         version.major > 1
     } else {
+        // In the case that we don't get passed a valid semver we should avoid a panic.
+        // We shouldn't hit this we introduce back inferring package version from schema
+        // or package.json.
         true
     }
 }
@@ -449,6 +480,7 @@ mod test {
         let scoped = scoped_path();
         let binary_name = TurboState::binary_name();
 
+        // Create scoped binary but with invalid package.json
         let mut bin_components: Vec<&str> = scoped.clone();
         bin_components.extend_from_slice(&["bin", binary_name]);
         let bin_file = nm.join_components(&bin_components);
@@ -461,8 +493,10 @@ mod test {
         json_file.ensure_dir()?;
         json_file.create_with_contents("not valid json")?;
 
+        // Create valid legacy install
         create_mock_turbo_install(&nm, &legacy_path(), "1.8.0")?;
 
+        // Should fall through to legacy despite scoped binary existing
         let Some(result) = LocalTurboState::infer(root) else {
             panic!("local turbo state should be inferred");
         };
@@ -496,6 +530,8 @@ mod test {
         Ok(())
     }
 
+    // A repository may link `.yarnrc.yml` to another file it keeps, and that
+    // keeps working.
     #[cfg(unix)]
     #[test]
     fn test_unplugged_base_path_follows_linked_yarn_rc() -> Result<(), Box<dyn std::error::Error>> {
@@ -512,6 +548,9 @@ mod test {
         Ok(())
     }
 
+    // The reported shape: the checkout commits a link where `.yarnrc.yml`
+    // belongs and points it at a host stream, so nothing is read and the
+    // default applies.
     #[cfg(unix)]
     #[test]
     fn test_unplugged_base_path_ignores_stream_linked_yarn_rc()

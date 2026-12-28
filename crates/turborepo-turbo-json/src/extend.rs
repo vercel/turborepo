@@ -87,6 +87,8 @@ impl ProcessedInputs {
 
 impl InheritableValue for ProcessedInputs {
     fn inherit(&mut self, other: Self) {
+        // Appended globs would otherwise narrow an implicit "all files"
+        // parent down to just the child's globs.
         self.default = self.includes_default_files() || other.default;
         self.globs.extend(other.globs);
         self.jit_globs.extend(other.jit_globs);
@@ -125,6 +127,7 @@ mod test {
         task_fields::{DependsOnEntry, EnvPattern, Glob},
     };
 
+    // Shared test fixtures
     fn create_base_task() -> TaskConfig {
         TaskConfig {
             tags: None,
@@ -248,6 +251,8 @@ mod test {
             ))
         };
 
+        // More specific definition's whole value wins: argv replaced by
+        // opt-out, map replaced by argv — never appended or deep-merged.
         let mut base = create_base_task();
         base.command = Some(argv(&["cargo", "test"]));
         let mut other = create_base_task();
@@ -262,6 +267,7 @@ mod test {
         base.merge(other.clone());
         assert_eq!(base.command, other.command);
 
+        // A definition without `command` inherits it untouched.
         let mut base = create_base_task();
         base.command = Some(argv(&["vitest"]));
         let expected = base.command.clone();
@@ -274,12 +280,15 @@ mod test {
         let mut base = create_base_task();
         let override_task = create_override_task();
 
+        // Store original values for comparison
         let original_cache = base.cache.clone();
         let original_persistent = base.persistent.clone();
         let original_outputs = base.outputs.clone();
 
+        // Perform merge
         base.merge(override_task.clone());
 
+        // All fields from override_task should take priority
         assert_eq!(base.cache, override_task.cache);
         assert_eq!(base.persistent, override_task.persistent);
         assert_eq!(base.outputs, override_task.outputs);
@@ -288,6 +297,7 @@ mod test {
         assert_eq!(base.output_logs, override_task.output_logs);
         assert_eq!(base.interruptible, override_task.interruptible);
 
+        // Verify values actually changed
         assert_ne!(base.cache, original_cache);
         assert_ne!(base.persistent, original_persistent);
         assert_ne!(base.outputs, original_outputs);
@@ -298,21 +308,26 @@ mod test {
         let mut base = create_base_task();
         let partial = create_partial_task();
 
+        // Store original values that should be preserved
         let original_cache = base.cache.clone();
         let original_outputs = base.outputs.clone();
         let original_inputs = base.inputs.clone();
         let original_env = base.env.clone();
 
+        // Perform merge
         base.merge(partial.clone());
 
+        // Fields present in partial should be overridden
         assert_eq!(base.persistent, partial.persistent);
         assert_eq!(base.output_logs, partial.output_logs);
 
+        // Fields not present in partial should be preserved
         assert_eq!(base.cache, original_cache);
         assert_eq!(base.outputs, original_outputs);
         assert_eq!(base.inputs, original_inputs);
         assert_eq!(base.env, original_env);
 
+        // Fields not set in either should remain None
         assert_eq!(base.interruptible, None);
         assert_eq!(base.interactive, None);
     }
@@ -326,6 +341,7 @@ mod test {
         let tasks = vec![first.clone(), second.clone(), third.clone()];
         let result: TaskConfig = tasks.into_iter().collect();
 
+        // Fields present in the last task (third) should take priority
         assert_eq!(result.cache, third.cache);
         assert_eq!(result.persistent, third.persistent);
         assert_eq!(result.outputs, third.outputs);
@@ -355,6 +371,7 @@ mod test {
         let third = TaskConfig {
             env: Some(env(&["NODE_ENV"])),
             output_logs: Some(Spanned::new(OutputLogsMode::Full)),
+            // Override cache from first task
             cache: Some(Spanned::new(false)),
             ..Default::default()
         };
@@ -362,13 +379,17 @@ mod test {
         let tasks = vec![first.clone(), second.clone(), third.clone()];
         let result: TaskConfig = tasks.into_iter().collect();
 
+        // Last task's cache should override first task's cache
         assert_eq!(result.cache, third.cache);
 
+        // Fields from second task should be preserved since not overridden
         assert_eq!(result.persistent, second.persistent);
         assert_eq!(result.inputs, second.inputs);
 
+        // Fields from first task should be preserved since not overridden later
         assert_eq!(result.outputs, first.outputs);
 
+        // Fields from third task
         assert_eq!(result.env, third.env);
         assert_eq!(result.output_logs, third.output_logs);
     }
@@ -378,6 +399,7 @@ mod test {
         let empty_vec: Vec<TaskConfig> = vec![];
         let result: TaskConfig = empty_vec.into_iter().collect();
 
+        // Should be equivalent to default
         assert_eq!(result, TaskConfig::default());
     }
 
@@ -390,6 +412,7 @@ mod test {
         assert_eq!(result, single_task);
     }
 
+    // Reusable fixtures for array fields
     fn env_base() -> Inheritable<Vec<EnvPattern>> {
         env_with(&["BASE_ENV"], false)
     }
@@ -488,6 +511,7 @@ mod test {
             ..Default::default()
         };
 
+        // A package configuration without the key inherits the root value.
         let package_without_key = TaskConfig {
             cache: Some(Spanned::new(false)),
             ..Default::default()
@@ -495,6 +519,7 @@ mod test {
         let result = TaskConfig::from_iter(vec![root.clone(), package_without_key]);
         assert_eq!(result.experimental_ci, root.experimental_ci);
 
+        // A package configuration with the key replaces the root value.
         let mut options = serde_json::Map::new();
         options.insert("provider".to_string(), serde_json::Value::from("github"));
         options.insert("attempts".to_string(), serde_json::Value::from(3));
@@ -531,8 +556,9 @@ mod test {
 
         base.merge(extending);
 
+        // Verify extends behavior
         let inputs = base.inputs.as_ref().unwrap();
-        assert!(inputs.value.default);
+        assert!(inputs.value.default); // OR'd
         assert!(inputs.extends);
         assert_eq!(
             base.env.as_ref().unwrap().value,
@@ -644,6 +670,7 @@ mod test {
 
         base.merge(replacing);
 
+        // Verify replace behavior
         assert_eq!(base.env, Some(env_override()));
         assert_eq!(base.depends_on, Some(deps_test()));
         assert_eq!(base.with, Some(with_task3()));
@@ -651,18 +678,23 @@ mod test {
 
     #[test]
     fn test_merge_chain_with_extends_then_replace() {
+        // Test that when chaining: base -> extending -> replacing
+        // The final replacing task overrides everything, not extends
+
         let base = TaskConfig {
-            depends_on: Some(deps_base()),
-            env: Some(env_base()),
+            depends_on: Some(deps_base()), // has "build"
+            env: Some(env_base()),         // has "BASE_ENV"
             ..Default::default()
         };
 
+        // Middle task extends the base
         let extending = TaskConfig {
-            depends_on: Some(deps_extending()),
-            env: Some(env_extending()),
+            depends_on: Some(deps_extending()), // has "test" with extends: true
+            env: Some(env_extending()),         // has "OVERRIDE_ENV" with extends: true
             ..Default::default()
         };
 
+        // Final task replaces (no extends)
         let replacing = TaskConfig {
             depends_on: Some(Inheritable {
                 value: vec![dep("lint")],
@@ -672,10 +704,12 @@ mod test {
             ..Default::default()
         };
 
+        // Apply the chain of merges
         let result = TaskConfig::from_iter(vec![base, extending, replacing]);
 
         assert_eq!(result.depends_on.as_ref().unwrap().value, vec![dep("lint")]);
 
+        // Verify the extends flags are now false
         assert!(!result.depends_on.as_ref().unwrap().extends);
     }
 

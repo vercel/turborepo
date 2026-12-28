@@ -146,6 +146,7 @@ fn global_query_never_hands_off_to_an_installed_pin() {
     fs::write(root.join("package.json"), r#"{"name":"fixture","packageManager":"npm@10.5.0","devDependencies":{"turbo":"9999.0.0"}}"#).unwrap();
     fs::write(root.join("turbo.json"), "{}").unwrap();
     let local = native_package(root);
+    // Any attempted handoff to this native-package-shaped sentinel must fail.
     fs::write(local, "not an executable; do not run").unwrap();
     assert_empty_report(&invoke(&binary(), root, &[QUERY_FLAG]));
 }

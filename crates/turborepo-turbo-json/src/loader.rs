@@ -212,6 +212,7 @@ fn load_from_path_with_root_check_and_flags(
     is_root: impl Fn() -> bool,
     inherited_future_flags: FutureFlags,
 ) -> Result<Option<TurboJson>, Error> {
+    // Both candidates must use the same schema, with at most one root check.
     let root_check = OnceLock::new();
     let is_root = || *root_check.get_or_init(&is_root);
     match turbo_json_path {
@@ -219,6 +220,7 @@ fn load_from_path_with_root_check_and_flags(
             let turbo_json_path = turbo_json_dir_path.join_component(CONFIG_FILE);
             let turbo_jsonc_path = turbo_json_dir_path.join_component(CONFIG_FILE_JSONC);
 
+            // Load both turbo.json and turbo.jsonc
             let turbo_json = reader.read_with_root_check_and_flags(
                 &turbo_json_path,
                 is_root,
@@ -252,15 +254,21 @@ fn select_turbo_json(
         turbo_jsonc.as_ref().map(|v| v.as_ref().map(|_| ()))
     );
     match (turbo_json, turbo_jsonc) {
+        // If both paths contain valid turbo.json error
         (Ok(Some(_)), Ok(Some(_))) => Err(Error::MultipleTurboConfigs {
             directory: turbo_json_dir_path.to_string(),
         }),
+        // If turbo.json is valid and turbo.jsonc is missing or invalid, use turbo.json
         (Ok(Some(turbo_json)), Ok(None)) | (Ok(Some(turbo_json)), Err(_)) => Ok(Some(turbo_json)),
+        // If turbo.jsonc is valid and turbo.json is missing or invalid, use turbo.jsonc
         (Ok(None), Ok(Some(turbo_jsonc))) | (Err(_), Ok(Some(turbo_jsonc))) => {
             Ok(Some(turbo_jsonc))
         }
+        // If neither are present, then choose nothing
         (Ok(None), Ok(None)) => Ok(None),
+        // If only one has an error return the failure
         (Err(e), Ok(None)) | (Ok(None), Err(e)) => Err(e),
+        // If both fail then just return error for `turbo.json`
         (Err(e), Err(_)) => Err(e),
     }
 }
@@ -268,7 +276,10 @@ fn select_turbo_json(
 /// Internal enum representing where to look for a turbo.json file during
 /// loading
 enum LoadTurboJsonPath<'a> {
+    // Look for a turbo.json in this directory
     Dir(&'a AbsoluteSystemPath),
+    // Only use this path as a source for turbo.json
+    // Does not need to have filename of turbo.json
     File(&'a AbsoluteSystemPath),
 }
 
@@ -278,6 +289,7 @@ enum LoadTurboJsonPath<'a> {
 #[derive(Debug, Clone)]
 pub struct TurboJsonLoader {
     reader: TurboJsonReader,
+    // None records a package with no turbo.json.
     cache: FixedMap<PackageName, Option<TurboJson>>,
     strategy: Strategy,
 }
@@ -290,12 +302,17 @@ enum Strategy {
         root_scripts: Vec<String>,
     },
     Workspace {
+        // Map of package names to their package specific turbo.json
         packages: HashMap<PackageName, AbsoluteSystemPathBuf>,
+        // Scoped to this loader, so watch rebuilds resolve the root again.
         physical_repo_root: OnceLock<Option<AbsoluteSystemPathBuf>>,
+        // Effective future flags inherited by package configs, initialized from
+        // the supplied RootConfig or populated once the root file is read.
         root_future_flags: OnceLock<FutureFlags>,
         updater: Option<Arc<dyn TurboJsonUpdater>>,
     },
     WorkspaceNoTurboJson {
+        // Map of package names to their scripts
         packages: HashMap<PackageName, Vec<String>>,
         updater: Option<Arc<dyn TurboJsonUpdater>>,
     },
@@ -449,6 +466,7 @@ impl TurboJsonLoader {
                 .into_iter()
                 .map(|(key, value)| (key, Some(Some(value)))),
         );
+        // This never gets read from so we populate it with root
         let repo_root = match AbsoluteSystemPath::new(if cfg!(windows) { "C:\\" } else { "/" }) {
             Ok(path) => path.to_owned(),
             Err(_) => unreachable!("platform root path should be absolute"),
@@ -486,6 +504,9 @@ impl TurboJsonLoader {
 
         let packages: Vec<PackageName> = match &self.strategy {
             Strategy::Workspace { packages, .. } => {
+                // Warm root first when no RootConfig was supplied so parallel
+                // package loads reuse its parsed future flags without a second
+                // root read.
                 if self.reader.root_config().is_none() && packages.contains_key(&PackageName::Root)
                 {
                     let _ = self.load(&PackageName::Root);
@@ -562,6 +583,14 @@ impl TurboJsonLoader {
                 let Some(turbo_json_path) = packages.get(package) else {
                     return Ok(None);
                 };
+                // Check if this package is at the repo root. This can happen when
+                // the workspace definition includes "." as a package. In that case,
+                // the package's turbo.json would be the root turbo.json, so we
+                // should treat it as root to use the correct schema.
+                // We use to_realpath() to resolve symlinks so that a symlinked
+                // package pointing to the repo root is also detected correctly.
+                // Defer both realpath calls until a config has been read. Missing
+                // configs need neither package nor root canonicalization.
                 let is_root = || {
                     package == &PackageName::Root
                         || turbo_json_path
@@ -610,12 +639,17 @@ impl TurboJsonLoader {
                     )
                     .map(|config| {
                         config.map(|mut config| {
+                            // A named scope located at repo_root parses with the root
+                            // schema, but still inherits future flags from the
+                            // selected root configuration (e.g. --root-turbo-json).
                             config.future_flags = inherited_flags;
                             config
                         })
                     })
                 };
                 if let Some(updater) = updater {
+                    // Updaters may synthesize a config from a missing file or fail
+                    // independently. Do not cache their errors or bypass retries.
                     updater.update_turbo_json(package, turbo_json)
                 } else {
                     turbo_json
@@ -758,6 +792,9 @@ fn insert_synthesized_root_task(turbo_json: &mut TurboJson, script_name: &str) {
     let task_name = TaskName::from(script_name);
     if !turbo_json.has_task(&task_name) {
         let task_name = task_name.into_root_task();
+        // Explicitly set cache to Some(false) in this definition
+        // so we can pretend it was set on purpose. That way it
+        // won't get clobbered by the merge function.
         turbo_json.tasks.insert(
             task_name,
             Spanned::new(RawTaskDefinition {
@@ -811,6 +848,7 @@ fn load_task_access_trace_turbo_json(
     let trace_json_path = reader.repo_root().join_components(&TASK_ACCESS_CONFIG_PATH);
     let turbo_from_trace = reader.read(&trace_json_path, true);
 
+    // check the zero config case (turbo trace file, but no turbo.json file)
     if let Ok(Some(turbo_from_trace)) = turbo_from_trace
         && reader.root_config_at(turbo_json_path).is_none()
         && !turbo_json_path.exists()
@@ -841,18 +879,24 @@ mod tests {
         AnchoredSystemPathBuf::try_from(relative_path.to_str().unwrap()).unwrap()
     }
 
+    // =========================================================================
+    // Basic load_from_path tests
+    // =========================================================================
+
     #[test]
     fn test_load_from_path_with_both_files() {
         let tmp_dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
         let reader = TurboJsonReader::new(repo_root.to_owned());
 
+        // Create both turbo.json and turbo.jsonc
         let turbo_json_path = repo_root.join_component(CONFIG_FILE);
         let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
 
         fs::write(&turbo_json_path, "{}").unwrap();
         fs::write(&turbo_jsonc_path, "{}").unwrap();
 
+        // Should error when both files exist
         let result = load_from_path(&reader, TurboJsonPath::Dir(repo_root), true);
         assert!(result.is_err());
         assert!(matches!(
@@ -867,6 +911,7 @@ mod tests {
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
         let reader = TurboJsonReader::new(repo_root.to_owned());
 
+        // Create only turbo.json
         let turbo_json_path = repo_root.join_component(CONFIG_FILE);
         fs::write(&turbo_json_path, "{}").unwrap();
 
@@ -880,6 +925,7 @@ mod tests {
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
         let reader = TurboJsonReader::new(repo_root.to_owned());
 
+        // Create only turbo.jsonc
         let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
         fs::write(&turbo_jsonc_path, "{}").unwrap();
 
@@ -921,6 +967,7 @@ mod tests {
         assert_eq!(config.future_flags.experimental_setup, enabled);
         assert!(config.tasks.contains_key(&TaskName::from("build")));
 
+        // A package cannot override the root flag, even to the same value.
         for override_value in [true, false] {
             fs::write(
                 &package_path,
@@ -935,6 +982,10 @@ mod tests {
             ));
         }
     }
+
+    // =========================================================================
+    // TurboJsonLoader tests
+    // =========================================================================
 
     /// Helper to create TurboJson with global_deps set
     fn turbo_json_with_global_deps(deps: Vec<String>) -> TurboJson {
@@ -1144,6 +1195,7 @@ mod tests {
             .create_with_contents(r#"{"extends": ["//"], "tasks": {"build": {}}}"#)
             .unwrap();
 
+        // Missing configs are cached for the run; watch rebuilds use a fresh loader.
         let loader = TurboJsonLoader::workspace(
             TurboJsonReader::new(repo_root.to_owned()),
             repo_root.join_component(CONFIG_FILE),
@@ -1162,6 +1214,9 @@ mod tests {
             .create_with_contents(r#"{"tasks": {}}"#)
             .unwrap();
 
+        // An aggregate's native definition need not be package.json and may
+        // live below its execution directory. The loader receives the scope
+        // directory directly instead of deriving it from that manifest.
         let aggregate_dir = repo_root.join_component("workspace");
         aggregate_dir.create_dir_all().unwrap();
         aggregate_dir
@@ -1211,6 +1266,7 @@ mod tests {
         let turbo_json = loader.load(&PackageName::from("a")).unwrap().unwrap();
         assert_eq!(turbo_json.tasks.len(), 1);
         a_turbo_json.remove().unwrap();
+        // Should still succeed due to caching
         assert!(loader.load(&PackageName::from("a")).is_ok());
     }
 
@@ -1265,6 +1321,7 @@ mod tests {
                 }
             }
         }
+        // Should report no turbo.json if package wasn't declared
         assert!(matches!(loader.load(&PackageName::from("goose")), Ok(None)));
     }
 
@@ -1286,6 +1343,8 @@ mod tests {
         assert!(aggregate.tasks.is_empty());
         assert_eq!(aggregate.extends.as_inner(), &["//"]);
 
+        // Root configuration synthesis remains available independently of
+        // whether an authoritative root JavaScript scope was supplied.
         assert!(loader.load(&PackageName::Root).is_ok());
     }
 
@@ -1319,6 +1378,10 @@ mod tests {
             true
         });
         assert_eq!(checks.get(), expected_checks);
+        // Compare against independently read/parsed candidates to retain the
+        // exact selection and diagnostic behavior, including invalid siblings.
+        // Parse errors capture backtraces, so compare their stable diagnostics
+        // rather than the call-site-dependent backtrace frames.
         let expected = select_turbo_json(
             repo_root,
             reader.read(&repo_root.join_component(CONFIG_FILE), true),
@@ -1361,12 +1424,14 @@ mod tests {
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
         let reader = TurboJsonReader::new(repo_root.to_owned());
 
+        // Create both turbo.json and turbo.jsonc
         let turbo_json_path = repo_root.join_component(CONFIG_FILE);
         let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
 
         turbo_json_path.create_with_contents("{}").unwrap();
         turbo_jsonc_path.create_with_contents("{}").unwrap();
 
+        // Test load_turbo_json_from_file with turbo.json path
         let result = load_turbo_json_from_file(
             &reader,
             LoadTurboJsonPath::Dir(repo_root),
@@ -1374,8 +1439,10 @@ mod tests {
             FutureFlags::default(),
         );
 
+        // The function should return an error when both files exist
         assert!(result.is_err());
         let mut err = result.unwrap_err();
+        // Override tmpdir so we can snapshot the error message
         if let LoaderError::TurboJson(Error::MultipleTurboConfigs { directory }) = &mut err {
             *directory = "some-dir".to_owned()
         }
@@ -1387,9 +1454,11 @@ mod tests {
 
     #[test]
     fn test_context_aware_parsing() {
+        // Test that the reader correctly determines root vs package contexts
         let root_dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
 
+        // Create a root turbo.json with root-only fields
         let root_turbo_json = repo_root.join_component("turbo.json");
         root_turbo_json
             .create_with_contents(
@@ -1400,6 +1469,7 @@ mod tests {
             )
             .unwrap();
 
+        // Create a package turbo.json with extends
         let pkg_dir = repo_root.join_components(&["packages", "foo"]);
         pkg_dir.create_dir_all().unwrap();
         let pkg_turbo_json = pkg_dir.join_component("turbo.json");
@@ -1414,16 +1484,20 @@ mod tests {
 
         let reader = TurboJsonReader::new(repo_root.to_owned());
 
+        // Reading root turbo.json should work with globalEnv
         let root_result = reader.read(&root_turbo_json, true);
         assert!(root_result.is_ok());
         let root_json = root_result.unwrap().unwrap();
         assert!(!root_json.global_env.is_empty());
 
+        // Reading package turbo.json should work with extends
         let pkg_result = reader.read(&pkg_turbo_json, false);
         assert!(pkg_result.is_ok());
         let pkg_json = pkg_result.unwrap().unwrap();
         assert!(!pkg_json.extends.is_empty());
 
+        // Now test invalid cases
+        // Root turbo.json with extends should fail
         root_turbo_json
             .create_with_contents(
                 r#"{
@@ -1435,6 +1509,7 @@ mod tests {
         let invalid_root = reader.read(&root_turbo_json, true);
         assert!(invalid_root.is_err());
 
+        // Package turbo.json with globalEnv should fail
         pkg_turbo_json
             .create_with_contents(
                 r#"{
@@ -1483,6 +1558,8 @@ mod tests {
         let root_dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
 
+        // Create a root turbo.json WITHOUT extends (valid for root, invalid for
+        // package)
         let root_turbo_json = repo_root.join_component("turbo.json");
         root_turbo_json
             .create_with_contents(
@@ -1495,6 +1572,8 @@ mod tests {
             )
             .unwrap();
 
+        // Create a package that lives at the repo root
+        // This simulates `pnpm-workspace.yaml` containing "." as a package
         let pkg_my_app_dir = package_directory(repo_root, repo_root.as_std_path());
 
         let reader = TurboJsonReader::new(repo_root.to_owned());
@@ -1518,6 +1597,7 @@ mod tests {
             pkg_result.err()
         );
 
+        // Verify both loaded the same config
         let root_json = root_result.unwrap().unwrap();
         let pkg_json = pkg_result.unwrap().unwrap();
         assert_eq!(
@@ -1560,6 +1640,7 @@ mod tests {
             pkg_result.err()
         );
 
+        // Verify globalEnv was parsed
         let pkg_json = pkg_result.unwrap().unwrap();
         assert!(
             !pkg_json.global_env.is_empty(),
@@ -1619,6 +1700,7 @@ mod tests {
         let root_dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
 
+        // Create a root turbo.json with root-only fields
         let root_turbo_json = repo_root.join_component("turbo.json");
         root_turbo_json
             .create_with_contents(
@@ -1631,11 +1713,13 @@ mod tests {
             )
             .unwrap();
 
+        // Create a packages directory with a symlink to the repo root
         let packages_dir = repo_root.join_component("packages");
         packages_dir.create_dir_all().unwrap();
         let symlink_pkg = packages_dir.join_component("symlink-pkg");
         symlink_pkg.symlink_to_dir(repo_root.as_str()).unwrap();
 
+        // Verify the symlink was created correctly
         assert!(symlink_pkg.exists(), "Symlink should exist");
 
         let pkg_symlink_dir = package_directory(repo_root, symlink_pkg.as_std_path());
@@ -1647,6 +1731,8 @@ mod tests {
             vec![(PackageName::from("symlink-pkg"), &*pkg_symlink_dir)].into_iter(),
         );
 
+        // Loading the symlinked package should succeed because the symlink
+        // points to the repo root, and we should detect this via canonicalization
         let pkg_result = loader.load(&PackageName::from("symlink-pkg"));
         assert!(
             pkg_result.is_ok(),
@@ -1654,6 +1740,7 @@ mod tests {
             pkg_result.err()
         );
 
+        // Verify globalEnv was parsed (confirming root schema was used)
         let pkg_json = pkg_result.unwrap().unwrap();
         assert!(
             !pkg_json.global_env.is_empty(),
@@ -1690,6 +1777,8 @@ mod tests {
         };
         assert!(physical_repo_root.get().is_none());
 
+        // A cached absence must not read a newly created file, while a fresh
+        // loader (as constructed by watch rebuilds) must see it.
         fs::write(pkg_dir.join_component(config_file), r#"{"extends":["//"]}"#).unwrap();
         assert!(matches!(loader.load(&package), Ok(None)));
         assert!(matches!(loader.clone().load(&package), Ok(None)));
@@ -1976,6 +2065,7 @@ mod tests {
             .unwrap();
 
         let loaded_root = RootConfig::read(repo_root, &root_path).unwrap().unwrap();
+        // Corrupt the file on disk so any re-read fails loudly.
         root_path.create_with_contents("{ not valid json").unwrap();
 
         let reader = TurboJsonReader::new(repo_root.to_owned()).with_root_config(Some(loaded_root));
@@ -2080,6 +2170,8 @@ mod tests {
             .unwrap();
         let pkg_rel = package_directory(repo_root, pkg_dir.as_std_path());
 
+        // Without a preloaded RootConfig, loading a package before Root still
+        // inherits root future flags from disk.
         let disk_loader = TurboJsonLoader::workspace(
             TurboJsonReader::new(repo_root.to_owned()),
             root_path.clone(),
@@ -2091,6 +2183,8 @@ mod tests {
             .unwrap();
         assert!(pkg_from_disk.future_flags.experimental_setup);
 
+        // With a preloaded RootConfig, package loading inherits future flags
+        // without touching the root file on disk.
         let loaded_root = RootConfig::read(repo_root, &root_path).unwrap().unwrap();
         root_path.create_with_contents("{ not valid json").unwrap();
         let preloaded_loader = TurboJsonLoader::workspace(
@@ -2104,6 +2198,8 @@ mod tests {
             .unwrap();
         assert!(pkg_from_preloaded.future_flags.experimental_setup);
 
+        // A RootConfig loaded from a package path only satisfies PackageName::Root;
+        // loading the package itself still applies package validation.
         pkg_config
             .create_with_contents(r#"{"futureFlags":{"experimentalSetup":true},"tasks":{}}"#)
             .unwrap();

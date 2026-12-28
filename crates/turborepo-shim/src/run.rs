@@ -205,10 +205,16 @@ pub fn plan<E>(
 ) -> PlanResult<E> {
     debug!("Global turbo version: {}", TurboState::version());
 
+    // If skip_infer is passed, we're probably running local turbo with
+    // global turbo having handled the inference. We can run without any
+    // concerns.
     if is_global_command || args.skip_infer {
         return Ok(plan_run_here(config_dirs, None, None, ui, None));
     }
 
+    // If the TURBO_BINARY_PATH is set, we do inference but we do not use
+    // it to execute local turbo. We simply use it to set the `--single-package`
+    // and `--cwd` flags.
     if is_turbo_binary_path_set() {
         let repo_state = {
             let _span = tracing::info_span!("repo_inference").entered();
@@ -229,6 +235,8 @@ pub fn plan<E>(
             plan_correct_turbo(config_dirs, repo_state, args, ui, &managed_run_requirement)
         }
         Err(err @ turborepo_ecosystems::inference::Error::NotFound(_)) => {
+            // A missing repository can still run global turbo. Malformed repository
+            // configuration must retain its inference error instead of falling back.
             debug!("Repository inference failed: {}", err);
             debug!("Running command as global turbo");
             Ok(plan_run_here(config_dirs, None, None, ui, None))
@@ -274,6 +282,7 @@ fn plan_correct_turbo<E>(
         Err(error) => return Err(PlanError::Cli(error)),
     };
     if let Some(requirement) = requirement {
+        // Managed mode never enters update checks or implicit CLI downloads.
         let local = match LocalTurboState::infer_managed(&repo_state.root) {
             Ok(local) => local,
             Err(e) => return Err(Error::LocalTurboPath(e.to_string()).into()),
@@ -285,6 +294,7 @@ fn plan_correct_turbo<E>(
             {
                 return Err(Error::from(error.declared(local.version())).into());
             }
+            // Revalidate after the peer query, immediately before dispatch.
             match managed_run_requirement(&repo_state.root, ui) {
                 Ok(Some(current)) if current == requirement => {}
                 Err(error) => return Err(PlanError::Cli(error)),
@@ -307,6 +317,8 @@ fn plan_correct_turbo<E>(
             return plan_local_handoff(config_dirs, &repo_state, local, shim_args)
                 .map_err(PlanError::from);
         }
+        // No installed pin: this CLI validated the selection and runs it.
+        // An installed pin is never substituted.
         return Ok(plan_run_here(
             config_dirs,
             None,
@@ -443,6 +455,8 @@ fn plan_local_handoff(
 
     let raw_args = modify_args_for_local(&mut shim_args, repo_state, local_turbo_state.version());
 
+    // We spawn a process that executes the local turbo
+    // that we've found in node_modules/.bin/turbo.
     let mut command = process::Command::new(local_turbo_path);
     command
         .args(&raw_args)
@@ -491,6 +505,8 @@ fn plan_downloaded_handoff(
 /// TURBO_INVOCATION_CWD carries only this invocation's resolved `--cwd`. An
 /// outer invocation's value is cleared so it cannot leak into the child.
 fn apply_invocation_env(command: &mut process::Command, shim_args: &ShimArgs) {
+    // Use an environment variable rather than an argument old Turbo may not
+    // understand.
     command.env(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
     command.env_remove(INVOCATION_CWD_ENV_VAR);
     if shim_args.cwd != shim_args.invocation_dir {
@@ -511,6 +527,7 @@ fn package_manager_for_download(repo_state: &RepoState) -> JsPackageManager {
         .as_ref()
         .map(|javascript| javascript.package_json.clone())
         .unwrap_or_default();
+    // Also support repositories identifying their manager only by a lockfile.
     JavaScriptWorkspace::resolve(
         &repo_state.root,
         &package_json,
@@ -575,10 +592,14 @@ fn modify_args_for_local(
 
     raw_args.extend(shim_args.remaining_turbo_args.drain(..).map(OsString::from));
 
+    // The shim consumes this flag and changes cwd to the repository root.
+    // Preserve its already-resolved absolute path before the task-args boundary.
     if let Some(config) = &shim_args.root_turbo_json {
         raw_args.push(format!("--root-turbo-json={config}").into());
     }
 
+    // We add this flag after the raw args to avoid accidentally passing it
+    // as a global flag instead of as a run flag.
     if should_add_single_package_flag {
         raw_args.push("--single-package".into());
     }
@@ -663,6 +684,8 @@ mod tests {
                     }
                 }
             }
+            // Case 4 changes the requirement after the peer query. The second
+            // validation must catch it before dispatch.
             let requirement_calls = std::cell::Cell::new(0);
             let managed_run_requirement =
                 |_: &AbsoluteSystemPath,
@@ -783,6 +806,8 @@ mod tests {
                 envs.contains(&(INVOCATION_CWD_ENV_VAR.into(), expected)),
                 "{envs:?}"
             );
+            // The resolved config dirs are exported explicitly, and the old
+            // warning env var is never written to any child.
             let config_var = |name: &str| {
                 envs.iter()
                     .find(|(key, _)| key.as_os_str() == std::ffi::OsStr::new(name))
@@ -1171,6 +1196,7 @@ mod tests {
 
     #[test]
     fn test_is_turbo_binary_path_set() {
+        // This tests the function when env var is not set
         unsafe {
             std::env::remove_var("TURBO_BINARY_PATH");
         }
@@ -1191,6 +1217,7 @@ mod tests {
 
     #[test]
     fn global_fallback_warning_reaches_the_in_process_cli() {
+        // The global fallback is unreachable when these are set.
         if is_turbo_binary_path_set()
             || std::env::var(TURBO_GLOBAL_WARNING_DISABLED)
                 .is_ok_and(|value| matches!(value.as_str(), "1" | "true"))

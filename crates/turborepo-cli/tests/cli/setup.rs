@@ -149,6 +149,8 @@ fn invoke_raw_options(
     let path = path.map_or_else(
         || git_path.clone().into_os_string(),
         |path| {
+            // Storage still needs Git. Keep the explicit system-tool fixture
+            // directories first; this final directory contains only Git.
             std::env::join_paths(
                 std::env::split_paths(path).chain(std::iter::once(git_path.clone())),
             )
@@ -171,6 +173,8 @@ fn invoke_raw_options(
         .env("VERCEL_CONFIG_DIR_PATH", root.join("config"))
         .env("TURBO_INVOCATION_DIR", root.join("unrelated-invocation"))
         .env("TURBO_FORCE", "true")
+        // These assertions cover setup's own traffic and writes. Standard
+        // telemetry is covered separately with its own config and proxy.
         .env("TURBO_TELEMETRY_DISABLED", "1")
         .env("AI_AGENT", "setup-test")
         .env("HTTP_PROXY", &url)
@@ -179,6 +183,7 @@ fn invoke_raw_options(
         .env("NO_PROXY", "")
         .envs(env.iter().cloned());
     if ci {
+        // Even this normal shim override must not trigger JS inference or handoff.
         command
             .env("CI", "1")
             .env("TURBO_BINARY_PATH", root.join("unbuilt-local-turbo"));
@@ -282,6 +287,7 @@ fn reports_tools(text: &str, label: &str, tools: &[&str]) -> bool {
         else {
             return false;
         };
+        // The last item runs on into whatever follows the line.
         let items: Vec<_> = items.split(", ").collect();
         tools.iter().all(|tool| {
             items
@@ -388,12 +394,15 @@ fn standalone_gate_reads_only_the_selected_root_config() {
         assert!(text.contains("--cwd"), "{text}");
         assert!(!diagnostic_contains(&text, PENDING), "{text}");
     }
+    // jsonc and both existing global root selectors work without JS.
     fs::remove_file(root.join("turbo.json")).unwrap();
     let jsonc = "{ // gate\n\"futureFlags\": {\"experimentalSetup\": true},\n}";
     write(root, "turbo.jsonc", jsonc);
     write(root, "custom.json", ENABLED);
     fs::create_dir(root.join("selected-root")).unwrap();
     write(root, "selected-root/turbo.json", ENABLED);
+    // #14518 admits --offline, which reads (and rejects) the invalid lock,
+    // with or without dependencies.
     for words in [
         vec!["setup", "--offline", "--tools-only"],
         vec!["setup", "--offline"],
@@ -418,6 +427,8 @@ fn standalone_gate_reads_only_the_selected_root_config() {
 fn accepted_setup_modes_are_typed_failures_not_prepared_success() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    // Inference parses enabled native manifests in-process, but a missing local
+    // pin/manager and Cargo executable must not trigger provisioning or handoff.
     let package = r#"{"devDependencies":{"turbo":"2.0.3"},"scripts":{"setup":"exit 99"}}"#;
     write(root, "package.json", package);
     write(root, "Cargo.toml", "[workspace]\nmembers = []\n");
@@ -450,6 +461,8 @@ fn accepted_setup_modes_are_typed_failures_not_prepared_success() {
         let words: Vec<_> = ["setup"].into_iter().chain(flags).collect();
         let pending = words.contains(&"--__test-run")
             || (words.contains(&"--force") && words.contains(&"--update-lock"));
+        // Locked dependencies need a declared package manager, checked before
+        // any download, offline too; --no-lock (#14486) cannot install them.
         let locked = !words.contains(&"--tools-only");
         let text = failure(
             root,
@@ -461,6 +474,8 @@ fn accepted_setup_modes_are_typed_failures_not_prepared_success() {
                     "--no-lock cannot install locked dependencies"
                 }
                 _ if locked => "needs a package manager declared in the root package.json",
+                // A Cargo workspace without a root rust-toolchain file
+                // declares no tool.
                 _ if QUALIFIED => "a native Node declaration is required",
                 _ => UNQUALIFIED,
             },
@@ -486,6 +501,7 @@ fn accepted_setup_modes_are_typed_failures_not_prepared_success() {
         true,
         "needs a package manager declared in the root package.json",
     );
+    // #14486 admits CI --no-lock, but only without locked dependencies.
     failure(
         root,
         &["setup", "--no-lock"],
@@ -513,6 +529,8 @@ fn malformed_cargo_manifest_is_rejected_only_when_enabled() {
                 assert_diagnostic_path(&text, &root.join("Cargo.toml"));
                 assert!(!text.contains(PENDING), "{text}");
             } else {
+                // Setup, plans and checks reach JS setup without parsing Cargo.
+                // (#14653's Node-required message names experimentalCargoWorkspaces.)
                 let (code, text) = invoke(root, words, false);
                 assert_eq!(code, 1, "{text}");
                 assert!(
@@ -555,6 +573,7 @@ fn diagnostic_assertions_preserve_wrapped_sentences_and_filenames() {
 }
 
 fn inferred(root: &Path, words: &[&str], expected: &Path) {
+    // A test run stops right after root discovery is logged.
     let words: Vec<_> = words
         .iter()
         .copied()
@@ -708,6 +727,7 @@ fn nested_native_workspace_markers_follow_root_flags() {
                 );
             } else {
                 inferred(root, &["setup", "--cwd=inner/src"], root);
+                // Disabled ecosystems aren't even parsed, including tool declarations.
                 write(root, &format!("inner/{marker}"), "not a valid declaration");
                 write(root, "inner/rust-toolchain.toml", "also invalid");
                 inferred(root, &["setup", "--cwd=inner/src"], root);
@@ -755,6 +775,7 @@ fn git_boundaries_and_explicit_configs_do_not_borrow_outer_tools() {
     let root = temp.path();
     write(root, "turbo.json", ENABLED);
     fs::create_dir_all(root.join("inner/src")).unwrap();
+    // Worktree .git files are boundaries just like clone .git directories.
     write(root, "inner/.git", "gitdir: unrelated");
     failure(root, &["setup", "--cwd=inner/src"], false, DISABLED);
     failure(
@@ -810,6 +831,7 @@ fn standalone_check_is_readonly_in_ci_offline_and_unsupported_hosts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(root, "turbo.json", ENABLED);
+    // Windows arm64 hosts are refused even when this build is x64.
     let arm64_windows = common::windows_arm64_host();
     let qualified =
         (qualified_host() || cfg!(all(windows, target_arch = "x86_64"))) && !arm64_windows;
@@ -959,6 +981,8 @@ fn standalone_root_policy_selects_tools_only_and_skips_ecosystems() {
         )
     };
     write(root, "turbo.json", &config("skip"));
+    // The tool-download preflight accepts the policy, which makes this a tools-only
+    // check without --tools-only and lifts the unsupported Rust ecosystem.
     let (code, text) = invoke(root, &["setup", "--check"], false);
     assert_eq!(code, 1, "{text}");
     if cfg!(all(
@@ -979,6 +1003,9 @@ fn standalone_root_policy_selects_tools_only_and_skips_ecosystems() {
             assert!(text.contains(line), "{text}");
         }
     }
+    // Without a root package.json, locked JavaScript dependencies have nothing
+    // to install: plain --check checks the same tools (#14650) and never
+    // claims dependency readiness.
     write(root, "turbo.json", &config("locked"));
     let (code, text) = invoke(root, &["setup", "--check"], false);
     assert_eq!(code, 1, "{text}");
@@ -1231,6 +1258,8 @@ fn pruned_outputs_pass_real_setup_check_against_their_own_lock() {
             vec![output]
         };
         for pruned in layouts {
+            // package.json is rewritten for the pruned workspaces; the check
+            // below proves its packageManager provenance still matches the lock.
             for file in ["turbo.lock", ".nvmrc"] {
                 assert_eq!(
                     fs::read(pruned.join(file)).unwrap(),
@@ -1238,6 +1267,8 @@ fn pruned_outputs_pass_real_setup_check_against_their_own_lock() {
                     "{file}"
                 );
             }
+            // Ignored installation state is never copied: each output gets its
+            // own setup, so the check first reports the missing installation.
             assert!(!pruned.join(".turbo").exists());
             check_failure(
                 &pruned,
@@ -1289,6 +1320,7 @@ fn repository_npmrc_does_not_affect_tool_download_policy() {
     let layout = "auto-install-peers = true\nhoist-pattern[]=react\nresolution-mode=highest\n";
     write(root, ".npmrc", layout);
     let words = ["setup", "--check", "--tools-only"];
+    // Ambient npm settings are irrelevant, so check reaches its lock requirement.
     check_failure(
         root,
         &words,
@@ -1390,6 +1422,8 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         .unwrap();
     let pnpm = PnpmPlan::from_declaration(&lock, platform, &node, &declaration).unwrap();
     let tools = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
+    // Production has no loopback override. Seed through the real Store/adapter
+    // contract; the CLI library fixtures separately exercise actual downloads.
     let stage = |tool: &turborepo_tool_install::Tool, destination: &Path| {
         for relative in tool.tree_files() {
             let file = destination.join(relative);
@@ -1500,6 +1534,7 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
             text.contains("node 24.0.0: ready") && text.contains("pnpm 10.0.0: ready"),
             "{text}"
         );
+        // Check no longer reports managed-tool disk use.
         assert!(!text.contains(".turbo/tools"), "{text}");
         assert!(
             text.contains("Dependencies skipped")
@@ -1508,6 +1543,8 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         );
         assert!(!text.contains("tasks are ready") && !root.join("probe-ran").exists());
     }
+    // Actual native prune, both output shapes, not a manually copied fixture.
+    // Windows prune output is not qualified here; it still checks the source.
     if cfg!(unix) {
         let pruned = OwnedSetupFixture::new().unwrap();
         let context = ExecutionContext::new(
@@ -1572,6 +1609,7 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
                     true,
                     "is not installed in the tool store; run turbo setup",
                 );
+                // Its own recorded installation, not copied ignored state.
                 let installed = common::setup::install_tools(
                     &output_root,
                     &tool_store(&output_root),
@@ -1586,6 +1624,8 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
                 );
                 assert_eq!(code, 0, "{text}");
                 assert!(text.contains("Dependencies skipped"), "{text}");
+                // Owned policy is a test-only typed seam, never a production opt-out.
+                // Inspect the actual prune output and all fixture state without locks.
                 let before = snapshot(pruned.root().parent().unwrap());
                 let sources = Snapshot::capture(&output_root).unwrap();
                 pruned.policy_at(&output_root).unwrap();
@@ -1598,6 +1638,7 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
                     "Real prune output {}: owned typed Node/pnpm readiness passed",
                     output_root.display()
                 );
+                // Damage inside a tree is for `--check` to find, read-only.
                 turborepo_setup::test_support::damage(
                     &installed.tree("pnpm").join("resource"),
                     "damage",
@@ -1621,6 +1662,8 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         true,
         "changed since turbo setup installed it; run turbo setup --force",
     );
+    // A plan reads the environment's shims and seals, like run and exec; damage
+    // inside a tree is for `--check` to find.
     for unsealed in [false, true] {
         if unsealed {
             fs::remove_file(current.bin.with_file_name("seal.json")).unwrap();
@@ -1689,6 +1732,10 @@ fn plain_setup_provisions_tools_and_reports_dependencies_skipped() {
         .unwrap()
         .unwrap();
     let pnpm = PnpmPlan::from_declaration(&lock, platform, &node, &declaration).unwrap();
+    // Install and record the locked tools in the user's store so frozen setup
+    // reuses them without downloads; the CLI library fixtures cover actual
+    // downloads and record publication. This fixture observes the real
+    // binary's plain/frozen/check reporting without traffic or probes.
     let home = tempfile::tempdir().unwrap();
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let user_data = home.path().join(".local/share");
@@ -1761,8 +1808,11 @@ fn plain_setup_provisions_tools_and_reports_dependencies_skipped() {
     let monitor = TcpListener::bind("127.0.0.1:0").unwrap();
     monitor.set_nonblocking(true).unwrap();
     let proxy = format!("http://{}", monitor.local_addr().unwrap());
+    // pnpm installs need a pnpm-lock.yaml, so this repository skips them.
+    // Plain --check checks the same tools and never claims dependency readiness.
     let policy = r#"{"futureFlags":{"experimentalSetup":true},"setup":{"javascript":{"dependencies":"skip"}}}"#;
     write(root, "turbo.json", policy);
+    // Whitespace runs collapse to one space below.
     for (mode, expected) in [
         (
             "--frozen",
@@ -1826,6 +1876,7 @@ fn locked_npm_dependencies_require_a_committed_lock_before_any_work() {
             failure(root, words, ci, expected);
         }
     }
+    // A missing lockfile is never permission to create one, or to install.
     assert!(!root.join("package-lock.json").exists() && !root.join(".turbo").exists());
 }
 
@@ -1862,6 +1913,7 @@ fn native_local_tools_only_rejects_unsupported_inputs_before_writers() {
         if let Some(node) = node {
             write(temp.path(), ".nvmrc", node);
         }
+        // Real binary, empty PATH, observed proxy, exact recursive file snapshot.
         for ci in [false, true] {
             failure(
                 temp.path(),
@@ -1915,6 +1967,7 @@ fn invoke_with_telemetry(
     }
     let started = std::time::Instant::now();
     let output = command.output().expect("run standalone turbo");
+    // Never waits for the unanswered request (10s request timeout).
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
     assert_eq!(snapshot(root), before, "telemetry must not write the repo");
     (
@@ -1999,6 +2052,7 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
             "outcome=failed"
         ]
     );
+    // No paths, repository names, arguments, declarations, or URLs.
     let sent = serde_json::to_string(&events).unwrap();
     for private in [
         root.to_str().unwrap(),
@@ -2015,6 +2069,8 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
     unchanged(code, &stderr);
     assert!(!stderr.contains(NOTICE) && !telemetry_events(&stdout).is_empty());
 
+    // Each standard opt-out, and setup without the future flag: the same local
+    // diagnostic with no notice, events, config, or connection.
     let disable = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"))
         .env_clear()
         .current_dir(temp.path())
@@ -2061,6 +2117,8 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
 fn version_manager_declarations_are_reported_as_ignored_never_silently() {
     const IGNORED: &str =
         "Ignored version manager declarations; turbo setup reads only native declarations:";
+    // Each file alone: setup still requires a native Node declaration and says
+    // which declarations it ignored, in local and CI-inferred modes.
     for (file, contents, expected) in [
         (
             ".tool-versions",
@@ -2094,6 +2152,8 @@ fn version_manager_declarations_are_reported_as_ignored_never_silently() {
         }
     }
 
+    // Alongside conflicting native declarations: native files decide, and both
+    // provisioning and the read-only check say so before their outcome.
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(root, "turbo.json", ENABLED);
@@ -2132,6 +2192,7 @@ fn version_manager_declarations_are_reported_as_ignored_never_silently() {
         }
     }
 
+    // An ignored file that cannot be interpreted is reported, never fatal.
     write(root, "mise.toml", "[tools\n");
     let text = failure(
         root,
@@ -2162,6 +2223,7 @@ fn native_refresh_rejects_ci_and_unimplemented_combinations_before_snapshot_or_t
         failure(root, &words, true, "inferred in CI");
     }
     for ci in [false, true] {
+        // `--plan --update-lock` proposes a refresh; with --force it is denied.
         for controls in [&["--force"][..], &["--offline"], &["--plan", "--force"]] {
             let mut words = vec!["setup", "--no-frozen", "--update-lock", "--tools-only"];
             words.extend(controls);
@@ -2198,6 +2260,8 @@ fn native_locked_plan_missing_lock_refresh_and_policy_remain_explicit_errors() {
     let root = owned.root();
     write(root, "turbo.json", ENABLED);
     write(root, ".nvmrc", "24.x");
+    // Proposals that read upstream metadata are covered by loopback fixtures;
+    // this real binary only exercises their network-free failures.
     let offline = "offline resolution metadata/artifacts are not cached";
     for ci in [false, true] {
         for (extra, expected) in [
@@ -2312,6 +2376,7 @@ fn python_frozen_setup_requires_and_checks_the_uv_lock_read_only() {
             r#"{{"schemaVersion":0,"tools":{{"uv":{{"adapter":"uv","version":"0.13.0","declarations":[{{"file":"pyproject.toml","field":"tool.uv.required-version","request":"==0.13.*"}}],"installation":{{"kind":"managed","artifacts":{{"linux-x64-gnu":{{"distribution":{artifact}}}}}}}}}}}}}"#
         ),
     );
+    // The changed declaration is named before any storage or network access.
     let lock_before = fs::read(root.join("turbo.lock")).unwrap();
     let project_before = fs::read(root.join("pyproject.toml")).unwrap();
     for ci in [false, true] {
@@ -2334,6 +2399,8 @@ fn python_frozen_setup_requires_and_checks_the_uv_lock_read_only() {
         assert!(!root.join("uv.lock").exists());
         assert!(!root.join(".turbo").exists());
     }
+    // --check accepts uv selections: a matching lock without an installation
+    // is reported missing on every qualified host, without writes.
     let artifacts: serde_json::Map<_, _> = [
         ("macos-x64", "x86_64-apple-darwin"),
         ("macos-arm64", "aarch64-apple-darwin"),

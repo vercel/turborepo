@@ -2,7 +2,7 @@
 //! Production has no loopback override, so trees another clone installed in
 //! the shared tool store are the only tool source, and a proxy that never
 //! answers stands in for a stalled network.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used)] // Fixture failures fail the test.
 
 use std::{
     fs,
@@ -378,6 +378,8 @@ fn killed_download_releases_locks_and_offline_lists_every_missing_artifact() {
         1,
         &["is not installed in the tool store; run turbo setup"],
     );
+    // The dead process's writer and Store locks are gone: the retry runs now,
+    // and offline names every artifact still needed.
     for _ in 0..2 {
         repo.expect(
             OFFLINE,
@@ -398,6 +400,7 @@ fn killed_download_releases_locks_and_offline_lists_every_missing_artifact() {
 #[test]
 fn offline_setup_in_another_clone_reuses_the_store_and_names_what_it_lacks() {
     let mut repo = Repo::new();
+    // Another clone of this lock installed only Node.
     repo.seed_store(&["node"]);
     let text = repo.expect(OFFLINE, 1, &[&repo.missing_pnpm()]);
     assert!(
@@ -425,6 +428,7 @@ fn offline_setup_in_another_clone_reuses_the_store_and_names_what_it_lacks() {
     assert_eq!(repo.inventory().unwrap(), first);
     repo.expect(CHECK, 0, &["node 24.0.0: ready", "pnpm 10.0.0: ready"]);
     repo.assert_committed();
+    // An upgrade the store lacks keeps the previous record and environment.
     repo.set_node("second");
     let text = repo.expect(OFFLINE, 1, &[&repo.missing_node()]);
     assert!(
@@ -449,6 +453,7 @@ fn offline_setup_in_another_clone_reuses_the_store_and_names_what_it_lacks() {
 fn killed_additional_tool_download_publishes_nothing_and_recovers_from_the_store() {
     const OFFLINE_FORCE: &[&str] = &["setup", "--tools-only", "--offline", "--force"];
     let repo = Repo::new();
+    // Node and pnpm are in the store, so the tool is the first download.
     repo.seed_store(&["node", "pnpm"]);
     let tool = archive(
         "fixture-1.2.3",
@@ -487,12 +492,15 @@ fn killed_additional_tool_download_publishes_nothing_and_recovers_from_the_store
         1,
         &["is not installed in the tool store; run turbo setup"],
     );
+    // The dead process's locks are gone, and offline names only the tool.
     let text = repo.expect(OFFLINE_FORCE, 1, &["fixture 1.2.3 [artifact]"]);
     assert!(
         !diagnostic_contains(&text, "node 24.0.0 [distribution]"),
         "{text}"
     );
     assert!(turborepo_testkit::setup::installed(&repo.root, &repo.store()).is_none());
+    // Another clone installs the tool, which completes the cohort here
+    // without traffic.
     repo.seed_store(&["node", "pnpm", "fixture"]);
     let text = repo.expect(OFFLINE_FORCE, 0, &[]);
     assert!(

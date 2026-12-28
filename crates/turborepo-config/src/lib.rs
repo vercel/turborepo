@@ -25,6 +25,8 @@
 //! to `endpoint`: once an endpoint is set by a source, credentials from
 //! lower-priority sources are discarded. See `ExperimentalOtelOptions::merge`.
 #![allow(clippy::disallowed_macros)]
+// Structured config errors are returned throughout configuration resolution;
+// Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]
 mod env;
 mod experimental_otel;
@@ -61,6 +63,8 @@ use turborepo_turbo_json::{FutureFlags, RootConfig};
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
 use turborepo_types::{ConfigurationSource, EnvMode, LogOrder, UIMode};
 
+// The first Some value wins as config sources are merged highest-priority
+// first.
 fn merge_option<T>(left: &mut Option<T>, right: Option<T>) {
     if left.is_none() {
         *left = right;
@@ -138,6 +142,9 @@ fn merge_sourced_nested<T: Merge>(
     }
 }
 
+// Expand the settings table into the layer type, the resolved type, and the
+// source accessors. A row may also declare a CLI flag mapping and telemetry
+// rule, which this expansion ignores and the CLI's expansion consumes.
 macro_rules! define_configuration_fields {
     (
         rows {
@@ -225,6 +232,8 @@ macro_rules! define_configuration_fields {
             }
         }
 
+        // A layer built in code without a source (tests, callers constructing
+        // a complete value) keeps its values but records no source.
         impl From<ConfigLayer> for ResolvedConfig {
             fn from(layer: ConfigLayer) -> Self {
                 let ConfigLayer {
@@ -287,6 +296,7 @@ impl<'de> Deserialize<'de> for LogFileConfig {
     }
 }
 
+// Re-export default constants for tests and external use
 pub const DEFAULT_API_URL: &str = turborepo_api_client::DEFAULT_API_URL;
 pub const DEFAULT_LOGIN_URL: &str = "https://vercel.com";
 pub const DEFAULT_TIMEOUT: u64 = 30;
@@ -316,6 +326,9 @@ pub struct CacheDirResult {
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
+    // ============================================================
+    // Authentication and global config errors
+    // ============================================================
     #[error("Authentication error: {0}")]
     Auth(#[from] turborepo_auth::Error),
     #[error("Global config path not found.")]
@@ -325,6 +338,9 @@ pub enum Error {
     #[error("Global config directory not found.")]
     NoGlobalConfigDir,
 
+    // ============================================================
+    // File and IO errors
+    // ============================================================
     #[error(transparent)]
     #[diagnostic(transparent)]
     PackageJson(#[from] turborepo_repository::package_json::Error),
@@ -350,9 +366,15 @@ pub enum Error {
     #[error(transparent)]
     PathError(#[from] turbopath::PathError),
 
+    // ============================================================
+    // API and network errors
+    // ============================================================
     #[error("Failed to create APIClient: {0}")]
     ApiClient(#[source] turborepo_api_client::Error),
 
+    // ============================================================
+    // Environment variable parsing errors
+    // ============================================================
     #[error("{0} is not UTF8.")]
     Encoding(String),
     #[error("Invalid value for {name}: `{value}`. Expected {expected}.")]
@@ -364,6 +386,9 @@ pub enum Error {
     #[error("Invalid experimentalOtel configuration: {message}")]
     InvalidExperimentalOtelConfig { message: String },
 
+    // ============================================================
+    // Setting value parsing errors
+    // ============================================================
     #[error(
         "Invalid percentage value for `concurrency`{}. This should be a percentage of CPU \
          cores, between 1% and 100%: {value}",
@@ -393,9 +418,15 @@ pub enum Error {
         origin: Option<ConfigurationSource>,
     },
 
+    // ============================================================
+    // Turbo.json loading errors (specific to loader, not in turbo_json crate)
+    // ============================================================
     #[error("Cannot load turbo.json for {0} in single package mode.")]
     InvalidTurboJsonLoad(PackageName),
 
+    // ============================================================
+    // Turbo.json errors (delegated to turborepo_turbo_json crate)
+    // ============================================================
     #[error(transparent)]
     #[diagnostic(transparent)]
     TurboJsonError(#[from] turborepo_turbo_json::Error),
@@ -437,6 +468,8 @@ fn cache_max_size_origin_context(source: Option<ConfigurationSource>) -> String 
     }
 }
 
+// Conversion from LoaderError to config::Error
+// This is needed for TurboJsonLoader's generic update mechanism
 impl From<turborepo_turbo_json::LoaderError> for Error {
     fn from(err: turborepo_turbo_json::LoaderError) -> Self {
         match err {
@@ -448,6 +481,13 @@ impl From<turborepo_turbo_json::LoaderError> for Error {
     }
 }
 
+// The one declaration of every setting. Each crate that represents a setting
+// expands this table with its own callback: `turborepo-config` derives the
+// layers and sources, and the CLI derives the flag overrides and telemetry.
+//
+// A row's `cli` group names the CLI context, the CLI field, the flag spelling
+// used in telemetry, the mapping rule, and the telemetry rule. The CLI defines
+// the rules it expands in its `cli::configuration` module.
 #[macro_export]
 macro_rules! configuration_settings {
     ($callback:ident) => {
@@ -518,6 +558,8 @@ pub struct TurborepoConfigBuilder {
     environment: Option<HashMap<OsString, OsString>>,
 }
 
+// Keep the fluent setters on both types in sync. Each setter accepts the full
+// Option<T>, including None, and the builder writes to its override layer.
 macro_rules! configuration_setters {
     ($($method:ident: $field:ident: $ty:ty),* $(,)?) => {
         impl ConfigLayer {
@@ -584,6 +626,7 @@ impl ConfigLayer {
     }
 }
 
+// Getters
 impl ResolvedConfig {
     pub fn api_url(&self) -> &str {
         non_empty_str(self.api_url.as_ref().map(|s| s.value().as_str())).unwrap_or(DEFAULT_API_URL)
@@ -688,6 +731,8 @@ impl ResolvedConfig {
     }
 
     pub fn daemon(&self) -> Option<bool> {
+        // The daemon is no longer used for `turbo run`. Always return None
+        // (no daemon preference) regardless of configuration.
         if self.daemon.is_some() {
             tracing::warn!(
                 "the `daemon` configuration option is deprecated and will be removed in version \
@@ -933,6 +978,7 @@ impl ResolvedConfig {
     }
 }
 
+// Maps Some("") to None to emulate how Go handles empty strings
 fn non_empty_str(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
 }
@@ -974,6 +1020,7 @@ pub(crate) trait ConfigLayerSource {
     fn layer(&self, existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error>;
 }
 
+// Used for the CLI override layer.
 impl ConfigLayerSource for &ConfigLayer {
     fn layer(&self, _existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error> {
         Ok((*self).clone())
@@ -1063,6 +1110,20 @@ impl TurborepoConfigBuilder {
             .into_iter()
             .map(|(key, value)| (key.to_ascii_lowercase(), value))
             .collect::<HashMap<_, _>>();
+        // Sources are listed highest-to-lowest priority. Each source's layer
+        // merges into the accumulator first-writer-wins, so processing
+        // highest-priority first gives it precedence and records its source.
+        //
+        // Priority order:
+        //   1. builder pattern overrides (CLI arguments)
+        //   2. environment variables (TURBO_*)
+        //   3. override env vars (VERCEL_ARTIFACTS_*)
+        //   4. local configuration (<REPO_ROOT>/.turbo/config.json)
+        //   5. global credentials (dedicated auth, global token, legacy auth)
+        //   6. global configuration (~/.turbo/config.json)
+        //   7. shared configuration (turbo.json)
+        //
+        // See `test_experimental_observability_otel_precedence` for coverage.
 
         let global_config_file = match &file_inputs {
             Some(inputs) => ConfigFile::from_path(inputs.global_config_path.clone()),
@@ -1103,6 +1164,11 @@ impl TurborepoConfigBuilder {
             config.merge_layer(source, layer);
         }
 
+        // The shared turbo.json is the lowest-priority source, and its path is
+        // resolved from the already-merged higher-priority settings, so a
+        // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
+        // variable is honored before the file is read. Load the root config
+        // once and derive the settings from that loaded value.
         let root_config = load_root_config(&self.repo_root, &config)?;
         let turbo_layer = configuration_layer_from_root(root_config.as_ref())?;
         config.merge_layer(ConfigurationSource::TurboJson, turbo_layer);
@@ -1367,6 +1433,7 @@ mod test {
         };
 
         let config = builder.build().unwrap();
+        // Directly accessing field to make sure we're not getting the default value
         assert!(config.enabled());
         assert_eq!(config.api_url(), api_url);
         assert_eq!(config.login_url(), login_url);
@@ -1382,6 +1449,7 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
 
+        // Lowest-priority source: turbo.json
         let turbo_json_contents = serde_json::to_string_pretty(&serde_json::json!({
             "futureFlags": {
                 "experimentalObservability": true
@@ -1404,6 +1472,7 @@ mod test {
             .create_with_contents(&turbo_json_contents)
             .unwrap();
 
+        // Higher-priority source: env vars
         let mut env: HashMap<OsString, OsString> = HashMap::new();
         env.insert(
             "turbo_experimental_otel_endpoint".into(),
@@ -1422,6 +1491,7 @@ mod test {
             "1".to_string().into(),
         );
 
+        // Highest-priority source: builder overrides
         let override_config = ConfigLayer {
             experimental_observability: Some(ExperimentalObservabilityOptions {
                 otel: Some(ExperimentalOtelOptions {
@@ -1453,6 +1523,7 @@ mod test {
             .and_then(|obs| obs.otel.as_ref())
             .expect("expected experimental observability otel config");
 
+        // Builder override wins for fields it explicitly sets.
         assert_eq!(
             otel.endpoint.as_deref(),
             Some("https://override.example/otel")
@@ -1463,12 +1534,17 @@ mod test {
             otel.metrics.as_ref().and_then(|m| m.run_summary),
             Some(false)
         );
+        // Override's task_details=false wins over env's task_details=true.
         assert_eq!(
             otel.metrics.as_ref().and_then(|m| m.task_details),
             Some(false)
         );
 
+        // Fields not set by higher-priority sources are filled in by lower-priority
+        // sources via deep merge.  Override did not set `enabled`, so turbo.json's
+        // `enabled: true` is used.
         assert_eq!(otel.enabled, Some(true));
+        // Override did not set `task_attributes`; env var set it, so it is used.
         assert_eq!(
             otel.metrics
                 .as_ref()
@@ -1483,12 +1559,14 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
+        // Create both turbo.json and turbo.jsonc
         let turbo_json_path = repo_root.join_component(CONFIG_FILE);
         let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
 
         turbo_json_path.create_with_contents("{}").unwrap();
         turbo_jsonc_path.create_with_contents("{}").unwrap();
 
+        // Test ResolvedConfig.root_turbo_json_path
         let config = ResolvedConfig::default();
         let result = config.root_turbo_json_path(repo_root);
         assert!(result.is_err());
@@ -1499,9 +1577,11 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
+        // Create only turbo.json
         let turbo_json_path = repo_root.join_component(CONFIG_FILE);
         turbo_json_path.create_with_contents("{}").unwrap();
 
+        // Test ResolvedConfig.root_turbo_json_path
         let config = ResolvedConfig::default();
         let result = config.root_turbo_json_path(repo_root);
 
@@ -1513,9 +1593,11 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
+        // Create only turbo.jsonc
         let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
         turbo_jsonc_path.create_with_contents("{}").unwrap();
 
+        // Test ResolvedConfig.root_turbo_json_path
         let config = ResolvedConfig::default();
         let result = config.root_turbo_json_path(repo_root);
 
@@ -1527,6 +1609,7 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
+        // Test ResolvedConfig.root_turbo_json_path
         let config = ResolvedConfig::default();
         let result = config.root_turbo_json_path(repo_root);
 
@@ -1558,10 +1641,12 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
+        // Don't initialize git - just use the temp directory
         let config = ResolvedConfig::default();
 
         let result = config.resolve_cache_dir(repo_root);
 
+        // Should fall back to default cache dir
         assert_eq!(result.path, ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(
             !result.is_shared_worktree,
@@ -1577,6 +1662,7 @@ mod test {
             .to_realpath()
             .unwrap();
 
+        // Initialize git repo
         std::process::Command::new("git")
             .args(["init", "."])
             .current_dir(&repo_root)
@@ -1586,6 +1672,7 @@ mod test {
         let config = ResolvedConfig::default();
         let result = config.resolve_cache_dir(&repo_root);
 
+        // In main worktree, should return relative default path
         assert_eq!(result.path, ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(
             !result.is_shared_worktree,
@@ -1610,6 +1697,8 @@ mod test {
         let config = ResolvedConfig::default();
         let result = config.resolve_cache_dir(&repo_root);
 
+        // git_root should be captured from worktree detection so SCM::new
+        // can skip its own git rev-parse subprocess
         assert!(
             result.git_root.is_some(),
             "git_root should be captured when worktree detection succeeds"
@@ -1634,6 +1723,8 @@ mod test {
 
         let result = config.resolve_cache_dir(repo_root);
 
+        // When explicit cache_dir is set, no worktree detection runs,
+        // so git_root is not available
         assert!(
             result.git_root.is_none(),
             "git_root should be None when explicit cache_dir bypasses detection"
@@ -1652,6 +1743,7 @@ mod test {
             .to_realpath()
             .unwrap();
 
+        // Initialize git repo with initial commit
         Command::new("git")
             .args(["init", "."])
             .current_dir(&repo_root)
@@ -1682,6 +1774,7 @@ mod test {
             .output()
             .expect("git commit failed");
 
+        // Create a linked worktree
         let worktree_path = repo_root.join_component("linked-worktree");
         let output = Command::new("git")
             .args([
@@ -1702,10 +1795,13 @@ mod test {
 
         let config = ResolvedConfig::default();
 
+        // Test from main worktree - should return relative path
         let main_result = config.resolve_cache_dir(&repo_root);
         assert_eq!(main_result.path.as_str(), ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(!main_result.is_shared_worktree);
 
+        // Test from linked worktree - should return absolute path to main worktree's
+        // cache
         let linked_result = config.resolve_cache_dir(&worktree_path);
         let expected_cache_path = repo_root.join_component(".turbo").join_component("cache");
         assert_eq!(
@@ -1781,6 +1877,8 @@ mod test {
         );
     }
 
+    // Use explicit auth paths and environment snapshots so these tests never
+    // read developer credentials or depend on process-wide environment changes.
     #[test_case::test_case("turbo.json")]
     #[test_case::test_case("turbo.jsonc")]
     #[test_case::test_case(".turbo/config.json")]

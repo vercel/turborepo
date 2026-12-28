@@ -91,9 +91,11 @@ impl Glob {
             turbo_root = true;
             stripped
         } else if without_negation.starts_with(TURBO_ROOT) {
+            // Leading $TURBO_ROOT$ without slash
             let (span, text) = value.span_and_text("turbo.json");
             return Err(Error::InvalidTurboRootNeedsSlash { span, text });
         } else if without_negation.contains(TURBO_ROOT) {
+            // non leading $TURBO_ROOT$
             let (span, text) = value.span_and_text("turbo.json");
             return Err(Error::InvalidTurboRootUse { span, text });
         } else {

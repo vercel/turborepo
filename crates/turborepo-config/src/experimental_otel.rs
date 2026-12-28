@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+// Re-export Protocol from turborepo-otel to avoid duplicating the enum.
 pub use turborepo_otel::Protocol as ExperimentalOtelProtocol;
 
 use crate::{Error, Merge, env::EnvReader, merge_nested, merge_option};
@@ -870,6 +871,13 @@ mod tests {
         assert!(result.is_empty());
     }
 
+    // -- Credential-locking merge tests --
+    //
+    // Config sources are merged highest-priority first. The custom Merge impl
+    // on ExperimentalOtelOptions ensures that once a higher-priority source
+    // provides an endpoint, credentials (headers, use_remote_cache_token) from
+    // lower-priority sources are discarded.
+
     fn make_headers(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
         Some(
             pairs
@@ -881,10 +889,12 @@ mod tests {
 
     #[test]
     fn merge_endpoint_override_blocks_lower_priority_headers() {
+        // Higher-priority source sets endpoint only.
         let mut high = ExperimentalOtelOptions {
             endpoint: Some("https://staging.example/otel".into()),
             ..Default::default()
         };
+        // Lower-priority source sets endpoint + auth headers.
         let low = ExperimentalOtelOptions {
             endpoint: Some("https://internal.corp/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer secret")]),
@@ -947,10 +957,12 @@ mod tests {
 
     #[test]
     fn merge_headers_without_endpoint_are_inherited() {
+        // Higher-priority source sets only headers (no endpoint).
         let mut high = ExperimentalOtelOptions {
             headers: make_headers(&[("X-Custom", "value")]),
             ..Default::default()
         };
+        // Lower-priority source provides the endpoint.
         let low = ExperimentalOtelOptions {
             endpoint: Some("https://internal.corp/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer secret")]),
@@ -1004,8 +1016,10 @@ mod tests {
 
     #[test]
     fn merge_three_layers_credential_locking() {
+        // Simulates: override → env → turbo.json (highest to lowest priority)
         let mut acc = ExperimentalOtelOptions::default();
 
+        // Highest priority: override sets endpoint + protocol
         let override_source = ExperimentalOtelOptions {
             endpoint: Some("https://override.example/otel".into()),
             protocol: Some(ExperimentalOtelProtocol::HttpProtobuf),
@@ -1013,6 +1027,7 @@ mod tests {
         };
         acc.merge(override_source);
 
+        // Mid priority: env sets headers + timeout
         let env_source = ExperimentalOtelOptions {
             headers: make_headers(&[("X-Env", "from-env")]),
             timeout_ms: Some(9999),
@@ -1020,6 +1035,7 @@ mod tests {
         };
         acc.merge(env_source);
 
+        // Lowest priority: turbo.json sets everything
         let turbo_json = ExperimentalOtelOptions {
             endpoint: Some("https://turbo-json.example/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer turbo-json-secret")]),
@@ -1034,18 +1050,22 @@ mod tests {
         };
         acc.merge(turbo_json);
 
+        // Override's endpoint wins.
         assert_eq!(
             acc.endpoint.as_deref(),
             Some("https://override.example/otel")
         );
         assert_eq!(acc.protocol, Some(ExperimentalOtelProtocol::HttpProtobuf));
 
+        // Endpoint was locked after the override merge, so BOTH env and
+        // turbo.json credentials are blocked.
         assert_eq!(
             acc.headers, None,
             "env headers blocked — endpoint already locked"
         );
         assert_eq!(acc.use_remote_cache_token, None, "turbo.json token blocked");
 
+        // Non-credential fields still fill in from lower-priority sources.
         assert_eq!(acc.timeout_ms, Some(9999), "env timeout fills in");
         assert_eq!(acc.enabled, Some(true), "turbo.json enabled fills in");
         assert_eq!(acc.interval_ms, Some(60000), "turbo.json interval fills in");

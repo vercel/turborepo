@@ -79,6 +79,7 @@ fn toolchain_values_override_root_values() {
         ToolchainId::PYTHON,
         ToolchainId::GO,
     ];
+    // Skipped tools skip dependencies instead of inheriting the root value.
     assert_eq!(
         effective(&policy, ids),
         [
@@ -175,6 +176,7 @@ fn mirrors_keep_their_bases_and_count_as_policy() {
 #[test_case("go", "https://mirror.example/golang?s3cret"; "go query")]
 #[test_case("rust", "http://mirror.example/s3cret"; "plain http rust")]
 fn invalid_mirrors_point_at_masked_values(key: &str, value: &str) {
+    // The other mirror is valid but still never rendered.
     let other = if key == "node" { "npmRegistry" } else { "node" };
     let setup =
         format!(r#"{{"mirrors":{{"{key}":"{value}","{other}":"https://ok.example/s3cret"}}}}"#);

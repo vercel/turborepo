@@ -121,6 +121,7 @@ impl DeserializationVisitor for RawCommandVisitor {
                 items.push(item);
             }
         }
+        // An empty array is the same opt-out as `null`.
         if items.is_empty() {
             return Some(RawCommand::OptOut);
         }
@@ -827,11 +828,13 @@ mod tests {
             argv.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
             vec!["cargo", "nextest", "run"]
         );
+        // `null` and `[]` are the same explicit opt-out; absent is absent.
         assert_eq!(command("b"), RawCommand::OptOut);
         assert_eq!(command("c"), RawCommand::OptOut);
         let RawCommand::PerToolchain(entries) = command("d") else {
             panic!("expected map");
         };
+        // Entries keep source order.
         assert_eq!(
             entries
                 .iter()
@@ -926,6 +929,7 @@ mod tests {
 
     #[test]
     fn test_unknown_key_in_task_definition() {
+        // Task definitions should reject unknown keys
         let json = r#"{"tasks": {"build": {"lol": true}}}"#;
         let result = RawPackageTurboJson::parse(json, "packages/foo/turbo.json");
         assert!(

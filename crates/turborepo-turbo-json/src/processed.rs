@@ -490,6 +490,8 @@ fn resolve_task_inputs(
         return Err(duplicate_startup_error(None));
     }
 
+    // Resolve all globs with the turbo_root path
+    // Absolute path validation was already done during glob parsing
     let globs = inputs.resolve(turbo_root_path);
     let default = inputs.default;
     let jit_globs = inputs.resolve_jit(turbo_root_path);
@@ -603,7 +605,12 @@ impl TaskConfig {
             env_mode: self.env_mode.map(|mode| *mode.as_inner()),
             with,
             experimental_ci: self.experimental_ci.map(Spanned::into_inner),
+            // Deliberately not converted here: the engine builder resolves
+            // the override across the whole chain (scoped vs unscoped
+            // positions, toolchain fan-out) and sets it afterward. See
+            // `resolve_command_override`.
             command: None,
+            // Never from turbo.json: the run adds them to an inferred command.
             added_args: Vec::new(),
             cargo_test_binaries: Default::default(),
             cargo_test_libraries: Default::default(),
@@ -830,6 +837,7 @@ mod tests {
             "got: {err}"
         );
 
+        // `cargo` gets a targeted correction, not accepted as an alias.
         let err = ProcessedCommand::from_raw(
             spanned_map(&[("cargo", &["cargo", "test"])]),
             &command_flags(),
@@ -1144,6 +1152,7 @@ mod tests {
 
     #[test]
     fn test_processed_task_definition_resolve() {
+        // Create a raw task definition with TURBO_ROOT tokens
         let raw_task = RawTaskDefinition {
             inputs: Some(vec![
                 Spanned::new(RawTaskInput::String(UnescapedString::from(
@@ -1158,12 +1167,14 @@ mod tests {
             ..Default::default()
         };
 
+        // Convert to processed task definition
         let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
         let turbo_root = RelativeUnixPath::new("../..").unwrap();
 
         let inputs = processed.inputs.as_ref().unwrap();
         let outputs = processed.outputs.as_ref().unwrap();
 
+        // Resolve with turbo_root path
         let resolved_inputs = inputs.value.resolve(turbo_root);
         assert_eq!(resolved_inputs[0], "../../config.txt");
         assert_eq!(resolved_inputs[1], "src/**/*.ts");
@@ -1209,6 +1220,8 @@ mod tests {
         assert_eq!(labeled, "\"$TURBO_ROOT$config.txt\"");
     }
 
+    // Test that demonstrates the extends field is properly set when the helper is
+    // used
     #[test]
     fn test_processed_inputs_with_turbo_extends() {
         let raw_globs: Vec<Spanned<UnescapedString>> = vec![

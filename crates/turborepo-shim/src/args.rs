@@ -8,6 +8,9 @@ use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_style::ColorConfig;
 
+// all arguments that result in a stdout that much be directly parsable and
+// should not be paired with additional output (from the update notifier for
+// example)
 static TURBO_PURE_OUTPUT_ARGS: [&str; 6] = [
     "--json",
     "--dry",
@@ -93,6 +96,7 @@ pub struct MultipleCwd {
     flag2: Option<SourceSpan>,
     #[label("and here")]
     flag3: Option<SourceSpan>,
+    // The user should get the idea after the first 4 examples.
     #[label("and here")]
     flag4: Option<SourceSpan>,
 }
@@ -162,10 +166,17 @@ impl ShimArgs {
             let (name, attached) = split_long_flag(&text);
             let flag_index = index;
             if STARTUP_SWITCHES.contains(&name) && attached.is_none() {
+                // Start-up reads these itself. A value attached to a switch is
+                // not one of its spellings, and travels on to the parse that
+                // reports it.
             } else if STARTUP_PATHS.contains(&name) {
                 let value = match attached {
                     Some(value) => Some(value.to_string()),
                     None => match words.get(index + 1) {
+                        // A word start-up answers is a flag of its own, not a
+                        // path, so this one has no value. The grammar refuses a
+                        // detached value that looks like a flag for the same
+                        // reason, and the line names the flag that came first.
                         Some(next) if Self::start_up_answers(next) => None,
                         Some(next) => {
                             index += 1;
@@ -269,6 +280,7 @@ impl ShimArgs {
         match (self.profile.as_deref(), self.anon_profile.as_deref()) {
             (Some(file), None) => Some((resolve(file), true)),
             (None, Some(file)) => Some((resolve(file), false)),
+            // Both set should be caught by the CLI parser later; just ignore here.
             _ => None,
         }
     }
@@ -330,6 +342,8 @@ impl ShimArgs {
         mut args_indices: Vec<usize>,
         args: impl Iterator<Item = impl AsRef<OsStr>>,
     ) -> (Vec<SourceSpan>, String) {
+        // Sort the indices to keep the invariant
+        // that if i > j then output[i] > output[j]
         args_indices.sort();
         let words: Vec<String> = args
             .into_iter()
@@ -350,12 +364,14 @@ impl ShimArgs {
         (indices_in_args_string, words.join(" "))
     }
 
+    // returns true if any flags result in pure json output to stdout
     fn has_json_flags(&self) -> bool {
         self.remaining_turbo_args
             .iter()
             .any(|arg| TURBO_PURE_OUTPUT_ARGS.contains(&arg.as_str()))
     }
 
+    // returns true if any flags should bypass the update notifier
     fn has_notifier_skip_flags(&self) -> bool {
         self.remaining_turbo_args
             .iter()
@@ -378,6 +394,8 @@ impl ShimArgs {
         if self.no_color {
             ColorConfig::disabled_by_user()
         } else if self.color {
+            // Do our best to enable ansi colors, but even if the terminal doesn't support
+            // still emit ANSI escape sequences.
             Self::supports_ansi();
             ColorConfig::new(false)
         } else {
@@ -454,6 +472,7 @@ mod test {
         let (indices_in_args_string, args_string) =
             ShimArgs::get_spans_in_args_string(arg_indices, args.clone().into_iter());
         assert_eq!(indices_in_args_string, expected_indices_in_arg_string);
+        // The label's source line is the same words the spans index into.
         assert_eq!(args_string, args.join(" "));
     }
 
@@ -474,6 +493,7 @@ mod test {
         assert_eq!(args.verbosity, 3);
         assert_eq!(args.profile.as_deref(), Some(""));
         assert!(args.profile_file_and_include_args().is_some());
+        // A flag start-up resolves itself never reaches the next `turbo`.
         assert_eq!(args.remaining_turbo_args, ["run", "build"]);
     }
 
@@ -590,10 +610,13 @@ mod test {
 
     #[test]
     fn a_word_start_up_answers_is_not_taken_as_a_path() {
+        // Each path flag is missing its value, and the first one in the line is
+        // the one reported.
         let error = parsed(&GlobalFlags::default(), &["--root-turbo-json", "--cwd"]).unwrap_err();
         assert!(matches!(error, super::Error::EmptyRootTurboJson { .. }));
         let error = parsed(&GlobalFlags::default(), &["--cwd", "--no-color"]).unwrap_err();
         assert!(matches!(error, super::Error::EmptyCwd { .. }));
+        // A word start-up does not answer is still a path.
         let args = parsed(&GlobalFlags::default(), &["--cwd", "--bar"]).unwrap();
         assert_eq!(args.cwd, dir().join_component("--bar"));
     }
@@ -608,12 +631,14 @@ mod test {
         else {
             panic!("expected the empty `--cwd` diagnostic")
         };
+        // The line a reader typed, so the flag does not appear to have a value.
         assert_eq!(args_string, "--cwd -- foo");
         assert_eq!(flag_range, (0, 5).into());
     }
 
     #[test]
     fn every_cwd_is_labelled_once() {
+        // The fourth label is one more than a reader needs: it says "and here".
         let error = parsed(
             &GlobalFlags::default(),
             &[
@@ -669,6 +694,7 @@ mod test {
             args.forwarded_args,
             [bad.clone(), "--".into(), "--cwd".into()]
         );
+        // A word turbo reads itself must be UTF-8.
         let error = ShimArgs::new(dir(), &GlobalFlags::default(), &[bad], None).unwrap_err();
         assert_eq!(
             error.to_string(),

@@ -110,17 +110,26 @@ impl ConfigLayerSource for EnvVars<'_> {
 
         if remote_only.is_some_and(|t| t)
             && let Some(cache) = cache
-            && cache == CacheConfig::remote_only()
         {
-            remote_only = None;
+            // If TURBO_REMOTE_ONLY and TURBO_CACHE result in the same behavior, remove
+            // REMOTE_ONLY to avoid deprecation warning or mixing of old/new
+            // cache flag error.
+            if cache == CacheConfig::remote_only() {
+                remote_only = None;
+            }
         }
         if remote_cache_read_only.is_some_and(|t| t)
             && let Some(cache) = cache
-            && cache == CacheConfig::remote_read_only()
         {
-            remote_cache_read_only = None;
+            // If TURBO_REMOTE_CACHE_READ_ONLY and TURBO_CACHE result in the same behavior,
+            // remove REMOTE_CACHE_READ_ONLY to avoid deprecation warning or
+            // mixing of old/new cache flag error.
+            if cache == CacheConfig::remote_read_only() {
+                remote_cache_read_only = None;
+            }
         }
 
+        // If TURBO_FORCE is set it wins out over TURBO_CACHE
         if force.is_some_and(|t| t) {
             cache = None;
         }
@@ -166,6 +175,7 @@ impl ConfigLayerSource for EnvVars<'_> {
             env.parse::<u16>("TURBO_SSO_LOGIN_CALLBACK_PORT", "a port number")?;
         let experimental_otel = ExperimentalOtelOptions::from_env(&env)?;
 
+        // TURBO_LOG_FILE: "1"/"true" → default location, path string → custom path
         let log_file = env.non_empty("TURBO_LOG_FILE")?.map(|value| match value {
             "1" | "true" => LogFileConfig::Enabled,
             path => LogFileConfig::Path(path.to_owned()),
@@ -187,6 +197,8 @@ impl ConfigLayerSource for EnvVars<'_> {
             scm_head: env.string("TURBO_SCM_HEAD")?,
             concurrency,
             cache,
+            // `signature` is configured only through `remoteCache.signature`
+            // in turbo.json.
             signature: None,
             preflight,
             enabled: None,
@@ -199,6 +211,7 @@ impl ConfigLayerSource for EnvVars<'_> {
             run_summary,
             allow_no_turbo_json,
             no_update_notifier,
+            // Agent guidance is configured only in root turbo.json.
             agent_guidance: None,
             sso_login_callback_port,
 
@@ -212,6 +225,7 @@ impl ConfigLayerSource for EnvVars<'_> {
             cache_max_size,
             root_turbo_json_path,
             log_order,
+            // Do not allow future flags to be set by env var
             future_flags: None,
             experimental_observability,
             log_file,
