@@ -292,8 +292,20 @@ fn remote_cache_warning_redacts_api_url_credentials_in_stream_and_json_output() 
     ];
 
     for args in [
-        &["run", "build", "--force", "--filter=app-a", "--ui=stream"][..],
-        &["run", "build", "--force", "--filter=app-a", "--json"][..],
+        &[
+            "run",
+            "build",
+            "--filter=app-a",
+            "--cache=local:rw,remote:r",
+            "--ui=stream",
+        ][..],
+        &[
+            "run",
+            "build",
+            "--filter=app-a",
+            "--cache=local:rw,remote:r",
+            "--json",
+        ][..],
     ] {
         let output = run_turbo_with_env(tempdir.path(), args, &env);
         assert!(output.status.success(), "{output:?}");
