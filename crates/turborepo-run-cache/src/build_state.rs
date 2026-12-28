@@ -163,8 +163,12 @@ impl CompilerCache {
                 "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS",
                 "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH".into(),
             ),
-            // Keep Cargo's incremental builds working without caching those crates.
-            ("SCCACHE_ALLOW_INCREMENTAL", "1".into()),
+            // A hit does not populate rustc's incremental directory. Keep it warm
+            // for local edits, but reuse whole crates on fresh CI workers.
+            (
+                "SCCACHE_ALLOW_INCREMENTAL",
+                if turborepo_ci::is_ci() { "cache" } else { "1" }.into(),
+            ),
             ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1".into()),
             ("SCCACHE_IDLE_TIMEOUT", "60".into()),
         ];
