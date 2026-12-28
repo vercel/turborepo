@@ -185,9 +185,18 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
                 return true;
             }
         }
+        // An index can follow any expression, including a tuple field (`v.0`)
+        // or a byte string. Bounds checks report the index's source location.
         if token.is_punct(b'[')
-            && (i > 0
-                && (word(i - 1).is_some() || t[i - 1].is_punct(b')') || t[i - 1].is_punct(b']')))
+            && i > 0
+            && matches!(
+                t[i - 1].kind,
+                TokKind::Ident
+                    | TokKind::RawIdent
+                    | TokKind::Num
+                    | TokKind::Str(_)
+                    | TokKind::Punct(b')' | b']' | b'}' | b'?' | b'>')
+            )
         {
             return true;
         }
@@ -479,14 +488,28 @@ mod tests {
             "#[export_name = concat!(\"a\", line!())]\npub fn f() {}",
             "#[export_name = concat!(\"a\",  line!())]\npub fn f() {}"
         ));
-        assert!(!runtime_equivalent(
-            "pub fn at(v: &[u32], i: usize) -> u32 { v[i] }",
-            "pub fn at(v: &[u32], i: usize) -> u32 {\n    v[i]\n}"
-        ));
         assert!(runtime_equivalent(
             "#[allow(unused)]\n/// old\nfn f() {}",
             "#[allow(unused)]\n/// new\nfn f() {}"
         ));
+    }
+
+    #[test]
+    fn moving_an_index_can_change_the_panic_location() {
+        for source in [
+            "pub fn at(v: &[u32], i: usize) -> u32 { v[i] }",
+            "pub fn at(v: &[u32], i: usize) -> u32 { (v)[i] }",
+            "pub fn at(v: (&[u32],), i: usize) -> u32 { v.0[i] }",
+            "pub fn at(v: &[u32], i: usize) -> u32 { let x = { v }[i]; x }",
+            "pub fn at(v: Option<&[u32]>, i: usize) -> Option<u32> { let _ = v?[i]; None }",
+            "pub fn at(v: &[[u32; 1]], i: usize) -> u32 { v[i][0] }",
+            "pub fn at(i: usize) -> u8 { b\"abc\"[i] }",
+        ] {
+            assert!(
+                !runtime_equivalent(source, &format!("\n{source}")),
+                "{source}"
+            );
+        }
     }
 
     #[test]
