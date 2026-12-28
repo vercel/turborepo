@@ -379,22 +379,21 @@ impl Subscriber {
             rerun_after_current,
             ..
         } = state
+            && package_result.version == *version
         {
-            if package_result.version == *version {
-                if *rerun_after_current {
-                    let (new_version, new_debouncer) =
-                        self.queue_rediscovery(false, package_state_tx.clone());
-                    *state = State::Pending {
-                        version: new_version,
-                        debouncer: new_debouncer,
-                        rerun_after_current: false,
-                    };
-                    return;
-                }
-                self.update_workspace_globs(&package_result.state);
-                self.write_state(&package_result.state);
-                *state = State::Ready(Box::new(package_result.state));
+            if *rerun_after_current {
+                let (new_version, new_debouncer) =
+                    self.queue_rediscovery(false, package_state_tx.clone());
+                *state = State::Pending {
+                    version: new_version,
+                    debouncer: new_debouncer,
+                    rerun_after_current: false,
+                };
+                return;
             }
+            self.update_workspace_globs(&package_result.state);
+            self.write_state(&package_result.state);
+            *state = State::Ready(Box::new(package_result.state));
         }
     }
 

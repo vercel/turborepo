@@ -748,43 +748,42 @@ impl Subscriber {
             version,
             result,
         } = update;
-        if let Some(state) = hashes.get_mut(&spec) {
-            if let HashState::Pending {
+        if let Some(state) = hashes.get_mut(&spec)
+            && let HashState::Pending {
                 version: existing_version,
                 txs: pending_queries,
                 rerun_after_current,
                 ..
             } = state
-                && *existing_version == version
-            {
-                if *rerun_after_current {
-                    let (new_version, new_debouncer) =
-                        self.queue_package_hash(&spec, hash_update_tx, false);
-                    let mut txs = Vec::new();
-                    std::mem::swap(pending_queries, &mut txs);
-                    *state = HashState::Pending {
-                        version: new_version,
-                        debouncer: new_debouncer,
-                        txs,
-                        rerun_after_current: false,
-                    };
-                    return;
+            && *existing_version == version
+        {
+            if *rerun_after_current {
+                let (new_version, new_debouncer) =
+                    self.queue_package_hash(&spec, hash_update_tx, false);
+                let mut txs = Vec::new();
+                std::mem::swap(pending_queries, &mut txs);
+                *state = HashState::Pending {
+                    version: new_version,
+                    debouncer: new_debouncer,
+                    txs,
+                    rerun_after_current: false,
+                };
+                return;
+            }
+            match result {
+                Ok(hashes) => {
+                    let hashes = Arc::new(hashes);
+                    for pending_query in pending_queries.drain(..) {
+                        let _ = pending_query.send(Ok(Arc::clone(&hashes)));
+                    }
+                    *state = HashState::Hashes(hashes);
                 }
-                match result {
-                    Ok(hashes) => {
-                        let hashes = Arc::new(hashes);
-                        for pending_query in pending_queries.drain(..) {
-                            let _ = pending_query.send(Ok(Arc::clone(&hashes)));
-                        }
-                        *state = HashState::Hashes(hashes);
+                Err(e) => {
+                    let error = e.to_string();
+                    for pending_query in pending_queries.drain(..) {
+                        let _ = pending_query.send(Err(Error::HashingError(error.clone())));
                     }
-                    Err(e) => {
-                        let error = e.to_string();
-                        for pending_query in pending_queries.drain(..) {
-                            let _ = pending_query.send(Err(Error::HashingError(error.clone())));
-                        }
-                        *state = HashState::Unavailable(error);
-                    }
+                    *state = HashState::Unavailable(error);
                 }
             }
         }
