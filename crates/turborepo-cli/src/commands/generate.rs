@@ -135,20 +135,33 @@ fn allow_pnpm_esbuild(package_manager_command: &mut PackageManagerCommand, versi
     }
 }
 
+/// Plain version and dist-tag selectors are safe to log. Anything else, such
+/// as a tarball URL that may embed credentials, is redacted.
+fn redact_generator_tag(tag: &str) -> &str {
+    let is_plain_identifier = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'));
+    if is_plain_identifier {
+        tag
+    } else {
+        "<redacted>"
+    }
+}
+
 fn call_turbo_gen(
     command: &str,
-    tag: &String,
+    tag: &str,
     raw_args: &str,
     package_manager: &JsPackageManager,
 ) -> Result<i32, Error> {
     let mut package_manager_command = turbo_gen_command(package_manager, tag);
 
     debug!(
-        "Running @turbo/gen@{} with package manager `{}` command `{}` and args {:?}",
-        tag,
+        "Running @turbo/gen@{} with package manager `{}` command `{}`",
+        redact_generator_tag(tag),
         package_manager.name(),
-        command,
-        raw_args
+        command
     );
     let command_path = which(package_manager_command.executable).map_err(|source| {
         Error::PackageManagerNotFound {
@@ -213,7 +226,7 @@ impl CliCommand for Generate {
 
 fn run(
     repo_root: &AbsoluteSystemPath,
-    tag: &String,
+    tag: &str,
     command: &Option<GenerateCommand>,
     args: &GeneratorCustomArgs,
     telemetry: CommandEventBuilder,
@@ -236,6 +249,23 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_sensitive_generator_tags_in_logs() {
+        assert_eq!(redact_generator_tag("1.2.3"), "1.2.3");
+        assert_eq!(redact_generator_tag("2.0.0-canary.1"), "2.0.0-canary.1");
+        assert_eq!(redact_generator_tag("latest"), "latest");
+
+        for tag in [
+            "https://user:secret@example.com/@turbo/gen/-/gen-1.0.0.tgz",
+            "https://example.com/@turbo/gen/-/gen-1.0.0.tgz?sig=secret",
+            "npm:@scope/gen@1.0.0",
+            "file:../gen.tgz",
+            "",
+        ] {
+            assert_eq!(redact_generator_tag(tag), "<redacted>", "{tag}");
+        }
+    }
 
     #[test]
     fn uses_pnpm_dlx_for_pnpm() {
