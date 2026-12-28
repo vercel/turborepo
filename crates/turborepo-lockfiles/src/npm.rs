@@ -35,12 +35,16 @@ fn charge_step(steps: &mut usize) -> Result<(), Error> {
 /// directory includes the `node_modules` segment (`node_modules/a` →
 /// `("node_modules", "a")`).
 fn package_key_parts(key: &str) -> Option<(&str, &str)> {
-    let i = key.rfind("node_modules/")?;
-    let name = &key[i + "node_modules/".len()..];
+    let prefix = match key.rfind("/node_modules/") {
+        Some(index) => index + 1,
+        None if key.starts_with("node_modules/") => 0,
+        None => return None,
+    };
+    let name = &key[prefix + "node_modules/".len()..];
     if name.is_empty() {
         return None;
     }
-    Some((&key[..i + "node_modules".len()], name))
+    Some((&key[..prefix + "node_modules".len()], name))
 }
 
 /// Component trie for npm's walk-up dependency resolution. Directory ids
@@ -50,10 +54,10 @@ fn package_key_parts(key: &str) -> Option<(&str, &str)> {
 struct Ancestors {
     parent: Vec<u32>,
     edge_is_node_modules: Vec<bool>,
-    /// Parent directory id → component → child directory id.
-    children: HashMap<u32, HashMap<String, u32>>,
-    /// `node_modules` directory id → package folder name → package key.
-    packages: HashMap<u32, HashMap<String, String>>,
+    /// (parent directory id, component) → child directory id.
+    children: HashMap<(u32, String), u32>,
+    /// (`node_modules` directory id, package folder name) → package key.
+    packages: HashMap<(u32, String), String>,
 }
 
 impl Default for Ancestors {
@@ -76,9 +80,7 @@ impl Ancestors {
                 let dir_id = index.intern(dir);
                 index
                     .packages
-                    .entry(dir_id)
-                    .or_default()
-                    .insert(name.to_string(), key.clone());
+                    .insert((dir_id, name.to_string()), key.clone());
             }
         }
         index
@@ -90,17 +92,15 @@ impl Ancestors {
             if component.is_empty() {
                 continue;
             }
-            if let Some(&child) = self.children.get(&dir).and_then(|map| map.get(component)) {
+            let key = (dir, component.to_string());
+            if let Some(&child) = self.children.get(&key) {
                 dir = child;
                 continue;
             }
             let child = self.parent.len() as u32;
             self.parent.push(dir);
             self.edge_is_node_modules.push(component == "node_modules");
-            self.children
-                .entry(dir)
-                .or_default()
-                .insert(component.to_string(), child);
+            self.children.entry(key).or_insert(child);
             dir = child;
         }
         dir
@@ -112,7 +112,7 @@ impl Ancestors {
             if component.is_empty() {
                 continue;
             }
-            let Some(&child) = self.children.get(&dir).and_then(|map| map.get(component)) else {
+            let Some(&child) = self.children.get(&(dir, component.to_string())) else {
                 return 0;
             };
             dir = child;
@@ -121,8 +121,10 @@ impl Ancestors {
     }
 
     fn package_key(&self, dir: u32, name: &str) -> Option<&str> {
-        let nm_dir = *self.children.get(&dir)?.get("node_modules")?;
-        self.packages.get(&nm_dir)?.get(name).map(String::as_str)
+        let nm_dir = *self.children.get(&(dir, "node_modules".to_string()))?;
+        self.packages
+            .get(&(nm_dir, name.to_string()))
+            .map(String::as_str)
     }
 
     /// Every ancestor directory, matching a plain directory walk from `from` up
