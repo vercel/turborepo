@@ -670,4 +670,22 @@ mod tests {
             ids
         );
     }
+
+    #[test]
+    fn every_descriptor_matches_builtin_toolchain_metadata() {
+        for descriptor in ecosystem_descriptors() {
+            let id = descriptor.id();
+            assert_eq!(
+                descriptor.future_flag(),
+                id.future_flag(),
+                "descriptor future_flag drifted from BUILTIN_TOOLCHAINS for {id}"
+            );
+        }
+        let resolution_files: Vec<String> = ecosystem_descriptors()
+            .iter()
+            .filter_map(EcosystemDescriptor::resolution_file)
+            .collect();
+        assert!(resolution_files.contains(&"Cargo.lock".to_string()));
+        assert!(resolution_files.contains(&"uv.lock".to_string()));
+    }
 }

@@ -66,6 +66,11 @@ impl ToolchainId {
         &self.0
     }
 
+    /// The `futureFlags` key gating this built-in toolchain, if any.
+    pub fn future_flag(&self) -> Option<&'static str> {
+        builtin_toolchain(self.as_str()).and_then(|toolchain| toolchain.future_flag)
+    }
+
     /// This toolchain's key in a task's `command` map.
     ///
     /// `turbo.json` keys per-toolchain `command` defaults by canonical
@@ -75,6 +80,65 @@ impl ToolchainId {
     pub fn into_command_map_key(self) -> Cow<'static, str> {
         self.0
     }
+}
+
+/// Static configuration metadata for a built-in toolchain, shared by
+/// `turborepo-turbo-json` and `turborepo-ecosystems`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinToolchain {
+    pub id: &'static str,
+    pub future_flag: Option<&'static str>,
+    pub alias: Option<&'static str>,
+    pub mistake_hint: Option<(&'static str, &'static str)>,
+}
+
+/// Every built-in toolchain accepted in `turbo.json` configuration.
+pub const BUILTIN_TOOLCHAINS: &[BuiltinToolchain] = &[
+    BuiltinToolchain {
+        id: "javascript",
+        future_flag: None,
+        alias: Some("typescript"),
+        mistake_hint: None,
+    },
+    BuiltinToolchain {
+        id: "rust",
+        future_flag: Some("experimentalCargoWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("cargo", r#"Rust crates are the "rust" toolchain."#)),
+    },
+    BuiltinToolchain {
+        id: "python",
+        future_flag: Some("experimentalPythonWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("uv", r#"Python packages are the "python" toolchain."#)),
+    },
+    BuiltinToolchain {
+        id: "go",
+        future_flag: Some("experimentalGoWorkspaces"),
+        alias: None,
+        mistake_hint: Some(("golang", r#"Go modules are the "go" toolchain."#)),
+    },
+];
+
+pub fn builtin_toolchain(id: &str) -> Option<&'static BuiltinToolchain> {
+    BUILTIN_TOOLCHAINS
+        .iter()
+        .find(|toolchain| toolchain.id == id)
+}
+
+pub fn canonical_builtin_toolchain(raw: &str) -> Option<&'static BuiltinToolchain> {
+    BUILTIN_TOOLCHAINS
+        .iter()
+        .find(|toolchain| toolchain.id == raw || toolchain.alias == Some(raw))
+}
+
+pub fn builtin_toolchain_hint(raw: &str) -> Option<&'static str> {
+    BUILTIN_TOOLCHAINS.iter().find_map(|toolchain| {
+        toolchain
+            .mistake_hint
+            .filter(|(mistake, _)| *mistake == raw)
+            .map(|(_, hint)| hint)
+    })
 }
 
 impl Default for ToolchainId {

@@ -87,17 +87,15 @@ pub(crate) fn select_tools(
         std::fs::symlink_metadata(base.repo_root.join_component("turbo.lock")).is_err()
             && trust::records_clone_local(base.repo_root.as_std_path(), None).unwrap_or(true)
     };
-    for (enabled, marker) in [
-        (flags.experimental_cargo_workspaces, "Cargo.toml"),
-        (flags.experimental_python_workspaces, "pyproject.toml"),
-        (flags.experimental_go_workspaces, "go.work"),
-        (flags.experimental_go_workspaces, "go.mod"),
-    ] {
-        if enabled && base.repo_root.join_component(marker).exists() && clone_local() {
-            return Err(turborepo_run::Error::ManagedTools(
-                ManagedError::UnsupportedRepository,
-            ));
-        }
+    let enabled = turborepo_ecosystems::registry_from_flags(&flags);
+    let has_enabled_native_manifest = turborepo_ecosystems::ecosystem_descriptors()
+        .iter()
+        .filter(|descriptor| enabled.is_enabled(&descriptor.id()))
+        .any(|descriptor| descriptor.has_any_manifest(&base.repo_root));
+    if has_enabled_native_manifest && clone_local() {
+        return Err(turborepo_run::Error::ManagedTools(
+            ManagedError::UnsupportedRepository,
+        ));
     }
     ManagedTools::inspect_tools(
         base.repo_root.as_std_path(),

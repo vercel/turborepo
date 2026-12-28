@@ -315,12 +315,6 @@ pub(crate) fn parse_with(
     })
 }
 
-/// The canonical toolchain ids accepted as `command` map keys, alongside
-/// their accepted aliases. Kept as literals: this crate sits below the
-/// toolchain registry, and these ids are stable public API.
-const KNOWN_TOOLCHAINS: [&str; 4] = ["javascript", "rust", "python", "go"];
-const TOOLCHAIN_ALIASES: [(&str, &str); 1] = [("typescript", "javascript")];
-
 /// A task `command` after alias resolution and validation: the argv the
 /// task runs, an explicit opt-out, or per-toolchain argv defaults keyed by
 /// canonical toolchain id.
@@ -378,48 +372,36 @@ impl ProcessedCommand {
         key: &Spanned<String>,
         future_flags: &FutureFlags,
     ) -> Result<String, Error> {
+        use turborepo_repository::toolchain::{
+            BUILTIN_TOOLCHAINS, builtin_toolchain_hint, canonical_builtin_toolchain,
+        };
+
         let raw_key = key.as_inner().as_str();
-        let canonical = TOOLCHAIN_ALIASES
-            .iter()
-            .find(|(alias, _)| *alias == raw_key)
-            .map(|(_, canonical)| *canonical)
-            .unwrap_or(raw_key);
-        if !KNOWN_TOOLCHAINS.contains(&canonical) {
+        let Some(toolchain) = canonical_builtin_toolchain(raw_key) else {
             let (span, text) = key.span_and_text("turbo.json");
-            let hint = if raw_key == "cargo" {
-                r#"Rust crates are the "rust" toolchain."#.to_string()
-            } else if raw_key == "uv" {
-                r#"Python packages are the "python" toolchain."#.to_string()
-            } else if raw_key == "golang" {
-                r#"Go modules are the "go" toolchain."#.to_string()
-            } else {
-                format!(
-                    "Known toolchains: {}.",
-                    KNOWN_TOOLCHAINS
-                        .iter()
-                        .map(|t| format!("{t:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
+            let hint = builtin_toolchain_hint(raw_key)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Known toolchains: {}.",
+                        BUILTIN_TOOLCHAINS
+                            .iter()
+                            .map(|t| format!("{:?}", t.id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
             return Err(Error::TaskCommandUnknownToolchain {
                 key: raw_key.to_string(),
                 hint,
                 span,
                 text,
             });
-        }
-        let missing_flag = match canonical {
-            "rust" if !future_flags.experimental_cargo_workspaces => {
-                Some("experimentalCargoWorkspaces")
-            }
-            "python" if !future_flags.experimental_python_workspaces => {
-                Some("experimentalPythonWorkspaces")
-            }
-            "go" if !future_flags.experimental_go_workspaces => Some("experimentalGoWorkspaces"),
-            _ => None,
         };
-        if let Some(flag) = missing_flag {
+        if let Some(flag) = toolchain
+            .future_flag
+            .filter(|flag| !future_flags.is_enabled(flag))
+        {
             let (span, text) = key.span_and_text("turbo.json");
             return Err(Error::TaskCommandToolchainRequiresFlag {
                 key: raw_key.to_string(),
@@ -428,7 +410,7 @@ impl ProcessedCommand {
                 text,
             });
         }
-        Ok(canonical.to_string())
+        Ok(toolchain.id.to_string())
     }
 
     /// Validate argv elements: no empty strings, no `$TURBO_EXTENDS$` (a
