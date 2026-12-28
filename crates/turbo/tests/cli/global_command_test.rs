@@ -1,6 +1,3 @@
-//! `turbo setup` and `turbo hook` are answered by the invoking binary from one
-//! scan of the command line, before any repository is inferred. The internal
-//! helper commands are answered from that same scan.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use crate::common::run_turbo;
@@ -16,7 +13,6 @@ fn the_hook_prints_outside_a_repository_with_or_without_the_stripped_flag() {
     for args in [
         vec!["hook", shell],
         vec!["--single-package", "hook", shell],
-        // A profile on a global command is skipped, never reported missing.
         vec!["--heap", "profile.out", "--single-package", "hook", shell],
     ] {
         let output = run_turbo(dir.path(), &args);
@@ -63,7 +59,6 @@ fn a_rejected_global_command_exits_with_its_own_argument_error() {
 #[test]
 fn the_lsp_probe_answers_before_cli_initialization() {
     let dir = tempfile::tempdir().unwrap();
-    // A normal CLI run fails on this lock and would report it.
     std::fs::write(dir.path().join("turbo.lock"), "not a lock").unwrap();
     let mut original: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

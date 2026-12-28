@@ -9,7 +9,6 @@ fn test_input_directory_glob_causes_cache_miss() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "dir_globs", "npm@10.5.0", false).unwrap();
 
-    // First build: cache miss
     let output1 = run_turbo(
         tempdir.path(),
         &["build", "--filter=util", "--output-logs=hash-only"],
@@ -18,10 +17,8 @@ fn test_input_directory_glob_causes_cache_miss() {
     let stdout1 = String::from_utf8_lossy(&output1.stdout);
     assert!(stdout1.contains("cache miss"));
 
-    // Add a file in the input directory
     fs::write(tempdir.path().join("packages/util/src/oops.txt"), "").unwrap();
 
-    // Second build: cache miss due to new input file
     let output2 = run_turbo(
         tempdir.path(),
         &["build", "--filter=util", "--output-logs=hash-only"],
@@ -33,14 +30,11 @@ fn test_input_directory_glob_causes_cache_miss() {
         "expected cache miss after adding file, got: {stdout2}"
     );
 
-    // Verify output was produced
     let hello = fs::read_to_string(tempdir.path().join("packages/util/dist/hello.txt")).unwrap();
     assert!(hello.contains("world"));
 
-    // Delete the output file
     fs::remove_file(tempdir.path().join("packages/util/dist/hello.txt")).unwrap();
 
-    // Third build: cache hit restores the output
     let output3 = run_turbo(
         tempdir.path(),
         &["build", "--filter=util", "--output-logs=hash-only"],
@@ -52,7 +46,6 @@ fn test_input_directory_glob_causes_cache_miss() {
         "expected cache hit, got: {stdout3}"
     );
 
-    // Verify output was restored from cache
     let hello_restored =
         fs::read_to_string(tempdir.path().join("packages/util/dist/hello.txt")).unwrap();
     assert!(hello_restored.contains("world"));

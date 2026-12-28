@@ -1,28 +1,3 @@
-//! Regression coverage for lazy native toolchain discovery.
-//!
-//! The repository graph is built from subprocess-free scope inventories:
-//! JavaScript is authoritative from the start, and each native toolchain
-//! (Go, Rust, Python) contributes only its scope identities and manifests
-//! until a run actually consults it. The contract under test:
-//!
-//! - Narrow, explicit JavaScript selections — include filters by name,
-//!   directory, or glob, `package#task` arguments, `--only`, and exclusions
-//!   that remove every native scope — never load a native owner, so no native
-//!   subprocess runs, even when the native graph holds version-sensitive
-//!   replacements or build-tag-dependent task catalogues.
-//! - A queried native scope loads its owner's authoritative metadata — tasks,
-//!   edges, contracts — before the final selection, even when no native task
-//!   ultimately runs.
-//! - Unfiltered runs, `--affected`, and other graph-wide queries may load every
-//!   contributor to preserve exact native semantics.
-//! - A JavaScript task's dependency on a native scope demands that scope's
-//!   owner; there are no per-toolchain filter special cases.
-//! - Failures are ordinary toolchain errors. There is no planning-refusal or
-//!   reconciliation framework.
-//!
-//! On Unix, spy shims prepended to the child `PATH` make any consultation
-//! observable.
-
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 #![allow(clippy::disallowed_methods)]
 
@@ -76,8 +51,6 @@ fn write_js_sources(dir: &Path) {
 }
 
 fn write_rust_sources(dir: &Path) {
-    // Cargo package names come from each manifest: `rust-app` and `rust-lib`.
-    // `rust-app/src/main.rs` references the crate `rust-lib` as `rust_lib`.
     write_file(
         dir,
         "Cargo.toml",
@@ -229,7 +202,6 @@ fn base_tasks() -> serde_json::Value {
     })
 }
 
-/// Render `turbo.json` with all four toolchains enabled and the given tasks.
 #[cfg(unix)]
 fn mixed_turbo_json(tasks: serde_json::Value) -> String {
     let value = serde_json::json!({
@@ -245,8 +217,6 @@ fn mixed_turbo_json(tasks: serde_json::Value) -> String {
     format!("{}\n", serde_json::to_string_pretty(&value).unwrap())
 }
 
-/// A repository registering all four toolchains, so any consultation of an
-/// unselected native toolchain is observable.
 #[cfg(unix)]
 fn write_mixed_workspace(dir: &Path, tasks: serde_json::Value) {
     write_file(dir, ".gitignore", ".turbo\nnode_modules\ndist\n");
@@ -268,7 +238,6 @@ fn write_mixed_workspace(dir: &Path, tasks: serde_json::Value) {
     write_python_sources(dir);
 }
 
-/// JavaScript plus Rust only, so a non-run command needs neither Go nor uv.
 fn write_rust_workspace(dir: &Path) {
     write_file(dir, ".gitignore", ".turbo\nnode_modules\ndist\n");
     write_file(
@@ -298,11 +267,6 @@ fn write_rust_workspace(dir: &Path) {
     write_rust_sources(dir);
 }
 
-/// Fixture for the broad-query contract: a JavaScript package with a `dev`
-/// script and a Go workspace whose only module is a library (no `main`
-/// package, so no runnable `dev` target). An unfiltered `dev` query selects
-/// the Go scopes too — the library module and the `go-workspace` aggregate —
-/// so the Go owner is loaded even though no Go task can run.
 #[cfg(unix)]
 fn write_js_dev_go_library_workspace(dir: &Path) {
     write_file(dir, ".gitignore", ".turbo\nnode_modules\ndist\n");
@@ -355,16 +319,6 @@ fn write_js_dev_go_library_workspace(dir: &Path) {
     );
 }
 
-/// A JavaScript workspace beside a Go workspace whose `example.com/api`
-/// requires `example.com/alias` behind version-specific local replacements
-/// while an active remote requirement (`example.com/remote`) could raise the
-/// selected version past `v1.0.0` and flip the replacement target from
-/// `go-lib` to `go-extra`. Which replacement wins is a fact only `go` can
-/// decide. A JavaScript-only filter provably never consults the Go scopes,
-/// so the Go owner is never loaded and the replacements cannot matter to
-/// the run — the lazy-native counterpart of
-/// [`write_mixed_workspace`]'s closed replacement graph, where querying the
-/// Go scope does load the owner.
 #[cfg(unix)]
 fn write_js_go_version_sensitive_replacement_workspace(dir: &Path) {
     write_file(dir, ".gitignore", ".turbo\nnode_modules\ndist\n");
@@ -445,23 +399,6 @@ replace (
     );
 }
 
-/// A JavaScript `dev` script beside a Go module whose only `main` package
-/// sits behind a build constraint (`//go:build integration` on
-/// `cmd/service/main.go`), so whether the module has a runnable `dev` target
-/// is a build-tag fact only `go` can resolve: the constraint never holds
-/// under default tags, so a real `go` classifies the module as a library on
-/// every host. Lazy discovery resolves that fact by loading the Go owner
-/// whenever the module's scope is queried — and never needs to when a narrow
-/// JavaScript selection provably never consults it.
-///
-/// `filter_using_tasks` toggles `futureFlags.filterUsingTasks`, which resolves
-/// `--filter` at the task level instead of the package level.
-/// `js_dev_depends_on_go_dev` adds a cross-language task dependency
-/// (`js-dev#dev` → `api#dev`) to `turbo.json`, pointing at the
-/// build-tag-dependent native `dev` task. The `dev` task is deliberately
-/// non-persistent so that dependency is legal configuration (persistent
-/// tasks cannot be depended on); every test using this fixture only
-/// dry-runs, so the non-persistent `dev` semantics are irrelevant.
 #[cfg(unix)]
 fn write_js_dev_go_platform_constrained_workspace(
     dir: &Path,
@@ -579,8 +516,6 @@ fn task_hash(summary: &serde_json::Value, task_id: &str) -> String {
         .to_string()
 }
 
-/// Assert the dry-run summary's exact task set, printing the summary (the
-/// run's stdout) so a mismatch shows what turbo actually selected.
 #[cfg(unix)]
 fn assert_task_ids(summary: &serde_json::Value, expected: &BTreeSet<String>, context: &str) {
     let actual = task_ids(summary);
@@ -592,8 +527,6 @@ fn assert_task_ids(summary: &serde_json::Value, expected: &BTreeSet<String>, con
     );
 }
 
-/// One task's JSON object from a dry-run summary, printing the summary when
-/// the task is missing.
 fn dry_run_task<'a>(summary: &'a serde_json::Value, task_id: &str) -> &'a serde_json::Value {
     summary["tasks"]
         .as_array()
@@ -694,24 +627,16 @@ mod spy {
 
     use super::SPY_LOG_ENV;
 
-    /// Native toolchains only; used where the run must actually execute and
-    /// therefore needs real `node`/`npm`.
     pub(super) const NATIVE_TOOLS: &[&str] = &["cargo", "rustc", "go", "uv", "python", "python3"];
     pub(super) const CARGO: &[&str] = &["cargo", "rustc"];
     pub(super) const GO: &[&str] = &["go"];
     pub(super) const PYTHON: &[&str] = &["uv", "python", "python3"];
-    /// Every tool the mixed repository could plausibly consult.
     pub(super) fn all_tools() -> Vec<&'static str> {
         let mut tools = NATIVE_TOOLS.to_vec();
         tools.extend_from_slice(&["npm", "npx", "node", "yarn", "pnpm", "bun"]);
         tools
     }
 
-    /// Executable shims that record every invocation and exit non-zero, so an
-    /// unexpected consultation fails loudly instead of silently succeeding.
-    /// Each shim appends to the file named by [`SPY_LOG_ENV`] — the variable,
-    /// not a literal path — so the log lands in the spy directory regardless
-    /// of the child's working directory.
     pub(super) struct ToolchainSpy {
         dir: tempfile::TempDir,
         log: PathBuf,
@@ -800,13 +725,6 @@ fn spy_run(dir: &Path, args: &[&str], spy: &ToolchainSpy) -> std::process::Outpu
     )
 }
 
-// ---------------------------------------------------------------------------
-// Narrow JavaScript selections never load a native owner
-// ---------------------------------------------------------------------------
-
-/// A Go scope named `chalk` must not turn npm's `chalk: "*"` into a workspace
-/// dependency. Name overlap must neither load Go nor remove npm's resolution
-/// from the JavaScript task hash.
 #[cfg(unix)]
 #[test]
 fn external_npm_dependency_matching_go_name_stays_external() {
@@ -849,9 +767,6 @@ fn external_npm_dependency_matching_go_name_stays_external() {
     );
     write_file(root, "tools/go-chalk/chalk.go", "package chalk\n");
 
-    // Hand-authored npm v3 lockfile: no installation or registry access is needed.
-    // The spy also blocks npm/node, proving discovery and hashing are
-    // subprocess-free.
     let mut lockfile = serde_json::json!({
         "name": "external-npm-with-go",
         "lockfileVersion": 3,
@@ -905,8 +820,6 @@ fn external_npm_dependency_matching_go_name_stays_external() {
     };
     let baseline = run("npm chalk with a differently named Go scope");
 
-    // Only Go metadata changes: the npm dependency and its resolution stay
-    // identical.
     write_file(
         root,
         "tools/go-chalk/go.mod",
@@ -925,7 +838,6 @@ fn external_npm_dependency_matching_go_name_stays_external() {
     };
     assert_eq!(external_hash(&baseline), external_hash(&overlapping));
 
-    // Only the external lockfile row changes; neither package.json nor Go changes.
     lockfile["packages"]["node_modules/chalk"]["version"] = serde_json::json!("5.4.1");
     lockfile["packages"]["node_modules/chalk"]["resolved"] =
         serde_json::json!("https://registry.npmjs.org/chalk/-/chalk-5.4.1.tgz");
@@ -951,9 +863,6 @@ fn external_npm_dependency_matching_go_name_stays_external() {
     );
 }
 
-/// Real execution, not just a dry run: with native shims installed but
-/// `node`/`npm` real, a JavaScript-only run executes and never touches the
-/// native toolchains.
 #[cfg(unix)]
 #[test]
 fn real_js_execution_never_invokes_native_toolchains() {
@@ -973,14 +882,6 @@ fn real_js_execution_never_invokes_native_toolchains() {
     spy.assert_no_invocations(&output, "real JavaScript execution");
 }
 
-/// A Go edge that only native metadata can resolve — an active remote
-/// requirement could raise `example.com/alias` past `v1.0.0` and flip its
-/// version-specific replacement from `go-lib` to `go-extra` — is irrelevant
-/// to a JavaScript-only selection: the filter provably never consults the Go
-/// scopes, so the Go owner is never loaded. The run succeeds on a cold cache
-/// with real execution, and the failing `go` spy proves zero probes. Contrast
-/// with `js_filter_never_invokes_native_toolchains`, whose Go graph is exact
-/// once the owner is loaded.
 #[cfg(unix)]
 #[test]
 fn js_only_filter_succeeds_with_remote_sensitive_go_replacements() {
@@ -1007,12 +908,6 @@ fn js_only_filter_succeeds_with_remote_sensitive_go_replacements() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Native owners load on demand
-// ---------------------------------------------------------------------------
-
-/// Selecting a Rust task loads the Rust owner's authoritative metadata; the
-/// failing `cargo` shim proves the toolchain was invoked rather than skipped.
 #[cfg(unix)]
 #[test]
 fn selected_cargo_task_invokes_cargo() {
@@ -1028,10 +923,6 @@ fn selected_cargo_task_invokes_cargo() {
     spy.assert_invoked("cargo", &output, "Rust task selection");
 }
 
-/// Selecting a Go task loads the Go owner, so the run depends on a usable
-/// `go`: a failed invocation must error with the ordinary toolchain
-/// diagnostic rather than silently dropping the task or refusing the plan.
-/// The log assertion also rules out the run passing for the wrong reason.
 #[cfg(unix)]
 #[test]
 fn selected_go_task_requires_a_usable_go_executable() {
@@ -1057,9 +948,6 @@ fn selected_go_task_requires_a_usable_go_executable() {
     );
 }
 
-/// Selecting a Python task loads the Python owner's authoritative metadata.
-/// uv may fall back to manifest discovery when its binary fails, so the
-/// assertion is on the observed invocation.
 #[cfg(unix)]
 #[test]
 fn selected_python_task_invokes_uv() {
@@ -1075,10 +963,6 @@ fn selected_python_task_invokes_uv() {
     spy.assert_invoked("uv", &output, "Python task selection");
 }
 
-/// An explicit cross-language `dependsOn` pulls `api#build` into
-/// a JavaScript-filtered run, so the Go owner is loaded even though
-/// `--filter` never mentioned it. Contrast with
-/// `js_filter_never_invokes_native_toolchains`.
 #[cfg(unix)]
 #[test]
 fn cross_language_task_dependency_loads_the_native_owner() {
@@ -1106,8 +990,6 @@ fn cross_language_task_dependency_loads_the_native_owner() {
     );
 }
 
-/// When Go is actually installed, the task closure is visible in the graph:
-/// the JavaScript filter still executes `api#build`.
 #[cfg(unix)]
 #[test]
 fn cross_language_task_dependency_appears_in_the_selected_graph() {
@@ -1139,17 +1021,6 @@ fn cross_language_task_dependency_appears_in_the_selected_graph() {
     );
 }
 
-/// The constrained module's `dev` classification depends on build tags, but
-/// its `build` task does not: under default build tags the module classifies
-/// as a library on every host, so the library command shape — `go build
-/// ./...`, uncached, because a library produces no tracked output — holds
-/// whether or not the constrained `main` package ever counts. An explicit
-/// native build selection loads the Go owner and retains the real command
-/// shape. Complements
-/// `constrained_go_module_dev_selection_resolves_build_tags_with_go`, which
-/// resolves the build-tag-dependent `dev` classification. Requires a real
-/// `go`; the module declares no dependencies, so discovery never touches the
-/// network.
 #[cfg(unix)]
 #[test]
 fn constrained_go_module_build_selection_retains_the_real_command() {
@@ -1183,15 +1054,6 @@ fn constrained_go_module_build_selection_retains_the_real_command() {
     );
 }
 
-/// Querying the constrained module's own `dev` task loads the Go owner, and
-/// the owner resolves build tags with the real `go` command: under default
-/// tags the `//go:build integration` constraint never holds, so the module
-/// classifies as a library and its `dev` stays commandless rather than
-/// guessing a runnable target. Complements
-/// `constrained_go_module_build_selection_retains_the_real_command`, which
-/// keeps the module's real library `build` command. Requires a real `go`;
-/// the module declares no dependencies, so discovery never touches the
-/// network.
 #[cfg(unix)]
 #[test]
 fn constrained_go_module_dev_selection_resolves_build_tags_with_go() {
@@ -1220,12 +1082,6 @@ fn constrained_go_module_dev_selection_resolves_build_tags_with_go() {
     );
 }
 
-/// Querying the constrained module's `dev` catalogue loads the Go owner, so
-/// the run depends on a usable `go`: the failing spy proves the owner was
-/// invoked, and the failure is the ordinary Go toolchain error — never a
-/// planning refusal. With a real `go` the same query resolves the build tags
-/// and succeeds; see
-/// `constrained_go_module_dev_selection_resolves_build_tags_with_go`.
 #[cfg(unix)]
 #[test]
 fn constrained_go_module_dev_selection_demands_a_usable_go_executable() {
@@ -1251,14 +1107,6 @@ fn constrained_go_module_dev_selection_demands_a_usable_go_executable() {
     );
 }
 
-/// A cross-language `dependsOn` on the constrained module's `dev` task must
-/// demand the Go owner even for a task-level JavaScript-only filter
-/// (`futureFlags.filterUsingTasks`): the dependency edge reaches a Go scope,
-/// whose task catalogue only the owner can answer, so `go` is loaded before
-/// the final selection. The failing spy proves the demand; the failure is the
-/// ordinary toolchain error. Contrast
-/// `task_level_js_dev_filter_ignores_a_platform_constrained_go_module`: the
-/// same command without the dependency never loads Go.
 #[cfg(unix)]
 #[test]
 fn cross_language_dev_dependency_loads_the_go_owner() {
@@ -1284,16 +1132,6 @@ fn cross_language_dev_dependency_loads_the_go_owner() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Broad queries may load every contributor
-// ---------------------------------------------------------------------------
-
-/// An unqualified `dev` request is a repository-wide query: it selects every
-/// scope, including the library-only Go module and the `go-workspace`
-/// aggregate, so the Go owner is loaded to preserve exact native semantics —
-/// even though no Go task can run, because a library has no runnable `dev`
-/// target. The failing spy proves the load; the failure is the ordinary
-/// toolchain error.
 #[cfg(unix)]
 #[test]
 fn unqualified_dev_query_loads_the_go_owner() {
@@ -1315,13 +1153,6 @@ fn unqualified_dev_query_loads_the_go_owner() {
     );
 }
 
-/// `js-only` is declared for every package but only JavaScript packages have
-/// a command for it, so no native task would run — yet the request is
-/// unqualified, a repository-wide query that may load every contributor to
-/// preserve exact native semantics. Native metadata may therefore load even
-/// though no native task ultimately participates. Owner loading is unordered,
-/// so with failing spies the first loaded contributor aborts the run; at
-/// least one native consultation must be observed.
 #[cfg(unix)]
 #[test]
 fn unqualified_task_query_may_load_every_native_contributor() {
@@ -1345,11 +1176,6 @@ fn unqualified_task_query_may_load_every_native_contributor() {
     );
 }
 
-/// `--affected` answers depend on the whole graph, so it is a complete-graph
-/// query: every contributor is loaded up front, even when the change itself
-/// touches only JavaScript. The failing spy proves the Go owner is loaded
-/// before affectedness is resolved; the failure is the ordinary toolchain
-/// error.
 #[cfg(unix)]
 #[test]
 fn affected_query_loads_the_go_owner() {
@@ -1386,16 +1212,6 @@ fn affected_query_loads_the_go_owner() {
     );
 }
 
-/// An unqualified task name is a repo-wide catalogue question — any scope,
-/// including a native one, may own the task — so validating it demands the
-/// Go owner's real metadata even when the package filter selects only
-/// JavaScript. With `go` present the metadata loads and the genuinely
-/// unknown task fails with the ordinary missing-task diagnostic: neither a
-/// suppressed empty run nor a toolchain error. (With an unusable `go`, the
-/// same query fails with the ordinary toolchain error instead.) Contrast
-/// `missing_task_never_invokes_native_toolchains`: the qualified
-/// `package#task` form is exact against its known JavaScript owner and never
-/// consults native metadata.
 #[cfg(unix)]
 #[test]
 fn unqualified_missing_task_fails_after_loading_real_native_metadata() {
@@ -1420,12 +1236,6 @@ fn unqualified_missing_task_fails_after_loading_real_native_metadata() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Hash stability under native co-selection
-// ---------------------------------------------------------------------------
-
-/// The hash of an unchanged JavaScript task must not depend on whether a Rust
-/// owner is loaded alongside it.
 #[test]
 fn unchanged_js_task_hash_is_stable_with_a_selected_rust_owner() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -1464,10 +1274,6 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_rust_owner() {
     );
 }
 
-/// Same invariant for a Go owner: a selected Go task must not perturb the
-/// JavaScript task hash through global fallback inputs — the Go domain's
-/// failures route consumer-scoped fallbacks, and a successful Go discovery
-/// contributes no JavaScript-facing hash input.
 #[cfg(unix)]
 #[test]
 fn unchanged_js_task_hash_is_stable_with_a_selected_go_owner() {
@@ -1509,23 +1315,10 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_go_owner() {
     );
 }
 
-/// An out-of-date `Cargo.lock` fails `cargo metadata --locked`, so a
-/// co-selected Rust owner contributes a `Partial` external resolution: the
-/// lockfile-aware closure is unavailable and hashing falls back to the
-/// domain's conservative inputs. Those fallbacks are consumer-scoped, so the
-/// unchanged JavaScript task's hash must not move when the Rust owner joins
-/// the selection, while the Rust task itself still participates and hashes
-/// through the fallback fingerprint. (No cache-policy assertion here:
-/// `PackageResolutionState::cache_eligible` has no production caller, so
-/// there is no Partial-task caching behavior to pin.) A JavaScript-only
-/// selection is protected trivially: the Rust owner is never loaded, so its
-/// lock never feeds any hash.
 #[test]
 fn unchanged_js_task_hash_with_partial_rust_resolution() {
     let tempdir = tempfile::tempdir().unwrap();
     write_rust_workspace(tempdir.path());
-    // Lock `rust-lib` at a version no manifest declares, so
-    // `cargo metadata --locked` refuses to validate the lock.
     write_file(
         tempdir.path(),
         "Cargo.lock",
@@ -1580,22 +1373,12 @@ version = "0.2.0"
         "a Partial Rust resolution must not move the JavaScript task's hash: consumer-scoped \
          fallbacks preserve JavaScript-owned behavior"
     );
-    // The Partial resolution still yields a participating, hashable Rust
-    // task: the owner loaded and the fallback fingerprint feeds it.
     assert!(
         !task_hash(&co_selected, "rust-app#build").is_empty(),
         "the Partial Rust task must still be selected and hashed\n{combined}"
     );
 }
 
-// ---------------------------------------------------------------------------
-// Non-run commands
-// ---------------------------------------------------------------------------
-
-/// Non-run commands share the run builder, so `ls` is an unfiltered,
-/// repository-wide query: it loads the Cargo owner, whose authoritative
-/// discovery lists the crates — exactly like an unfiltered `turbo run`, `ls`
-/// requires a usable Cargo.
 #[test]
 fn non_run_command_discovers_native_packages() {
     if !crate::common::require_tool("cargo") {

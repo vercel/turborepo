@@ -340,7 +340,6 @@ mod picker_pty_tests {
         let tempdir = tempfile::tempdir().unwrap();
         setup_workspace_with_root_lint(tempdir.path());
 
-        // Case 1: Focus the `lint` group and press Enter.
         {
             let PickerPty {
                 mut child,
@@ -366,8 +365,6 @@ mod picker_pty_tests {
             );
         }
 
-        // Case 2: Select both displayed packages explicitly via Space on the group and
-        // press Enter.
         {
             let PickerPty {
                 mut child,
@@ -409,9 +406,6 @@ mod picker_pty_tests {
             output,
             reader_thread,
         } = spawn_picker_in_pty(tempdir.path(), &["run", "--single-package", "--dry=json"]);
-        // Cargo workspaces veto `--single-package`, so the picker should show
-        // the multi-package Packages tab and let the user select an individual
-        // crate.
         wait_for_output(&output, "Packages", Duration::from_secs(15));
         writer.write_all(b"lib-a#build").unwrap();
         writer.flush().unwrap();
@@ -433,9 +427,6 @@ mod picker_pty_tests {
         setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)
             .unwrap();
 
-        // In `basic_monorepo`, `another/package.json` defines `dev`, which is
-        // not configured in `turbo.json`. The picker must exclude it so users
-        // cannot pick a task that fails with MissingTaskDefinition.
         let PickerPty {
             mut child,
             mut writer,

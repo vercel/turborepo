@@ -73,6 +73,11 @@ pub(super) fn plan(
         }
     }
     let environment = TaskIOEnvironment::new(env.clone().into_iter().collect());
+    for &marker in crate::tasks::incremental_ci_inputs(&environment) {
+        if let Some((_, Some(value))) = command.get_envs().find(|(name, _)| *name == marker) {
+            env.insert(marker.to_owned(), value.to_str()?.to_owned());
+        }
+    }
     let build_flags = (subcommand == "build" && task == "build")
         .then(|| flags.get(1..))
         .flatten();

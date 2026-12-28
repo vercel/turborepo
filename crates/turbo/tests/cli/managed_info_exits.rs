@@ -1,4 +1,3 @@
-//! Informational CLI exits never require a healthy managed installation.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 

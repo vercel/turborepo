@@ -27,7 +27,6 @@ fn test_bin_shows_turbo_path() {
         "expected global turbo message, got: {combined}"
     );
 
-    // The output should contain a path to the turbo binary
     let has_turbo_path = combined.lines().any(|line| {
         let trimmed = line.trim();
         trimmed.contains("target") && trimmed.contains("turbo")

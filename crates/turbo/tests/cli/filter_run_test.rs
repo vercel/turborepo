@@ -4,10 +4,6 @@ use std::{fs, path::Path};
 
 use crate::common::{git, run_turbo, setup};
 
-/// Set up a basic_monorepo fixture with a non-recursive root `something`
-/// script. The default fixture's `something` calls `turbo run build`, which
-/// triggers recursion detection. This replaces it with a simple echo so we
-/// can test root task scoping via `--dry=json` without side effects.
 fn setup_root_task_fixture(dir: &Path) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
 
@@ -126,12 +122,6 @@ fn test_filter_nonexistent_package_errors() {
     );
 }
 
-// -- Root task scoping tests --------------------------------------------------
-//
-// These tests verify that root tasks (//#something defined in turbo.json)
-// are included or excluded from the run scope depending on the filter mode.
-// Fixture: basic_monorepo with packages my-app, util, another.
-
 #[test]
 fn test_no_filter_includes_root_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -152,7 +142,6 @@ fn test_no_filter_includes_root_tasks() {
 
 #[test]
 fn test_exclude_only_filter_includes_root_tasks() {
-    // Regression test for https://github.com/vercel/turborepo/issues/8672
     let tempdir = tempfile::tempdir().unwrap();
     setup_root_task_fixture(tempdir.path());
 
@@ -174,7 +163,6 @@ fn test_exclude_only_filter_includes_root_tasks() {
 
 #[test]
 fn test_exclude_root_filter_excludes_root_tasks() {
-    // Explicitly excluding root (--filter=!//) should prevent root task injection.
     let tempdir = tempfile::tempdir().unwrap();
     setup_root_task_fixture(tempdir.path());
 
@@ -196,8 +184,6 @@ fn test_exclude_root_filter_excludes_root_tasks() {
 
 #[test]
 fn test_include_filter_excludes_root_tasks() {
-    // An include filter (--filter=my-app) means the user opted into specific
-    // packages. Root tasks should not be auto-injected.
     let tempdir = tempfile::tempdir().unwrap();
     setup_root_task_fixture(tempdir.path());
 

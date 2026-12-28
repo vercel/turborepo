@@ -19,8 +19,6 @@ fn turbo_dry_json_expect_failure(test_dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
-// === monorepo tests ===
-
 #[test]
 fn test_monorepo_global_cache_inputs() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
@@ -156,8 +154,6 @@ fn test_monorepo_missing_task_error() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// === monorepo no changes ===
-
 #[test]
 fn test_monorepo_no_changes_packages() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
@@ -170,8 +166,6 @@ fn test_monorepo_no_changes_packages() -> Result<(), anyhow::Error> {
     insta::assert_json_snapshot!("monorepo_no_changes_packages", json["packages"]);
     Ok(())
 }
-
-// === single-package ===
 
 #[test]
 fn test_single_package_dry_json() -> Result<(), anyhow::Error> {
@@ -195,8 +189,6 @@ fn test_single_package_dry_json() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// === single-package-no-change ===
-
 #[test]
 fn test_single_package_no_change() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
@@ -210,14 +202,11 @@ fn test_single_package_no_change() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// === single-package-no-config ===
-
 #[test]
 fn test_single_package_no_config() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
     setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
 
-    // Remove turbo.json and commit
     std::fs::remove_file(tempdir.path().join("turbo.json"))?;
     std::process::Command::new("git")
         .args(["commit", "-am", "Delete turbo config", "--quiet"])
@@ -241,8 +230,6 @@ fn test_single_package_no_config() -> Result<(), anyhow::Error> {
     });
     Ok(())
 }
-
-// === single-package-with-deps ===
 
 #[test]
 fn test_single_package_with_deps() -> Result<(), anyhow::Error> {

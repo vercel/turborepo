@@ -26,7 +26,6 @@ fn basic_with_extends_json() -> std::path::PathBuf {
         .join("../../turborepo-tests/integration/fixtures/turbo-configs/basic-with-extends.json")
 }
 
-// Test 1: Error when both turbo.json and turbo.jsonc exist in root
 #[test]
 fn test_both_json_and_jsonc_in_root_is_error() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -48,7 +47,6 @@ fn test_both_json_and_jsonc_in_root_is_error() {
     );
 }
 
-// Test 2: Only turbo.jsonc in root works
 #[test]
 fn test_turbo_jsonc_only_in_root() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -67,7 +65,6 @@ fn test_turbo_jsonc_only_in_root() {
     assert!(stdout.contains("2 successful, 2 total"));
 }
 
-// Test 3: Root turbo.json + package turbo.jsonc
 #[test]
 fn test_root_json_package_jsonc() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -86,7 +83,6 @@ fn test_root_json_package_jsonc() {
     assert!(stdout.contains("2 successful, 2 total"));
 }
 
-// Test 4: Root turbo.jsonc + package turbo.json
 #[test]
 fn test_root_jsonc_package_json() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -97,7 +93,6 @@ fn test_root_jsonc_package_json() {
         tempdir.path().join("turbo.jsonc"),
     )
     .unwrap();
-    // The previous test used turbo.jsonc in the package, this uses turbo.json
     fs::copy(
         basic_with_extends_json(),
         tempdir.path().join("apps/my-app/turbo.json"),
@@ -111,7 +106,6 @@ fn test_root_jsonc_package_json() {
     assert!(stdout.contains("2 successful, 2 total"));
 }
 
-// Test 5: Both turbo.json and turbo.jsonc in a package is error
 #[test]
 fn test_both_json_and_jsonc_in_package_is_error() {
     let tempdir = tempfile::tempdir().unwrap();

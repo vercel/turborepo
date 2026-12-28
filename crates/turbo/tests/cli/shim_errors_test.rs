@@ -2,7 +2,6 @@
 
 use crate::common::turbo_command;
 
-/// The version the binary reports, so a success case can name it exactly.
 fn version() -> String {
     std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../version.txt"))
         .map(|contents| {
@@ -19,8 +18,6 @@ fn version() -> String {
 #[test]
 fn a_successful_invocation_answers_on_stdout_and_exits_zero() {
     let tempdir = tempfile::tempdir().unwrap();
-    // Start-up reads the verbosity and the parse answers `--version`, which
-    // returns before inference, hand-off, or any repository work.
     let output = turbo_command(tempdir.path())
         .args(["--verbosity=1", "--version"])
         .output()
@@ -63,8 +60,6 @@ fn test_cwd_no_value() {
         .args(["foo", "bar", "--cwd"])
         .output()
         .unwrap();
-    // Start-up refuses the line before inference or a hand-off, and writes
-    // nothing to stdout.
     assert_eq!(output.status.code(), Some(1));
     assert!(
         output.stdout.is_empty(),
@@ -91,13 +86,11 @@ fn non_utf8_arguments_never_crash_the_shim() {
     let tempdir = tempfile::tempdir().unwrap();
     let bad = OsString::from_vec(vec![b'a', 0xff]);
     for (args, expected) in [
-        // Forwarded arguments reach the CLI parser intact instead of panicking.
         (
             vec!["run".into(), "build".into(), "--".into(), bad.clone()],
             None,
         ),
         (vec!["run".into(), bad.clone()], Some("must be valid UTF-8")),
-        // Diagnostics that echo the command line stay lossy, not fatal.
         (
             vec!["--cwd".into(), "--".into(), bad.clone()],
             Some("No value assigned to `--cwd` flag"),

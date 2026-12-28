@@ -123,7 +123,6 @@ fn test_ast_query() {
     assert_eq!(ast["type"], "Program");
     assert!(!ast["body"].as_array().unwrap().is_empty());
 
-    // First statement should be an import of Button from ./button.tsx
     let first = &ast["body"][0];
     assert_eq!(first["type"], "ImportDeclaration");
     assert_eq!(first["source"]["value"], "./button.tsx");
@@ -152,6 +151,5 @@ fn test_dependencies_with_depth() {
         r#"query { file(path: "main.ts") { path dependencies(depth: 1) { files { items { path } } } } }"#,
     );
     let deps = file_paths(&json);
-    // depth=1 should only return direct imports, not transitive
     assert_eq!(deps, vec!["button.tsx", "foo.js"]);
 }

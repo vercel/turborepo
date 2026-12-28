@@ -8,8 +8,6 @@ use std::{
 
 use crate::common::{setup::prepend_to_path, turbo_command};
 
-/// Variables that would let `maintain_agent_guidance` write a file into the
-/// fixture repository before the command runs.
 const AGENT_ENV: &[&str] = &[
     "AI_AGENT",
     "CURSOR_TRACE_ID",

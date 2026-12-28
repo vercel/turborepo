@@ -1,11 +1,3 @@
-//! End-to-end tests for experimental Cargo workspace support: a mixed
-//! npm + Cargo fixture driven through the real turbo binary, covering
-//! discovery, execution, caching, invalidation, output restoration, and the
-//! opt-in surface (`futureFlags.experimentalCargoWorkspaces`).
-//!
-//! These tests invoke `cargo build` inside the fixture, so they require a
-//! Rust toolchain — which is guaranteed, since the tests themselves are
-//! built with one.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 #![allow(clippy::disallowed_methods)]
 
@@ -152,8 +144,6 @@ fn run_turbo_with_env(
         .expect("failed to execute turbo")
 }
 
-/// Cargo's build directory holds compiler artifacts separately from each
-/// fixture's target directory, preserving Cargo's native output paths.
 fn run_turbo_with_shared_cargo_build_dir(dir: &Path, args: &[&str]) -> std::process::Output {
     let build_dir = crate::common::cargo_toolchain_build_dir()
         .to_string_lossy()
@@ -173,13 +163,6 @@ fn setup_cargo_monorepo(dir: &Path) {
     setup::setup_integration_test(dir, "cargo_monorepo", "npm@10.5.0", false).unwrap();
 }
 
-/// A pure Cargo workspace: no root package.json and no JavaScript package
-/// manager. `setup_integration_test` can't be used because it writes a
-/// `packageManager` field into a package.json that does not exist here, so
-/// the fixture is copied and committed directly.
-/// Commits what the test changed, so that the checkout has no change: the
-/// workspace `test` task then runs every test, not those a change can affect.
-/// The home directory of the runs is in the repository and ignored.
 fn commit_changes(dir: &Path) {
     let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
     if !gitignore.lines().any(|line| line == ".test-home/") {
@@ -241,10 +224,6 @@ name = "rust-workspace"
     setup::setup_git(dir).unwrap();
 }
 
-/// A Cargo workspace whose `app` entrypoint depends on the registry version of
-/// `lib-a`, which the workspace root redirects to a local member with
-/// `[patch.crates-io]`. The committed lockfile resolves the patch without a
-/// registry.
 fn setup_patched_cargo_workspace(dir: &Path) {
     for (path, contents) in [
         (
@@ -489,7 +468,6 @@ fn assert_isolated_restoration_with_env(
     let output = run_cargo_build(tempdir.path(), second_args, second_env);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_command_success(&output, "cache restore");
-    // The configured library dependencies run uncached; the app must hit cache.
     assert!(
         stdout.contains("app:build: cache hit"),
         "expected cache hit: {stdout}"
@@ -501,9 +479,6 @@ fn assert_isolated_restoration_with_env(
     );
 }
 
-/// The fixture's turbo.json opts in via
-/// `futureFlags.experimentalCargoWorkspaces`; no environment variable is
-/// involved anywhere.
 #[test]
 fn test_cargo_packages_in_task_graph() {
     let tempdir = cargo_tempdir();
@@ -518,7 +493,6 @@ fn test_cargo_packages_in_task_graph() {
     let task =
         |id: &str| -> Option<&serde_json::Value> { tasks.iter().find(|t| t["taskId"] == id) };
 
-    // The bin crate is an entrypoint: it executes a real cargo command.
     let app_build = task("app#build").expect("app#build in graph");
     assert_eq!(app_build["command"], "cargo build --package=app --locked");
     let app_directory = Path::new("crates").join("app");
@@ -538,8 +512,6 @@ fn test_cargo_packages_in_task_graph() {
         app_build["logFile"].as_str().map(Path::new),
         Some(Path::new(&app_log))
     );
-    // Unfiltered builds select entrypoint crates, but the configured ^build
-    // dependency must still include the library task.
     assert!(task("lib-a#build").is_some());
     assert!(
         app_build["dependencies"]
@@ -547,7 +519,6 @@ fn test_cargo_packages_in_task_graph() {
             .unwrap()
             .contains(&serde_json::json!("lib-a#build"))
     );
-    // JS packages coexist in the same graph.
     let js_build = task("js-pkg#build").expect("js-pkg#build in graph");
     assert!(
         js_build["command"]
@@ -556,8 +527,6 @@ fn test_cargo_packages_in_task_graph() {
         "js task keeps its script command, got {js_build:?}"
     );
 
-    // The entrypoint's hash covers its dependency crate's sources and the
-    // crate's bin deliverable is the cached output.
     let inputs: Vec<&str> = app_build["resolvedTaskDefinition"]["inputs"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
@@ -793,7 +762,6 @@ fn test_cargo_build_executes_caches_and_restores() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
 
-    // Cold: executes cargo.
     let output = run_turbo(
         tempdir.path(),
         &["build", "--filter=app", "--log-order", "grouped"],
@@ -808,7 +776,6 @@ fn test_cargo_build_executes_caches_and_restores() {
         .join(if cfg!(windows) { "app.exe" } else { "app" });
     assert!(bin.exists(), "cargo build must produce the binary");
 
-    // Warm: the app comes from cache, while its library dependency runs uncached.
     let output = run_turbo(
         tempdir.path(),
         &["build", "--filter=app", "--log-order", "grouped"],
@@ -819,8 +786,6 @@ fn test_cargo_build_executes_caches_and_restores() {
         "second app build should be cached: {stdout}"
     );
 
-    // Deleting the deliverable and re-running restores it from cache
-    // without executing the app's cargo build.
     fs::remove_file(&bin).unwrap();
     let output = run_turbo(
         tempdir.path(),
@@ -995,8 +960,6 @@ fn test_cargo_command_override_preserves_native_task_contract() {
     );
     assert_eq!(definition["cache"], true);
 
-    // A stale Cargo deliverable present on the override's cache miss becomes
-    // part of the task's native output contract.
     let bin = tempdir
         .path()
         .join("target")
@@ -1233,9 +1196,6 @@ fn test_dependency_crate_change_invalidates_entrypoint() {
     let output = run_turbo(tempdir.path(), &["build", "--filter=app"]);
     assert!(output.status.success(), "cold build failed: {output:?}");
 
-    // Content change in the dependency crate must invalidate the
-    // entrypoint's task, with no dependsOn wiring in the fixture's
-    // turbo.json beyond the default ^build.
     let lib = tempdir.path().join("crates/lib-a/src/lib.rs");
     fs::write(
         &lib,
@@ -1254,9 +1214,6 @@ fn test_dependency_crate_change_invalidates_entrypoint() {
     );
 }
 
-/// A registry dependency redirected to a workspace member by a local
-/// `[patch]` is not declared with a `path`. Its sources must still be consumer
-/// cache inputs, so editing them cannot reuse a cached consumer success.
 #[test]
 fn test_patched_dependency_crate_change_invalidates_entrypoint() {
     let tempdir = cargo_tempdir();
@@ -1291,8 +1248,6 @@ fn test_patched_dependency_crate_change_invalidates_entrypoint() {
     );
     assert_command_success(&output, "cold patched build");
 
-    // Editing the patched member's source leaves every manifest and
-    // Cargo.lock unchanged; the consumer must miss the cache.
     fs::write(
         dir.join("crates/lib-a/src/lib.rs"),
         "pub fn greeting() -> &'static str {\n    \"changed\"\n}\n",
@@ -1309,10 +1264,6 @@ fn test_patched_dependency_crate_change_invalidates_entrypoint() {
     );
 }
 
-/// Dependency crate sources are hashed with explicit globs, which walk the
-/// filesystem. A crate-local `node_modules` (ignored by the fixture's
-/// `.gitignore`) must not change the dependent's hash, while a source edit
-/// still must.
 #[test]
 fn test_dependency_crate_node_modules_does_not_change_entrypoint_hash() {
     let tempdir = cargo_tempdir();
@@ -1430,15 +1381,11 @@ fn test_cargo_explicit_node_modules_inputs_respect_exclusions_and_defaults() {
     }
 }
 
-/// Prune produces a self-contained Cargo workspace: kept crate dirs, a
-/// lockfile subset, and a rewritten root manifest — proven by building the
-/// pruned output with `cargo build --locked`.
 #[test]
 fn test_prune_produces_buildable_cargo_workspace() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
 
-    // Prune requires a lockfile; generate it the way a real repo has one.
     let status = cargo_command(tempdir.path())
         .arg("generate-lockfile")
         .status()
@@ -1457,18 +1404,14 @@ fn test_prune_produces_buildable_cargo_workspace() {
     assert!(out.join("crates/lib-a-test-util/src/lib.rs").exists());
     assert!(out.join("Cargo.toml").exists());
     assert!(out.join("Cargo.lock").exists());
-    // The JS package is not in app's closure and must not be copied.
     assert!(!out.join("packages/js-pkg").exists());
 
-    // Members are the explicit kept set.
     let manifest = fs::read_to_string(out.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(r#"members = ["crates/app", "crates/lib-a", "crates/lib-a-test-util"]"#),
         "explicit members expected, got: {manifest}"
     );
 
-    // The decisive assertion: the pruned workspace builds with the pruned
-    // lockfile, strictly.
     let build = cargo_command(&out)
         .args(["build", "--locked", "-p", "app"])
         .output()
@@ -1487,9 +1430,6 @@ fn test_prune_produces_buildable_cargo_workspace() {
     );
 }
 
-/// Task-only edges can cross toolchains in both directions. The package
-/// projection is cyclic, but js-pkg#build -> app#build -> js-pkg#prepare is
-/// not.
 #[test]
 fn test_prune_task_aware_cross_toolchain_buildable_output() {
     use serde_json::json;
@@ -1520,16 +1460,11 @@ fn test_prune_task_aware_cross_toolchain_buildable_output() {
     )
     .unwrap();
 
-    // Planning and flag-state matrices are covered by the prune crate and prune
-    // CLI contracts. This smoke keeps one task-aware plan for both scopes and
-    // proves its pruned native and JavaScript outputs are genuinely buildable.
-    // Each scope prunes into its own directory outside the repository. Deleting
-    // a pruned output immediately after building it can fail on Windows while
-    // handles are released; the tempdir is cleaned up on drop instead.
+    // Deleting a pruned output immediately after building it can fail on
+    // Windows while handles are released; the tempdir is cleaned up on drop
+    // instead.
     let outputs = cargo_tempdir();
 
-    // There is no package-manifest dependency between js-pkg and app. Task-only
-    // edges connect them in both directions, so either scope retains both.
     for scope in ["js-pkg", "app"] {
         let out = outputs.path().join(scope);
         let out_dir = out.to_str().expect("tempdir path is UTF-8");
@@ -1563,8 +1498,6 @@ fn test_filter_hint_when_cargo_disabled() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
 
-    // Remove the opt-in: crates vanish from the graph, and filtering for
-    // one should point the user at the flag.
     fs::write(
         tempdir.path().join("turbo.json"),
         r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
@@ -1641,8 +1574,6 @@ fn test_task_filter_hint_when_cargo_disabled() {
     );
 }
 
-/// A `command` override on Cargo packages: replaces the verb table, applies
-/// via the `rust` map key, and defines tasks even for library crates.
 #[test]
 fn test_command_override_on_cargo_packages() {
     let tempdir = cargo_tempdir();
@@ -1663,8 +1594,6 @@ fn test_command_override_on_cargo_packages() {
     )
     .unwrap();
 
-    // The rust map key grants `greet` to every Cargo package, libraries
-    // included — no verb table involved.
     let output = run_turbo(tempdir.path(), &["run", "greet", "--filter=lib-a"]);
     let combined = format!(
         "{}{}",
@@ -1677,7 +1606,6 @@ fn test_command_override_on_cargo_packages() {
         "map default should apply to crates: {combined}"
     );
 
-    // A scoped override on the workspace package replaces `cargo test`.
     let output = run_turbo(tempdir.path(), &["run", "test", "--filter=acme"]);
     let combined = format!(
         "{}{}",
@@ -1715,7 +1643,6 @@ fn check_compiler_reuse(incremental: &str) {
     for dir in [first.path(), second.path()] {
         setup_cargo_pure_workspace(dir);
         configure_build_without_outputs(dir);
-        // lib-a is portable. The second library must keep its own manifest path.
         let dep = dir.join("crates/location");
         fs::create_dir_all(dep.join("src")).unwrap();
         fs::write(
@@ -1747,8 +1674,6 @@ fn check_compiler_reuse(incremental: &str) {
         // Match Cargo's working directory spelling for the checkout-local
         // CARGO_HOME, including on macOS where /var aliases /private/var.
         let dir = dir.canonicalize().unwrap();
-        // Let Cargo build the path dependency. A preceding lib-a#build
-        // would populate the profile, which we intentionally never replace.
         let output = run_turbo_with_env(
             &dir,
             &[
@@ -1801,8 +1726,6 @@ fn check_compiler_reuse(incremental: &str) {
                 .display()
         )
     );
-    // Another app edit misses the task cache. Both libraries should now be
-    // available, including the location-specific entry from the second build.
     fs::remove_dir_all(dir.join("target")).unwrap();
     fs::write(
         dir.join("crates/app/src/main.rs"),
@@ -1821,8 +1744,6 @@ fn check_compiler_reuse(incremental: &str) {
     assert!(!dir.join("target/debug/deps").exists());
 }
 
-/// A pure Cargo workspace with no root package.json builds a task graph, with
-/// no JavaScript project involved.
 #[test]
 fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
     let tempdir = cargo_tempdir();
@@ -1839,7 +1760,6 @@ fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
     let task =
         |id: &str| -> Option<&serde_json::Value> { tasks.iter().find(|t| t["taskId"] == id) };
 
-    // The bin crate is an entrypoint: it executes a real cargo command.
     let app_build = task("app#build").expect("app#build in graph");
     assert_eq!(app_build["command"], "cargo build --package=app --locked");
     let app_directory = Path::new("crates").join("app");
@@ -1863,15 +1783,12 @@ fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
         json["packages"],
         serde_json::json!(["acme", "app", "lib-a"])
     );
-    // Entrypoint selection must not discard the configured ^build dependency.
     assert!(task("lib-a#build").is_some());
     assert_eq!(
         app_build["dependencies"],
         serde_json::json!(["lib-a#build"])
     );
 
-    // The entrypoint's hash still covers its dependency crate's sources even
-    // though there is no JavaScript global hash contribution.
     let inputs: Vec<&str> = app_build["resolvedTaskDefinition"]["inputs"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
@@ -1881,7 +1798,6 @@ fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
         "dependency crate sources must be inputs, got {inputs:?}"
     );
 
-    // The fixture never had a package.json and turbo must not synthesize one.
     assert!(
         !tempdir.path().join("package.json").exists(),
         "turbo must not create a package.json for a pure Cargo workspace"
@@ -1892,16 +1808,12 @@ fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
     );
 }
 
-/// Native scope identities, rather than CLI/inference single-package flags,
-/// determine the loader, engine, and dry-run output shape.
 #[test]
 fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
     for with_root_package_json in [false, true] {
         let tempdir = cargo_tempdir();
         setup_cargo_pure_workspace(tempdir.path());
         if with_root_package_json {
-            // This manifest would imply single-package execution without the
-            // opted-in native contributor, but cannot erase native scopes.
             fs::write(
                 tempdir.path().join("package.json"),
                 r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","scripts":{"build":"echo root"}}"#,
@@ -1909,8 +1821,6 @@ fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
             .unwrap();
         }
 
-        // Exact filters can use lazy inventories; dependency expansion requires
-        // complete graph loading. Both must retain the same execution shape.
         for selection in ["--filter=app", "--filter=app..."] {
             let args = ["run", "build", selection, "--dry-run=json"];
             let baseline = run_turbo(tempdir.path(), &args);
@@ -1951,8 +1861,6 @@ fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
     }
 }
 
-/// A root package.json that declares no JavaScript workspaces must not put
-/// an opted-in Cargo workspace into single-package mode.
 #[test]
 fn test_cargo_workspace_with_workspaceless_package_json_is_multi_package() {
     let tempdir = cargo_tempdir();
@@ -2000,14 +1908,11 @@ fn test_pure_cargo_workspace_rejects_malformed_package_json() {
     );
 }
 
-/// A filtered `turbo run` in a pure Cargo workspace executes cargo, caches
-/// the result, and restores it — all without a package.json.
 #[test]
 fn test_pure_cargo_workspace_filtered_execution() {
     let tempdir = cargo_tempdir();
     setup_cargo_pure_workspace(tempdir.path());
 
-    // Cold: executes cargo and produces the binary.
     let output = run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=app", "--log-order", "grouped"],
@@ -2022,7 +1927,6 @@ fn test_pure_cargo_workspace_filtered_execution() {
         .join(if cfg!(windows) { "app.exe" } else { "app" });
     assert!(bin.exists(), "cargo build must produce the binary");
 
-    // Warm: the app comes from cache, while its library dependency runs uncached.
     let output = run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=app", "--log-order", "grouped"],
@@ -2033,7 +1937,6 @@ fn test_pure_cargo_workspace_filtered_execution() {
         "second app build should be cached: {stdout}"
     );
 
-    // Deleting the deliverable and re-running restores it from cache.
     fs::remove_file(&bin).unwrap();
     let output = run_turbo(
         tempdir.path(),
@@ -2164,7 +2067,6 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
         assert_eq!(logs.matches(case).count(), 1, "{logs}");
     }
 
-    // An explicit selector would run the disabled target as well.
     let manifest = app.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(
@@ -2226,7 +2128,6 @@ fn workspace_test_inputs_follow_harnesses() {
         "acme#test:doc",
         "--dry=json",
     ];
-    // Compiler flags can make the unit-only module part of integration builds.
     for (key, flags) in [
         ("RUSTFLAGS", "--cfg test"),
         ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1ftest"),
@@ -2401,8 +2302,6 @@ fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
     let items = result["data"]["package"]["tasks"]["items"]
         .as_array()
         .unwrap();
-    // The batch aliases are directly runnable, but tagging both the batch and
-    // its members would schedule each test twice on independent workers.
     assert_eq!(items.len(), graph.len());
     for item in items {
         let id = item["fullName"].as_str().unwrap();
@@ -2835,8 +2734,6 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     insta::assert_json_snapshot!("cargo_native_tasks_query", json["data"]["package"]["tasks"]);
 
-    // Retain a binary smoke for the aggregate's task registration and CLI
-    // projection; crate contracts inject task IDs and resolved definitions.
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -2887,8 +2784,6 @@ fn test_query_affected_packages_task_inputs_cross_toolchain() {
         let tempdir = cargo_tempdir();
         let dir = tempdir.path();
         setup_cargo_monorepo(dir);
-        // js-pkg has no manifest dependency on app, only an explicit task edge.
-        // app's unchanged Cargo prerequisites must not become affected owners.
         let mut config = json!({
             "futureFlags": {"experimentalCargoWorkspaces": true},
             "tasks": {
@@ -2943,12 +2838,10 @@ fn test_query_affected_packages_task_inputs_cross_toolchain() {
         assert_command_success(&output, "query cross-toolchain affected packages");
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(result.get("errors").is_none(), "{result}");
-        // The Cargo workspace container is affected by its member's change.
         let mut expected = vec![json!({"name": "acme"}), json!({"name": "app"})];
         if flag == Some(true) {
             expected.push(json!({"name": "js-pkg"}));
         }
-        // Exact membership also excludes lib-a, lib-a-test-util, and the JS root.
         assert_eq!(
             result["data"]["affectedPackages"],
             json!({"length": expected.len(), "items": expected}),
@@ -3328,8 +3221,6 @@ fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     )
 }
 
-/// The `acme#test` task in a dry run, with `HEAD` as the base revision
-/// of the change.
 fn workspace_test_task(dir: &Path) -> serde_json::Value {
     let output = inferred_test_run(dir, &["run", "acme#test", "--dry-run=json"]);
     assert!(output.status.success(), "dry run failed: {output:?}");
@@ -3480,8 +3371,6 @@ fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
     .unwrap();
     fs::write(app.join(".gitignore"), "/fixtures/alias/\n").unwrap();
     commit_changes(dir);
-    // Warm the graph while the alias is missing. The junction itself is
-    // ignored by Git, so the only change is to the file behind it.
     fs::write(actual.join("data.txt"), "after").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
     create_directory_link(&actual, &app.join("fixtures").join("alias"));
@@ -3532,7 +3421,6 @@ fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     fs::write(tests.join("other.rs"), "#[test] fn other() {}\n").unwrap();
     commit_changes(dir);
 
-    // Cargo builds lib-a/src/lib.rs twice. The unit linked by app has no tests.rs.
     fs::write(src.join("tests.rs"), "#[test] fn changed() {}\n").unwrap();
     let task = workspace_test_task(dir);
     // A single Cargo command cannot combine --lib and --doc. Shards can.
@@ -3583,7 +3471,6 @@ fn test_inferred_workspace_test_runs_only_the_library_without_doctests() {
         "cargo test --workspace --locked --exclude app --lib"
     );
 
-    // A production edit reaches the integration binary and app as well.
     fs::write(source, text.replace("hello", "goodbye")).unwrap();
     let task = workspace_test_task(dir);
     assert_eq!(task["command"], "<AGGREGATE>");
@@ -3626,8 +3513,6 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
         serde_json::json!({"app": ["selected"]})
     );
     assert_eq!(task["dependencies"], serde_json::json!([]));
-    // Explicitly requested siblings survive narrowing. The unrelated test
-    // panics, so a stale expansion would also fail the unfiltered invocation.
     let graph = inferred_test_run(dir, &["run", "acme#test", "acme#test:doc", "--dry=json"]);
     assert_command_success(&graph, "narrow with an explicit doctest sibling");
     let json: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
@@ -3676,7 +3561,6 @@ fn test_inferred_workspace_test_scopes_a_member_manifest_edit() {
     text.push_str("\n[features]\ndefault = ['extra']\nextra = []\n");
     fs::write(manifest, text).unwrap();
 
-    // Only app gains a feature. Its dependency lib-a still builds as before.
     let command = workspace_test_command(dir);
     assert!(command.contains("--exclude lib-a"), "{command}");
     assert!(command.contains("app/extra"), "{command}");
@@ -3794,7 +3678,6 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
     fs::write(&main, "fn main() { println!(\"demo\"); }\n").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
 
-    // The fixture can still be an input of a real workspace target.
     let source = app.join("src/main.rs");
     let original = fs::read_to_string(&source).unwrap();
     fs::write(
@@ -3810,7 +3693,6 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
     );
     fs::write(source, original).unwrap();
 
-    // A member can still register the same file as one of its own targets.
     let manifest = app.join("Cargo.toml");
     let mut text = fs::read_to_string(&manifest).unwrap();
     text.push_str("\n[[test]]\nname = 'demo'\npath = 'fixtures/demo/src/main.rs'\n");
@@ -3823,9 +3705,6 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
     );
 }
 
-/// The trace graph travels through turbo's cache from `turbo run` too: the
-/// inferred workspace test task uses the same session as `turbo trace`, so CI
-/// saves the graph and a checkout without it restores it.
 #[cfg(not(windows))]
 #[test]
 fn test_inferred_workspace_test_transports_the_trace_graph_through_the_run_cache() {
@@ -3887,8 +3766,6 @@ fn test_inferred_workspace_test_transports_the_trace_graph_through_the_run_cache
     };
     let first_command = task_command(&first);
 
-    // Without its graph directory, the second run restores the graph from the
-    // cache and selects the same command.
     fs::remove_dir_all(dir.join(".turbo/trace")).unwrap();
     let second = run_turbo_with_env(&dir, &args, &env);
     assert!(second.status.success(), "dry run failed: {second:?}");
@@ -3900,15 +3777,11 @@ fn test_inferred_workspace_test_transports_the_trace_graph_through_the_run_cache
     assert_eq!(task_command(&second), first_command);
 }
 
-/// The inferred task that tests the whole workspace runs the crates whose
-/// tests the change can affect, and does not run when there is none. Without
-/// a change it runs every test.
 #[test]
 fn test_inferred_workspace_test_runs_the_affected_crates() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
     setup_cargo_pure_workspace(dir);
-    // `app` depends on `lib-a`. Nothing depends on `other`.
     fs::create_dir_all(dir.join("crates/other/src")).unwrap();
     fs::write(
         dir.join("crates/other/Cargo.toml"),
@@ -3921,10 +3794,8 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
     commit_changes(dir);
 
-    // Without a change there is nothing to select with: every target runs.
     assert_eq!(workspace_test_command(dir), "<AGGREGATE>");
 
-    // A change of `lib-a` can affect its own tests and those of `app`.
     fs::write(
         dir.join("crates/lib-a/src/lib.rs"),
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
@@ -3934,8 +3805,6 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
         workspace_test_command(dir),
         "cargo test --workspace --locked --exclude other"
     );
-    // The command that runs is the one displayed: cargo starts the tests of
-    // `lib-a` and `app`, not those of `other`.
     let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
     let combined = format!(
         "{}{}",
@@ -3958,7 +3827,6 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
     );
     crate::common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
 
-    // A change of `app` can affect its tests only.
     fs::write(
         dir.join("crates/app/src/main.rs"),
         "fn main() {\n    println!(\"{}!\", lib_a::greeting());\n}\n",
@@ -3970,11 +3838,9 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
     );
     crate::common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
 
-    // A change that can affect no test: the task has no command.
     fs::write(dir.join("NOTES.md"), "Notes.\n").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
 
-    // A `command` of turbo.json runs as it is written.
     fs::write(
         dir.join("turbo.json"),
         r#"{
@@ -4148,8 +4014,6 @@ fn affected_build_packages(dir: &Path) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// A range that changes both `package-lock.json` and `Cargo.lock` must select
-/// the union of the packages each lockfile selects on its own.
 #[test]
 fn test_affected_combines_simultaneous_javascript_and_cargo_lockfile_changes() {
     use std::collections::BTreeSet;

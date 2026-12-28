@@ -9,7 +9,6 @@ fn test_empty_name_field() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Clear name field in my-app/package.json
     let pkg_path = tempdir.path().join("apps/my-app/package.json");
     let contents = fs::read_to_string(&pkg_path).unwrap();
     let mut pkg: serde_json::Value = serde_json::from_str(&contents).unwrap();
@@ -53,7 +52,6 @@ fn test_invalid_semver_in_package_manager() {
     let pkg_path = tempdir.path().join("package.json");
     let contents = fs::read_to_string(&pkg_path).unwrap();
     let mut pkg: serde_json::Value = serde_json::from_str(&contents).unwrap();
-    // Version number too large for semver
     let huge_version = format!("npm@0.3.{}", "1".repeat(250));
     pkg["packageManager"] = serde_json::Value::String(huge_version);
     fs::write(&pkg_path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
@@ -72,7 +70,6 @@ fn test_malformed_package_json() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Write invalid JSON with trailing comma
     fs::write(
         tempdir.path().join("apps/my-app/package.json"),
         r#"{ "name": "foobar", }"#,

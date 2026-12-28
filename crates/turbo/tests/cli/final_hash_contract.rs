@@ -174,7 +174,6 @@ fn turbo_lock_without_setup_flag_keeps_hashes_and_flagged_runs_require_setup() {
     let lock_path = dir.join("turbo.lock");
     let lock_contents = "not a valid setup lockfile\n";
 
-    // All flag and lock states must retain the same omitted-flag baseline.
     fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
     let baseline = dry_json(dir, &["run", "build", "--dry=json"]);
     let baseline_task_hashes = task_hash_contract(&baseline);
@@ -188,8 +187,6 @@ fn turbo_lock_without_setup_flag_keeps_hashes_and_flagged_runs_require_setup() {
         let without_lock = dry_json(dir, &["run", "build", "--dry=json"]);
         fs::write(&lock_path, lock_contents).unwrap();
         if enabled == Some(true) {
-            // A flagged root lock makes runs managed: without valid setup they
-            // fail instead of hashing or executing with host tools.
             for args in [
                 &["run", "build", "--dry=json"][..],
                 &["run", "build", "--force"],

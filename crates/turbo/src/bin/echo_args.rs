@@ -1,4 +1,3 @@
-// Native test peer. Synthetic reports are not capabilities of the turbo CLI.
 #![allow(clippy::disallowed_methods)]
 
 fn main() {
