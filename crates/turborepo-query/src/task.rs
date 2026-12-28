@@ -1,18 +1,17 @@
 use std::{collections::HashSet, sync::Arc};
 
-use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
 use turborepo_types::TaskCommandOverride;
 
 use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
 
 /// Configured environment patterns, without expanding names or reading values.
-#[derive(Default, SimpleObject)]
+#[derive(Clone, Default)]
 pub(crate) struct Environment {
-    pub env: Vec<String>,
-    pub pass_through_env: Vec<String>,
+    pub(crate) env: Vec<String>,
+    pub(crate) pass_through_env: Vec<String>,
 }
 
-#[derive(Enum, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum TaskFields {
     Name,
     FullName,
@@ -25,15 +24,16 @@ pub(crate) enum TaskFields {
     ExperimentalCi,
 }
 
-#[derive(InputObject)]
 pub(crate) struct TaskFieldValuePair {
-    field: TaskFields,
-    value: Option<Any>,
+    pub(crate) field: TaskFields,
+    pub(crate) value: Option<serde_json::Value>,
 }
 
+const JSON_NULL: serde_json::Value = serde_json::Value::Null;
+
 impl TaskFieldValuePair {
-    fn value(&self) -> &Value {
-        self.value.as_ref().map_or(&Value::Null, |value| &value.0)
+    fn value(&self) -> &serde_json::Value {
+        self.value.as_ref().unwrap_or(&JSON_NULL)
     }
 }
 
@@ -41,40 +41,36 @@ impl TaskFieldValuePair {
 /// for alternatives. `has: {field: TAG, value: "label"}` matches an exact,
 /// case-sensitive label in the union of task and package labels, like the CLI
 /// `tag:<label>` filter. Name equality only accepts string values.
-#[derive(InputObject)]
 pub(crate) struct TaskPredicate {
-    and: Option<Vec<TaskPredicate>>,
-    or: Option<Vec<TaskPredicate>>,
-    equal: Option<TaskFieldValuePair>,
-    not_equal: Option<TaskFieldValuePair>,
-    not: Option<Box<TaskPredicate>>,
-    has: Option<TaskFieldValuePair>,
+    pub(crate) and: Option<Vec<TaskPredicate>>,
+    pub(crate) or: Option<Vec<TaskPredicate>>,
+    pub(crate) equal: Option<TaskFieldValuePair>,
+    pub(crate) not_equal: Option<TaskFieldValuePair>,
+    pub(crate) not: Option<Box<TaskPredicate>>,
+    pub(crate) has: Option<TaskFieldValuePair>,
 }
 
 impl TaskPredicate {
     fn check_equals(task: &RepositoryTask, pair: &TaskFieldValuePair) -> bool {
         match (&pair.field, pair.value()) {
-            (TaskFields::Name, Value::String(name)) => &task.name == name,
-            (TaskFields::FullName, Value::String(name)) => task.task_id().full_name() == *name,
-            (TaskFields::Command, Value::Null) => task.resolved_command().is_none(),
-            (TaskFields::Command, Value::String(command)) => {
+            (TaskFields::Name, serde_json::Value::String(name)) => &task.name == name,
+            (TaskFields::FullName, serde_json::Value::String(name)) => {
+                task.task_id().full_name() == *name
+            }
+            (TaskFields::Command, serde_json::Value::Null) => task.resolved_command().is_none(),
+            (TaskFields::Command, serde_json::Value::String(command)) => {
                 task.resolved_command().as_ref() == Some(command)
             }
-            (TaskFields::ExperimentalCi, value) => {
-                let Ok(value) = value.clone().into_json() else {
-                    return false;
-                };
-                task.get_experimental_ci().is_ok_and(|config| {
-                    config.map_or(serde_json::Value::Null, |config| config.0) == value
-                })
-            }
+            (TaskFields::ExperimentalCi, value) => task
+                .get_experimental_ci()
+                .is_ok_and(|config| config.unwrap_or(serde_json::Value::Null) == *value),
             _ => false,
         }
     }
 
     fn check_has(task: &RepositoryTask, pair: &TaskFieldValuePair) -> bool {
         match (&pair.field, pair.value()) {
-            (TaskFields::Tag, Value::String(tag)) => {
+            (TaskFields::Tag, serde_json::Value::String(tag)) => {
                 task.get_tags().contains(tag) || task.package.get_tags().contains(tag)
             }
             _ => Self::check_equals(task, pair),
@@ -108,14 +104,15 @@ impl TaskPredicate {
     }
 }
 
-pub struct RepositoryTask {
+#[derive(Clone)]
+pub(crate) struct RepositoryTask {
     pub name: String,
     pub package: Package,
     pub(crate) path_ids: Option<Arc<HashSet<QueryTaskId>>>,
 }
 
 impl RepositoryTask {
-    pub fn new(task_id: &QueryTaskId, run: &Arc<dyn QueryRun>) -> Result<Self, Error> {
+    pub(crate) fn new(task_id: &QueryTaskId, run: &Arc<dyn QueryRun>) -> Result<Self, Error> {
         let package = Package::for_task(run.clone(), task_id.package.clone().into())?;
 
         Ok(RepositoryTask {
@@ -129,7 +126,7 @@ impl RepositoryTask {
         format!("{}#{}", self.package.get_name(), self.name)
     }
 
-    pub fn get_tags(&self) -> Vec<String> {
+    pub(crate) fn get_tags(&self) -> Vec<String> {
         self.package
             .run()
             .task_definition(&self.task_id())
@@ -137,12 +134,12 @@ impl RepositoryTask {
             .unwrap_or_default()
     }
 
-    fn get_experimental_ci(&self) -> Result<Option<Json<serde_json::Value>>, Error> {
+    fn get_experimental_ci(&self) -> Result<Option<serde_json::Value>, Error> {
         self.package
             .run()
             .task_definition(&self.task_id())
             .and_then(|definition| definition.experimental_ci.as_ref())
-            .map(|config| serde_json::to_value(config).map(Json).map_err(Error::from))
+            .map(|config| serde_json::to_value(config).map_err(Error::from))
             .transpose()
     }
 
@@ -159,7 +156,7 @@ impl RepositoryTask {
             .unwrap_or_default())
     }
 
-    pub fn executes(&self) -> bool {
+    pub(crate) fn executes(&self) -> bool {
         match self
             .package
             .run()
@@ -178,7 +175,7 @@ impl RepositoryTask {
         }
     }
 
-    pub fn resolved_command(&self) -> Option<String> {
+    pub(crate) fn resolved_command(&self) -> Option<String> {
         match self
             .package
             .run()
@@ -199,7 +196,7 @@ impl RepositoryTask {
         }
     }
 
-    pub fn participates_in_run(&self) -> bool {
+    pub(crate) fn participates_in_run(&self) -> bool {
         self.executes()
             || !self
                 .package
@@ -236,27 +233,8 @@ impl RepositoryTask {
     }
 }
 
-#[Object]
 impl RepositoryTask {
-    async fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    async fn package(&self) -> Package {
-        self.package.clone()
-    }
-
-    async fn full_name(&self) -> String {
-        self.full_name_string()
-    }
-
-    /// This task's resolved labels, excluding package labels. Package labels
-    /// are available separately through `package.tags`.
-    async fn tags(&self) -> Vec<String> {
-        self.get_tags()
-    }
-
-    async fn script(&self) -> Option<String> {
+    pub(crate) async fn script(&self) -> Option<String> {
         self.package
             .get_script(&self.name)
             .map(|script| script.value.to_string())
@@ -264,13 +242,13 @@ impl RepositoryTask {
 
     /// The command Turbo will execute for this task, including implicit native
     /// tasks and command overrides.
-    async fn command(&self) -> Option<String> {
+    pub(crate) async fn command(&self) -> Option<String> {
         self.resolved_command()
     }
 
     /// The log file this task writes, relative to the repository root. Null
     /// when the task does not cache, since it writes no log file.
-    async fn log_file(&self) -> Option<String> {
+    pub(crate) async fn log_file(&self) -> Option<String> {
         let run = self.package.run();
         let definition = run.task_definition(&self.task_id())?;
         if !definition.cache {
@@ -287,19 +265,19 @@ impl RepositoryTask {
     /// The hash this task contributes to cache lookups, matching the hash
     /// `turbo run --dry=json` reports. Null when the hash waits until
     /// execution, where `hashReason` says why.
-    async fn hash(&self) -> Result<Option<String>, Error> {
+    pub(crate) async fn hash(&self) -> Result<Option<String>, Error> {
         Ok(self.task_hash().await?.hash)
     }
 
     /// Why this task's hash cannot be known until it executes, such as inputs
     /// produced by its dependencies. Null when the hash is known up front.
-    async fn hash_reason(&self) -> Result<Option<String>, Error> {
+    pub(crate) async fn hash_reason(&self) -> Result<Option<String>, Error> {
         Ok(self.task_hash().await?.hash_reason)
     }
 
     /// Environment patterns after resolving task configuration inheritance.
     /// Global patterns are exposed separately by `globalEnvironment`.
-    async fn environment(&self) -> Environment {
+    pub(crate) async fn environment(&self) -> Environment {
         self.package
             .run()
             .task_definition(&self.task_id())
@@ -313,12 +291,11 @@ impl RepositoryTask {
     /// The fully resolved `experimentalCI` configuration for this task from
     /// turbo.json, including Package Configuration overrides. Either a
     /// boolean or an object with arbitrary keys. Null if the key is not set.
-    #[graphql(name = "experimentalCI")]
-    async fn experimental_ci(&self) -> Result<Option<Json<serde_json::Value>>, Error> {
+    pub(crate) async fn experimental_ci(&self) -> Result<Option<serde_json::Value>, Error> {
         self.get_experimental_ci()
     }
 
-    async fn direct_dependents(
+    pub(crate) async fn direct_dependents(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
@@ -330,7 +307,7 @@ impl RepositoryTask {
         )
     }
 
-    async fn direct_dependencies(
+    pub(crate) async fn direct_dependencies(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
@@ -350,7 +327,7 @@ impl RepositoryTask {
         Ok(tasks)
     }
 
-    async fn indirect_dependents(
+    pub(crate) async fn indirect_dependents(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
@@ -375,7 +352,7 @@ impl RepositoryTask {
         )
     }
 
-    async fn indirect_dependencies(
+    pub(crate) async fn indirect_dependencies(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
@@ -398,7 +375,7 @@ impl RepositoryTask {
         )
     }
 
-    async fn all_dependents(
+    pub(crate) async fn all_dependents(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
@@ -410,7 +387,7 @@ impl RepositoryTask {
         )
     }
 
-    async fn all_dependencies(
+    pub(crate) async fn all_dependencies(
         &self,
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {

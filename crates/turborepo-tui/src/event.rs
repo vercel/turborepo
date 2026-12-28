@@ -1,4 +1,3 @@
-use async_graphql::Enum;
 use serde::Serialize;
 use tokio::sync::oneshot;
 pub use turborepo_log::CacheOutcome;
@@ -97,14 +96,14 @@ pub enum StreamScope {
     SelectedTask,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize, Enum)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize)]
 pub enum TaskResult {
     Success,
     Failure,
     CacheHit,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize, Enum)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize)]
 pub enum OutputLogs {
     // Entire task output is persisted after run
     Full,
