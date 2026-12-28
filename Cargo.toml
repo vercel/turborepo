@@ -265,7 +265,10 @@ rand = "0.9.3"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 rayon = "1.10"
 regex = { version = "1.13.0", default-features = false, features = [
-  "perf",
+  "perf-cache",
+  "perf-dfa",
+  "perf-backtrack",
+  "perf-literal",
   "std",
   "unicode-case",
   "unicode-perl",
@@ -302,3 +305,8 @@ zstd = { version = "0.13.3", default-features = false }
 # Schema generation
 schemars = "0.8.16"
 ts-rs = { version = "11.1.0", features = ["serde-compat"] }
+
+[patch.crates-io]
+# Keep regex-automata's one-pass engine and forced inlining out of the CLI binary.
+globset = { path = "third_party/globset" }
+ignore = { path = "third_party/ignore" }

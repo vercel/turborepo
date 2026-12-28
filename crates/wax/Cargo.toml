@@ -41,7 +41,7 @@ thiserror = { workspace = true }
 
   [dependencies.regex]
   default-features = false
-  features = ["perf", "std", "unicode-case"]
+  features = ["perf-cache", "perf-dfa", "perf-backtrack", "perf-literal", "std", "unicode-case"]
   version = "^1.13.0"
 
   [dependencies.regex-syntax]
