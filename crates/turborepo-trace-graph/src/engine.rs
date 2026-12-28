@@ -940,7 +940,19 @@ impl<'g, G: GraphView> Engine<'g, G> {
             // seeded only when it is traced (more than its opaque node); otherwise the
             // linking files of the listed importers are.
             let np = g.package_count() as usize;
-            let mut scope: Vec<Option<usize>> = vec![None; np];
+            enum ScopeSet {
+                Shared(usize),
+                Owned(std::collections::HashSet<u32>),
+            }
+            impl ScopeSet {
+                fn contains(&self, sets: &[std::collections::HashSet<u32>], id: u32) -> bool {
+                    match self {
+                        ScopeSet::Shared(index) => sets[*index].contains(&id),
+                        ScopeSet::Owned(set) => set.contains(&id),
+                    }
+                }
+            }
+            let mut scope: Vec<Option<ScopeSet>> = vec![None; np];
             let mut sets: Vec<std::collections::HashSet<u32>> = Vec::new();
             let mut set_by_ptr: std::collections::HashMap<usize, usize> =
                 std::collections::HashMap::new();
@@ -959,13 +971,17 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 let Some(slot) = scope.get_mut(s.package.0 as usize) else {
                     continue;
                 };
-                *slot = Some(match *slot {
-                    None => idx,
-                    Some(prev) if prev == idx => prev,
-                    Some(prev) => {
-                        let merged = sets[prev].union(&sets[idx]).copied().collect();
-                        sets.push(merged);
-                        sets.len() - 1
+                *slot = Some(match slot.take() {
+                    None => ScopeSet::Shared(idx),
+                    Some(ScopeSet::Shared(prev)) if prev == idx => ScopeSet::Shared(idx),
+                    Some(ScopeSet::Shared(prev)) => {
+                        let mut merged = sets[prev].clone();
+                        merged.extend(sets[idx].iter().copied());
+                        ScopeSet::Owned(merged)
+                    }
+                    Some(ScopeSet::Owned(mut set)) => {
+                        set.extend(sets[idx].iter().copied());
+                        ScopeSet::Owned(set)
                     }
                 });
             }
@@ -979,8 +995,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             }
             let rev = self.reverse();
             for (p, slot) in scope.iter().enumerate() {
-                let Some(idx) = slot else { continue };
-                let importers = &sets[*idx];
+                let Some(importers) = slot else { continue };
                 let package = PackageId(p as u32);
                 let traced = members[p].iter().any(|&n| g.lang(n).is_some());
                 for &n in &members[p] {
@@ -990,7 +1005,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     let (srcs, attrs) = rev.neighbors(n);
                     for (&s, &a) in srcs.iter().zip(attrs) {
                         let s = NodeId(s);
-                        if filter.accepts(a) && importers.contains(&g.package(s).0) {
+                        if filter.accepts(a) && importers.contains(&sets, g.package(s).0) {
                             add(s, &|| Cause::Package { package }, &mut seeds);
                         }
                     }
