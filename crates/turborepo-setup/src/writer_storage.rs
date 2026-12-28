@@ -89,18 +89,41 @@ fn lock_root_in(data: Option<std::path::PathBuf>) -> io::Result<std::path::PathB
         .ok_or_else(|| io::Error::other("cannot locate the user data directory"))
 }
 
-#[cfg(all(unix, not(test)))]
-fn lock_root_candidates() -> Vec<std::path::PathBuf> {
+#[cfg(unix)]
+fn lock_root_candidates_from(
+    data: Option<std::path::PathBuf>,
+    runtime: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(root) = lock_root_in(data_dir()) {
+    if let Ok(root) = lock_root_in(data) {
         candidates.push(root);
     }
-    if let Some(runtime) = runtime_dir() {
+    if let Some(runtime) = runtime {
         candidates.push(runtime.join("turborepo").join("locks"));
     }
     candidates
         .push(Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })));
     candidates
+}
+
+#[cfg(all(unix, not(test)))]
+fn lock_root_candidates() -> Vec<std::path::PathBuf> {
+    lock_root_candidates_from(data_dir(), runtime_dir())
+}
+
+#[cfg(unix)]
+fn lock_store_from_candidates(
+    root: &Path,
+    candidates: &[std::path::PathBuf],
+) -> io::Result<turborepo_tool_install::UserStore> {
+    for candidate in candidates {
+        if let Ok(store) = turborepo_tool_install::UserStore::at(candidate, root) {
+            return Ok(store);
+        }
+    }
+    Err(io::Error::other(
+        "cannot locate a private setup lock directory",
+    ))
 }
 
 #[cfg(unix)]
@@ -112,14 +135,7 @@ fn lock_store(root: &Path) -> io::Result<turborepo_tool_install::UserStore> {
     }
     #[cfg(not(test))]
     {
-        for candidate in lock_root_candidates() {
-            if let Ok(store) = turborepo_tool_install::UserStore::at(&candidate, root) {
-                return Ok(store);
-            }
-        }
-        Err(io::Error::other(
-            "cannot locate a private setup lock directory",
-        ))
+        lock_store_from_candidates(root, &lock_root_candidates())
     }
 }
 
