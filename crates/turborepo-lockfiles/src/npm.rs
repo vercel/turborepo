@@ -1,4 +1,4 @@
-use std::{any::Any, collections::HashMap};
+use std::{any::Any, collections::HashMap, sync::OnceLock};
 
 use semver::Version;
 use serde::{
@@ -13,6 +13,163 @@ use super::{Error, Lockfile, Package};
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 
+/// Install-path nesting depth. Real lockfiles stay far below this.
+const MAX_INSTALL_DEPTH: usize = 256;
+/// Ancestor lookups across one parse or view.
+const MAX_RESOLVE_STEPS: usize = 2_000_000;
+
+fn install_depth(key: &str) -> usize {
+    key.bytes().filter(|b| *b == b'/').count() + usize::from(!key.is_empty())
+}
+
+fn charge_step(steps: &mut usize) -> Result<(), Error> {
+    *steps += 1;
+    if *steps > MAX_RESOLVE_STEPS {
+        return Err(Error::NpmResolveBudget);
+    }
+    Ok(())
+}
+
+/// `(directory containing the package folder, folder name)` of a
+/// `node_modules` key. Scoped names stay one folder (`@scope/name`). The
+/// directory includes the `node_modules` segment (`node_modules/a` →
+/// `("node_modules", "a")`).
+fn package_key_parts(key: &str) -> Option<(&str, &str)> {
+    let prefix = match key.rfind("/node_modules/") {
+        Some(index) => index + 1,
+        None if key.starts_with("node_modules/") => 0,
+        None => return None,
+    };
+    let name = &key[prefix + "node_modules/".len()..];
+    if name.is_empty() {
+        return None;
+    }
+    Some((&key[..prefix + "node_modules".len()], name))
+}
+
+/// Bound aggregate trie construction so a lockfile with many keys cannot
+/// amplify into an unbounded number of small allocations.
+const MAX_TRIE_NODES: usize = 1_000_000;
+
+/// Component trie for npm's walk-up dependency resolution. Directory ids
+/// replace rebuilt `dir/node_modules/name` strings, so a lookup hashes short
+/// path components instead of every full candidate prefix.
+#[derive(Debug)]
+struct Ancestors {
+    parent: Vec<u32>,
+    edge_is_node_modules: Vec<bool>,
+    /// (parent directory id, component) → child directory id.
+    children: HashMap<(u32, String), u32>,
+    /// (`node_modules` directory id, package folder name) → package key.
+    packages: HashMap<(u32, String), String>,
+    too_large: bool,
+}
+
+impl Default for Ancestors {
+    fn default() -> Self {
+        Self {
+            parent: vec![0],
+            edge_is_node_modules: vec![false],
+            children: HashMap::new(),
+            packages: HashMap::new(),
+            too_large: false,
+        }
+    }
+}
+
+impl Ancestors {
+    fn build(packages: &HashMap<String, NpmPackage>) -> Self {
+        let mut index = Self::default();
+        for key in packages.keys() {
+            if index.intern(key).is_none() {
+                break;
+            }
+            if let Some((dir, name)) = package_key_parts(key) {
+                let Some(dir_id) = index.intern(dir) else {
+                    break;
+                };
+                if index.packages.len() >= MAX_TRIE_NODES {
+                    index.too_large = true;
+                    break;
+                }
+                index
+                    .packages
+                    .insert((dir_id, name.to_string()), key.clone());
+            }
+        }
+        index
+    }
+
+    fn intern(&mut self, path: &str) -> Option<u32> {
+        let mut dir = 0;
+        for component in path.split('/') {
+            if component.is_empty() {
+                continue;
+            }
+            let key = (dir, component.to_string());
+            if let Some(&child) = self.children.get(&key) {
+                dir = child;
+                continue;
+            }
+            if self.parent.len() >= MAX_TRIE_NODES {
+                self.too_large = true;
+                return None;
+            }
+            let child = self.parent.len() as u32;
+            self.parent.push(dir);
+            self.edge_is_node_modules.push(component == "node_modules");
+            self.children.entry(key).or_insert(child);
+            dir = child;
+        }
+        Some(dir)
+    }
+
+    fn dir_id(&self, path: &str) -> u32 {
+        let mut dir = 0;
+        for component in path.split('/') {
+            if component.is_empty() {
+                continue;
+            }
+            let Some(&child) = self.children.get(&(dir, component.to_string())) else {
+                return 0;
+            };
+            dir = child;
+        }
+        dir
+    }
+
+    fn package_key(&self, dir: u32, name: &str) -> Option<&str> {
+        let nm_dir = *self.children.get(&(dir, "node_modules".to_string()))?;
+        self.packages
+            .get(&(nm_dir, name.to_string()))
+            .map(String::as_str)
+    }
+
+    /// Every ancestor directory, matching a plain directory walk from `from` up
+    /// to the root.
+    fn lookup_every_ancestor<'a>(
+        &'a self,
+        from: &str,
+        name: &str,
+        steps: &mut usize,
+    ) -> Result<Option<&'a str>, Error> {
+        if self.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
+        let mut dir = self.dir_id(from);
+        loop {
+            charge_step(steps)?;
+            if let Some(key) = self.package_key(dir, name) {
+                return Ok(Some(key));
+            }
+            if dir == 0 {
+                return Ok(None);
+            }
+            dir = self.parent[dir as usize];
+        }
+    }
+}
+
 // we change graph traversal now
 // resolve_package should only be used now for converting initial contents
 // of workspace package.json into a set of node ids
@@ -22,6 +179,8 @@ pub struct NpmLockfile {
     lockfile_version: i32,
     #[serde(default)]
     packages: HashMap<String, NpmPackage>,
+    #[serde(skip)]
+    index: OnceLock<Ancestors>,
     // npm v2 lockfiles carry a top-level legacy `dependencies` tree that
     // duplicates `packages`. Resolution only ever uses `packages`, so instead
     // of materializing a potentially very large redundant tree, we record only
@@ -214,9 +373,11 @@ impl Lockfile for NpmLockfile {
         };
 
         let mut deps = std::collections::BTreeMap::new();
-        let mut buf = String::new();
+        let mut steps = 0usize;
         for name in pkg.dep_keys() {
-            if let Some((resolved_key, version)) = self.find_dep_in_lockfile(key, name, &mut buf)? {
+            if let Some((resolved_key, version)) =
+                self.find_dep_in_lockfile(key, name, &mut steps)?
+            {
                 deps.insert(resolved_key, version);
             }
         }
@@ -284,6 +445,7 @@ impl Lockfile for NpmLockfile {
         Ok(Box::new(Self {
             lockfile_version: self.lockfile_version,
             packages: pruned_packages,
+            index: OnceLock::new(),
             // The pruned lockfile never carries a legacy dependency tree.
             has_legacy_dependencies: false,
             other: self.other.clone(),
@@ -406,10 +568,14 @@ impl NpmLockfile {
         if lockfile.lockfile_version <= 1
             || (lockfile.packages.is_empty() && lockfile.has_legacy_dependencies)
         {
-            Err(Error::UnsupportedNpmVersion)
-        } else {
-            Ok(lockfile)
+            return Err(Error::UnsupportedNpmVersion);
         }
+        for key in lockfile.packages.keys() {
+            if install_depth(key) > MAX_INSTALL_DEPTH {
+                return Err(Error::NpmInstallDepth);
+            }
+        }
+        Ok(lockfile)
     }
 
     fn get_package(&self, package: impl AsRef<str>) -> Result<&NpmPackage, Error> {
@@ -735,48 +901,58 @@ impl NpmLockfile {
     }
 
     /// Resolve a dependency name by walking up the node_modules hierarchy,
-    /// checking each candidate key in the packages map. Uses `buf` to avoid
-    /// allocating a new String for each candidate.
+    /// checking each candidate key in the packages map.
     fn find_dep_in_lockfile(
         &self,
         key: &str,
         dep: &str,
-        buf: &mut String,
+        steps: &mut usize,
     ) -> Result<Option<(String, String)>, Error> {
+        let index = self.index.get_or_init(|| Ancestors::build(&self.packages));
+        if index.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
+        let mut dir = index.dir_id(key);
         // First candidate: nested directly under the current package
-        buf.clear();
-        buf.reserve(key.len() + "/node_modules/".len() + dep.len());
-        buf.push_str(key);
-        buf.push_str("/node_modules/");
-        buf.push_str(dep);
-        if let Some(result) = self.check_package_entry(buf)? {
+        charge_step(steps)?;
+        if let Some(result) = self.check_package_entry(index, dir, dep)? {
             return Ok(Some(result));
         }
 
         // Walk up the node_modules hierarchy
-        let mut curr = Some(key);
-        while let Some(k) = curr {
-            let parent = Self::npm_path_parent(k);
-            buf.clear();
-            if let Some(p) = parent {
-                buf.reserve(p.len() + "node_modules/".len() + dep.len());
-                buf.push_str(p);
-            } else {
-                buf.reserve("node_modules/".len() + dep.len());
+        loop {
+            if dir == 0 {
+                return Ok(None);
             }
-            buf.push_str("node_modules/");
-            buf.push_str(dep);
-
-            if let Some(result) = self.check_package_entry(buf)? {
+            let mut boundary = false;
+            while dir != 0 {
+                charge_step(steps)?;
+                let current = dir as usize;
+                boundary = index.edge_is_node_modules[current];
+                dir = index.parent[current];
+                if boundary {
+                    break;
+                }
+            }
+            charge_step(steps)?;
+            if !boundary {
+                return self.check_package_entry(index, 0, dep);
+            }
+            if let Some(result) = self.check_package_entry(index, dir, dep)? {
                 return Ok(Some(result));
             }
-            curr = parent;
         }
-
-        Ok(None)
     }
 
-    fn check_package_entry(&self, candidate_key: &str) -> Result<Option<(String, String)>, Error> {
+    fn check_package_entry(
+        &self,
+        index: &Ancestors,
+        dir: u32,
+        dep: &str,
+    ) -> Result<Option<(String, String)>, Error> {
+        let Some(candidate_key) = index.package_key(dir, dep) else {
+            return Ok(None);
+        };
         let Some(entry) = self.packages.get(candidate_key) else {
             return Ok(None);
         };
@@ -830,7 +1006,7 @@ impl NpmPackage {
 }
 
 impl NpmLockfile {
-    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+    pub(crate) fn diff_view(&self) -> Result<crate::diff::LockfileView, Error> {
         use crate::diff::{
             LockfileView, ViewDepKind, ViewEdge, ViewFlags, ViewImporter, ViewMeta, ViewPackage,
             ViewPlatform, ViewTarget, normalize_importer_path,
@@ -838,12 +1014,6 @@ impl NpmLockfile {
 
         fn is_importer_key(key: &str) -> bool {
             !(key.starts_with("node_modules/") || key.contains("/node_modules/"))
-        }
-        fn parent_dir(key: &str) -> &str {
-            match key.rfind('/') {
-                Some(i) => &key[..i],
-                None => "",
-            }
         }
         let target_of = |key: &str| -> ViewTarget {
             let Some(entry) = self.packages.get(key) else {
@@ -858,50 +1028,39 @@ impl NpmLockfile {
                 ViewTarget::Package(key.to_string())
             }
         };
-        let resolve = |from: &str, name: &str| -> Option<String> {
-            let mut base = from;
-            loop {
-                let candidate = if base.is_empty() {
-                    format!("node_modules/{name}")
-                } else {
-                    format!("{base}/node_modules/{name}")
-                };
-                if self.packages.contains_key(&candidate) {
-                    return Some(candidate);
+        let index = self.index.get_or_init(|| Ancestors::build(&self.packages));
+        if index.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
+        let mut steps = 0usize;
+        let mut edges_of =
+            |key: &str, entry: &NpmPackage, include_dev: bool| -> Result<Vec<ViewEdge>, Error> {
+                let sections = [
+                    (ViewDepKind::Prod, &entry.dependencies),
+                    (ViewDepKind::Optional, &entry.optional_dependencies),
+                    (ViewDepKind::Peer, &entry.peer_dependencies),
+                    (ViewDepKind::Dev, &entry.dev_dependencies),
+                ];
+                let mut edges = Vec::new();
+                for (kind, deps) in sections {
+                    if kind == ViewDepKind::Dev && !include_dev {
+                        continue;
+                    }
+                    for (name, range) in deps {
+                        let target = match index.lookup_every_ancestor(key, name, &mut steps)? {
+                            Some(found) => target_of(found),
+                            None => ViewTarget::Unresolved(range.clone()),
+                        };
+                        edges.push(ViewEdge {
+                            name: name.clone(),
+                            kind,
+                            target,
+                            specifier: Some(range.clone()),
+                        });
+                    }
                 }
-                if base.is_empty() {
-                    return None;
-                }
-                base = parent_dir(base);
-            }
-        };
-        let edges_of = |key: &str, entry: &NpmPackage, include_dev: bool| -> Vec<ViewEdge> {
-            let sections = [
-                (ViewDepKind::Prod, &entry.dependencies),
-                (ViewDepKind::Optional, &entry.optional_dependencies),
-                (ViewDepKind::Peer, &entry.peer_dependencies),
-                (ViewDepKind::Dev, &entry.dev_dependencies),
-            ];
-            let mut edges = Vec::new();
-            for (kind, deps) in sections {
-                if kind == ViewDepKind::Dev && !include_dev {
-                    continue;
-                }
-                for (name, range) in deps {
-                    let target = match resolve(key, name) {
-                        Some(found) => target_of(&found),
-                        None => ViewTarget::Unresolved(range.clone()),
-                    };
-                    edges.push(ViewEdge {
-                        name: name.clone(),
-                        kind,
-                        target,
-                        specifier: Some(range.clone()),
-                    });
-                }
-            }
-            edges
-        };
+                Ok(edges)
+            };
 
         let mut packages = Vec::new();
         let mut importers = Vec::new();
@@ -910,7 +1069,7 @@ impl NpmLockfile {
                 continue;
             }
             let importer = is_importer_key(key);
-            let dependencies = edges_of(key, entry, importer);
+            let dependencies = edges_of(key, entry, importer)?;
             if importer {
                 let mut imp = ViewImporter::new(key);
                 imp.name = entry.name.clone();
@@ -959,7 +1118,12 @@ impl NpmLockfile {
             };
             packages.push(pkg);
         }
-        LockfileView::from_parts(packages, importers, Default::default(), ViewMeta::default())
+        Ok(LockfileView::from_parts(
+            packages,
+            importers,
+            Default::default(),
+            ViewMeta::default(),
+        ))
     }
 }
 
@@ -2410,5 +2574,88 @@ mod test {
             "pruned lockfile grew to {} entries for depth {depth}",
             reparsed.packages.len()
         );
+    }
+
+    #[test]
+    fn scoped_package_with_node_modules_suffix_in_scope_resolves() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"dependencies": {"@acme-node_modules/utils": "1.0.0"}},
+                "node_modules/@acme-node_modules/utils": {"version": "1.0.0"},
+                "packages/app": {"dependencies": {"@acme-node_modules/utils": "1.0.0"}},
+                "packages/app/node_modules/@acme-node_modules/utils": {"version": "2.0.0"}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let root = lockfile.all_dependencies("").unwrap().unwrap();
+        assert_eq!(
+            root.get("node_modules/@acme-node_modules/utils")
+                .map(String::as_str),
+            Some("1.0.0")
+        );
+        let app = lockfile.all_dependencies("packages/app").unwrap().unwrap();
+        assert_eq!(
+            app.get("packages/app/node_modules/@acme-node_modules/utils")
+                .map(String::as_str),
+            Some("2.0.0")
+        );
+
+        let view = crate::view(&lockfile).unwrap();
+        let root = view
+            .importers()
+            .iter()
+            .find(|importer| importer.path == ".")
+            .unwrap();
+        assert_eq!(root.dependencies.len(), 1);
+        assert_eq!(
+            root.dependencies[0].target,
+            crate::diff::ViewTarget::Package("node_modules/@acme-node_modules/utils".into())
+        );
+        let app = view
+            .importers()
+            .iter()
+            .find(|importer| importer.path == "packages/app")
+            .unwrap();
+        assert_eq!(app.dependencies.len(), 1);
+        assert_eq!(
+            app.dependencies[0].target,
+            crate::diff::ViewTarget::Package(
+                "packages/app/node_modules/@acme-node_modules/utils".into()
+            )
+        );
+    }
+
+    // Regression test for security finding 512.
+    #[test]
+    fn install_path_beyond_depth_limit_is_rejected() {
+        let key = vec!["a"; MAX_INSTALL_DEPTH + 1].join("/");
+        let mut packages = serde_json::Map::new();
+        packages.insert(String::new(), serde_json::json!({}));
+        packages.insert(key, serde_json::json!({"version": "1.0.0"}));
+        let json = serde_json::json!({"lockfileVersion": 3, "packages": packages});
+        let error = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap_err();
+        assert!(matches!(error, Error::NpmInstallDepth));
+    }
+
+    // Regression test for security finding 512.
+    #[test]
+    fn deep_install_path_with_many_unresolved_deps_hits_resolution_budget() {
+        let key = vec!["node_modules/a"; MAX_INSTALL_DEPTH / 2].join("/");
+        let mut deps = serde_json::Map::new();
+        for i in 0..8_000 {
+            deps.insert(format!("missing-{i}"), serde_json::json!("1.0.0"));
+        }
+        let mut packages = serde_json::Map::new();
+        packages.insert(String::new(), serde_json::json!({}));
+        packages.insert(key.clone(), serde_json::json!({"dependencies": deps}));
+        let json = serde_json::json!({"lockfileVersion": 3, "packages": packages});
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(matches!(lockfile.diff_view(), Err(Error::NpmResolveBudget)));
+        assert!(matches!(
+            lockfile.all_dependencies(&key),
+            Err(Error::NpmResolveBudget)
+        ));
     }
 }

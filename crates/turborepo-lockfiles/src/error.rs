@@ -16,6 +16,10 @@ pub enum Error {
     Yaml(#[from] serde_yaml_ng::Error),
     #[error("Turborepo doesn't support npm lockfiles without a 'packages' field")]
     UnsupportedNpmVersion,
+    #[error("npm lockfile install path exceeds depth limit")]
+    NpmInstallDepth,
+    #[error("npm lockfile dependency resolution exceeded work budget")]
+    NpmResolveBudget,
     #[error("Unsupported bun lockfile version: {0}")]
     UnsupportedBunVersion(i32),
     #[error(transparent)]

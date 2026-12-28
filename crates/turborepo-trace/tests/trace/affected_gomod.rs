@@ -217,6 +217,20 @@ fn a_go_sum_change_alone_selects_the_tests_of_its_module() {
     // The hash of a directly imported module.
     r.edit("svc/flags/go.sum", "ASSERTZIPHASH0", "ASSERTZIPHASH1");
     assert_eq!(r.selected(), [HANDLER]);
+    // Without a base revision the change stays scoped to its module too.
+    let mut no_base: Vec<String> = r
+        .harness(&[
+            "affected",
+            "--tests",
+            "gotest",
+            "--changed",
+            "svc/flags/go.sum",
+        ])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    no_base.sort();
+    assert_eq!(no_base, [HANDLER]);
     r.reset();
     // The same lines in another order change no build.
     let sum = r.read("svc/ingest/go.sum");
