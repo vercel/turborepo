@@ -1326,6 +1326,9 @@ fn pattern_suffixes_after_prefix(pattern: &str, prefix: &str) -> Vec<String> {
 
 /// Whether a resolved inclusion glob could match some path below `dir`.
 fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
+    if pattern.contains('[') || pattern.contains(']') || pattern.contains('\\') {
+        return true;
+    }
     let normalized = globwalk::fix_glob_pattern(pattern);
     if normalized.contains('[') || normalized.contains(']') || normalized.contains('\\') {
         return true;
