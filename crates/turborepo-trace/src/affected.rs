@@ -1293,6 +1293,9 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     for p in &fx.packages {
         cs.push_scoped(p.package, p.importers.clone());
     }
+    for p in &fx.unscoped_packages {
+        cs.push_package(*p);
+    }
     // Directories the change made or removed: no file of the diff names them, and a
     // lookup that asked for one by name has another answer (crate::dirchange). Of
     // every change: a file that a rule above took out of the change set is
