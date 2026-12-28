@@ -17,7 +17,6 @@ workspacesCli
   .description("Tools for working with package manager workspaces")
   .version(cliPkg.version, "-v, --version", "output the current version");
 
-// convert
 workspacesCli
   .command("convert")
   .description("Convert project between workspace managers")
@@ -41,7 +40,6 @@ workspacesCli
   )
   .action(convert);
 
-// summary
 workspacesCli
   .command("summary")
   .description("Display a summary of the specified project")

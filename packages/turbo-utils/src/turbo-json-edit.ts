@@ -2,15 +2,6 @@ import { editTurboJson as editTurboJsonDocument } from "@turbo/repository";
 import type { JsonEditKind } from "@turbo/repository";
 import type { TurboJson, TurboJsonEdit } from "./turbo-json";
 
-/**
- * Apply `edits` to the text of a config file that was read with
- * `readTurboJson`, and return the new text with the comments and the
- * formatting of everything the edits did not touch kept as they were.
- *
- * The document rewrite runs in Rust through `@turbo/repository`. Edits apply
- * in order, each to the text the one before it produced. An edit that cannot
- * apply throws rather than leaving the file half edited.
- */
 export function editTurboJson(
   file: TurboJson<unknown>,
   edits: ReadonlyArray<TurboJsonEdit>

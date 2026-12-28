@@ -3,7 +3,6 @@ import path from "node:path";
 import { describe, test, expect, beforeEach, jest } from "@jest/globals";
 import { searchUp } from "../src/search-up";
 
-// Mock fs module
 jest.mock("node:fs");
 const mockFs = fs as jest.Mocked<typeof fs>;
 
@@ -13,7 +12,6 @@ describe("searchUp", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Mock path.parse to return consistent root
     jest.spyOn(path, "parse").mockImplementation((pathString: string) => ({
       root: mockRoot,
       dir: path.dirname(pathString),

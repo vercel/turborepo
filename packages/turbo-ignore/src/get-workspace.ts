@@ -7,13 +7,11 @@ import type { TurboIgnoreOptions } from "./types";
 export function getWorkspace(args: TurboIgnoreOptions): string | null {
   const { directory = process.cwd(), workspace } = args;
 
-  // if the workspace is provided via args, use that
   if (workspace) {
     info(`Using "${workspace}" as workspace from arguments`);
     return workspace;
   }
 
-  // otherwise, try and infer it from a package.json in the current directory
   const packageJsonPath = path.join(directory, "package.json");
   try {
     const raw = fs.readFileSync(packageJsonPath, "utf8");
