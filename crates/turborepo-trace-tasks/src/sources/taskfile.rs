@@ -134,18 +134,12 @@ pub const UNKNOWN: &str = "${__TASKFILE_UNKNOWN}";
 /// statically (`sh:` variables).
 pub type Vars = BTreeMap<String, Option<String>>;
 
-/// Per-value cap for one cloned or appended template value.
 const VALUE_CAP: usize = 64 * 1024;
-/// Aggregate expanded bytes across root, include, and task variables.
 const TOTAL_CAP: usize = 8 * 1024 * 1024;
-/// Include loads in one discovery, including the root file.
 const VISIT_CAP: u32 = 512;
-/// Parsed Taskfile bytes retained in one discovery.
 const PARSED_CAP: usize = 8 * 1024 * 1024;
-/// Tasks and aliases emitted in one discovery.
 const TASK_CAP: u32 = 2_048;
 
-/// Shared expansion and include budget for one discovery.
 struct ExpandBound {
     bytes: Cell<usize>,
     visits: Cell<u32>,
@@ -193,8 +187,6 @@ impl ExpandBound {
         self.exhausted.set(true);
     }
 
-    /// Charges `n` before a clone or append. Over-budget values are not
-    /// materialized.
     fn admit(&self, n: usize) -> bool {
         if self.exhausted() {
             return false;
@@ -265,8 +257,6 @@ pub fn expand_template(s: &str, vars: &Vars) -> (String, bool) {
     expand_bounded(s, vars, &ExpandBound::new())
 }
 
-/// Like [`expand_template`], charging `bound`. Stops without materializing the
-/// string once the budget is exhausted.
 fn expand_bounded(s: &str, vars: &Vars, bound: &ExpandBound) -> (String, bool) {
     if s.len() > bound.value_cap || bound.exhausted() {
         bound.note();
@@ -356,7 +346,6 @@ fn eval_action(inner: &str, vars: &Vars, bound: &ExpandBound) -> Option<String> 
         };
     }
     if let Some(rest) = head.strip_prefix("default ") {
-        // `default "x" .VAR`
         let rest = rest.trim();
         let end = rest.get(1..)?.find(['"', '`'])?;
         let (d, var) = (&rest[..end + 2], rest[end + 2..].trim());
@@ -370,7 +359,6 @@ fn eval_action(inner: &str, vars: &Vars, bound: &ExpandBound) -> Option<String> 
     None
 }
 
-/// Clones values that still fit `bound`. Over-budget values become unknown.
 fn clone_vars_map(env: &BTreeMap<String, String>, bound: &ExpandBound) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in env {
@@ -394,7 +382,6 @@ fn clone_vars(base: &Vars, bound: &ExpandBound) -> Vars {
     out
 }
 
-/// Evaluates a `vars:` map on top of `base` (later entries see earlier ones).
 fn eval_vars(map: Option<&Value>, base: &Vars, bound: &ExpandBound) -> Vars {
     let mut vars = clone_vars(base, bound);
     let Some(Value::Object(m)) = map else {
@@ -431,8 +418,6 @@ fn eval_vars(map: Option<&Value>, base: &Vars, bound: &ExpandBound) -> Vars {
     vars
 }
 
-/// Static environment from an `env:` map (values with unknown parts are
-/// dropped).
 fn eval_env(
     map: Option<&Value>,
     vars: &Vars,
@@ -518,7 +503,6 @@ impl Loader<'_> {
         TaskId::other("taskfile", format!("{}:{name}", self.rel_root))
     }
 
-    /// The full name of a `task:` reference made from namespace `ns`.
     fn ref_name(ns: &str, name: &str) -> String {
         if let Some(n) = name.strip_prefix(':') {
             n.to_string()
@@ -544,9 +528,6 @@ impl Loader<'_> {
         }
     }
 
-    /// Parsed document, cached so a repeated include is not parsed again.
-    /// `None` is unreadable. Budget exhaustion is [`ExpandBound::exhausted`]
-    /// and does not cache a fake document.
     fn document(&mut self, file: &Path) -> Option<Arc<Value>> {
         if let Some(hit) = self.docs.get(file) {
             return Some(Arc::clone(hit));
@@ -623,7 +604,6 @@ impl Loader<'_> {
             .iter()
             .map(|d| fsx::join(&tf_dir, &self.expand(d, &vars).0))
             .collect();
-        // Includes.
         if let Some(Value::Object(incs)) = doc.get("includes") {
             for (name, spec) in incs {
                 let (path, dir, flatten, inc_vars) = match spec {
@@ -663,7 +643,7 @@ impl Loader<'_> {
                 };
                 let sub_vars = eval_vars(inc_vars, &vars, &self.bound);
                 if !self.fs.is_file(&p) {
-                    continue; // `optional: true`, or a missing include (task fails).
+                    continue;
                 }
                 if self.bound.exhausted() {
                     break;
@@ -725,7 +705,6 @@ impl Loader<'_> {
             for d in str_list(def.get("dotenv")) {
                 spec.input(fsx::join(&cwd, &self.expand(&d, &tvars).0));
             }
-            // Declared inputs and outputs.
             let mut excludes = Vec::new();
             for s in list(def.get("sources")) {
                 match s {
@@ -850,7 +829,6 @@ impl Loader<'_> {
         }
     }
 
-    /// One `cmds` entry.
     fn cmd(
         &self,
         c: &Value,
@@ -1033,8 +1011,6 @@ impl Recognizer for TaskCli {
         };
         out.config(file.clone());
         let dir = repo_rel(cx.repo_root, file.parent().unwrap_or(cx.repo_root));
-        // Positionals up to `--` (the rest are CLI_ARGS); `VAR=x` positionals are
-        // variables.
         let after_dash = cmd
             .args()
             .position(|w| w == "--")

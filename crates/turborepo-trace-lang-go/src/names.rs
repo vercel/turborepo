@@ -115,19 +115,12 @@ use crate::{
     temp::TempRoots,
 };
 
-/// Longest literal kept.
 const MAX_STRING: usize = 8192;
 
-/// Bytes of source name scanning will walk. Larger files are not scanned token
-/// by token: they name every path (`Names::overflow`), the same conservative
-/// result as an anchor follow that hits its step budget.
 const MAX_SCAN_BYTES: usize = 4 << 20;
 
-/// Significant tokens one scan will visit. Past this the scan stops and the
-/// file names every path.
 const MAX_SCAN_TOKENS: usize = 250_000;
 
-/// Largest value of [`Strings::parents`].
 const MAX_PARENTS: u32 = 64;
 
 /// One string literal.
@@ -164,8 +157,6 @@ pub struct Strings {
     pub dir_in_loop: bool,
 }
 
-/// Functions whose string arguments are pieces of a path (matched by name on
-/// any receiver).
 fn path_fn(name: &[u8]) -> bool {
     matches!(
         name,
@@ -211,26 +202,16 @@ fn path_fn(name: &[u8]) -> bool {
     )
 }
 
-/// Functions whose string arguments are messages: the text goes to the test
-/// log, the standard streams or an error value, never into a path.
 pub(crate) fn message_fn(name: &[u8], receiver: Option<&[u8]>) -> bool {
     match name {
         b"Fatalf" | b"Fatal" | b"Errorf" | b"Logf" | b"Skipf" | b"Panicf" | b"Printf"
         | b"Println" | b"Print" | b"panic" => true,
-        // `t.Error`, `t.Log`, `t.Skip`: only on a receiver (a function called `Error` on its
-        // own is something else), and `errors.New`.
         b"Error" | b"Log" | b"Skip" => receiver.is_some(),
         b"New" => receiver == Some(b"errors"),
         _ => false,
     }
 }
 
-/// Functions of `strings` and `bytes` whose arguments after the first only test
-/// or cut the first: the result is a truth value, a position, or a part of the
-/// first argument, never text that contains the other arguments.
-/// `strings.TrimSuffix(dir, "/src")` does not make `src` a piece of a path.
-/// (`Replace` and `Join` are not in the list: their arguments end
-/// up in the result.)
 fn probe_fn(name: &[u8], receiver: Option<&[u8]>) -> bool {
     matches!(receiver, Some(b"strings" | b"bytes"))
         && matches!(
@@ -279,7 +260,6 @@ pub fn literal_file_path(s: &str) -> bool {
     for seg in s.split('/') {
         match seg {
             "" => {}
-            // A dot segment after a name: not a plain path down to a file.
             "." | ".." => last = "",
             seg if plain(seg) => last = seg,
             _ => return false,
@@ -294,7 +274,6 @@ pub fn literal_file_path(s: &str) -> bool {
     })
 }
 
-/// Replaces the verbs of a format string by [`HOLE`] (`%%` is a literal `%`).
 fn verbs_to_holes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
@@ -308,7 +287,6 @@ fn verbs_to_holes(s: &str) -> String {
             out.push('%');
             continue;
         }
-        // Flags, width, precision, argument index, then the verb.
         while let Some(&n) = it.peek() {
             if matches!(n, '+' | '-' | '#' | ' ' | '0'..='9' | '.' | '*' | '[' | ']') {
                 it.next();
@@ -324,31 +302,17 @@ fn verbs_to_holes(s: &str) -> String {
     out
 }
 
-/// An open bracket.
 #[derive(Copy, Clone, Default)]
 struct Group {
-    /// `(` of a path function.
     path: bool,
-    /// `(` of a message function.
     message: bool,
-    /// `(` of a function whose name ends in `f` (a format string follows).
     format: bool,
-    /// `(` of a path function whose first argument is rooted in a temporary
-    /// directory.
     temp: bool,
-    /// `(` of a `strings` / `bytes` function that tests or cuts its first
-    /// argument with the others ([`probe_fn`]).
     probe: bool,
-    /// Commas seen directly in the group: the index of the current argument.
     commas: u32,
-    /// The last literal collected directly in this group: its token (an index
-    /// into the significant tokens) and its place in [`Strings::literals`].
     last: Option<(usize, usize)>,
 }
 
-/// The variables that hold the caller file: the second target of every
-/// `pc, file, line, ok := runtime.Caller(…)`, indexed by variable name,
-/// declaration token, and `Caller` token (indices into `sig`).
 #[derive(Default)]
 struct CallerFiles<'s> {
     names: std::collections::HashSet<&'s [u8]>,
@@ -367,7 +331,6 @@ fn caller_files<'s>(src: &'s [u8], toks: &[Tok], sig: &[usize]) -> CallerFiles<'
         {
             continue;
         }
-        // Targets, right to left, from before `=` or `:=`.
         let mut j = k - 3;
         if j > 0 && tok(j - 1).is_punct(src, b':') {
             j -= 1;
@@ -394,15 +357,6 @@ fn caller_files<'s>(src: &'s [u8], toks: &[Tok], sig: &[usize]) -> CallerFiles<'
     out
 }
 
-/// Whether the call whose `(` is the significant token `open` is a literal path
-/// from the file's own location: `filepath.Join(filepath.Dir(<caller file>),
-/// "lit", "lit", …)` with only string literals after the first argument, which
-/// together are a path to a file ([`literal_file_path`]). Returns the closing
-/// parenthesis.
-///
-/// Such a call is a reference to exactly that path (the extractor evaluates
-/// it), not a use of the location as a base for something unknown: its `..` and
-/// its `Dir` move nothing else.
 fn location_literal(
     src: &[u8],
     toks: &[Tok],
@@ -413,7 +367,6 @@ fn location_literal(
     let tok = |k: usize| sig.get(k).map(|&i| toks[i]);
     let punct = |k: usize, c: u8| tok(k).is_some_and(|t| t.is_punct(src, c));
     let word = |k: usize, w: &[u8]| tok(k).is_some_and(|t| t.is_ident(src, w));
-    // `filepath . Dir ( file )`
     if !((word(open + 1, b"filepath") || word(open + 1, b"path"))
         && punct(open + 2, b'.')
         && word(open + 3, b"Dir")
@@ -446,7 +399,6 @@ fn location_literal(
 /// `Chdir` is not a call.
 pub fn chdir_calls(src: &[u8]) -> Vec<turborepo_trace_core::Span> {
     if src.len() > MAX_SCAN_BYTES {
-        // A call may be present; dropping it would hide a working-directory change.
         return vec![turborepo_trace_core::Span::DUMMY];
     }
     if memchr::memmem::find(src, b"Chdir").is_none() {
@@ -456,9 +408,7 @@ pub fn chdir_calls(src: &[u8]) -> Vec<turborepo_trace_core::Span> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !toks[i].is_comment()).collect();
     let roots = TempRoots::possible(src).then(|| TempRoots::of(src, &toks));
     let tok = |k: usize| toks[sig[k]];
-    // The opening parenthesis of each closing one, found once for the file.
     let mut opens: Option<Vec<Option<usize>>> = None;
-    // Per open brace: whether it is an interface type's.
     let mut braces: Vec<bool> = Vec::new();
     let mut out = Vec::new();
     for k in 0..sig.len() {
@@ -472,11 +422,9 @@ pub fn chdir_calls(src: &[u8]) -> Vec<turborepo_trace_core::Span> {
         {
             continue;
         }
-        // A method of an interface type declares it too.
         if braces.last() == Some(&true) {
             continue;
         }
-        // `func Chdir(` and `func (r T) Chdir(` declare it.
         let declared = k > 0
             && (tok(k - 1).is_ident(src, b"func")
                 || (tok(k - 1).is_punct(src, b')') && {
@@ -513,11 +461,6 @@ pub fn strings(src: &[u8]) -> Strings {
     scan(src, None)
 }
 
-/// The facts of `src`. With `followed` (the file's location was followed,
-/// [`crate::anchors`]) the parent steps that are part of its entries are not
-/// counted again: the `filepath.Dir` calls it evaluated, and the `..` of the
-/// literals it joined, of which only what follows the last parent step is kept
-/// as a string.
 fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     if src.len() > MAX_SCAN_BYTES {
         return Strings {
@@ -529,7 +472,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     }
     let (toks, _) = tokenize(src);
     let mut out = Strings::default();
-    // The literals that are part of a followed path.
     let mut joined_at: Vec<usize> = Vec::new();
     let part = |offsets: &[u32], at: usize| offsets.binary_search(&(at as u32)).is_ok();
     let sig: Vec<usize> = (0..toks.len())
@@ -548,13 +490,9 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     } else {
         CallerFiles::default()
     };
-    // The closing parenthesis of the literal location path the scan is inside of.
     let mut literal_until: Option<usize> = None;
     let mut groups: Vec<Group> = Vec::new();
-    // The names `path/filepath` and `path` are imported as, and whether one of them
-    // is imported into the file's scope (`import . "path/filepath"`).
     let (pkgs, dot_pkg) = path_packages(src, &toks, &sig);
-    // The counted parent steps: the significant token of each `Dir` / `Split`.
     let mut steps: Vec<usize> = Vec::new();
     let mut line = 1u32;
     let mut line_at = 0usize;
@@ -569,7 +507,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
         let here = k;
         let prev = |n: usize| here.checked_sub(n).map(|p| toks[sig[p]]);
         let next = |n: usize| sig.get(here + n).map(|&i| toks[i]);
-        // Import declarations are references already.
         if t.is_ident(src, b"import") && !prev(1).is_some_and(|p| p.is_punct(src, b'.')) {
             k += 1;
             if next(1).is_some_and(|n| n.is_punct(src, b'(')) {
@@ -596,7 +533,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                         .map(|p| p.text(src));
                     let name = callee.map(|c| c.text(src)).unwrap_or(b"");
                     let path = callee.is_some() && path_fn(name);
-                    // The first argument is a temp root name or a `TempDir()` call.
                     let temp = path
                         && roots
                             .as_ref()
@@ -617,8 +553,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                 b'{' | b'[' => groups.push(Group::default()),
                 b')' | b']' | b'}' => {
                     let g = groups.pop();
-                    // The literal location path is complete: it names what is below its
-                    // parent steps, which are not parent steps of anything else.
                     if literal_until == Some(here)
                         && let Some((_, slot)) = g.and_then(|g| g.last)
                     {
@@ -645,7 +579,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                 };
                 let name = t.text(src);
                 match name {
-                    // A call whose file is not bound to a variable is the use itself.
                     b"Caller" if after(b"runtime") && !files.callers.contains(&here) => {
                         out.location.get_or_insert(line);
                     }
@@ -655,7 +588,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                     b"Chdir" if next(1).is_some_and(|n| n.is_punct(src, b'(')) => {
                         out.chdir = true;
                     }
-                    // `filepath.Split` gives the directory too.
                     b"Dir" | b"Split"
                         if !in_literal
                             && next(1).is_some_and(|n| n.is_punct(src, b'('))
@@ -670,8 +602,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                         out.parents = (out.parents + 1).min(MAX_PARENTS);
                         steps.push(here);
                     }
-                    // A use of the caller file outside a literal path from it (and not its
-                    // declaration, a field or a method of that name).
                     _ if !in_literal
                         && files.names.contains(name)
                         && !files.decls.contains(&here)
@@ -696,9 +626,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                     } else {
                         v.into_owned()
                     };
-                    // Consecutive literal arguments of a path function are consecutive
-                    // segments of one path: `Join(dir, "src", "routes.ts")` names
-                    // `src/routes.ts`, not everything below a directory called `src`.
                     let joined = g.path
                         && here >= 2
                         && prev(1).is_some_and(|p| p.is_punct(src, b','))
@@ -745,9 +672,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     out
 }
 
-/// The names the file imports `path/filepath` and `path` as (`filepath`,
-/// `path`, or an alias: `fp "path/filepath"`), and whether one of them is
-/// imported into the file's scope (`import . "path/filepath"`).
 fn path_packages<'s>(
     src: &'s [u8],
     toks: &[Tok],
@@ -791,20 +715,8 @@ fn path_packages<'s>(
     (names, dot)
 }
 
-/// The tokens [`steps_repeat`] looks back through the type arguments of an
-/// instantiated type in a loop's clauses (`[]T[A, B]{`).
 const MAX_TYPE_ARGUMENTS: usize = 64;
 
-/// Whether one of the counted parent steps of a file (`steps`: the significant
-/// tokens of the `Dir` / `Split` calls) can run more than once, so that their
-/// number does not bound how far a path climbs. A step is taken to run once
-/// only where that is plain from the file: at package level, or directly in
-/// the body of a function that the test framework calls once and no code of
-/// the file calls (`TestX`, `BenchmarkX`, `FuzzX`, `ExampleX`, `TestMain`,
-/// `init`, `main`), outside every loop (its clauses too) and every function
-/// literal, in a file without `goto`. Any other step can repeat: in a loop, in
-/// a function literal (a closure called in a loop), in a helper (called from
-/// a loop, recursively, more than once, or from another file).
 fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> bool {
     if steps.is_empty() {
         return false;
@@ -816,7 +728,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Frame {
         Plain,
-        /// The braces of a `struct` or `interface` type.
         Type,
         Loop,
         Literal,
@@ -835,23 +746,16 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
         }
     };
     let mut frames: Vec<Frame> = Vec::new();
-    // Depths of the `for` statements whose body is still to come, and of the
-    // function literals (or types) whose body is still to come.
     let mut for_at: Vec<usize> = Vec::new();
     let mut literal_at: Vec<usize> = Vec::new();
-    // A top-level function whose body is still to come, and the one whose body
-    // the scan is in.
     let mut declared: Option<&[u8]> = None;
     let mut current: Option<&[u8]> = None;
-    // The last brace closed was a type's.
     let mut closed_type = false;
-    // How often each identifier is in the file, counted once.
     let mut uses: Option<std::collections::HashMap<&[u8], u32>> = None;
     let mut next_step = 0usize;
     for k in 0..sig.len() {
         let t = tok(k);
         let depth = frames.len();
-        // A signature without a body ends its line.
         if newline_before(k) {
             if literal_at.last() == Some(&depth) {
                 literal_at.pop();
@@ -891,7 +795,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
             Kind::Ident if !prev(1).is_some_and(|p| p.is_punct(src, b'.')) => match t.text(src) {
                 b"for" => for_at.push(depth),
                 b"func" if depth == 0 => {
-                    // `func Name(`, `func (r T) Name(`, `func Name[T any](`.
                     let mut j = k + 1;
                     if j < sig.len() && tok(j).is_punct(src, b'(') {
                         let mut open = 0i32;
@@ -922,11 +825,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
                     let type_brace = prev(1).is_some_and(|p| {
                         p.is_ident(src, b"struct") || p.is_ident(src, b"interface")
                     });
-                    // A composite literal in a loop's clauses: `[]T{`, `[]*T{`, `[]pkg.T{`,
-                    // `map[K]V{`, `[]struct{ … }{`. A type name alone before the brace
-                    // would need parentheses there, so another brace is the body.
-                    // A type name `n` tokens back, after the brackets of a slice, an array
-                    // or a map: `]T`, `]*T`, `]pkg.T`.
                     let element = |n: usize| {
                         prev(n).is_some_and(|p| p.kind == Kind::Ident) && {
                             let mut j = n + 1;
@@ -941,8 +839,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
                             prev(j).is_some_and(|p| p.is_punct(src, b']'))
                         }
                     };
-                    // An instantiated type name, `]T[A, B]`: the name before the type
-                    // arguments. Arguments that go on for longer are taken for a type.
                     let instantiated = || {
                         let mut open = 0i32;
                         for j in 1..=MAX_TYPE_ARGUMENTS {
@@ -992,8 +888,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
                         current = None;
                     }
                     let depth = frames.len();
-                    // (Both lists are in the order of their depths: the deeper ones are
-                    // at the end.)
                     while for_at.last().is_some_and(|&d| d > depth) {
                         for_at.pop();
                     }
@@ -1009,30 +903,6 @@ fn steps_repeat(src: &[u8], toks: &[Tok], sig: &[usize], steps: &[usize]) -> boo
     false
 }
 
-/// Adds the names of the literal `l` to `c`, as
-/// [`Collector::string`](turborepo_trace_core::names::Collector::string)
-/// does, with what a string that climbs says about where it goes.
-///
-/// A relative path in Go is relative to the working directory of the process
-/// (`go test` runs a package's tests in the package directory). A string that
-/// climbs (`"../../shared/a.json"`, consecutive literal arguments of
-/// `filepath.Join` merged) names its rest `R` at the directories `1..=k` above
-/// the working directory, and below it when it is joined onto a deeper base
-/// (`filepath.Join("a/b", "../../../x")`): the name is marked with that `k`
-/// ([`Name::climbs_from_cwd`](turborepo_trace_core::names::Name::climbs_from_cwd)).
-/// `k` is the string's own climb plus every other parent step the file has
-/// (`raise`: its other `..` segments and its `filepath.Dir` calls), which can
-/// raise the base the string is joined onto.
-///
-/// A string whose rest is not its name keeps the plain climbing mark (its shape
-/// names anywhere): one with a named segment left before a later parent step
-/// (`"../a/b/../c"` is `c` by shape, `a/c` by place) or a hole before its name
-/// (`"../%s/data"`). So does every climbing string of a file whose base can
-/// climb further than its parent steps say (`plain`: it changes its working
-/// directory, or calls `filepath.Dir` in a loop). A string that only climbs
-/// (`"../.."`) can be the base of another one: it marks the file
-/// ([`Names::moves_base`](turborepo_trace_core::names::Names::moves_base)), and
-/// the query then keeps the plain mark for the whole package.
 fn collect(c: &mut turborepo_trace_core::names::Collector, l: &Literal, raise: u32, plain: bool) {
     use turborepo_trace_core::names::{MAX_STRING, MAX_UPS, climb_of, separates, ups_of, words};
     if l.value.len() > MAX_STRING {
@@ -1062,8 +932,6 @@ fn collect(c: &mut turborepo_trace_core::names::Collector, l: &Literal, raise: u
     }
 }
 
-/// The parent steps of the strings of `literals` (`..` segments of the words
-/// [`collect`] looks at).
 fn dots(literals: &[Literal]) -> u32 {
     use turborepo_trace_core::names::{MAX_STRING, ups_of, words};
     literals
@@ -1121,24 +989,15 @@ pub fn names_with(src: &[u8], test_file: bool, follow: bool) -> turborepo_trace_
         followed = Some(f);
     }
     let mut c = Collector::new();
-    // Every parent step of the file, for the strings that climb: each one's own
-    // steps are taken off again.
     let raise = dots(&s.literals).saturating_add(s.parents);
     for l in &s.literals {
         collect(&mut c, l, raise, s.chdir || s.dir_in_loop);
     }
-    // What can be the base of a climbing string of another file of the package, and
-    // climb further than that file's parent steps say: a `Chdir`, a `filepath.Dir`
-    // loop, the file's own location followed above its directory
-    // (`filepath.Join(filepath.Dir(file), "..", "..")`; those parent steps are no
-    // string of the file).
     c.names.moves_base |= s.chdir
         || s.dir_in_loop
         || followed
             .as_ref()
             .is_some_and(|f| f.entries.iter().any(|a| a.rel.starts_with("..")));
-    // A call that changes the working directory (not into a temporary directory):
-    // the relative paths of the directory's files can go anywhere.
     c.names.chdir = s.chdir && !chdir_calls(src).is_empty();
     let mut names = c.finish();
     names.ups = (names.ups + s.parents).min(MAX_UPS);
@@ -1224,8 +1083,6 @@ func load(dir string) {
                 ("raw/text.txt".to_owned(), false),
             ]
         );
-        // Consecutive literal arguments of a path function are one path; an argument
-        // that is not a literal ends the run.
         assert_eq!(
             lits(
                 "package p\nvar a = filepath.Join(root, \"src\", \"routes.ts\")\nvar b = \
@@ -1259,8 +1116,6 @@ func load(dir string) {
         );
     }
 
-    /// The names of `src` (a test file) by shape: whether the plain climbing
-    /// mark is set and how far they climb from the working directory.
     fn climbing(src: &str) -> Vec<(String, bool, u32)> {
         names(src.as_bytes(), true)
             .names
@@ -1273,14 +1128,10 @@ func load(dir string) {
     fn strings_that_climb_are_marked_with_how_far_they_climb() {
         let own = |s: &str, k: u32| (s.to_owned(), false, k);
         let free = |s: &str| (s.to_owned(), true, 0);
-        // A literal that climbs four directories to a file.
         assert_eq!(
             climbing("package p\nvar a, _ = os.ReadFile(\"../../../../package.json\")\n"),
             [own("package.json", 4)]
         );
-        // Consecutive literal arguments of `Join` are one string; a base below the
-        // working directory spelled in the same call takes steps back. Each string
-        // can also climb by the file's other parent steps.
         assert_eq!(
             climbing(
                 "package p\nvar a = filepath.Join(\"..\", \"..\", \"shared\", name)\nvar b = \
@@ -1288,7 +1139,6 @@ func load(dir string) {
             ),
             [own("shared", 5), own("x/y.json", 3)]
         );
-        // A base in a variable: the string climbs as far as it says.
         assert_eq!(
             climbing(
                 "package p\nvar a = filepath.Join(dir, \"../../../x/y.json\")\nvar dir = \
@@ -1296,12 +1146,10 @@ func load(dir string) {
             ),
             [own("x/y.json", 3), own("testdata/golden", 0)]
         );
-        // The file's `filepath.Dir` calls can raise the base: they count.
         assert_eq!(
             climbing("package p\nvar a = filepath.Join(filepath.Dir(wd), \"../x/y.json\")\n"),
             [own("x/y.json", 2)]
         );
-        // In a helper they can run more than once: the plain mark.
         assert_eq!(
             climbing(
                 "package p\nfunc f(wd string) string {\n\treturn filepath.Join(filepath.Dir(wd), \
@@ -1309,8 +1157,6 @@ func load(dir string) {
             ),
             [free("x/y.json")]
         );
-        // The same shape without parent steps is one name; the largest climb is kept
-        // (each string's own steps plus the file's others).
         assert_eq!(
             climbing(
                 "package p\nvar a = []string{\"./services\", \"../services\"}\nvar b = \
@@ -1318,8 +1164,6 @@ func load(dir string) {
             ),
             [own("services", 4)]
         );
-        // A rest that is not the shape keeps the plain mark: a step back after a named
-        // segment, a hole before the name.
         assert_eq!(
             climbing(
                 "package p\nvar a = \"../a/b/../c.json\"\nvar b = \
@@ -1327,12 +1171,10 @@ func load(dir string) {
             ),
             [free("c.json"), free("data/x.json"), own("d.json", 4)]
         );
-        // A plain mark wins over the working directory's.
         assert_eq!(
             climbing("package p\nvar a = []string{\"../d/e.json\", \"../z/y/../d/e.json\"}\n"),
             [free("d/e.json")]
         );
-        // A file that changes its working directory: the plain mark.
         assert_eq!(
             climbing(
                 "package p\nfunc TestX(t *testing.T) {\n\tt.Chdir(dir)\n\t_, _ = \
@@ -1340,7 +1182,6 @@ func load(dir string) {
             ),
             [free("x/y.json")]
         );
-        // The other parent steps of the file raise how far a string can climb.
         assert_eq!(
             climbing(
                 "package p\nvar root = filepath.Join(\"..\", \"..\", name)\nvar a = \
@@ -1348,7 +1189,6 @@ func load(dir string) {
             ),
             [own("x/y.json", 3)]
         );
-        // `filepath.Dir` in a loop: the plain mark.
         assert_eq!(
             climbing(
                 "package p\nfunc f(d string) string {\n\tfor i := 0; i < n; i++ {\n\t\td = \
@@ -1356,14 +1196,12 @@ func load(dir string) {
             ),
             [free("x/y.json")]
         );
-        // A loop whose header has a composite literal: its body is still the loop.
         let s = strings(
             b"package p\nfunc f(d string) {\n\tfor _, x := range []string{\"a\"} {\n\t\td = \
               filepath.Dir(d)\n\t}\n}\nfunc g(d string) string {\n\treturn filepath.Dir(d)\n}\n",
         );
         assert!(s.dir_in_loop);
         let repeats = |body: &str| strings(format!("package p\n{body}").as_bytes()).dir_in_loop;
-        // Once: at package level, or directly in a test function, after a loop too.
         for body in [
             "var a = filepath.Dir(d)\n",
             "func TestG(t *testing.T) {\n\t_ = filepath.Dir(d)\n}\n",
@@ -1372,15 +1210,11 @@ func load(dir string) {
             "func TestG(t *testing.T) {\n\tvar f func(string) string\n\t_ = f\n\tif ok \
              {\n\t}\n\td = filepath.Dir(d)\n}\n",
             "func init() {\n\td = filepath.Dir(d)\n}\n",
-            // An index before the body of a loop is no instantiated type.
             "func TestG(t *testing.T) {\n\tfor i < n[0] {\n\t\ti++\n\t}\n\td = \
              filepath.Dir(d)\n}\n",
         ] {
             assert!(!repeats(body), "{body}");
         }
-        // More than once: in a loop's clauses or body (after a composite literal in
-        // its clauses, on one line or several), in a function literal, in a helper,
-        // recursively, in a test function that other code calls, with `goto`.
         for body in [
             "func TestG(t *testing.T) {\n\tfor d := wd; d != filepath.Dir(d); d = filepath.Dir(d) \
              {\n\t}\n}\n",
@@ -1404,7 +1238,6 @@ func load(dir string) {
         ] {
             assert!(repeats(body), "{body}");
         }
-        // Parent steps through an alias, a dot import, and `Split`.
         for (src, n) in [
             (
                 "package p\nimport fp \"path/filepath\"\nvar a = fp.Dir(x)\n",
@@ -1422,14 +1255,11 @@ func load(dir string) {
         ] {
             assert_eq!(strings(src.as_bytes()).parents, n, "{src}");
         }
-        // A string that only climbs, or a `Chdir`, marks the file for its package.
         for src in [
             "package p\nconst Root = \"../..\"\n",
             "package p\nvar r = filepath.Join(\"..\", \"..\")\n",
             "package p\nvar r, _ = filepath.Abs(\"../..\")\n",
             "package p\nfunc TestMain(m *testing.M) {\n\tos.Chdir(dir)\n}\n",
-            // A loop of `filepath.Dir` calls, and the file's location followed above its
-            // directory: a base of the other files' strings that climbs further.
             "package p\nfunc root(d string) string {\n\tfor {\n\t\td = filepath.Dir(d)\n\t}\n}\n",
             "package p\nfunc root() string {\n\t_, file, _, _ := runtime.Caller(0)\n\treturn \
              filepath.Join(filepath.Dir(file), \"..\", \"..\")\n}\n",
@@ -1439,7 +1269,6 @@ func load(dir string) {
             assert!(!n.is_empty(), "{src}");
         }
         assert!(!names(b"package p\nvar a = \"../x/y.json\"\n", false).moves_base);
-        // No parent steps, no mark; a literal path from the location is no climb.
         assert_eq!(
             climbing(
                 r#"package p
@@ -1465,7 +1294,6 @@ var x = "fixtures/a.json"
             calls("package p\nfunc TestX(t *testing.T) {\n\tt.Chdir(dir)\n}\n"),
             1
         );
-        // Into a temporary directory: what is read there is no repository file.
         assert_eq!(
             calls(
                 "package p\nfunc TestX(t *testing.T) {\n\tt.Chdir(t.TempDir())\n\tdir := \
@@ -1473,7 +1301,6 @@ var x = "fixtures/a.json"
             ),
             0
         );
-        // A declaration is no call.
         assert_eq!(
             calls(
                 "package p\nfunc Chdir(dir string) error { return nil }\nfunc (f *fs) Chdir(dir \
@@ -1524,19 +1351,16 @@ func root() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(file)), wd)
 }
 "#;
-        // The location is used where the file variable is, not where it is declared.
         let s = strings(src.as_bytes());
         assert_eq!((s.location, s.getwd, s.parents), (Some(5), Some(4), 2));
         let s = strings(b"package p\nvar x = y.Caller(0)\n");
         assert_eq!((s.location, s.getwd, s.parents), (None, None, 0));
-        // A call whose file is not bound is a use by itself.
         let s = strings(b"package p\nfunc f() {\n\tg(runtime.Caller(0))\n}\n");
         assert_eq!(s.location, Some(3));
     }
 
     #[test]
     fn a_literal_path_from_the_location_is_not_a_use_of_it() {
-        // A helper that returns a file two directories up.
         let src = r#"package p
 func specFile(t *testing.T) string {
 	_, self, _, found := runtime.Caller(0)
@@ -1548,10 +1372,7 @@ func specFile(t *testing.T) string {
 "#;
         let s = strings(src.as_bytes());
         assert_eq!((s.location, s.parents), (None, 0));
-        // The parent steps are gone from the literal: they move nothing else.
         assert_eq!(values(src), ["specs/order.json"]);
-        // A path that only goes up, names a directory, or continues with something
-        // unknown, uses the location.
         let dir = r#"package p
 func services() string {
 	_, file, _, _ := runtime.Caller(0)

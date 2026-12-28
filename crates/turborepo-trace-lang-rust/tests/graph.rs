@@ -1,7 +1,3 @@
-//! Graph mode: per-file analysis with recorded probes,
-//! memberships and config reads, as the store and `affected` consume them.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -16,8 +12,6 @@ fn basic() -> PathBuf {
         .unwrap()
 }
 
-/// Per analyzed file: its relative path, all observations, and `(kind, target)`
-/// edges.
 type FileObs = (String, Observations, Vec<(RefKind, String)>);
 
 fn observations(rels: &[&str]) -> Vec<FileObs> {
@@ -233,18 +227,14 @@ fn confined_module_and_embed_lookups_stay_in_the_checkout() {
 #[test]
 fn probes_and_config_reads_are_recorded_per_file() {
     let root = basic();
-    // Two files of the same package: the second hits the memoized package lookup,
-    // which must replay the observations.
     let res = observations(&["app/src/main.rs", "app/src/cli.rs", "app/src/net/mod.rs"]);
     let (_, main, edges) = &res[0];
-    // `mod net;`: `net.rs` was probed before `net/mod.rs` was found.
     assert!(
         main.missing.contains(&root.join("app/src/net.rs")),
         "{:?}",
         main.missing
     );
     assert!(edges.contains(&(RefKind::Mod, "app/src/net/mod.rs".into())));
-    // Crate-root edges: build script, dependency crates, manifests.
     assert!(edges.contains(&(RefKind::Package, "app/build.rs".into())));
     assert!(edges.contains(&(RefKind::Package, "util/src/lib.rs".into())));
     assert!(edges.contains(&(RefKind::Package, "vendor/regdep/src/lib.rs".into())));
@@ -260,7 +250,6 @@ fn probes_and_config_reads_are_recorded_per_file() {
             "{file}"
         );
     }
-    // `cli.rs` is not a mod-rs file: `mod args;` probes below `cli/`.
     let (_, cli, edges) = &res[1];
     assert!(edges.contains(&(RefKind::Mod, "app/src/cli/args.rs".into())));
     assert!(!cli.missing.contains(&root.join("app/src/args.rs")));
@@ -277,10 +266,6 @@ fn analysis_is_deterministic_across_runs() {
     }
 }
 
-/// What a crate's file records does not depend on the crate that was analyzed
-/// first: the workspace's crate graph (built with recording paused) reads every
-/// member, and the target discovery of `util` that it runs first must still be
-/// recorded for `util`'s own files.
 #[test]
 fn observations_do_not_depend_on_the_crate_analyzed_first() {
     let sorted = |o: &Observations| {
@@ -297,7 +282,6 @@ fn observations_do_not_depend_on_the_crate_analyzed_first() {
     assert_eq!(alone[0].0, "util/src/lib.rs");
     assert_eq!(after[1].0, "util/src/lib.rs");
     let (alone, after) = (sorted(&alone[0].1), sorted(&after[1].1));
-    // The target directories of `util` are among them.
     assert!(
         alone.1.iter().any(|(d, _)| d.ends_with("util/tests")),
         "{alone:?}"

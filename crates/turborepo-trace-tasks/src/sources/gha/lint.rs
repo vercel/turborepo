@@ -43,8 +43,6 @@ pub struct PathsFinding {
     pub missing: Vec<String>,
 }
 
-/// Whether a membership is a conservative fallback rather than a recognized
-/// input set.
 fn is_fallback(m: &Membership) -> bool {
     let r = m.reason.as_str();
     [
@@ -66,8 +64,6 @@ fn rel(root: &Path, p: &Path) -> Option<String> {
     Some(r.to_string_lossy().replace('\\', "/"))
 }
 
-/// Whether `path` passes an ordered pattern list (`!` negates; the last match
-/// wins).
 fn ordered_match(patterns: &[String], path: &str) -> bool {
     let mut hit = false;
     for p in patterns {
@@ -87,7 +83,6 @@ fn ordered_match(patterns: &[String], path: &str) -> bool {
     hit
 }
 
-/// Whether a change to `path` triggers the event.
 fn triggers(paths: &[String], ignore: &[String], path: &str) -> bool {
     if !paths.is_empty() {
         return ordered_match(paths, path);
@@ -95,7 +90,6 @@ fn triggers(paths: &[String], ignore: &[String], path: &str) -> bool {
     !ordered_match(ignore, path)
 }
 
-/// A sample file path standing for a membership (`src/**/*.ts` → `src/x.ts`).
 fn sample(dir: &str, pattern: &str) -> String {
     let p = pattern
         .replace("**/", "")
@@ -133,8 +127,6 @@ pub fn lint_paths(fs: &Fsx, set: &TaskSet) -> Vec<PathsFinding> {
         if events.is_empty() {
             continue;
         }
-        // The files the job's closure depends on (repo-relative), and sample paths for
-        // its memberships.
         let mut files: BTreeSet<String> = BTreeSet::new();
         let mut members: BTreeSet<(String, String)> = BTreeSet::new();
         for task in set.closure(&t.id) {
@@ -211,7 +203,6 @@ mod tests {
         let ignore: Vec<String> = ["docs/**".to_string()].to_vec();
         assert!(!triggers(&[], &ignore, "docs/a.md"));
         assert!(triggers(&[], &ignore, "lib/x.ts"));
-        // A directory pattern covers what is below it.
         assert!(triggers(&["tools".to_string()], &[], "tools/a.js"));
         assert_eq!(sample("src", "**/*.{ts,tsx}"), "src/x.ts");
     }

@@ -37,7 +37,6 @@
 //! [`recognizers::codegen::recognizers`] and each source module's `sources()` /
 //! `recognizers()`, so no central file needs editing.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 use turborepo_trace_core::glob;
@@ -256,21 +255,10 @@ pub fn analyze_package_with_fs(
         package: pkg,
         fs,
     };
-    // Merge contributions by id: definitions first, then augmentations.
     let mut defs: BTreeMap<TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>)> =
         BTreeMap::new();
     let mut augments: Vec<(&'static str, sources::DiscoveredTask)> = Vec::new();
     for src in sources::sources() {
-        // Discovery runs in the package's shared frame: everything it records becomes
-        // an observation of every task of the package, and the store links a
-        // task to the producer of any output inside a directory it listed.
-        // Directory walks that look for config files would therefore make every
-        // task depend on every generator in the package. A source that names
-        // its config files gets its listings replaced by one narrow listing (`*
-        // */{names}`), so adding such a file still changes the package's tasks.
-        // Reads and probes stay shared (config files are inputs of every task);
-        // listings a task's own spec needs are expressed as memberships.
-        // Sources without names (`gha`) record their own narrow listings.
         let names = src.config_file_names();
         let found = if names.is_empty() {
             src.discover(&cx)
@@ -324,7 +312,6 @@ pub fn analyze_package_with_fs(
             let mut commands = Vec::new();
             let mut line_recognition = Vec::new();
             let mut name = String::new();
-            // Whether a command may write files the spec doesn't name (see below).
             let mut opaque = false;
             let mut decided_by = turborepo_trace_core::Observations::default();
             let frame = turborepo_trace_core::record::start();
@@ -344,13 +331,9 @@ pub fn analyze_package_with_fs(
                         cmd.repo_root = Some(ws.root.clone());
                     }
                     if parsed.expansion_budget_exhausted {
-                        // Expansions past the budget stay dynamic, so a later path
-                        // can disappear even outside this package. Cover the
-                        // repository rather than only the package.
                         spec.membership(ws.root.clone(), "**", "shell expansion budget exhausted");
                     }
                     if !parsed.uncertainties.is_empty() {
-                        // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
                         runs::scan_unsupported_shell(fs, line, &ws.root, &ws.model, &mut spec);
                     }
@@ -372,12 +355,6 @@ pub fn analyze_package_with_fs(
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
-                        // A command is transparent when it has no file effect, when it only
-                        // runs other tasks (`pnpm typegen`: their writes are theirs), or when
-                        // it is fully recognized and made of parts (`tsc -b`). Adding parts
-                        // is not proof that a partial command has no other effects: an
-                        // inferred compiler wrapper (`acme-build` runs `tsc` and then patches
-                        // the emit) may rewrite what the parts wrote.
                         let added_parts = spec.parts.len() > before.0;
                         opaque |= rep.recognition != Recognition::Ignored
                             && (rep.recognition != Recognition::Full
@@ -389,36 +366,14 @@ pub fn analyze_package_with_fs(
                 }
             }
             let observations = frame.finish();
-            // Whether a task this one depends on or runs can write into this package: a
-            // task of the same package. Tasks of other packages (turbo `^build`) write
-            // their own packages, as declared outputs link only inside their package.
             let local_writer = spec
                 .task_deps
                 .iter()
                 .any(|d| may_write_into(&d.target, pkg, ws, &scripts));
             if !spec.parts.is_empty() {
                 if opaque && pkg.rel == "." {
-                    // A root script may write anywhere in the repository: another command of
-                    // the task may rewrite what a part wrote (`tsc -b && node patch-dists.js`)
-                    // or generate what it reads. Importers of the outputs depend on the whole
-                    // task, as without parts.
                     spec.drop_parts();
                 } else if opaque || local_writer {
-                    // Another command of the task (`bunchee && tsc -b`,
-                    // `tsc -b && node patch-dist.js`) or a task of the same package that it
-                    // depends on or runs (`dependsOn: ["typegen"]`, a `pre` hook,
-                    // `pnpm typegen && tsc -b`) may rewrite what the package's own projects
-                    // emit, or generate their sources without declaring them: the outputs of
-                    // those projects also stay outputs of the task. A project of another
-                    // workspace package is fed and written by that package's tasks (as for
-                    // declared outputs, which link only inside their package), not by this
-                    // task's other commands or dependencies. For the same reason a
-                    // dependency on other packages' tasks alone (turbo `^build`) does not
-                    // make the task a producer of its own projects' outputs: what a project
-                    // emits depends on those packages only through what its sources import,
-                    // and the sources' own edges carry that. (Linked to the task, an importer
-                    // of `dist/index.js` inherited the whole dependency chain of the task:
-                    // every upstream build script and its uncertainty.)
                     let nested: Vec<&std::path::Path> = ws
                         .packages
                         .iter()
@@ -441,19 +396,12 @@ pub fn analyze_package_with_fs(
                 }
             }
             if !spec.uncertainties.is_empty() {
-                // Every uncertain task falls back to its whole package (also for uncertainties
-                // declared by task sources).
                 spec.membership(pkg.dir.clone(), "**", "uncertain task");
             }
             if !line_recognition.is_empty()
                 && line_recognition.iter().all(|r| *r == Recognition::Ignored)
                 && spec.uncertainties.is_empty()
             {
-                // Every command has no file effect (`echo "cache target only"`): the
-                // task writes nothing, so its declared outputs are only what
-                // turbo restores from the cache. A root task that only caches
-                // build info can declare every package's `dist/.tsbuildinfo`
-                // that way.
                 for o in &mut spec.outputs {
                     if o.kind == spec::OutputKind::Declared {
                         o.kind = spec::OutputKind::CacheOnly;
@@ -461,12 +409,6 @@ pub fn analyze_package_with_fs(
                 }
             }
             if !spec.parts.is_empty() && !opaque && !local_writer && spec.uncertainties.is_empty() {
-                // Every command of the task is made of parts, has no file effect or only
-                // runs tasks of other packages: the task writes exactly what its parts
-                // write, and nothing it depends on writes into this package. What its
-                // declared outputs name beyond that (turbo `outputs: ["dist"]` on a
-                // `tsc -b` type-check, there to restore the `.d.ts` files from the cache)
-                // is produced by the tasks that write it, which link on their own.
                 for o in &mut spec.outputs {
                     if o.kind == spec::OutputKind::Declared && o.part.is_none() {
                         o.kind = spec::OutputKind::CacheOnly;
@@ -474,8 +416,6 @@ pub fn analyze_package_with_fs(
                 }
             }
             if spec.persistent {
-                // A persistent task (`tsc -b -w`, a dev server): no task can depend on it and
-                // builds don't run it, so nothing built or tested reads what it writes.
                 for o in &mut spec.outputs {
                     if o.links_producer() {
                         o.kind = spec::OutputKind::Persistent;
@@ -483,21 +423,14 @@ pub fn analyze_package_with_fs(
                 }
             }
             if ci {
-                // CI and container tasks are never producers: whatever their steps write
-                // (`mv tmp package.json` in a bump job) is recorded but does not link.
                 spec.classify_all_outputs(spec::OutputKind::CiSideEffect);
             }
-            // A write to a path that is not a known place in the repository produces no
-            // file anyone can name: recorded, not linked ([`spec::unplaced`]).
             for o in &mut spec.outputs {
                 if o.links_producer() && spec::unplaced(&o.path, &ws.root) {
                     o.kind = spec::OutputKind::Unplaced;
                 }
             }
-            // A task that produces outputs does not depend on a formatting script it calls.
             format::drop_in_place_deps(&mut spec);
-            // The whole-package fallback of a root task: the root package's own files,
-            // unless the task works on the workspace.
             fallback::settle(fs, ws, pkg, &lines, &mut spec);
             spec.configs.extend(files.iter().cloned());
             files.sort();
@@ -526,11 +459,6 @@ pub fn analyze_package_with_fs(
         .collect()
 }
 
-/// Whether the task(s) `target` names, as a dependency of a task of `pkg`, can
-/// write into `pkg`'s directory: a task of the same package that exists
-/// (`scripts`: the package's task names). Tasks of other packages write their
-/// own packages. A reference that cannot be placed (a glob over packages, an id
-/// without a directory) counts.
 fn may_write_into(
     target: &TaskRef,
     pkg: &sources::Package,
@@ -555,9 +483,6 @@ fn may_write_into(
     }
 }
 
-/// The sizes of the parts of a spec that describe file effects (everything but
-/// task dependencies, configs, toolchain and env names): unchanged by a command
-/// that only runs other tasks.
 fn footprint(spec: &TaskSpec) -> [usize; 7] {
     [
         spec.inputs.len(),

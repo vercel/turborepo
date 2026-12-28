@@ -95,7 +95,6 @@ pub fn module_identity_in(
             root,
         });
     }
-    // vendor/: the last `/vendor/` segment whose parent has vendor/modules.txt.
     let finder = memchr::memmem::rfind_iter(bytes, b"/vendor/");
     for at in finder {
         let base = Path::new(std::ffi::OsStr::from_bytes(&bytes[..at]));

@@ -1,8 +1,3 @@
-# `easyjson`: `easyjson [-output_filename f] files|dirs`.
-# Each positional is a `.go` file (its package directory is the parent, the
-# default output `<file>_easyjson.go`) or a directory (the default output
-# `<dir>/<name>_easyjson.go`). `-output_filename` is the output for every
-# positional when given.
 id = "easyjson"
 programs = ["easyjson"]
 toolchain = ["go:github.com/mailru/easyjson/easyjson"]

@@ -44,7 +44,6 @@ use crate::{
     spec::{EntryLang, Membership, TaskSpec},
 };
 
-/// The largest shell script scanned for workspace paths.
 const MAX_SCRIPT: usize = 512 * 1024;
 
 /// Whether a membership reason is a conservative fallback of a command that is
@@ -71,9 +70,6 @@ pub fn is_fallback(reason: &str) -> bool {
         .any(|k| reason.contains(k))
 }
 
-/// Narrows the whole-repository fallbacks of a root-package task to the root
-/// package's own files, unless the task shows that it works on the workspace
-/// (see the module docs). `lines`: the task's command lines.
 pub(crate) fn settle(
     fs: &turborepo_trace_core::Fsx,
     ws: &Workspace,
@@ -155,8 +151,6 @@ pub fn workspace_path<'a>(text: &'a str, root: &str, members: &[&str]) -> Option
                 || m.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
         })
     };
-    // One candidate path, relative to the root: its literal part names the
-    // workspace.
     let names = |w: &str| -> bool {
         let w = w.trim_end_matches('/');
         if w.is_empty() {
@@ -166,8 +160,6 @@ pub fn workspace_path<'a>(text: &'a str, root: &str, members: &[&str]) -> Option
             None => below(w),
             Some(i) => match w[..i].rfind('/') {
                 Some(j) => below(&w[..j]),
-                // No literal directory: a glob from where the command runs matches inside
-                // members; a bare variable says nothing.
                 None => w[i..].contains(['*', '?']) && !w.starts_with('$'),
             },
         }
@@ -176,12 +168,10 @@ pub fn workspace_path<'a>(text: &'a str, root: &str, members: &[&str]) -> Option
         if word.contains("://") {
             return false;
         }
-        // The directory the command runs in, as an argument (`.` first is `source`).
         if !first && matches!(word, "." | "./") {
             return true;
         }
         let word = match word.strip_prefix('-') {
-            // `-Capps/web`: an attached value of a short flag.
             Some(rest) if rest.len() > 1 && !rest.starts_with('-') => &rest[1..],
             Some(_) => return false,
             None => word,
@@ -201,8 +191,6 @@ pub fn workspace_path<'a>(text: &'a str, root: &str, members: &[&str]) -> Option
                 if names(w) {
                     return true;
                 }
-                // After a variable or another root (`$GITHUB_WORKSPACE/apps/web`,
-                // `}}/apps/web`, `/abs/apps/web`): a tail with a literal member path.
                 w.starts_with(['$', '}', '/'])
                     && w.match_indices('/').any(|(i, _)| {
                         let tail = &w[i + 1..];
@@ -215,7 +203,6 @@ pub fn workspace_path<'a>(text: &'a str, root: &str, members: &[&str]) -> Option
             })
         })
     };
-    // Commands, so that a leading `.` (the `source` builtin) is not an argument.
     for cmd in text.split(['\n', ';', '|', '&', '(', ')']) {
         let mut first = true;
         for word in
@@ -263,11 +250,8 @@ mod tests {
             Some("/repo/services/svc-a/index.ts")
         );
         assert_eq!(named("ls apps/*/src"), Some("apps/*/src"));
-        // The directory the command runs in, as an argument.
         assert_eq!(named("sometool check ."), Some("."));
         assert_eq!(named("tar czf out.tgz /repo"), Some("/repo"));
-        // A variable before a literal member path, a volume mapping, braces, a short
-        // flag.
         assert_eq!(
             named("ls \"$GITHUB_WORKSPACE/apps/web\""),
             Some("$GITHUB_WORKSPACE/apps/web")

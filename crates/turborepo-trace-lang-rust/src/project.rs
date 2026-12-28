@@ -21,6 +21,7 @@
 //! the target ([`crate::cfg`]); unknown predicates keep them. Simplifications:
 //! features of build and dev dependencies are unified with normal ones (as
 //! cargo's resolver 1), and dev-dependencies of members are always active.
+
 #![allow(clippy::disallowed_methods)]
 
 use std::{
@@ -130,7 +131,6 @@ pub struct Workspace {
     graph: OnceLock<Graph>,
 }
 
-/// Feature-resolved crate graph of one workspace.
 #[derive(Debug, Default)]
 struct Graph {
     nodes: Vec<Node>,
@@ -142,11 +142,7 @@ struct Node {
     pkg: Arc<Package>,
     lock_idx: Option<usize>,
     member: bool,
-    /// Per manifest dependency: the resolved node, an error, or `None` if
-    /// filtered out by the target platform.
     deps: Vec<Option<Result<usize, String>>>,
-    /// Per manifest dependency that could not be located: its `Cargo.lock`
-    /// entry (a crate that is locked but not downloaded).
     missing: Vec<Option<usize>>,
     active: Vec<bool>,
     features: BTreeSet<String>,
@@ -167,9 +163,7 @@ pub struct FeatureSelection {
     pub no_default_features: bool,
 }
 
-/// Candidate directories kept while expanding one `members` glob.
 const MAX_MEMBER_CANDIDATES: usize = 4096;
-/// Directory listings and entries visited while expanding one `members` glob.
 const MAX_MEMBER_WORK: usize = 8192;
 
 /// The cargo project model. Cheap to share; all lookups are memoized.
@@ -257,10 +251,6 @@ impl CargoProject {
     /// The raw manifest in `dir` (no inheritance), if `dir/Cargo.toml` exists
     /// and parses.
     pub fn raw_manifest(&self, dir: &Path) -> Option<Arc<Manifest>> {
-        // A manifest above the repository is the machine's: the searches for a package
-        // and for a workspace root go up from a crate, and what the checkout happens to
-        // live in (another checkout's workspace, a home directory) is no part of the
-        // tree.
         if self.fs.is_above_base(dir) {
             return None;
         }
@@ -304,8 +294,6 @@ impl CargoProject {
     }
 
     fn is_vendored(&self, dir: &Path) -> bool {
-        // A `vendor` directory of the repository: one the checkout itself lives in is
-        // not.
         dir.parent().is_some_and(|p| {
             p.file_name().is_some_and(|n| n == "vendor") && !self.fs.is_above_base(p)
         })
@@ -328,7 +316,6 @@ impl CargoProject {
                 if stop.as_deref() == Some(cur) {
                     return None;
                 }
-                // A virtual workspace manifest ends the search.
                 if self
                     .raw_manifest(cur)
                     .is_some_and(|m| m.workspace.is_some())
@@ -459,10 +446,6 @@ impl CargoProject {
         }
     }
 
-    /// Directories matching a `members` glob (segment-wise `*`/`?`).
-    ///
-    /// `..` is not expanded. After each segment, candidates are normalized and
-    /// deduplicated, and expansion stops at a fixed candidate and work budget.
     fn glob_dirs(&self, root: &Path, pat: &str) -> Result<Vec<PathBuf>, &'static str> {
         if pat.split('/').any(|s| s == "..") {
             return Err("member glob parent traversal is not expanded");
@@ -515,8 +498,6 @@ impl CargoProject {
         let mut files = Vec::new();
         let mut d = Some(root);
         while let Some(cur) = d {
-            // Up to the repository root: a `.cargo/config.toml` above it is the machine's
-            // (cargo's own home directory is asked below).
             if self.fs.is_above_base(cur) {
                 break;
             }
@@ -582,8 +563,6 @@ impl CargoProject {
         cfg.files = files;
         cfg
     }
-
-    // ---- locating crates ----
 
     fn locate(&self, ws: &Workspace, p: &CargoPackage) -> Result<PathBuf, String> {
         let src = p.source.as_deref().unwrap_or("");
@@ -660,8 +639,6 @@ impl CargoProject {
         None
     }
 
-    /// A package named `name` at or below `root` (workspace members first, then
-    /// a shallow walk).
     fn find_package_in(&self, root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         let m = self.raw_manifest(root);
         if m.as_ref().and_then(|m| m.name.as_deref()) == Some(name) {
@@ -702,8 +679,6 @@ impl CargoProject {
         })
     }
 
-    // ---- graph ----
-
     fn graph<'w>(&self, ws: &'w Workspace) -> &'w Graph {
         ws.graph
             .get_or_init(|| record::pause(|| self.build_graph(ws)))
@@ -714,7 +689,6 @@ impl CargoProject {
         let lock = ws.lock.as_ref();
         let index = lock.map(DepIndex::build);
         let env = CfgEnv::new(self.platform).with_all_targets(self.all_targets);
-        // Nodes, discovered breadth-first.
         let mut queue: Vec<usize> = Vec::new();
         for m in &ws.members {
             if let Some(pkg) = self.package_at(m) {
@@ -750,12 +724,10 @@ impl CargoProject {
                         .package_at(&dir)
                         .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
                     let i = add_node(&mut g, pkg, lock, false);
-                    // A name and version alone do not identify the source.
                     g.nodes[i].lock_idx = locked.or(g.nodes[i].lock_idx);
                     queue.push(i);
                     Ok(i)
                 });
-                // Locked but not downloaded: the lock entry still says which crate it is.
                 missing.push(match (&r, lock) {
                     (Err(_), Some(l)) if d.path.is_none() => {
                         locked.filter(|&j| l.packages[j].source.is_some())
@@ -800,8 +772,6 @@ impl CargoProject {
         self.locate(ws, p)
     }
 
-    /// The node of the package in `dir`, searching every loaded workspace graph
-    /// (and the workspace of `dir` itself).
     fn node_of(&self, dir: &Path) -> Option<(Arc<Workspace>, usize)> {
         if let Some(pkg) = self.package_at(dir)
             && !pkg.third_party
@@ -860,8 +830,6 @@ impl CargoProject {
                         None
                     }
                 }
-                // Not downloaded: the lock entry says which crate it is; without a lock
-                // entry a registry or git dependency is whatever its requirement admits.
                 Err(_) => ws
                     .lock
                     .as_ref()
@@ -928,7 +896,6 @@ impl CargoProject {
             };
             found.push((id, path.clone(), root));
         }
-        // Deterministic when several workspaces lock the crate.
         found.sort_by(|a, b| a.1.cmp(&b.1));
         found.into_iter().next()
     }
@@ -1042,8 +1009,6 @@ fn add_node(g: &mut Graph, pkg: Arc<Package>, lock: Option<&CargoLock>, member: 
     i
 }
 
-/// Cargo.lock lists package names, not the aliases from Cargo.toml. Two
-/// aliases can therefore refer to different versions of the same package.
 fn find_dep_entry(lock: &CargoLock, index: &DepIndex<'_>, i: usize, dep: &Dep) -> Option<usize> {
     let mut matches = lock
         .packages
@@ -1059,8 +1024,6 @@ fn find_dep_entry(lock: &CargoLock, index: &DepIndex<'_>, i: usize, dep: &Dep) -
                     semver::Version::parse(&pkg.version).is_ok_and(|v| req.matches(&v))
                 })
         });
-    // A patch can replace the declared source. Only use the source to
-    // disambiguate multiple matching versions, not to reject a unique pin.
     let mut by_source = matches.clone().filter(|&j| {
         let source = lock.packages[j].source.as_deref();
         match dep.git.as_deref() {
@@ -1093,11 +1056,8 @@ enum Work {
     Dep(usize, usize),
 }
 
-/// Propagates features and optional dependencies to a fixpoint (see the module
-/// docs).
 fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
     let mut work: Vec<Work> = Vec::new();
-    // `x/y` and `x?/y` requests: (node, dep key, feature, weak).
     let mut dep_feats: Vec<(usize, String, String, bool)> = Vec::new();
     let members: Vec<usize> = (0..g.nodes.len()).filter(|&i| g.nodes[i].member).collect();
     let member_named = |g: &Graph, name: &str| {
@@ -1165,8 +1125,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                     let node = &mut g.nodes[n];
                     let t = match node.deps.get(di).cloned() {
                         Some(Some(Ok(t))) => t,
-                        // A dependency that cannot be located (locked but not downloaded)
-                        // is still a dependency: it stays in the list with its reason.
                         Some(Some(Err(_))) => {
                             node.active[di] = true;
                             continue;
@@ -1230,7 +1188,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                             }
                         }
                         None => {
-                            // Implicit feature of an optional dependency.
                             for di in dep_idx(&f) {
                                 if m.deps[di].optional {
                                     work.push(Work::Dep(n, di));
@@ -1241,7 +1198,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                 }
             }
         }
-        // Dependency features whose dependency is (now) active.
         for (n, key, feat, _) in &dep_feats {
             let node = &g.nodes[*n];
             for (di, d) in node.pkg.manifest.deps.iter().enumerate() {
@@ -1312,7 +1268,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
         )
         .unwrap();
-        // One version is installed; the other still has a pinned identity.
         let dir = root.join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/util-1.3.0");
         fs::create_dir_all(&dir).unwrap();
         fs::write(

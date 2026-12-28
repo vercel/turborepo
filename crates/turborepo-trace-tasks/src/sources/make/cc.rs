@@ -23,9 +23,7 @@ use crate::{
     spec::{Command, TaskSpec},
 };
 
-/// Maximum number of headers followed per command.
 const MAX_HEADERS: usize = 4_000;
-/// Maximum bytes read per source or header.
 const MAX_SOURCE: usize = 2 * 1024 * 1024;
 
 const COMPILERS: &[&str] = &[
@@ -201,9 +199,6 @@ pub fn include_closure(
             out.uncertain(UncertaintyKind::PatternTooBroad, "too many #include files");
             return true;
         }
-        // A header is an observation of the trace even when it is read directly,
-        // and the read refuses a link to a host stream instead of following it to
-        // the end. The truncation below still caps what is scanned.
         turborepo_trace_core::record::read(&f);
         let Ok(bytes) = read_regular_file_bounded_bytes(&f, MAX_METADATA_FILE_BYTES) else {
             continue;
@@ -243,8 +238,6 @@ pub fn include_closure(
                     }
                 }
                 None if quoted => {
-                    // Not in the repository (or not yet generated): creating it would change
-                    // the build.
                     let p = fsx::join(&dir, &name);
                     if p.starts_with(repo) {
                         out.input(p);
@@ -263,8 +256,6 @@ enum Include {
     Computed(String),
 }
 
-/// `#include`, `#import` and `#include_next` directives (comments are not
-/// stripped: an include in a comment is an over-approximation).
 fn includes(src: &str) -> Vec<Include> {
     let mut out = Vec::new();
     for line in src.lines() {
