@@ -7,8 +7,8 @@
 #![allow(clippy::disallowed_macros)]
 // Clippy's needless mut lint is buggy: https://github.com/rust-lang/rust-clippy/issues/11299
 #![allow(clippy::needless_pass_by_ref_mut)]
-// Command dispatch returns shared structured errors through 63 production
-// functions; keep error layouts stable until a separate API/performance review.
+// Command-local and subcommand errors wrap large upstream error enums; keep
+// their existing layout until those types are boxed in a separate pass.
 #![allow(clippy::result_large_err)]
 
 mod capabilities;
