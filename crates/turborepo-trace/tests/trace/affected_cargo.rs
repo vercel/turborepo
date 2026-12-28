@@ -346,6 +346,37 @@ fn source_text_edits_reach_byte_readers_but_not_linkers() {
 }
 
 #[test]
+fn a_moved_division_keeps_the_consumer_that_observes_panics() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let lib = "crates/lib-a/src/lib.rs";
+    let source = "pub fn div(a: u32, b: u32) -> u32 { a / b }\n";
+    write(&root, lib, source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {}
+        #[test] fn location() {
+            let (send, recv) = std::sync::mpsc::channel();
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                send.send(info.location().unwrap().line()).unwrap();
+            }));
+            let result = std::panic::catch_unwind(|| lib_a::div(1, 0));
+            std::panic::set_hook(previous);
+            assert!(result.is_err());
+            assert_eq!(recv.try_recv().unwrap(), 1);
+        }"#,
+    );
+    commit(&root, "base");
+    write(&root, lib, &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(

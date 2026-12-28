@@ -133,6 +133,10 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
 
 fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
+    // A panic hook can read the location of an implicit bounds or arithmetic
+    // check. We cannot infer operand types or the overflow profile here.
+    // A top-level constant alone has no runtime checks, but a closure can.
+    let mut executable = false;
     let mut attr_paren = None;
     let mut i = 0;
     while i < t.len() {
@@ -151,6 +155,20 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
             }
         }
         let name = word(i);
+        executable |= name == Some(b"fn") || token.is_punct(b'|');
+        if executable {
+            let joined = |ch| {
+                t.get(i + 1)
+                    .is_some_and(|next| next.start == token.end && next.is_punct(ch))
+            };
+            match token.kind {
+                // Includes unary negation and compound assignments. `->` is a return type.
+                TokKind::Punct(b'+' | b'*' | b'/' | b'%') => return true,
+                TokKind::Punct(b'-') if !joined(b'>') => return true,
+                TokKind::Punct(ch @ (b'<' | b'>')) if joined(ch) => return true,
+                _ => {}
+            }
+        }
         if name == Some(b"track_caller") {
             return true;
         }
@@ -296,8 +314,8 @@ mod tests {
     #[test]
     fn comments_formatting_and_removed_prose_are_inert() {
         let before =
-            "//! Module prose.\nfn f( ) { // hi\n let x = 1; /* there */ x + 2 }\n//\n/**/\n";
-        let after = "fn f() {\n    let x = 1;\n    x + 2\n}\n";
+            "//! Module prose.\nfn f( ) -> u32 { // hi\n let x = 1; /* there */ x }\n//\n/**/\n";
+        let after = "fn f() -> u32 {\n    let x = 1;\n    x\n}\n";
         assert!(runtime_equivalent(before, after));
         assert!(runtime_equivalent("fn f(){}", "fn f() {}\n"));
         assert!(runtime_equivalent(
@@ -492,6 +510,19 @@ mod tests {
             "#[allow(unused)]\n/// old\nfn f() {}",
             "#[allow(unused)]\n/// new\nfn f() {}"
         ));
+    }
+
+    #[test]
+    fn moving_arithmetic_can_change_the_panic_location() {
+        for expression in [
+            "a / b", "a % b", "a + b", "a - b", "a * b", "-a", "a << b", "a >> b", "a /= b",
+            "a %= b", "a += b", "a -= b", "a *= b", "a <<= b", "a >>= b",
+        ] {
+            let source = format!("pub fn f(mut a: i32, b: i32) {{ let _ = {expression}; }}");
+            for moved in [format!("\n{source}"), format!("  {source}")] {
+                assert!(!runtime_equivalent(&source, &moved), "{expression}");
+            }
+        }
     }
 
     #[test]
