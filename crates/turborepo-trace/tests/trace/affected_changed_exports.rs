@@ -238,6 +238,34 @@ fn a_removed_unused_export_selects_nothing() {
     assert_eq!(v["pruning"]["changed_exports"][0]["entries_skipped"], 3);
 }
 
+#[cfg(unix)]
+#[test]
+fn explain_escapes_control_characters_in_reader_paths() {
+    let changed = "src/u\u{1b}.ts";
+    let d = commit(&[
+        (
+            changed,
+            "export function used(): number {\n  return 1;\n}\nexport const other = 2;\n",
+        ),
+        (
+            "test/u.test.ts",
+            "import { used } from '../src/u\u{1b}';\ntest('u', () => expect(used()).toBe(1));\n",
+        ),
+    ]);
+    let r = d.path();
+    write(
+        r,
+        changed,
+        "export function used(): number {\n  return 2;\n}\nexport const other = 2;\n",
+    );
+    assert_eq!(affected(r), ["test/u.test.ts"]);
+    let e = explain(r, "test/u.test.ts");
+    assert!(!e.contains('\u{1b}'), "{e:?}");
+    assert!(e.contains("  src/u\\u{1b}.ts: only used changed\n"), "{e}");
+    let v = json(r);
+    assert_eq!(v["pruning"]["changed_exports"][0]["path"], changed);
+}
+
 #[test]
 fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
     // The body of `hasChoice`: the service test runs it (service -> build ->
