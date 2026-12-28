@@ -1208,10 +1208,24 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     // changed for the nodes that read its values too
     // (crate::configdiff::config_imports).
     {
+        let all_importers: Vec<PackageId> = (0..g.package_count())
+            .map(PackageId)
+            .filter(|&p| {
+                matches!(
+                    g.package_info(p).version,
+                    turborepo_trace_graph::PackageVersion::Workspace
+                )
+            })
+            .collect();
         let scoped: Vec<_> = fx
             .packages
             .iter()
             .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
+            .chain(
+                fx.unscoped_packages
+                    .iter()
+                    .map(|p| (*p, all_importers.as_slice(), fx.unscoped_source.as_str())),
+            )
             .collect();
         crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
     }
@@ -1246,6 +1260,15 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 relinked: false,
                 cause: turborepo_trace_graph::Cause::Package { package: p.package },
             })
+            .chain(
+                fx.unscoped_packages
+                    .iter()
+                    .map(|p| crate::tsgovern::ChangedPackage {
+                        name: g.package_info(*p).name,
+                        relinked: false,
+                        cause: turborepo_trace_graph::Cause::Package { package: *p },
+                    }),
+            )
             .chain(
                 fx.importer_deps
                     .iter()
