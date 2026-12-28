@@ -274,7 +274,14 @@ fn remote_cache_warning_redacts_api_url_credentials_in_stream_and_json_output() 
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().expect("read listener addr").port();
-    drop(listener);
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
     let api_url = format!(
         "http://cache-user:cache-password@127.0.0.1:{port}/team-secret/artifacts?token=query-secret"
     );
