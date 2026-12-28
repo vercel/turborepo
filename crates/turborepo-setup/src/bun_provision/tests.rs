@@ -14,7 +14,6 @@ use crate::{
 
 const VERSION: &str = "1.2.23";
 const RELEASE: &str = "/oven-sh/bun/releases/download/bun-v1.2.23";
-// Prints the invoked name and arguments: `bunx` is the same binary.
 const SCRIPT: &str = "#!/bin/sh\nprintf '%s:' \"${0##*/}\"\nprintf '<%s>' \"$@\"\n";
 
 fn sha256(bytes: &[u8]) -> String {
@@ -55,7 +54,6 @@ fn declaration(request: &str) -> Declaration {
 
 #[tokio::test]
 async fn releases_lock_every_published_supported_target_and_nothing_else() {
-    // Every standard target plus variants setup must never select.
     let published: Vec<_> = "darwin-aarch64 darwin-x64 darwin-x64-baseline linux-aarch64 \
                              linux-aarch64-musl linux-x64 linux-x64-baseline \
                              linux-x64-musl-baseline linux-x64-profile freebsd-x64 windows-x64 \
@@ -101,10 +99,8 @@ async fn releases_lock_every_published_supported_target_and_nothing_else() {
     let windows = &artifacts[&Platform::WindowsX64]["distribution"];
     assert_eq!(windows.sha256, Some(sha256(b"windows-x64-baseline")));
     assert_eq!(windows.executables["bunx"], "bun.exe");
-    // The locked shape is a valid portable lock entry, executables included.
     lock(&installation, "bun@1.2.23");
 
-    // Older releases omit unpublished targets; none at all is an error.
     let (_older, transport) = serve(&files[..9]);
     let Installation::Managed { artifacts } = transport.resolve_exact(VERSION).await.unwrap()
     else {
@@ -246,7 +242,6 @@ async fn tampered_locks_hosts_declarations_and_bytes_fail_before_publication() {
             .contains("Bun has no Corepack integrity")
     );
 
-    // A wrong locked digest, then verified bytes with a different layout.
     let repo = tempfile::tempdir().unwrap();
     let store = TestStore::open(repo.path());
     let relocated = zip("bun-linux-x64/bun", SCRIPT.as_bytes());

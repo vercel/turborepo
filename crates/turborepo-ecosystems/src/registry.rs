@@ -133,7 +133,6 @@ impl ToolchainBootstrap for RustBootstrap {
         else {
             return Ok(None);
         };
-        // Match Cargo's in-process inventory parser, without expanding members.
         let document: toml_edit::DocumentMut = contents
             .parse()
             .map_err(|source| error(turborepo_cargo::Error::ManifestParse(Box::new(source))))?;
@@ -238,8 +237,6 @@ impl ToolchainBootstrap for GoBootstrap {
         else {
             return Ok(None);
         };
-        // Share the inventory parser without checking members, their paths,
-        // secondary workspaces, or whether the member list is empty.
         turborepo_go::validate_workspace_root(&contents, &path)
             .map_err(|source| BootstrapError::new(self.id(), path.clone(), source))?;
         Ok(Some(BootstrapWorkspace::new(
@@ -340,7 +337,6 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let manifest = fixture(&root, &id);
         if let Some(contents) = package_json {
-            // Even malformed JavaScript is irrelevant to native root eligibility.
             write(&root, "package.json", contents);
         }
         let registry = registry([id.clone()]);
@@ -461,7 +457,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let manifest = root.join_component(turborepo_go::GO_WORK);
-        // The missing member must not hide a subsequent root syntax error.
         write(
             &root,
             turborepo_go::GO_WORK,
@@ -528,7 +523,6 @@ mod tests {
     fn flags_are_boolean_and_disabled_manifests_are_not_read() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        // Reading any disabled manifest would fail (they are directories).
         for manifest in ["Cargo.toml", "pyproject.toml", "go.work"] {
             std::fs::create_dir(root.join_component(manifest)).unwrap();
         }

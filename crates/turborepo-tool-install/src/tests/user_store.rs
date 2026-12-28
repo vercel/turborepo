@@ -17,7 +17,6 @@ fn a_store_is_created_private_and_keys_each_repository_by_its_canonical_root() {
     for created in [home.path().join("data"), path.clone()] {
         assert_eq!(mode(&created), 0o700, "{}", created.display());
     }
-    // Locating again accepts the store it created.
     assert_eq!(UserStore::at(&path, repo.path()).unwrap(), store);
 
     let root = fs::canonicalize(repo.path()).unwrap();
@@ -63,7 +62,6 @@ fn readers_find_an_existing_store_and_never_create_one() {
     let path = home.path().join("data").join("tools");
     assert_eq!(UserStore::existing(&path, repo.path()).unwrap(), None);
     assert!(!home.path().join("data").exists());
-    // A missing store is still checked exactly like `at` checks it.
     for unsafe_path in [PathBuf::from("store"), repo.path().join(".turbo/store")] {
         assert!(matches!(
             UserStore::existing(&unsafe_path, repo.path()),
@@ -102,7 +100,6 @@ fn unsafe_store_paths_are_rejected_before_anything_is_created() {
     symlink(&real, &link).unwrap();
     assert!(rejected(UserStore::at(&link, repo.path())));
 
-    // Others may read an existing store but never write it.
     fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(UserStore::at(&real, repo.path()).is_ok());
     fs::set_permissions(&real, fs::Permissions::from_mode(0o775)).unwrap();

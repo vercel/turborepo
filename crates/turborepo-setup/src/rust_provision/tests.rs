@@ -100,8 +100,6 @@ async fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_
     );
     assert_eq!(dist, url::Url::from_file_path(cargo_home).unwrap().as_str());
     assert_eq!(update, format!("{dist}/rustup"));
-    // Both homes are fresh and private in the store's staging, never the
-    // caller's.
     let staging = store.store().root().join("tmp");
     for home in [rustup_home, cargo_home] {
         assert!(Path::new(home).starts_with(&staging), "{home}");
@@ -121,8 +119,6 @@ async fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_
         shims,
         ["cargo", "cargo-clippy", "clippy-driver", "rustc", "rustdoc"]
     );
-    // The bin launcher runs the toolchain's own binary, with no inherited
-    // environment.
     let cargo = std::process::Command::new(current.bin.join("cargo"))
         .env_clear()
         .output()
@@ -130,7 +126,6 @@ async fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_
     assert_eq!(String::from_utf8(cargo.stdout).unwrap(), "cargo\n");
     let tree = store.tree_of(plan.inventory_tool());
     assert!(tree.join("settings.toml").is_file());
-    // Scratch homes are gone once the prepared toolchain is dropped.
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 
     assert!(
@@ -191,8 +186,6 @@ async fn failed_or_mismatched_installs_publish_nothing() {
     let desired = vec![plan.inventory_tool().clone()];
     let store = TestStore::open(repo.path());
     let manifest = fixture("1.99.0", "2026-10-01");
-    // A re-spun rustc tarball (gzip or the xz copy rustup downloads): same
-    // layout, different locked digest, as a mirror's manifest could claim.
     let respin = |key: &str| {
         let mut respun = manifest.clone();
         let at = respun.find(key).unwrap() + key.len();
@@ -201,7 +194,6 @@ async fn failed_or_mismatched_installs_publish_nothing() {
         respun
     };
     let (gzip, xz) = (respin("\nhash = \""), respin("xz_hash = \""));
-    // rustup would download an unpinned zstd copy, or the gzip one only.
     let zst = manifest.replacen("xz_url", "zst_url = \"https://x.test/a\"\nxz_url", 1);
     let gzip_only = manifest.replacen("xz_url", "unused_url", 1);
     for (components, manifest, status) in [
@@ -264,7 +256,6 @@ fn locked_selections_must_satisfy_declarations_and_official_shapes() {
                 .url
                 .replace("static.rust-lang.org", "mirror.test")
         },
-        // A gzip-only lock predates xz pins and must be regenerated.
         |tool| part(tool).alternates.clear(),
         |tool| {
             let xz = part(tool)
@@ -299,8 +290,6 @@ fn locked_selections_must_satisfy_declarations_and_official_shapes() {
         RustPlan::from_lock(&lock(tool.clone()), Platform::LinuxArm64Gnu),
         Err(Error::MissingTarget)
     ));
-    // Only macOS launchers name the toolchain's `lib`: its `rust-lld` finds
-    // `libLLVM.dylib` nowhere else, and Linux's finds it through its rpath.
     let linux = RustPlan::from_lock(&lock(tool.clone()), TARGET).unwrap();
     assert!(matches!(
         &linux.inventory_tool().executables["rustc"],

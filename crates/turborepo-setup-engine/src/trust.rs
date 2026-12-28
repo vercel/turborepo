@@ -121,10 +121,6 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-// Bounded non-symlink files only. The repo manifest is NOT trusted by this
-// read; only equality with a user-state record, plus Store's tree/shim checks,
-// permits reuse. User state is additionally private, single-link and owned by
-// this user.
 fn read(path: &Path, private: bool) -> io::Result<Option<Vec<u8>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -282,8 +278,6 @@ pub fn live(store: &UserStore) -> Option<Live> {
 }
 
 impl TrustStore {
-    // `UserStore` located the store outside the repository. No writes until
-    // publication. Missing user state simply prohibits reuse.
     pub fn new(store: &UserStore, root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
         Ok(Self {
@@ -369,8 +363,6 @@ impl TrustStore {
         let Some(bytes) = read(&self.path(), true)? else {
             return Ok(None);
         };
-        // Corrupt/old records are not authority; a fresh setup can replace them.
-        // A lockless record must name the clone-local selection it trusts.
         Ok(serde_json::from_slice::<Record>(&bytes).ok().filter(|r| {
             r.schema == SCHEMA
                 && r.root == self.root
@@ -521,7 +513,6 @@ impl TrustStore {
             return Ok(None);
         }
         let activation = self.store.activate(&self.root, &record.env)?;
-        // Nothing changed underneath the check.
         if read(&self.root.join("turbo.lock"), false).map_err(|source| {
             crate::authorization::Error::State {
                 operation: "authorize_with_host",
@@ -569,9 +560,6 @@ impl TrustStore {
     ) -> io::Result<()> {
         self.load()?;
         let lock = read(&self.root.join("turbo.lock"), false)?;
-        // A committed lock is the resolution; a clone-local selection only
-        // stands in for a missing one. Without either, setup succeeds without
-        // creating or retaining run authority.
         let selection = match (&lock, selection) {
             (Some(_), _) => None,
             (None, Some(selection)) => {
@@ -603,16 +591,12 @@ impl TrustStore {
         if read(&self.path(), true)?.as_deref() == Some(bytes.as_slice()) {
             return Ok(());
         }
-        // Recheck location on each write; never follow a state symlink introduced
-        // since new(). Create missing components with private permissions.
         let mut missing = Vec::new();
         let mut parent = self.directory.as_path();
         while !parent.exists() {
             missing.push(parent.to_owned());
             parent = parent.parent().ok_or_else(unsafe_state)?;
         }
-        // `UserStore` spells Windows roots without the verbatim `\\?\` prefix,
-        // so canonicalize the same way before comparing.
         if dunce::canonicalize(parent)? != parent {
             return Err(unsafe_state());
         }

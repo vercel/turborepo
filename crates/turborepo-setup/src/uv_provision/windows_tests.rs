@@ -21,7 +21,6 @@ fn system32() -> PathBuf {
 fn official(platform: Platform) -> UvArtifact {
     UvArtifact::for_platform(&Version::new(0, 13, 0), platform).unwrap()
 }
-// A real PE image stands in for uv.exe and uvx.exe so exports are runnable.
 fn zip() -> Vec<u8> {
     let cmd = fs::read(system32().join("cmd.exe")).unwrap();
     stored_zip_entries(&[
@@ -111,14 +110,12 @@ async fn verified_zip_exports_uv_and_uvx_as_hard_links_and_repeats_reuse() {
     for name in ["uv.exe", "uvx.exe"] {
         assert!(same_file::is_same_file(current.bin.join(name), tree.join(name)).unwrap());
     }
-    // The full tree is kept, with no launcher directory beside it.
     let mut files: Vec<_> = fs::read_dir(&tree)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
     assert_eq!(files, ["uv.exe", "uvw.exe", "uvx.exe"]);
-    // Direct process creation and PATHEXT lookups both reach the exports.
     assert_eq!(exit_code(&current.bin, "uv /d /c exit 5"), Some(5));
     assert_eq!(exit_code(&current.bin, "uvx /d /c exit 6"), Some(6));
     let status = Command::new(current.bin.join("uv.exe"))
@@ -148,7 +145,6 @@ async fn tampered_zips_and_unix_plans_never_publish_on_windows() {
         Err(Error::Download(turborepo_download::Error::DigestMismatch))
     ));
     assert_eq!(upstream.hits(), 1);
-    // A Unix launcher plan is never staged on Windows, before any download.
     let unix =
         UvPlan::from_lock(&lock(Platform::LinuxX64Gnu, b"tar"), Platform::LinuxX64Gnu).unwrap();
     assert!(matches!(

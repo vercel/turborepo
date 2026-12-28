@@ -133,11 +133,7 @@ pub fn validate(tool: &Tool, requirement: &UvRequirement) -> Result<(), Error> {
 
 pub struct UvTransport {
     pub(crate) client: DownloadClient,
-    // Test transport changes only the origin; lock provenance remains official.
     pub(crate) origin: String,
-    // Archive bytes kept by Python resolution's listing download so the same
-    // setup run provisions that uv without downloading it again. Taken once
-    // and re-verified against the locked digest before use.
     pub(crate) retained: Mutex<Option<Vec<u8>>>,
 }
 

@@ -143,8 +143,6 @@ fn a_young_environment_keeps_the_old_tree_it_names() {
         Duration::from_secs(2 * 60 * 60),
     );
     age(first.parent().unwrap(), Duration::from_secs(2 * 60 * 60));
-    // A second environment names the aged tree without being the generation
-    // this round keeps.
     let two = ensure(
         &f.store,
         repo().path(),

@@ -141,7 +141,6 @@ fn healthy_repeat_preserves_floating_pins_and_resources_with_zero_metadata_after
             .unwrap(),
         Outcome::Unchanged
     );
-    // A forced setup re-verifies the healthy trees without restaging them.
     assert_eq!(
         store
             .force_reconcile(selection.desired(), |_, _| panic!("healthy trees verify"))
@@ -225,7 +224,6 @@ fn missing_trees_repair_the_exact_recorded_selection_not_refreshed_floating_requ
         publish(next, &snapshot, &store, &mut record);
         assert!(store.is_current(&current.tools).unwrap());
         assert_installed(&store, p);
-        // A corrupt record never silently becomes a fresh resolution.
         assert!(staged(&snapshot, Some(b"corrupt"), &world).is_err());
         assert!(world.paths().is_empty());
     }
@@ -268,5 +266,5 @@ fn foreign_roots_real_locks_and_unsupported_integrity_fail_closed() {
     let snapshot = Snapshot::capture_with(repo.path(), Ecosystems::default()).unwrap();
     let world = fixture(&["24.0.0"]);
     assert!(staged(&snapshot, Some(&record), &world).is_err());
-    assert!(world.paths().is_empty()); // Unsupported record constraints preflight before traffic.
+    assert!(world.paths().is_empty());
 }

@@ -86,8 +86,6 @@ impl UvSync<'_> {
                 });
             }
         };
-        // Inherit the caller's environment so native index credentials and
-        // settings keep applying; the launcher owns interpreter selection.
         let status = status(
             Command::new(self.uv)
                 .current_dir(&root)

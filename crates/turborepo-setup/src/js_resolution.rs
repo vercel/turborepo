@@ -34,8 +34,6 @@ pub enum Error {
     Unsupported(&'static str),
 }
 
-// Without an authoritative pin, only one unambiguous exact identity is in
-// scope. Never choose the first dev alternative or query a floating index.
 pub(crate) fn exact_manager(declaration: &Declaration) -> Result<String, Error> {
     let (floating, ambiguous, missing, limit) = match declaration.manager {
         Manager::Npm => (
@@ -93,8 +91,6 @@ pub(crate) fn exact_manager(declaration: &Declaration) -> Result<String, Error> 
     Ok(version)
 }
 
-// Pure portable payload checks, matching the locked registry adapters without
-// host/promotion restrictions. Inspect EVERY variant, not the current platform.
 pub(crate) fn validate_registry(tool: &Tool, declaration: &Declaration) -> Result<(), Error> {
     let invalid = || Error::Registry(crate::registry_resolution::Error::InvalidLock);
     let (_name, version) =
@@ -180,8 +176,6 @@ async fn resolve_inner(
         schema_version: lock::SCHEMA_VERSION,
         tools,
     })?;
-    // Preserved payloads passed preflight; new payloads come from validated
-    // adapter resolutions, with native byte-specific integrity checked above.
     let mut js = snapshot.declarations().clone();
     js.retain(|id, _| AdapterId::parse(id).is_some_and(|id| JS.contains(&id)));
     if !candidate.matches_native(&js)? {
@@ -204,7 +198,6 @@ pub(crate) async fn resolve_tools_with_bun(
     let snapshot = request.snapshot();
     snapshot.ensure_current()?;
     let manager = snapshot.package_manager()?;
-    // Bun runs the repository's scripts itself; every other setup needs Node.
     let declares_node = snapshot
         .declarations()
         .contains_key(AdapterId::Node.as_str());
@@ -282,7 +275,6 @@ pub(crate) async fn resolve_tools_with_bun(
             validate_registry(tool, declaration)?;
         }
     }
-    // Preserved shapes and native choices are checked before EITHER transport.
     if request.version_ids().contains(AdapterId::Node.as_str()) {
         let mut selected = node.resolve_native(&requirements, true).await?.into_tool();
         selected.declarations = snapshot.declarations()[AdapterId::Node.as_str()].clone();
@@ -333,7 +325,6 @@ pub(crate) async fn resolve_tools_with_bun(
         .get(AdapterId::Npm.as_str())
         .is_some_and(|tool| matches!(tool.installation, Installation::Managed { .. }))
     {
-        // Independent npm owns npm/npx, never Node's release/artifact identity.
         if request.version_ids().contains(AdapterId::Node.as_str())
             || request.ownership_ids().contains(AdapterId::Node.as_str())
         {

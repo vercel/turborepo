@@ -337,8 +337,6 @@ pub struct SetupRequest {
 
 impl SetupRequest {
     pub fn new(flags: RequestFlags, is_ci: bool) -> Result<Self, Error> {
-        // Explicit conflicts are enforced by the argument parser. --no-lock
-        // overrides only the inferred CI default, not explicit --frozen.
         let lock = if flags.no_lock {
             LockMode::NoLock
         } else if flags.frozen || (is_ci && !flags.no_frozen) {
@@ -381,18 +379,14 @@ pub struct RequestFlags {
 }
 
 pub fn validate(request: &SetupRequest, tools_only: bool) -> Result<(), Error> {
-    // Plans report locked reinstalls or proposed resolution, never both.
     let read_only = match request.mode {
         Mode::Check => !request.force && !request.update_lock,
         Mode::Plan => !(request.force && request.update_lock),
         Mode::Provision => false,
     };
     if read_only && request.lock != LockMode::NoLock {
-        // CI/frozen/offline never change read-only modes into resolution or repair.
         return Ok(());
     }
-    // Force reinstalls existing locked selections, independently of local
-    // Write normalization. Combined force/refresh remains fail-closed.
     if request.mode != Mode::Provision
         || (request.lock == LockMode::NoLock
             && (request.force || request.update_lock || request.offline))
@@ -400,12 +394,9 @@ pub fn validate(request: &SetupRequest, tools_only: bool) -> Result<(), Error> {
     {
         return Err(Error::NotImplemented);
     }
-    // Offline installs only from the tool store; resolution needs the network.
     if request.offline && request.update_lock {
         return Err(Error::Unsupported(Unsupported::OfflineUpdateLock));
     }
-    // Installers run with the activation that turbo.lock records. Offline,
-    // they use their native offline modes (`dependencies`).
     if !tools_only && request.lock == LockMode::NoLock {
         return Err(Error::Unsupported(Unsupported::NoLockDependencies));
     }

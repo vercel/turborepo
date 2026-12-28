@@ -232,7 +232,6 @@ impl RepositoryContributor for CargoContributor {
         }
         let repo_root = self.repo_root.clone();
         let probe_env = self.probe_env.clone();
-        // Failing to spawn leaves the slot empty; discovery then runs inline.
         *slot = std::thread::Builder::new()
             .name("cargo-metadata-prefetch".to_string())
             .spawn(move || {
@@ -250,8 +249,6 @@ impl RepositoryContributor for CargoContributor {
         turborepo_repository::toolchain::Error,
     > {
         {
-            // Discovery spawns `cargo metadata` synchronously; callers run it
-            // off the async runtime on the blocking pool.
             let result = if self.resolve_external_dependencies {
                 let probe = match self.take_prefetched() {
                     Some(prefetched) => prefetched
@@ -285,21 +282,12 @@ impl RepositoryContributor for CargoContributor {
                 return Ok(DiscoveredPackages::new(Vec::new(), workspace_roots));
             }
 
-            // Using Turborepo with Rust requires naming the workspace: the
-            // synthetic workspace package is a real package (task keys,
-            // filters), and every package must have a name. Only enforced
-            // when there are crates to host — a memberless manifest doesn't
-            // demand a name for nothing.
             let workspace_name = workspace
                 .name
                 .ok_or_else(|| toolchain::Error::Failed(Box::new(Error::MissingWorkspaceName)))?;
 
             let change_observation =
                 cargo_change_observation(&self.repo_root, target_directory.as_deref());
-            // Exact lockfile resolution is optional for graph construction.
-            // When it fails, retain Cargo's lockfile-independent `--no-deps`
-            // package graph and let the generic resolution-domain fallback
-            // hash manifests plus raw Cargo.lock bytes conservatively.
             let all_names: Vec<String> = crates.iter().map(|c| c.name.clone()).collect();
             let resolution_result = (|| {
                 let lockfile = metadata
@@ -377,7 +365,6 @@ impl RepositoryContributor for CargoContributor {
                 }
             });
             let resolution_identities = ResolutionIdentities::new(&closures.packages, rustc);
-            // The workspace aggregate's closure is the union of its crates'.
             let mut in_workspace_closure = vec![false; closures.packages.len()];
             for &idx in closures.closures.values().flatten() {
                 in_workspace_closure[idx] = true;
@@ -438,10 +425,6 @@ impl RepositoryContributor for CargoContributor {
                 );
             }
 
-            // The workspace aggregate, anchored at the root
-            // Cargo.toml and named by the user via `[workspace.metadata]
-            // name`. It depends on every crate so `--affected` and
-            // dependent-filters propagate crate changes to it.
             if !crate_names.is_empty() {
                 let workspace_package_details = CargoPackageDetails {
                     kind: CargoPackageKind::Workspace,

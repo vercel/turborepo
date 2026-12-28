@@ -102,7 +102,6 @@ fn infer(
             if *stopped {
                 return None;
             }
-            // A nested clone/worktree must never borrow its enclosing repo's tools.
             *stopped = dir.join_component(".git").exists();
             Some(dir.to_owned())
         })
@@ -143,8 +142,6 @@ fn infer(
                 break;
             }
         }
-        // Without root flags, non-JS markers are ignored. Keep the gate's
-        // actionable diagnostic for repositories that have not opted in.
         selected.unwrap_or_else(|| {
             let path = directories
                 .iter()
@@ -166,14 +163,11 @@ fn infer(
             unreachable!("FutureFlags serializes to a JSON object");
         };
         let registry = turborepo_ecosystems::registry_from_flags(&serialized_flags);
-        // Root recognition shares graph/inference diagnostics, but setup still
-        // rejects nested markers rather than borrowing another root's tools.
         let root_workspaces = registry.probe(&path)?;
         for dir in &directories {
             if dir == &path {
                 break;
             }
-            // An explicit config must not cross a nested Git boundary either.
             if dir.join_component(".git").exists() {
                 return Err(Error::Nested {
                     marker: dir.join_component(".git"),
@@ -204,9 +198,6 @@ fn read_root_config(
     cwd: &AbsoluteSystemPath,
     config: &AbsoluteSystemPath,
 ) -> Result<Option<RootConfig>, Error> {
-    // Anchor diagnostics at the invocation directory, not each ancestor. Errors
-    // outside that directory retain their full path instead of just turbo.json.
-    // Package configurations inherit a root, rather than defining one.
     let Some(contents) = config
         .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|source| turborepo_turbo_json::Error::Io {
@@ -250,8 +241,6 @@ fn check_nested_markers(
     if dir.join_component("pnpm-workspace.yaml").exists() {
         return Err(nested("pnpm-workspace.yaml"));
     }
-    // A declared member may still introduce an independent native workspace.
-    // Check that boundary before membership can trigger its scope inventory.
     if let Some(workspace) = registry.probe(dir)?.first() {
         return Err(Error::Nested {
             marker: workspace.manifest_path().to_owned(),
@@ -264,7 +253,6 @@ fn check_nested_markers(
         if package_json.other.contains_key("workspaces") {
             return Err(nested("package.json"));
         }
-        // Read native JS globs without detecting or executing a package manager.
         let manager = if root.join_component("pnpm-workspace.yaml").exists() {
             Some(JsPackageManager::pnpm())
         } else if root.join_component("package.json").exists() {
@@ -287,8 +275,6 @@ fn check_nested_markers(
             false
         };
         if !js_owned {
-            // Reuse the root observations and their cached native inventories;
-            // package.json alone does not make a declared native member a root.
             for workspace in root_workspaces {
                 if workspace.owns(dir)? {
                     return Ok(());
@@ -382,7 +368,6 @@ mod tests {
             .join_component("package.json")
             .create_with_contents(r#"{"name":"member"}"#)
             .unwrap();
-        // Both markers need the same root inventory during nested inference.
         let cwd = member.join_component("src");
         cwd.join_component("package.json")
             .create_with_contents(r#"{"name":"member-src"}"#)
@@ -637,7 +622,6 @@ mod tests {
             Some(DependencyPolicy::Skip)
         );
 
-        // An invalid root config returns a TurboJson diagnostic anchored outside `pkg`.
         let root_config_path = root.join_component("turbo.json");
         root_config_path
             .create_with_contents(r#"{"setup": {"tools": "managed"}}"#)

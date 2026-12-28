@@ -101,7 +101,6 @@ fn fork_copy_drop_cannot_unlock_surviving_parent() {
     drop(next);
 }
 
-// Exercise the actual acquisition cleanup guards, not an extra lock wrapper.
 fn fork_copy_of_failed_acquisition(stop_after: usize) {
     let root = repository();
     drop(WriterStorage::acquire(root.path()).unwrap());
@@ -251,8 +250,6 @@ fn failed_acquisition_never_unlocks_shared_owner_descriptors() {
     let owner = WriterStorage::acquire(root.path()).unwrap();
     let (root_probe, writer_probe) = probes(root.path());
     for file in [&owner.root.file, &owner._guard] {
-        // Inject a failed syscall result on the same open-file description.
-        // Err must never construct cleanup that unlocks someone else's owner.
         let shared = file.try_clone().unwrap();
         let error = AcquiredLock::from_result(
             &shared,

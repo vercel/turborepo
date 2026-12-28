@@ -141,8 +141,6 @@ impl NativeRecord {
                 return Err(Error::Invalid);
             }
             match &tool.installation {
-                // Node-bundled npm is bound to Node's own bytes; NpmPlan checks
-                // that binding wherever a platform is selected.
                 Installation::Bundled { owner }
                     if id == AdapterId::Npm.as_str() && owner == AdapterId::Node.as_str() => {}
                 Installation::Managed { .. } => {
@@ -150,8 +148,6 @@ impl NativeRecord {
                 }
                 _ => return Err(Error::Invalid),
             }
-            // SHA-512 cannot be proven from archive SHA-256 bookkeeping. Never
-            // invent byte-verification evidence for an unsupported record.
             if manager
                 .package_manager
                 .iter()
@@ -174,9 +170,6 @@ impl NativeRecord {
     }
 }
 
-// Reconstruct only native declaration fields, never raw manifests, secrets or
-// disk inputs. Existing discovery revalidates grammar, OR/onFail and integrity;
-// exact provenance round-trip rejects invented fields, normalization and holes.
 fn provenance(
     declarations: &crate::lock::DeclarationMap,
 ) -> Result<(NodeRequirements, Option<Declaration>), Error> {
@@ -231,7 +224,6 @@ fn provenance(
                     .ok_or(Error::Invalid)?
                     .split('/')
                     .collect();
-                // Round-trip below also rejects unrelated/unknown pointers.
                 put(&mut manifest, &path, json!(source.request))?;
             }
         }
@@ -268,8 +260,6 @@ fn provenance(
     Ok((node, manager))
 }
 
-// Keep untrusted schema/adapter diagnostics opaque; retain CAS errors
-// separately.
 fn validated<T, E>(result: Result<T, E>) -> Result<T, Error> {
     result.map_err(|_| Error::Invalid)
 }

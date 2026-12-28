@@ -115,8 +115,6 @@ impl CatalogTransport {
             .and_then(|limits| turborepo_archive::extract(&bytes, format, limits, layout));
         let tree = match unpacked {
             Ok(tree) => tree,
-            // This host cannot unpack a Unix archive, so it cannot check it.
-            // A Windows archive with symlinks cannot be installed anywhere.
             Err(turborepo_archive::Error::UnsupportedSymlinkPlatform) if !windows => {
                 return all(Ok(sha256));
             }
@@ -264,9 +262,6 @@ pub async fn resolve(
                 }
             }
         }
-        // A release name is the release only if something under it can be
-        // locked. A host that answers a missing asset with a page must not
-        // stop the names after it.
         if artifacts.is_empty() {
             if answered {
                 rejected.get_or_insert(skipped);

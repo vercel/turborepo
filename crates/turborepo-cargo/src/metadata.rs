@@ -292,8 +292,6 @@ fn workspace_name(metadata: &Metadata) -> Result<Option<String>, Error> {
             reason: "names may only contain alphanumeric characters, `-`, and `_`".to_string(),
         });
     }
-    // Legal, but re-introduces exactly the toolchain-id/package-name
-    // confusion user-chosen names exist to remove.
     if name == "rust" || name == "javascript" {
         tracing::warn!(
             "the Cargo workspace is named {name:?}, which is also a toolchain id; consider a more \
@@ -554,7 +552,6 @@ pub(super) fn connect_crates(parsed: Vec<ParsedCrate>) -> Vec<CargoCrate> {
         relationships.entry(from.to_string()).or_default();
         for dep in &parsed_crate.dependencies {
             let Some(to) = member_names.get(dep.target.as_str()).copied() else {
-                // A dependency on a local crate outside the workspace.
                 continue;
             };
             if to == from {
@@ -571,8 +568,6 @@ pub(super) fn connect_crates(parsed: Vec<ParsedCrate>) -> Vec<CargoCrate> {
             }
         }
     }
-    // Deterministic order so the same dev edge always wins when a cycle must
-    // be broken.
     dev_edges.sort_unstable_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
     dev_edges.dedup();
     for (from, to, kind) in dev_edges {

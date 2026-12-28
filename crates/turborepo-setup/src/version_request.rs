@@ -86,9 +86,6 @@ impl VersionRequest {
                             .cmp_precedence(&b.version)
                             .then_with(|| (a.op == Op::Gt).cmp(&(b.op == Op::Gt)))
                     });
-                // Stable witnesses need no prerelease gate; prerelease
-                // witnesses are gated against this branch pair below. Avoid
-                // rescanning unrelated OR branches for every candidate.
                 let allows = |v: &Version| is_valid_release(v) && terms().all(|c| c.matches(v));
                 let mut stable = lower.map_or_else(|| Version::new(0, 0, 0), |c| c.version.clone());
                 stable.build = semver::BuildMetadata::EMPTY;
@@ -110,8 +107,6 @@ impl VersionRequest {
                 if stable_exists && allows(&stable) {
                     return true;
                 }
-                // Prereleases must have an explicitly admitted core tuple in
-                // BOTH branches. Try the least version above their lower bound.
                 let core = |v: &Version| (v.major, v.minor, v.patch);
                 let gate = |branch: &[Comparator], v: &Version| {
                     branch
@@ -193,7 +188,6 @@ pub(crate) fn is_valid_release(release: &Version) -> bool {
     if core.iter().any(|&n| n > MAX_COMPONENT) || suffix > MAX_VERSION_BYTES {
         return false;
     }
-    // Count the canonical encoding without allocating an unbounded string.
     let bytes = core
         .iter()
         .map(|n| n.checked_ilog10().unwrap_or(0) as usize + 1)
@@ -341,7 +335,6 @@ impl Partial {
         Ok(Self { version, precision })
     }
 
-    // Every expansion adds at most two comparators. No intersection products.
     fn expand(self, op: Op, into: &mut Vec<Comparator>) -> Result<(), VersionRequestError> {
         let precision = self.precision;
         let mut version = self.version;

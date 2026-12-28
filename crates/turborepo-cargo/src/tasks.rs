@@ -227,9 +227,6 @@ pub(super) fn package_tasks_with_tests(
     let mut integrations = Vec::new();
     let mut unit_members = Vec::new();
     let mut integration_members = Vec::new();
-    // Keep every named selector available. In a workspace with several
-    // binaries share compilation with the library harnesses. Integration
-    // tests already build their companion binaries, so batch them together.
     let workspace = details.kind == CargoPackageKind::Workspace;
     let batch_units = workspace
         && targets
@@ -375,7 +372,6 @@ pub fn pass_through_uses_separator(subcommand: &str) -> bool {
 /// pulling unrelated Cargo credentials or network settings into task hashes.
 /// Build-script-specific variables remain explicit task config.
 pub const HASHED_ENV_VARS: &[&str] = &[
-    // Compiler and rustdoc selection and flags.
     "RUSTC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
@@ -386,11 +382,6 @@ pub const HASHED_ENV_VARS: &[&str] = &[
     "RUSTDOC",
     "RUSTDOCFLAGS",
     "CARGO_ENCODED_RUSTDOCFLAGS",
-    // Environment equivalents of Cargo's [build] configuration. Location-only
-    // settings are projected for derived I/O below, but are not hashed
-    // verbatim. Cargo home configuration is checked separately; supported
-    // target directories participate through derived output paths; unsupported
-    // automatic layouts fail closed to uncached execution.
     "CARGO_BUILD_BUILD_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_RUSTC",
@@ -404,8 +395,6 @@ pub const HASHED_ENV_VARS: &[&str] = &[
     // Cargo normalizes profile names and target triples into these families.
     "CARGO_PROFILE_*",
     "CARGO_PROFILE_*_DIR_NAME",
-    // Target-table settings have at least a target and key component. Avoid
-    // matching the location-only CARGO_TARGET_DIR variable.
     "CARGO_TARGET_*_*",
     // Native toolchain variables recognized by cc-rs. `VAR_*` covers both
     // raw and underscore-normalized target suffixes.

@@ -73,8 +73,6 @@ pub(super) fn plan(
         }
     }
     let environment = TaskIOEnvironment::new(env.clone().into_iter().collect());
-    // Inferred tests only accept harness arguments after `--`. Build commands
-    // can also have user-supplied layout flags after the package selector.
     let build_flags = (subcommand == "build" && task == "build")
         .then(|| flags.get(1..))
         .flatten();
@@ -91,13 +89,10 @@ pub(super) fn plan(
     if layout.target.is_some() || layout.target_directory.as_std_path() != checkout.join("target") {
         return None;
     }
-    // Cargo already has a faster local cache when the profile exists.
     let directory = layout.target_directory.join_component(&layout.profile);
     if directory.as_std_path().symlink_metadata().is_ok() {
         return None;
     }
-    // The layout check already established the default target directory.
-    // Its absolute path must not partition the archive by checkout.
     env.remove("CARGO_TARGET_DIR");
     let mut hash = Sha256::new();
     hash.update(

@@ -1,9 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// pyproject.toml parsing
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct PyProjectManifest {
     project: Option<ProjectTable>,
@@ -266,9 +262,6 @@ impl PyProjectManifest {
             }
         }
 
-        // A group's declarations only ever grow, and the set of tools is small
-        // and fixed, so handing each growth to the groups that include it
-        // settles every group, cycles included, in work bounded by the edges.
         let mut pending: Vec<&str> = self.dependency_groups.keys().map(String::as_str).collect();
         while let Some(group) = pending.pop() {
             let Some(inherited) = tools.get(group).cloned() else {
@@ -591,10 +584,6 @@ pub(super) fn workspace_name(
             reason: "names may only contain alphanumeric characters, `-`, and `_`".to_string(),
         });
     }
-    // Legal, but re-introduces exactly the toolchain-id/package-name
-    // confusion user-chosen names exist to remove. Gated on `emit_warnings`:
-    // the scope inventory stays silent because it only reports names, while
-    // full discovery owns the advice and emits it exactly once.
     if emit_warnings && (name == "python" || name == "javascript" || name == "rust") {
         tracing::warn!(
             "the uv workspace is named {name:?}, which is also a toolchain id; consider a more \

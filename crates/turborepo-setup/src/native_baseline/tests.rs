@@ -81,8 +81,6 @@ fn canonical_record_retains_typed_previous_provenance_not_a_fabricated_disk_lock
     let text = String::from_utf8_lossy(bytes);
     assert!(!text.contains("never-record-me"));
     assert!(!text.contains(repo.path().to_str().unwrap()));
-    // The recorded selection is the previous provenance after declarations
-    // change, never a disk lock.
     fs::write(repo.path().join(".nvmrc"), "22.x").unwrap();
     let changed = Snapshot::capture(repo.path()).unwrap();
     let prior = NativeRecord::decode(bytes).unwrap();
@@ -200,8 +198,6 @@ fn every_portable_variant_is_validated_not_just_the_selected_target() {
                         parts.insert("extra".into(), extra);
                     }
                 }
-                // Collision-invalid documents fail at schema validation; others
-                // must fail the native adapter checks a record decodes with.
                 match Lock::new(wire) {
                     Ok(bad) => reject(bad),
                     Err(error) => assert_eq!(

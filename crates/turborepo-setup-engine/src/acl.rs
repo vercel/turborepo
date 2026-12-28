@@ -65,8 +65,6 @@ pub(super) fn check(file: &File, private: bool) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
-        // Reject grants even when another ACE denies them, or they are currently
-        // inherit-only. Do not attempt to resolve principals or effective order.
         if private || !matches!(tag, 1 | 2) || (tag == 1 && mask & MUTATION != 0) {
             return Err(io::Error::other(
                 "unsupported or unsafe setup user-state ACL",

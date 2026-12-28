@@ -101,7 +101,6 @@ impl Directory {
             .create_new(exclusive)
             .custom_flags(0x00200000 | if directory { 0x02000000 } else { 0 });
         if directory || create && !exclusive {
-            // Pin every directory and the persistent writer inode against deletion.
             options.share_mode(0x1 | 0x2);
         }
         let file = options.open(path)?;
@@ -169,8 +168,6 @@ pub struct WriterStorage {
     root_owner_pid: u32,
 }
 
-// Own cleanup only after lock succeeds. Local guards unwind writer-before-root
-// on every fallible acquire path, then transfer ownership to WriterStorage.
 struct AcquiredLock<'a> {
     file: Option<&'a File>,
     owner_pid: u32,
@@ -192,7 +189,6 @@ impl<'a> AcquiredLock<'a> {
 
     fn transfer(mut self) -> u32 {
         self.file = None;
-        // Preserve the acquirer's PID even if transfer happens in a fork copy.
         self.owner_pid
     }
 }
@@ -211,8 +207,6 @@ impl Drop for AcquiredLock<'_> {
 
 impl Drop for WriterStorage {
     fn drop(&mut self) {
-        // Keep the stable root excluded until the writer inode is released.
-        // Fork copies only close File fields, not the acquirer's shared locks.
         let pid = std::process::id();
         if self.writer_owner_pid == pid {
             let _ = self._guard.unlock();
@@ -256,13 +250,10 @@ impl WriterStorage {
         let guard = storage.open(WRITER, true, false)?;
         let mut writer_lock = AcquiredLock::acquire(&guard)?;
         after_lock(&mut writer_lock)?;
-        // A prior process may have died after creating/flushing its stage.
-        // Inspect without following links, then remove only this owned entry.
         if let Some(file) = storage.optional(STAGED)? {
             drop(file);
             storage.remove_stage()?;
         }
-        // No fallible work remains: the returned owner now releases both locks.
         let writer_owner_pid = writer_lock.transfer();
         #[cfg(unix)]
         let root_owner_pid = root_lock.transfer();
@@ -330,7 +321,6 @@ impl WriterStorage {
             self.storage.promote(&self.root)
         })();
         if result.is_err() {
-            // Cleanup failure leaves only owned state for next acquire.
             let _ = self.storage.remove_stage();
         }
         result

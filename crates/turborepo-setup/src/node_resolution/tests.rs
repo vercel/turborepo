@@ -123,7 +123,6 @@ fn native_priority_raw_ranges_and_runtime_policy_survive_lock_serialization() ->
     assert_eq!(locked.tools()["node"].declarations.len(), 7);
     let bytes = locked.canonical_bytes()?;
     assert_eq!(bytes, Lock::parse(&bytes)?.canonical_bytes()?);
-    // Canonical serialization sorts locations, but the result retains priority.
     assert_eq!(
         resolved.native().selection_source.field.as_deref(),
         Some("devEngines.runtime[1].version")
@@ -258,7 +257,6 @@ fn availability_and_manifest_binding_never_fall_back_or_return_partial_selection
         selection(&requirements, &[entry("24.0.0"), latest], "24.1.0", false),
         Err(Error::Lock(_))
     ));
-    // One missing advertised checksum invalidates the whole portable result.
     assert!(matches!(
         resolve(
             &requirements,

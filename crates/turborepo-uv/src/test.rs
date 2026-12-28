@@ -26,7 +26,6 @@ fn only_the_managed_uv_inside_the_repository_is_trusted() {
     });
     assert!(trusted_uv(host, &root, None).is_ok());
     assert!(trusted_uv(&bin.join("uv"), &root, Some(&bin)).is_ok());
-    // Repository content, including a lookalike generation, stays untrusted.
     for uv in [
         root.as_std_path().join("uv"),
         root.as_std_path().join(".turbo/tools/generation-2/bin/uv"),
@@ -88,8 +87,6 @@ fn toolchain_identities_use_probe_env_without_global_state() {
     );
     assert!(std::env::var_os("UV_PYTHON").is_none());
 
-    // When PATH puts a non-managed in-repo bin second behind an empty
-    // managed bin, trusted_bin does not match and the in-repo uv is rejected.
     let empty_managed = temp.path().join(".turbo/tools/gen-empty/bin");
     std::fs::create_dir_all(&empty_managed).unwrap();
     let untrusted_path = std::env::join_paths([
@@ -340,9 +337,6 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
     assert!(changed_names.contains(&PackageName::from("acme")));
     assert!(!changed_names.contains(&PackageName::from("py-lib")));
 
-    // The Python domain has no comparison for `.python-version`, so a
-    // changed file selects every package the domain owns, including py-lib
-    // whose closure did not move.
     let python_version = AnchoredSystemPathBuf::try_from(".python-version").unwrap();
     let detector =
         GlobalDepsPackageChangeMapper::new(&upgraded, std::iter::empty::<&str>()).unwrap();
@@ -1551,7 +1545,6 @@ fn test_package_scope_inventory_reports_members_and_aggregate() {
     let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
     write_workspace(&root);
 
-    // Manifest parsing only: no uv, Python, or which subprocess is needed.
     let (members, aggregate) = package_scope_inventory(&root)
         .expect("the inventory must not require uv or python")
         .expect("a workspace with members has an aggregate scope");
@@ -1617,8 +1610,6 @@ version = "0.1.0"
         )
         .unwrap();
 
-    // Members without a [tool.turbo] name leave the aggregate scope
-    // unnamed; the inventory fails exactly like full discovery.
     assert!(matches!(
         package_scope_inventory(&root),
         Err(Error::MissingWorkspaceName)
@@ -1647,8 +1638,6 @@ fn test_discover_workspace() {
         .iter()
         .map(|package| package.name.as_str())
         .collect();
-    // Members are normalized (Py_Lib -> py-lib) and excluded globs are
-    // subtracted.
     assert_eq!(names, ["py-app", "py-lib"]);
 
     let py_app = &workspace.packages[0];
@@ -1672,9 +1661,6 @@ fn test_discover_workspace() {
     assert!(workspace.packages.iter().all(|package| {
         package.quality_plan.check[&PythonTool::Mypy].owner == ExecutionOwner::Root
     }));
-    // py-lib is declared as both a production dependency and a
-    // dependency-group entry; both facts are kept (like Cargo), and both
-    // target the same internal package.
     assert_eq!(py_app.relationships.len(), 2);
     assert!(
         py_app
@@ -2634,8 +2620,6 @@ fn member_inputs_include_config_between_package_and_root() {
             .unwrap();
             assert_eq!(snapshot(), baseline);
         }
-        // uv tasks run from the repository root, so working-directory
-        // configuration between the root and the package never applies.
         for path in ["packages/.python-version", "packages/mypy.ini"] {
             write(path, "ignored\n");
             assert_eq!(snapshot(), baseline, "{path} is not a {task} input");
@@ -2907,9 +2891,6 @@ fn test_prune_root_manifest_requires_workspace() {
 
 #[test]
 fn test_non_workspace_member_source_override_is_not_internal() {
-    // A member override that points at a registry must win over a root
-    // `workspace = true`; otherwise `lib` would be misread as an internal
-    // edge and ordered/dependent on.
     let member: PyProjectManifest = toml::from_str(
         r#"
 [project]
@@ -2940,14 +2921,12 @@ lib = { workspace = true }
     assert_eq!(root.source_override("lib"), Some(true));
     assert_eq!(member.source_override("absent"), None);
 
-    // The declared member override must not fall through to the root.
     assert!(
         !member
             .source_override("lib")
             .or_else(|| root.source_override("lib"))
             .unwrap_or(false)
     );
-    // Without a member override the root workspace setting still applies.
     assert!(
         member
             .source_override("lib-root")

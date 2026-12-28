@@ -35,7 +35,6 @@ fn additional_tools_hash_artifact_identity_and_layout() {
                 "destination": null, "executables": {"protoc": "bin/protoc"}}}}})
     );
     assert_eq!(selected.fingerprint(), GOLDEN);
-    // The version text stays the same in every case.
     for (field, value) in [
         ("sha256", json!("c".repeat(64))),
         ("format", json!("zip")),
