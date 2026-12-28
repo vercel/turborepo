@@ -1,20 +1,9 @@
-//! The composed graph of a manifest, reused across runs (`<store
-//! dir>/cache/composed`).
-//!
-//! Composition is a pure function of the binary ([`crate::build::build_id`])
-//! and the manifest's shards (keys, kinds, names, versions and roots, in order)
-//! and walked-files list: when those are unchanged (an untouched repository),
-//! the nodes, edges, hub expansions and task links are read back instead of
-//! recomputed. Shards are still mapped: edge details, uncertainties and tasks
-//! are read from them in place.
-
 use turborepo_trace_graph::{Adjacency, EdgeAttr};
 
 use super::{GenOutput, Graph, Node};
 
 const MAGIC: &[u8; 8] = b"DTCOMP1\n";
 
-/// What [`Composed`] is a function of.
 pub(super) fn key(m: &crate::manifest::Manifest) -> u128 {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     h.update(MAGIC);
@@ -34,7 +23,6 @@ pub(super) fn key(m: &crate::manifest::Manifest) -> u128 {
     h.digest128()
 }
 
-/// The composed parts of a [`Graph`].
 pub(super) struct Composed {
     pub paths: String,
     pub path_end: Vec<u32>,
@@ -126,7 +114,6 @@ fn pairs(v: Vec<u32>) -> Option<Vec<(u32, u32)>> {
 }
 
 impl Composed {
-    /// Encodes the composed parts of `g` under `key`.
     pub(crate) fn encode(g: &Graph, key: u128) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(
             64 + g.paths.len()
@@ -183,9 +170,6 @@ impl Composed {
         e.0
     }
 
-    /// Decodes parts encoded under `key`; `None` for another key, a corrupt
-    /// file, or parts that do not fit `shard_files` (files per shard of the
-    /// manifest).
     pub(crate) fn decode(b: &[u8], key: u128, shard_files: &[usize]) -> Option<Composed> {
         if b.len() < 32 || &b[..8] != MAGIC || b[8..24] != key.to_le_bytes() {
             return None;
@@ -251,8 +235,6 @@ impl Composed {
         if d.pos != body.len() {
             return None;
         }
-        // Consistency with the shards and within the parts (indexes are used
-        // unchecked).
         let n = nodes.len();
         let none = super::NONE;
         let ok = path_end.windows(2).all(|w| w[0] <= w[1])
@@ -301,9 +283,7 @@ impl Composed {
     }
 }
 
-/// Whether `off` is a CSR offset array over `n` nodes and `len` items.
 fn csr_ok(off: &[u32], len: usize, n: usize) -> bool {
-    // Empty: not built (no extra edges).
     off.is_empty() && len == 0
         || (off.len() == n + 1
             && off[0] == 0
@@ -325,8 +305,6 @@ mod tests {
         std::fs::write(p, contents).unwrap();
     }
 
-    /// Generated-file links (a root task's outputs) and membership hubs shared
-    /// by tasks.
     fn fixture(r: &Path) {
         write(r, ".gitignore", "node_modules\n.turbotrace\n");
         write(
@@ -401,7 +379,6 @@ mod tests {
             super::Composed::encode(&cached, key)
         );
         assert_eq!(fresh.packages.len(), cached.packages.len());
-        // A changed snapshot does not use the stale parts.
         write(&r, "packages/b/src/more.ts", "import './index';\n");
         build(&opts, &langs).unwrap();
         let next = Graph::open(&out).unwrap();
@@ -410,7 +387,6 @@ mod tests {
             turborepo_trace_graph::GraphView::node_by_path(&next, "packages/b/src/more.ts")
                 .is_some()
         );
-        // A corrupt cache is ignored.
         let p = out.join("cache/composed");
         let mut b = std::fs::read(&p).unwrap();
         let mid = b.len() / 2;

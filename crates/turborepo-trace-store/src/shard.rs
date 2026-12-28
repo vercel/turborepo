@@ -691,7 +691,6 @@ pub enum ShardError {
 }
 
 /// Serializes a shard into the file format.
-// Invariant: serializing our own types into memory cannot fail.
 #[allow(clippy::expect_used)]
 pub fn encode(shard: &Shard) -> Vec<u8> {
     let archive = rkyv::to_bytes::<rkyv::rancor::Error>(shard).expect("shard serialization");
@@ -705,10 +704,6 @@ pub fn encode(shard: &Shard) -> Vec<u8> {
     out
 }
 
-/// Shard bytes: an aligned heap buffer, or a read-only map of a pack file or
-/// log (page aligned; the files are only ever replaced by rename or appended
-/// to, and a log's torn tail beyond every indexed record is the only part ever
-/// cut off).
 pub(crate) enum Buf {
     Heap(AlignedVec),
     Map(memmap2::Mmap),
@@ -753,7 +748,6 @@ impl LoadedShard {
     }
 
     /// Deserializes into an owned [`Shard`].
-    // Invariant: the archive was validated when the shard was opened.
     #[allow(clippy::expect_used)]
     pub fn to_owned(&self) -> Shard {
         rkyv::deserialize::<Shard, rkyv::rancor::Error>(self.get()).expect("validated shard")
@@ -788,9 +782,6 @@ impl LoadedShard {
     }
 }
 
-/// Checks the header and checksum of shard file bytes; the archive's range in
-/// `bytes`.
-// Invariant: a fixed-width range of the slice converts to an array of that width.
 #[allow(clippy::expect_used)]
 fn check(bytes: &[u8], name: &str) -> Result<std::ops::Range<usize>, ShardError> {
     if bytes.len() < HEADER || &bytes[..8] != MAGIC || bytes[8..12] != FORMAT_VERSION.to_le_bytes()
@@ -804,10 +795,6 @@ fn check(bytes: &[u8], name: &str) -> Result<std::ops::Range<usize>, ShardError>
     Ok(HEADER..bytes.len())
 }
 
-/// Runs rkyv's checked access on the archive of `s`, in every build profile:
-/// [`LoadedShard::get`] then reads it unchecked. The checksum does not stand in
-/// for it: it only detects damage, and anyone who can write a store file (a
-/// commit that adds `.turbo/trace`, a cache entry) can recompute it.
 fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
     let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
         .map_err(|e| ShardError::Archive(name.into(), e.to_string()))?;
@@ -815,12 +802,6 @@ fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
     Ok(s)
 }
 
-/// Checks every cross-table reference of a structurally valid archive: that a
-/// `u32` addresses an entry is no part of what `rkyv::access` proves, and the
-/// readers of a shard ([`crate::filereuse`] planning reuse, [`crate::compose`]
-/// and [`crate::build`]) index these tables directly. A shard that fails is
-/// read as a cache miss, so a crafted index retraces its package instead of
-/// panicking the build.
 fn check_refs(s: &ArchivedShard) -> Result<(), String> {
     let out_of_range =
         |table: &str, i: u32, len: usize| format!("{table} index {i} out of range ({len} entries)");
@@ -896,10 +877,6 @@ fn check_refs(s: &ArchivedShard) -> Result<(), String> {
     for p in states.probes.iter() {
         one("states.probes[].probe", p.probe.to_native(), probes)?;
     }
-    // A walk-up with a non-canonical directory, more levels than the package has
-    // ancestors in the repository, or an expansion past the budget is a cache
-    // miss: the package is traced again instead of the refresh allocating the
-    // expansion.
     if !crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice()) {
         return Err("walk-up record is not a canonical path inside the repository".into());
     }
@@ -986,13 +963,9 @@ pub fn load_from(store: &Path, pack: Option<&Pack>, key: &str) -> Result<LoadedS
 /// (u64) of the shard file bytes, zero padding to a 16-byte file offset, the
 /// shard file bytes. A torn final record (an interrupted append) is ignored.
 pub struct Pack {
-    /// The pack file, then the log.
     bufs: Vec<std::sync::Arc<Buf>>,
-    /// Key to (buffer, offset, length of the shard file bytes).
     index: std::collections::HashMap<String, (u8, usize, usize)>,
-    /// Bytes of the pack file and of the log.
     sizes: [u64; 2],
-    /// End of the log's last complete record (0 without a log).
     log_end: usize,
 }
 
@@ -1003,8 +976,6 @@ pub const PACK_FILE: &str = "pack";
 /// File name of the pack's append log in the store directory.
 pub const LOG_FILE: &str = "pack.log";
 
-/// Maps a pack file or log read-only (a heap copy where mapping fails, or for
-/// empty files).
 fn map_file(path: &Path) -> Option<Buf> {
     map_open_file(&std::fs::File::open(path).ok()?)
 }
@@ -1036,7 +1007,6 @@ fn read_aligned(path: &Path) -> Option<AlignedVec> {
     Some(buf)
 }
 
-/// Parses the index of a pack file.
 fn pack_index(buf: &[u8]) -> Option<Vec<(String, usize, usize)>> {
     let len = buf.len();
     if len < 16 || &buf[..8] != PACK_MAGIC {
@@ -1063,9 +1033,6 @@ fn pack_index(buf: &[u8]) -> Option<Vec<(String, usize, usize)>> {
     Some(out)
 }
 
-/// Parses the records of a log; stops at a torn or malformed record. Also
-/// returns the end of the last complete record (0 for a missing or foreign
-/// header).
 fn log_index(buf: &[u8]) -> (Vec<(String, usize, usize)>, usize) {
     let mut out = Vec::new();
     if buf.len() < 8 || &buf[..8] != LOG_MAGIC {
@@ -1252,7 +1219,6 @@ impl Pack {
         let mut end = f.seek(std::io::SeekFrom::Start(valid as u64))? as usize;
         let mut out = Vec::new();
         if end < LOG_MAGIC.len() {
-            // New (or a torn header): start over.
             f.set_len(0)?;
             f.seek(std::io::SeekFrom::Start(0))?;
             end = 0;
@@ -1283,13 +1249,6 @@ impl Pack {
         Ok(())
     }
 
-    /// Makes the pack file at `path` forget the shards `keys` (sorted): their
-    /// index entries are renamed in place to names no key has, so the store
-    /// no longer holds those keys and a build writes them again (their
-    /// bytes stay until the pack is compacted). For shards that must not be
-    /// reused where a pack is installed ([`crate::artifact`]). Returns how
-    /// many were found.
-    // Invariant: a fixed-width range of the slice converts to an array of that width.
     #[allow(clippy::expect_used)]
     pub(crate) fn forget(f: &std::fs::File, keys: &[String]) -> std::io::Result<usize> {
         use turborepo_trace_core::os::FileExt;
@@ -1310,7 +1269,6 @@ impl Pack {
             let listed = std::str::from_utf8(&key)
                 .is_ok_and(|k| keys.binary_search_by(|x| x.as_str().cmp(k)).is_ok());
             if kl > 0 && listed {
-                // Keys are hex digests: no key starts with `~`.
                 f.write_all_at(b"~", pos + 4)?;
                 found += 1;
             }
@@ -1524,7 +1482,6 @@ mod tests {
         assert_eq!(loaded.to_owned(), shard);
         assert_eq!(loaded.get().files[0].refs[0].line.to_native(), 3);
         assert_eq!(loaded.file_bytes(), bytes);
-        // A pack holds shards in place; absent keys fall back to the store.
         let t = tempfile::tempdir().unwrap();
         let mut other = shard.clone();
         other.key = "k2".into();
@@ -1540,7 +1497,6 @@ mod tests {
         std::fs::write(t.path().join(k3), &bytes).unwrap();
         let from_store = load_from(t.path(), Some(&pack), k3).unwrap();
         assert_eq!(from_store.to_owned(), shard);
-        // Only keys of the form builds write are joined to the store.
         std::fs::create_dir(t.path().join("sub")).unwrap();
         std::fs::write(t.path().join("sub/x"), &bytes).unwrap();
         let sub = t.path().join("sub");
@@ -1556,8 +1512,6 @@ mod tests {
         ));
     }
 
-    /// Shard file bytes with a valid header and checksum around `archive`: what
-    /// anyone who can write a store file can produce.
     fn forged(archive: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER + archive.len());
         out.extend_from_slice(MAGIC);
@@ -1571,12 +1525,10 @@ mod tests {
 
     #[test]
     fn a_forged_archive_with_a_valid_checksum_is_rejected_in_every_profile() {
-        // Release builds used to trust the checksum and read the archive unchecked.
         let good = encode(&sample());
         let bytes = forged(&vec![0xff; good.len() - HEADER]);
         assert!(check(&bytes, "t").is_ok(), "the checksum matches");
         assert!(matches!(decode(&bytes, "t"), Err(ShardError::Archive(..))));
-        // As a loose store file and as a record of the pack's log.
         let t = tempfile::tempdir().unwrap();
         let key = "0123456789abcdef0123456789abcdef";
         std::fs::write(t.path().join(key), &bytes).unwrap();
@@ -1590,7 +1542,6 @@ mod tests {
         assert!(pack.contains(key));
         assert!(pack.get(key).is_none());
         assert!(load_from(logged.path(), Some(&pack), key).is_err());
-        // The real archive still loads.
         assert_eq!(decode(&good, "t").unwrap().to_owned(), sample());
     }
 
@@ -1615,8 +1566,6 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(sizes[0], 0);
         assert!(sizes[1] > 0);
-        // A torn record (an interrupted append) is ignored, then cut off by the next
-        // append.
         let log = store.join(LOG_FILE);
         let end = p.log_end();
         let mut bytes = std::fs::read(&log).unwrap();
@@ -1627,7 +1576,6 @@ mod tests {
         let p = Pack::open(store).unwrap();
         assert_eq!(p.get("k-c").unwrap().to_owned(), c);
         assert_eq!(Pack::index_only(store).0.len(), 3);
-        // Compaction keeps exactly the listed shards, in the pack file.
         let (la, lc) = (p.get("k-a").unwrap(), p.get("k-c").unwrap());
         drop(p);
         Pack::compact(store, &[("k-a", &la), ("k-c", &lc)]).unwrap();
@@ -1636,16 +1584,11 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert!(!p.contains("k-b"));
         assert_eq!(p.get("k-c").unwrap().to_owned(), c);
-        // A store path resolves through the pack.
         assert_eq!(load(&store.join("k-a")).unwrap().to_owned(), a);
     }
 
     #[test]
     fn the_order_of_a_log_is_not_seen_through_the_pack() {
-        // A build stages its shards in the order its threads finish them, so two builds
-        // of one tree may write their logs in another order. The files differ;
-        // a reader gets the same bytes under the same keys, and the same pack
-        // once the log is compacted.
         let mk = |name: &str| {
             let mut s = sample();
             s.package.name = name.into();

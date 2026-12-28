@@ -1,32 +1,3 @@
-//! A cache of derived layers of a graph, keyed by its manifest
-//! (`<cache dir>/derived-<name>`): [`Graph::cached_patch`],
-//! [`Graph::carried_patch`].
-//!
-//! The derived layers (per-test working directories, hints, the environment
-//! registry) are recomputed whenever a graph is opened. Each is a pure function
-//! of the composed graph and a few inputs of its own, so on an unchanged
-//! repository the result of the last run can be read back, like the composed
-//! graph itself ([`super::cache`]).
-//!
-//! # Across an edit
-//!
-//! Every edit gives the manifest another key, and with it every layer. But when
-//! the graph took its composed parts from the snapshot before it
-//! ([`super::reuse`]), the two graphs differ in nothing composition reads: the
-//! same nodes, edges, references, uncertainty records, tables and walked files.
-//! What does differ is a function of the contents of the files that changed:
-//! their hashes, their extractions (the facts of a file), and the
-//! lines and spans of their references, edges and uncertainty records. The
-//! graph knows those files ([`Graph::carried`]: the reuse compared their
-//! shards).
-//!
-//! So a layer that is a function of the composed parts and of the contents (in
-//! that wide sense) of a set of files it can name is the same layer in both
-//! graphs when none of those files changed. [`Graph::carried_patch`] offers the
-//! stored layer of the snapshot before to its caller together with the changed
-//! files; the caller, who knows what the layer read, says whether it carries
-//! over. It is then stored again under this graph's key, bytes unchanged.
-
 use std::{collections::HashSet, path::Path};
 
 use turborepo_trace_graph::{NodeId, Patch};
@@ -35,13 +6,8 @@ use super::Graph;
 
 const DERIVED_MAGIC: &[u8; 8] = b"DTDERIV1";
 
-/// The snapshot a graph took its composed parts from across an edit
-/// ([`super::reuse`]).
 pub(super) struct Carried {
-    /// [`super::cache::key`] of that snapshot's manifest.
     pub key: u128,
-    /// The files whose contents differ between the two, as (shard, file)
-    /// indexes.
     pub changed: Vec<(u32, u32)>,
 }
 
@@ -56,7 +22,6 @@ pub enum Kept {
     Computed,
 }
 
-/// The key of a stored layer: the graph's identity and the layer's own inputs.
 fn full_key(manifest: u128, key: u128) -> [u8; 16] {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     h.update(DERIVED_MAGIC);
@@ -65,7 +30,6 @@ fn full_key(manifest: u128, key: u128) -> [u8; 16] {
     h.digest128().to_le_bytes()
 }
 
-/// A stored layer: its key, its numbers, and the bytes of its patch.
 fn parse(bytes: &[u8]) -> Option<([u8; 16], Vec<u64>, &[u8])> {
     let rest = bytes.strip_prefix(DERIVED_MAGIC)?;
     let (k, rest) = rest.split_first_chunk::<16>()?;
@@ -80,8 +44,6 @@ fn parse(bytes: &[u8]) -> Option<([u8; 16], Vec<u64>, &[u8])> {
     Some((*k, meta, rest))
 }
 
-/// Stores a layer (best effort: a cache that cannot be written is computed
-/// again).
 fn store(path: &Path, full: &[u8; 16], meta: &[u64], patch: &[u8]) {
     let mut out = Vec::with_capacity(8 + 16 + 4 + meta.len() * 8 + patch.len());
     out.extend_from_slice(DERIVED_MAGIC);

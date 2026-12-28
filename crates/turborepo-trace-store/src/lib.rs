@@ -34,7 +34,6 @@
 //! Formats: [`shard`] (shard files), [`manifest`] (`graph.json`). Keys and
 //! incremental rebuilds: [`mod@build`]. Probe compaction: [`normalize`].
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 pub mod artifact;
@@ -114,9 +113,6 @@ pub fn cache_dir(out: &Path, base: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Creates the cache directory `cache` of `out` (best effort) and returns it. A
-/// per-machine cache directory gets a `graph-dir` file naming the graph
-/// directory it belongs to, for whoever wonders what it is.
 pub(crate) fn create_cache_dir(out: &Path, cache: &Path) -> PathBuf {
     if private_cache_dir(cache).is_err() {
         return cache.to_path_buf();
@@ -128,8 +124,6 @@ pub(crate) fn create_cache_dir(out: &Path, cache: &Path) -> PathBuf {
     cache.to_path_buf()
 }
 
-/// `p` with its longest existing ancestor resolved (links, `..`), so that a
-/// graph directory has one name before and after it is created.
 fn real_path(p: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = p;
@@ -240,13 +234,6 @@ impl Error {
     }
 }
 
-/// Refuses a symbolic link at `path`, and at every component of `path` below
-/// `base` when `path` lies there: that is the part of the path a checkout
-/// controls, and following a link in it would write, or delete, outside the
-/// repository. Without such a base (a graph directory or cache outside the
-/// checkout) `path` itself is all that can be checked.
-///
-/// A `path` that does not exist is not a link: the caller creates it.
 pub(crate) fn real_dir(path: &Path, base: Option<&Path>) -> Result<(), Error> {
     let stop = base.filter(|b| path.starts_with(b));
     if stop.is_none() {
@@ -261,7 +248,6 @@ pub(crate) fn real_dir(path: &Path, base: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-/// `path` is not a symbolic link (it need not exist).
 fn not_link(path: &Path) -> Result<(), Error> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Error::Linked(path.to_path_buf())),
@@ -271,8 +257,6 @@ fn not_link(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// One background cache write, signalled when the write has finished (before
-/// any state it frees after the write).
 #[derive(Default)]
 struct WriteDone {
     done: std::sync::Mutex<bool>,
@@ -339,16 +323,12 @@ impl Drop for CacheWrites {
     }
 }
 
-/// Runs `f` (a cache write) on a background thread, then `then` (freeing
-/// state) on the same thread after the write is accounted done. The returned
-/// guard waits for `f` only.
 pub(crate) fn spawn_cache_write(
     f: impl FnOnce() + Send + 'static,
     then: impl FnOnce() + Send + 'static,
 ) -> CacheWrites {
     let done = Arc::new(WriteDone::default());
     let signal = Signal(Arc::clone(&done));
-    // A thread that cannot be spawned drops the closure, and `signal` with it.
     let spawned = std::thread::Builder::new()
         .name("turbo-trace-cache-write".into())
         .spawn(move || {
@@ -378,7 +358,6 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Writes `bytes` to `path` through a temporary file and a rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     persist_bytes(temporary_file(path)?, path, bytes)
 }
@@ -400,7 +379,6 @@ fn temporary_file(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
-    // Only store-owned names are safe for gc to remove after an interrupted write.
     let prefix = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -412,7 +390,6 @@ fn temporary_file(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Shared graph outputs follow the caller's umask, just like File::create.
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     builder.tempfile_in(dir)
@@ -465,8 +442,6 @@ pub struct GcReport {
 pub fn gc(out: &Path) -> Result<GcReport, Error> {
     let manifest = Manifest::read(out).ok_or_else(|| Error::NotBuilt(out.to_path_buf()))?;
     let store = out.join("store");
-    // Before anything is read through them or deleted below them: a commit can
-    // add `.turbo/trace`, or the store, as a link to anywhere.
     let base = PathBuf::from(&manifest.root);
     real_dir(out, Some(&base))?;
     real_dir(&store, Some(&base))?;
@@ -502,8 +477,6 @@ pub fn gc(out: &Path) -> Result<GcReport, Error> {
     for e in std::fs::read_dir(&store).map_err(|e| Error::io(&store, e))? {
         let e = e.map_err(|e| Error::io(&store, e))?;
         let name = e.file_name().to_string_lossy().into_owned();
-        // What a build did not write there is not the cleanup's to delete, and a
-        // link is not a file of ours whatever it is called.
         let regular = e
             .file_type()
             .map_err(|err| Error::io(&e.path(), err))?
@@ -614,15 +587,11 @@ pub fn evict_in(
     max_size: Option<u64>,
 ) -> Result<EvictReport, Error> {
     let manifest = Manifest::read(out);
-    // Before anything below them is deleted: a commit can add `.turbo/trace`, or
-    // its cache directory, as a link to anywhere.
     let base = manifest.as_ref().map(|m| PathBuf::from(&m.root));
     real_dir(out, base.as_deref())?;
     real_dir(cache, base.as_deref())?;
     let mut report = EvictReport::default();
     match &manifest {
-        // The store already holds exactly the snapshot: there is nothing to
-        // reclaim, and a pack of the whole snapshot is not rewritten for nothing.
         Some(manifest) if store_is_current(out, manifest) => {
             report.kept = manifest.shards.len() + usize::from(manifest.files.is_some());
         }
@@ -632,14 +601,10 @@ pub fn evict_in(
                 report.removed = cleaned.removed;
                 report.bytes = cleaned.bytes;
             }
-            // No snapshot: nothing is referenced, and a store a build is writing is
-            // not the cleanup's to touch. Only the caches are trimmed.
             Err(Error::NotBuilt(_)) => {}
             Err(e) => return Err(e),
         },
     }
-    // What the next command needs, counted and never evicted: the store after
-    // `gc`, and the manifest.
     let snapshot = files_below(&out.join("store"))
         .iter()
         .map(|f| f.bytes)
@@ -648,16 +613,12 @@ pub fn evict_in(
     let mut cached = 0u64;
     let mut files = Vec::new();
     for file in files_below(cache) {
-        // Only the caches a build writes are the cleanup's to delete: a graph
-        // directory is checkout-controlled and may hold anything.
         if !CACHE_FILES.contains(&file.name.as_str()) {
             continue;
         }
         cached += file.bytes;
         files.push(file);
     }
-    // Phase 1: age. A cache file's mtime is when its contents last changed, so a
-    // file that an unchanged tree left alone is the one that goes first.
     if let Some(max_age) = max_age {
         let cutoff = std::time::SystemTime::now()
             .checked_sub(max_age)
@@ -671,9 +632,6 @@ pub fn evict_in(
             cached = cached.saturating_sub(file.bytes);
         }
     }
-    // Phase 2: size, least recently used first. The snapshot is not evictable
-    // but its bytes count: a graph directory over the limit with it alone keeps
-    // no cache at all.
     if let Some(max_size) = max_size {
         let mut total = cached + snapshot;
         if total > max_size {
@@ -694,10 +652,6 @@ pub fn evict_in(
     Ok(report)
 }
 
-/// The names of the files a build or a query keeps in a graph's cache
-/// directory, one constant per file in [`cache_file`], and [`CACHE_FILES`]: a
-/// cache is named once, so a writer and the eviction cannot list different
-/// names.
 macro_rules! cache_files {
     ($($(#[$doc:meta])* $name:ident = $file:literal;)*) => {
         /// The names of the files a build or a query keeps in a graph's cache
@@ -749,21 +703,13 @@ cache_files! {
     PACK = "pack";
 }
 
-/// A file of a graph directory, for [`evict`].
 struct FileUse {
     name: String,
     path: PathBuf,
     bytes: u64,
-    /// When the file last changed, which is when it was last written: a build
-    /// only rewrites a cache file whose contents differ, and every read of a
-    /// changed file writes it again.
     used: std::time::SystemTime,
 }
 
-/// Whether the store of `out` already holds exactly what [`gc`] would leave:
-/// the manifest's shards, in the pack, and its walked-file list. No log (its
-/// records are replaced versions until a compaction), no other shard, no
-/// walked-file list no snapshot names.
 fn store_is_current(out: &Path, manifest: &Manifest) -> bool {
     let store = out.join("store");
     let (packed, _) = shard::Pack::index_only(&store);
@@ -781,8 +727,6 @@ fn store_is_current(out: &Path, manifest: &Manifest) -> bool {
         .all(|f| keep.contains(f.name.as_str()))
 }
 
-/// The regular files directly below `dir`. Symbolic links and directories are
-/// not files a build wrote, and are never followed or removed.
 fn files_below(dir: &Path) -> Vec<FileUse> {
     let mut files = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -817,8 +761,6 @@ mod tests {
 
     use super::*;
 
-    /// The guard a build returns waits for its write, and dropping it waits
-    /// too.
     #[test]
     fn a_cache_write_guard_waits_for_its_write() {
         let written = Arc::new(AtomicBool::new(false));
@@ -836,7 +778,6 @@ mod tests {
         release.send(()).unwrap();
         writes.wait();
         assert!(written.load(Ordering::SeqCst));
-        // Dropping another guard waits as well.
         let w = Arc::new(AtomicBool::new(false));
         let w2 = Arc::clone(&w);
         drop(spawn_cache_write(
@@ -869,9 +810,6 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"owt");
     }
 
-    /// An interrupted store write must leave a name [`is_store_file`] already
-    /// understands (`<name>.tmp.<token>`), created exclusively, and a shared
-    /// file must follow the process umask rather than staying owner-only.
     #[cfg(unix)]
     #[test]
     fn an_interrupted_store_write_is_named_for_gc_and_shared() {

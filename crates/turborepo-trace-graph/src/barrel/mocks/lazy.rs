@@ -92,9 +92,6 @@ pub fn parse(spec: &str) -> Option<ManualBy<'_>> {
         }
         return Some(ManualBy::Node(NodeId(id.parse().ok()?)));
     }
-    // `src/registered by helper.ts` contains the separator without the leading
-    // space. More than one `registered by` is ambiguous: the suffix can be a
-    // different file. Reject it.
     if rest.matches("registered by").count() != 1 {
         return None;
     }
@@ -119,20 +116,13 @@ pub fn is_test<G: GraphView>(g: &G, n: NodeId) -> bool {
     })
 }
 
-/// The conditional edges under a change, for the walks of [`super::apply`].
 pub(crate) struct Conditions {
-    /// `(module, mock)` → the module's index in `holds`, for the pairs all of
-    /// whose followed edges are conditional.
     pairs: HashMap<(u32, u32), u32>,
-    /// The mocks of `pairs` (a cheap test before the lookup).
     mocks: NodeSet,
-    /// Per module: the nodes that reach it and one of the files that register
-    /// its mocks.
     holds: Vec<NodeSet>,
 }
 
 impl Conditions {
-    /// Whether the edge `from → to` is followed for `entry`.
     pub(crate) fn follows(&self, entry: NodeId, from: NodeId, to: NodeId) -> bool {
         if !self.mocks.contains(to) {
             return true;
@@ -144,7 +134,6 @@ impl Conditions {
     }
 }
 
-/// The nodes that reach `starts` over the edges `filter` accepts.
 fn reaching<G: GraphView>(
     engine: &Engine<'_, G>,
     filter: EdgeFilter,
@@ -172,9 +161,6 @@ fn reaching<G: GraphView>(
 
 const NONE: u32 = u32::MAX;
 
-/// A breadth-first walk from `seeds` against the edges `filter` accepts that
-/// does not follow the pairs of `skip` (`mocks`: their targets): for every node
-/// it reaches, the next node towards a seed (a seed: itself), else [`NONE`].
 fn without<G: GraphView>(
     engine: &Engine<'_, G>,
     filter: EdgeFilter,
@@ -211,15 +197,6 @@ fn without<G: GraphView>(
     parent
 }
 
-/// Takes out of `results` the change-driven jest and vitest tests that reach
-/// the change only through manual mocks that no file they load registers (see
-/// the module documentation). `reached` are the nodes that reach a seed over
-/// `filter`, `seeds` the seed nodes of the pass, `causes` the changed nodes
-/// among them with what changed. Returns the conditions for the per-entry
-/// walks, when the change reaches a conditional edge.
-///
-/// A test that stays selected through another path gets a chain without the
-/// edge that does not hold for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply<G: GraphView>(
     engine: &Engine<'_, G>,
@@ -233,8 +210,6 @@ pub(crate) fn apply<G: GraphView>(
     pruned: &mut PruneReport,
 ) -> Option<Conditions> {
     let g = engine.graph();
-    // The registering file of a conditional edge. A node id in the label is the
-    // identity. A legacy path is used only when the label is unambiguous.
     let registrant = |spec: Option<&str>| {
         spec.and_then(parse).and_then(|by| match by {
             ManualBy::Node(id) if id.0 < g.node_count() => Some(id),
@@ -242,13 +217,9 @@ pub(crate) fn apply<G: GraphView>(
             ManualBy::Node(_) => None,
         })
     };
-    // 1. Conditional edges between two files the change reaches.
     let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
-    // Modules, with the files that register the mocks of their conditional edges.
     let mut modules: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
     let mut found: Vec<(NodeId, NodeId)> = Vec::new();
-    // The modules with such edges from the derived layer's tags, else every file
-    // the change reaches.
     let tagged: Option<Vec<NodeId>> = g.tagged(super::TAG_MODULE).map(|t| {
         t.iter()
             .map(|&n| NodeId(n))
@@ -270,8 +241,6 @@ pub(crate) fn apply<G: GraphView>(
         if found.is_empty() {
             continue;
         }
-        // Another edge to the same mock (an import of it) is followed whoever
-        // registers.
         for e in g.out_edges(n) {
             let Some(to) = e.to else { continue };
             if filter.accepts(e.attr)
@@ -298,7 +267,6 @@ pub(crate) fn apply<G: GraphView>(
         return None;
     }
     let mocks = NodeSet::from_iter_in(g.node_count(), pairs.keys().map(|k| NodeId(k.1)));
-    // 2. What the change selects without them.
     let base = without(engine, filter, seeds, &pairs, &mocks);
     let open: Vec<usize> = results
         .iter()
@@ -306,13 +274,8 @@ pub(crate) fn apply<G: GraphView>(
         .filter(|(_, r)| r.uncertain.is_none() && base[r.entry.index()] == NONE)
         .map(|(i, _)| i)
         .collect();
-    // 3. Per module: who requests it and loads a file that registers its mock (also
-    //    when
-    // every test is selected without the edges: the per-entry walks ask).
     let mut requests: Vec<NodeSet> = Vec::with_capacity(modules.len());
     let mut holds: Vec<NodeSet> = Vec::with_capacity(modules.len());
-    // Modules with the same registering files (one helper that registers many
-    // mocks) share the walk from them.
     let mut loads: Vec<(&[NodeId], NodeSet)> = Vec::new();
     for (module, files) in &modules {
         let r = reaching(engine, filter, [*module]);
@@ -338,8 +301,6 @@ pub(crate) fn apply<G: GraphView>(
         if holds.iter().any(|h| h.contains(r.entry)) {
             continue;
         }
-        // The conditional edge on the entry's chain (seed first), else of a module it
-        // requests.
         let on_chain = r
             .witness
             .windows(2)
@@ -352,7 +313,6 @@ pub(crate) fn apply<G: GraphView>(
                 .map(|(k, v)| (NodeId(k.1), *v))
                 .min_by_key(|x| x.0.0)
         }) else {
-            // Selected by something these walks do not follow: kept.
             continue;
         };
         if !is_test(g, r.entry) {
@@ -377,9 +337,6 @@ pub(crate) fn apply<G: GraphView>(
             !drop[i - 1]
         });
     }
-    // A test selected without the edges whose chain uses one that does not hold for
-    // it: the chain of the walk without them (when its seed is a changed node
-    // with a cause).
     for r in results.iter_mut() {
         if r.uncertain.is_some() || base[r.entry.index()] == NONE {
             continue;

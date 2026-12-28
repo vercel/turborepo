@@ -26,7 +26,6 @@
 //! assert!(matches!(ms, turborepo_trace_lockfile::Resolved::Package(p) if p.version == "2.1.3"));
 //! ```
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 mod adapt;
@@ -241,7 +240,6 @@ mod tests {
         assert_eq!(pep503_name("typing_extensions"), "typing-extensions");
     }
 
-    /// A 2-byte character that straddles the 4096-byte detection cut.
     fn head_split_by_multibyte(marker: &str) -> String {
         let mut s = marker.to_string();
         s.push('\n');

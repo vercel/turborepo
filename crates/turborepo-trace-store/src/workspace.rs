@@ -78,7 +78,6 @@ impl Workspace {
         }];
         let member_dirs = members.js_members(root, files, cache);
         let member_dirs: HashSet<&str> = member_dirs.iter().map(String::as_str).collect();
-        // In file order: the walked manifests of the member directories.
         let members: Vec<(&String, &str)> = files
             .iter()
             .filter_map(|f| {
@@ -86,8 +85,6 @@ impl Workspace {
                 member_dirs.contains(dir).then_some((f, dir))
             })
             .collect();
-        // Member manifests are read in parallel (thousands in big monorepos), in file
-        // order.
         use rayon::prelude::*;
         packages.par_extend(members.par_iter().map(|(f, dir)| {
             let name = read_json(&root.join(f))
@@ -99,7 +96,6 @@ impl Workspace {
                 manifest: Some((*f).clone()),
             }
         }));
-        // Language package boundaries (see the module docs).
         let model = model.get();
         let mut roots: HashSet<String> = packages.iter().map(|p| p.root.clone()).collect();
         let mut lang: Vec<(u8, PackageDef)> = Vec::new();
@@ -137,12 +133,9 @@ impl Workspace {
                 }
             }
         }
-        // Lower precedence runs first; equal precedence keeps file order.
         lang.sort_by(|a, b| (a.1.root.as_str(), a.0).cmp(&(b.1.root.as_str(), b.0)));
         for (_, def) in lang {
             if def.root.is_empty() {
-                // The repo root is already a package; name it after the language manifest
-                // unless a root `package.json` names it.
                 if packages[0].manifest.is_none() {
                     packages[0].name = def.name;
                     packages[0].manifest = def.manifest;
@@ -273,8 +266,6 @@ fn default_package_manifest(file: &str) -> bool {
     )
 }
 
-/// Package declarations for the default host model, which carries no
-/// ecosystem configuration.
 fn fallback_package(file: &str, text: &str, dir: &str) -> Option<(String, u8)> {
     let dir_name = || {
         if dir.is_empty() {
@@ -313,8 +304,6 @@ fn fallback_package(file: &str, text: &str, dir: &str) -> Option<(String, u8)> {
     }
 }
 
-/// `key = "value"` in one of the TOML `sections` (line-based; enough for
-/// package names).
 fn toml_field(text: &str, sections: &[&str], key: &str) -> Option<String> {
     let mut in_section = false;
     for line in text.lines() {
@@ -417,7 +406,6 @@ mod tests {
             .collect();
         assert_eq!(roots, hosted_roots);
 
-        // Without a root package.json the root takes the language manifest's name.
         std::fs::remove_file(r.join("package.json")).unwrap();
         names.pop();
         let w = discover(r, &names, &listed(&["web"]));
@@ -433,7 +421,6 @@ mod tests {
         let r = t.path();
         std::fs::create_dir_all(r.join("svc")).unwrap();
         std::fs::create_dir_all(r.join("ok")).unwrap();
-        // `é` is two bytes. A byte-wise skip after `\` used to panic the parse.
         std::fs::write(r.join("svc/go.mod"), "module \"\\\u{00e9}\"\n").unwrap();
         std::fs::write(
             r.join("ok/go.mod"),

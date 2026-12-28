@@ -146,16 +146,12 @@ pub const LOCKFILES: &[&str] = &[
     "bun.lock",
 ];
 
-/// Parses the JS lockfile on first use.
 type LockLoader = Box<dyn Fn() -> Option<Lockfile> + Send + Sync>;
 
 /// Resolves identities, memoized per package root.
 pub struct Identities {
     boundaries: Vec<PackageBoundary>,
-    /// The repository root ([`Identities::with_repo`]).
     repo: Option<PathBuf>,
-    /// The JS lockfile, parsed when first needed (a warm refresh that reuses
-    /// every shard never parses it).
     lock: std::sync::OnceLock<Option<Lockfile>>,
     lock_loader: Option<LockLoader>,
     locks: Locks,
@@ -266,7 +262,6 @@ impl Identities {
         self
     }
 
-    /// Where the part of `path` starts that marker segments are looked for in.
     fn local_offset(&self, path: &Path) -> usize {
         self.repo
             .as_deref()
@@ -411,7 +406,6 @@ fn load_lockfiles_inner(
         hashes.push((f.clone(), hash(&bytes)));
         let text = String::from_utf8_lossy(&bytes);
         let parsed = if kind == LockfileKind::GoSum {
-            // `go.sum` hashes are keyed through the module's `go.mod` requirements.
             let go_mod = f.strip_suffix("go.sum").map(|d| format!("{d}go.mod"));
             match go_mod.and_then(|m| std::fs::read_to_string(root.join(m)).ok()) {
                 Some(m) => gosum::parse(&m, Some(&text)),
@@ -445,7 +439,6 @@ pub fn load_lockfiles_deferred(
     (move || load_lockfile(&root).0, locks, hashes)
 }
 
-/// `(file name, xxh3-128 hex)` of every JS lockfile present at `root`.
 fn lockfile_hashes(root: &Path) -> Vec<(String, String)> {
     LOCKFILES
         .iter()

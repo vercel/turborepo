@@ -1,6 +1,3 @@
-//! Bound dependencies on a module specifier: what one of them puts in the
-//! patch, and what a supplying call site costs on the site's file.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -13,7 +10,6 @@ use turborepo_trace_core::{Language, RefKind};
 use turborepo_trace_graph::{AffectedOptions, Engine, GraphView, NodeId, Patched};
 use turborepo_trace_store::{BoundDep, BoundTarget, Externals, Graph, GraphOptions, build};
 
-/// 8x the input may cost this much of the 8x a linear change costs.
 const HEADROOM: f64 = 3.0;
 
 fn langs() -> Vec<Arc<dyn Language>> {
@@ -101,9 +97,6 @@ fn a_specifier_the_supplier_names_itself_opens_nothing() {
     assert_eq!(patch.edge_count(), 0);
 }
 
-/// The load's record sits on the caller, and the caller writes whatever it
-/// likes between the parentheses: the load is resolved from the file the value
-/// was passed to (a field of the record, not its text).
 #[test]
 fn a_bound_load_names_the_file_it_is_resolved_from() {
     let (_t, g) = graph_with_imports(0);
@@ -116,7 +109,6 @@ fn a_bound_load_names_the_file_it_is_resolved_from() {
         sink_line: 1,
         target: BoundTarget::Open {
             origin: turborepo_trace_core::Origin::Unknown,
-            // The delimiting text of a bound record, in the source of the load.
             detail: "require(/*; a value passed to src/m.ts:9 */ name)".to_owned(),
         },
     }];
@@ -128,7 +120,6 @@ fn a_bound_load_names_the_file_it_is_resolved_from() {
         .find(|u| u.detail.contains("src/m.ts:9"))
         .expect("the bound record of the caller");
     assert_eq!(u.loading_file, Some(sink));
-    // For readers, the record still says where the value was passed to.
     assert!(u.detail.ends_with("a value passed to src/helper.ts:1"));
     let opts = AffectedOptions::default().loads_declared(true);
     assert_eq!(Engine::new(&bounded).loading_files(supplier, &opts), [sink]);
@@ -154,8 +145,6 @@ fn supplying_call_sites_cost_linear_work() {
     let (t2, g2) = graph_with_imports(8 * CALLERS);
     let (sink1, supplier1) = nodes(&g1);
     let (sink2, supplier2) = nodes(&g2);
-    // Each import of the file is its own edge, and each caller is its own
-    // dependency, so a scan per caller grows with the square of the input.
     assert!(g1.out_edges(sink1).count() >= CALLERS);
     assert!(g2.out_edges(sink2).count() >= 8 * CALLERS);
 

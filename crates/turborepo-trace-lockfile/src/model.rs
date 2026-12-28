@@ -1,5 +1,3 @@
-//! The format-neutral lockfile model and its query API.
-
 use std::{
     collections::BTreeMap,
     fmt,
@@ -256,8 +254,6 @@ pub struct Lockfile {
     packages: Vec<LockedPackage>,
     importers: Vec<Importer>,
     meta: LockfileMeta,
-    /// Yarn descriptors (`name@range`) → package id. The id is shared across
-    /// every descriptor that names the same resolution.
     descriptors: BTreeMap<String, Arc<str>>,
     graph: Graph,
 }
@@ -286,25 +282,17 @@ impl fmt::Debug for Lockfile {
     }
 }
 
-/// CSR adjacency over package indices (package → package edges only), plus a
-/// lazily built reverse adjacency.
 #[derive(Clone, Default)]
 struct Graph {
     offsets: Vec<u32>,
     targets: Vec<u32>,
-    /// Per package, the package index of each `DepEdge` (in order), or
-    /// [`NO_PACKAGE`].
     edge_offsets: Vec<u32>,
     edge_targets: Vec<u32>,
-    /// Per importer, the package index of each `DepEdge` (in order), or
-    /// [`NO_PACKAGE`].
     importer_edge_offsets: Vec<u32>,
     importer_edge_targets: Vec<u32>,
     reverse: OnceLock<(Vec<u32>, Vec<u32>)>,
 }
 
-/// Marker in the resolved edge tables for edges that do not point at a locked
-/// package.
 pub(crate) const NO_PACKAGE: u32 = u32::MAX;
 
 /// What a dependency name resolves to, from [`Lockfile::resolve`].
@@ -354,8 +342,6 @@ impl Lockfile {
     }
 
     fn rebuild_graph(&mut self) {
-        // Hash lookups: binary search over long, prefix-sharing ids (pnpm peer
-        // suffixes) costs a dozen string compares per edge.
         let mut by_id: FxHashMap<&str, u32> = FxHashMap::default();
         by_id.reserve(self.packages.len());
         for (i, p) in self.packages.iter().enumerate() {
@@ -415,15 +401,11 @@ impl Lockfile {
         };
     }
 
-    /// Package index of each edge of package `index` ([`NO_PACKAGE`] if not a
-    /// package edge).
     pub(crate) fn edge_targets(&self, index: usize) -> &[u32] {
         let g = &self.graph;
         &g.edge_targets[g.edge_offsets[index] as usize..g.edge_offsets[index + 1] as usize]
     }
 
-    /// Package index of each edge of importer `index` ([`NO_PACKAGE`] if not a
-    /// package edge).
     pub(crate) fn importer_edge_targets(&self, index: usize) -> &[u32] {
         let g = &self.graph;
         &g.importer_edge_targets
@@ -691,7 +673,6 @@ impl Lockfile {
         }
         importers.sort_by(|a, b| a.path.cmp(&b.path));
         self.importers = importers;
-        // The resolved importer-edge tables index into `importers`.
         self.rebuild_graph();
         Ok(())
     }
@@ -706,8 +687,6 @@ fn cmp_package(a: &LockedPackage, b: &LockedPackage) -> std::cmp::Ordering {
     ))
 }
 
-/// Unions every run of the same package id, then normalizes that group's edges
-/// once. Normalizing after each duplicate is quadratic in the group size.
 fn merge_same_id(packages: &mut Vec<LockedPackage>) {
     if packages.is_empty() {
         return;
@@ -732,7 +711,6 @@ fn merge_same_id(packages: &mut Vec<LockedPackage>) {
     packages.truncate(w + 1);
 }
 
-/// Same as [`merge_same_id`] for importer paths.
 fn merge_same_importer(importers: &mut Vec<Importer>) {
     for i in importers.iter_mut() {
         i.path = normalize_importer_path(&i.path);
@@ -771,7 +749,6 @@ pub(crate) fn normalize_edges(edges: &mut Vec<DepEdge>) {
 /// becomes `a/b`; backslashes become slashes; `.` and `..` components are
 /// folded.
 pub fn normalize_importer_path(path: &str) -> String {
-    // Fast path: already normal (the common case for lockfile keys).
     let b = path.as_bytes();
     let already_normal = !b.is_empty()
         && path != "."
@@ -806,7 +783,6 @@ pub fn normalize_importer_path(path: &str) -> String {
     }
 }
 
-/// Joins a relative path onto an importer path and normalizes it.
 #[cfg(test)]
 pub(crate) fn join_importer_path(base: &str, rel: &str) -> String {
     if base == "." || base.is_empty() {
