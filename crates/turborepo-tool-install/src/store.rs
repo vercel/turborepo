@@ -722,6 +722,20 @@ impl SetupSession<'_> {
         staging(&self.store.tmp(), prefix)
     }
 
+    /// Install a tool for internal use without activating an environment or
+    /// changing the repository's shims. Reuse the same sealed tree as setup.
+    pub fn ensure_tree(
+        &self,
+        tool: &Tool,
+        mut stage: impl FnMut(&Tool, &Path) -> Result<(), Error>,
+    ) -> Result<PathBuf, Error> {
+        if let Some(root) = self.tree(tool)? {
+            return Ok(root);
+        }
+        self.install_tree(tool, &mut stage)?;
+        self.tree(tool)?.ok_or(Error::InvalidInventory)
+    }
+
     /// Converges this repository onto `selection`: stages each tree the store
     /// lacks through `stage`, which writes one tool's verified bytes into an
     /// empty private directory, builds the environment if it is missing, calls

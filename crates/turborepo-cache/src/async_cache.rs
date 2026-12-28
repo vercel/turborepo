@@ -21,6 +21,7 @@ pub struct AsyncCache {
 }
 
 struct WriteRequest {
+    snapshot: Option<tempfile::TempDir>,
     anchor: AbsoluteSystemPathBuf,
     key: String,
     duration: u64,
@@ -65,6 +66,7 @@ impl AsyncCache {
             while let Some(request) = write_consumer.recv().await {
                 match request {
                     WorkerRequest::WriteRequest(box WriteRequest {
+                        snapshot,
                         anchor,
                         key,
                         duration,
@@ -109,6 +111,7 @@ impl AsyncCache {
                                         .emit();
                                     }
                                 }
+                                drop(snapshot);
                                 // Release permit once we're done with the write
                                 drop(permit);
                             }
@@ -214,17 +217,46 @@ impl AsyncCache {
         sha: Option<String>,
         dirty_hash: Option<String>,
     ) -> Result<(), CacheError> {
+        self.enqueue(WriteRequest {
+            anchor,
+            key,
+            duration,
+            files,
+            remap,
+            sha,
+            dirty_hash,
+            snapshot: None,
+        })
+        .await
+    }
+
+    /// Keep an isolated snapshot alive until all enabled stores finish reading
+    /// it.
+    pub async fn put_snapshot(
+        &self,
+        snapshot: tempfile::TempDir,
+        key: String,
+        files: Vec<AnchoredSystemPathBuf>,
+    ) -> Result<(), CacheError> {
+        let anchor = AbsoluteSystemPathBuf::try_from(snapshot.path())
+            .map_err(crate::cache_archive::Error::from)?;
+        self.enqueue(WriteRequest {
+            anchor,
+            key,
+            duration: 0,
+            files,
+            remap: ArchivePathRemap::none(),
+            sha: None,
+            dirty_hash: None,
+            snapshot: Some(snapshot),
+        })
+        .await
+    }
+
+    async fn enqueue(&self, request: WriteRequest) -> Result<(), CacheError> {
         if self
             .writer_sender
-            .send(WorkerRequest::WriteRequest(Box::new(WriteRequest {
-                anchor,
-                key,
-                duration,
-                files,
-                remap,
-                sha,
-                dirty_hash,
-            })))
+            .send(WorkerRequest::WriteRequest(Box::new(request)))
             .await
             .is_err()
         {

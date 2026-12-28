@@ -289,6 +289,21 @@ type UIResult<T> = Result<Option<(T, JoinHandle<()>)>, Error>;
 
 type TuiResult = UIResult<TuiSender>;
 
+/// The cache endpoint shown in messages: scheme, host, and port only, or a
+/// placeholder when the URL cannot be parsed.
+fn sanitized_cache_endpoint(api_url: &str) -> String {
+    let Ok(url) = url::Url::parse(api_url) else {
+        return "<configured remote cache>".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "<configured remote cache>".to_string();
+    };
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
 fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (String, bool) {
     match status {
         RemoteCacheStatus::Enabled => ("Remote caching enabled".to_string(), false),
@@ -327,12 +342,13 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
             (msg, false)
         }
         RemoteCacheStatus::Unavailable(reason) => {
+            let endpoint = sanitized_cache_endpoint(api_url);
             let msg = match reason {
                 RemoteCacheUnavailableReason::SavedVercelCredentialDestination => {
                     turborepo_api_client::Error::SavedVercelCredentialDestination.to_string()
                 }
                 RemoteCacheUnavailableReason::CouldNotConnect => {
-                    format!("Remote caching unavailable (Could not connect to \"{api_url}\")")
+                    format!("Remote caching unavailable (Could not connect to \"{endpoint}\")")
                 }
                 RemoteCacheUnavailableReason::AuthenticationFailed => {
                     "Remote caching unavailable (Authentication failed \u{2014} check TURBO_TOKEN \
@@ -349,7 +365,9 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
                     "Remote caching unavailable (Disabled for this team)".to_string()
                 }
                 RemoteCacheUnavailableReason::UnexpectedServerError => {
-                    format!("Remote caching unavailable (Unexpected server error at \"{api_url}\")")
+                    format!(
+                        "Remote caching unavailable (Unexpected server error at \"{endpoint}\")"
+                    )
                 }
             };
             (msg, true)
@@ -1448,6 +1466,59 @@ mod tests {
                     .to_string(),
                 true,
             )
+        );
+    }
+
+    #[test]
+    fn remote_cache_status_messages_redact_api_url_credentials() {
+        for (reason, phrase) in [
+            (
+                RemoteCacheUnavailableReason::CouldNotConnect,
+                "Could not connect to",
+            ),
+            (
+                RemoteCacheUnavailableReason::UnexpectedServerError,
+                "Unexpected server error at",
+            ),
+        ] {
+            let (message, is_warning) = remote_cache_status_message(
+                RemoteCacheStatus::Unavailable(reason),
+                "https://cache-user:cache-password@cache.example.com:8443/team-secret/artifacts?token=query-secret#fragment-secret",
+            );
+            assert_eq!(
+                message,
+                format!("Remote caching unavailable ({phrase} \"https://cache.example.com:8443\")")
+            );
+            assert!(is_warning);
+            for secret in [
+                "cache-user",
+                "cache-password",
+                "team-secret",
+                "query-secret",
+                "fragment-secret",
+            ] {
+                assert!(!message.contains(secret), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_cache_status_messages_keep_only_the_endpoint_origin() {
+        let message = |api_url| {
+            remote_cache_status_message(
+                RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect),
+                api_url,
+            )
+            .0
+        };
+
+        assert_eq!(
+            message("https://token@cache.example.com/v8/artifacts?token=secret"),
+            "Remote caching unavailable (Could not connect to \"https://cache.example.com\")"
+        );
+        assert_eq!(
+            message("not-a-url token=secret"),
+            "Remote caching unavailable (Could not connect to \"<configured remote cache>\")"
         );
     }
 

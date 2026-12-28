@@ -27,7 +27,12 @@
 //!
 //! Startup, JIT, and authored override inputs are then combined as a union.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsStr,
+    path::{Component, Path},
+    sync::{Arc, OnceLock},
+};
 
 use globwalk::{Matcher, PatternSet};
 use turbopath::{
@@ -38,6 +43,620 @@ use turborepo_types::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 use crate::input_selection::{InputGlobError, InputSpec, InputSpecKind, ResolvedInput};
 
 type CompiledGlob = Arc<Matcher>;
+
+/// Repository-contained symlinks, keyed by the target each one resolves to.
+///
+/// Task input hashing follows symlinks whose targets stay inside the
+/// repository and outside Git metadata. SCM reports a target edit under the
+/// target's path, while the hasher keys the changed bytes under the logical
+/// path it reached through the link. This index maps changed target paths back
+/// to those logical paths so affected matching checks both spellings.
+/// A logical path that reaches a changed target through a repository symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymlinkAlias {
+    pub path: String,
+    /// True when the link may point at a directory whose descendant files
+    /// cannot be enumerated from the changed path.
+    pub descendants: bool,
+    /// True when the link lives under a path excluded from default hashing
+    /// (such as `node_modules` or a Git-ignored path). Only explicit input
+    /// patterns should match such aliases.
+    pub ignored: bool,
+}
+
+pub struct SymlinkIndex {
+    by_target: HashMap<String, Vec<String>>,
+    /// Each logical link path mapped to the target it resolves to.
+    link_targets: HashMap<String, String>,
+    /// Sorted logical link paths so links under a relevant target can be
+    /// found without scanning every symlink.
+    sorted_links: Vec<String>,
+    /// Sorted target paths so changes to an ancestor of a target can be
+    /// matched without scanning every symlink.
+    targets: Vec<String>,
+    /// Targets resolved lexically past a missing or non-directory component.
+    /// Aliases through these targets may cover logical descendants that cannot
+    /// be enumerated from a changed path.
+    lexical_targets: HashSet<String>,
+    /// Paths along a target's resolution that were intermediate symlinks, plus
+    /// their ancestor directories, mapped to logical links that traverse them.
+    conservative_links: HashMap<String, Vec<String>>,
+    link_paths: HashSet<String>,
+    ignored_links: HashSet<String>,
+    visible_targets: HashSet<String>,
+    relevance_overflow: bool,
+    tracked_links: OnceLock<HashSet<String>>,
+    /// Set when a link cannot be represented or read. Callers must then
+    /// select tasks conservatively rather than silently drop an alias.
+    ambiguous: bool,
+}
+
+impl SymlinkIndex {
+    /// Scans `root` for symlinks. Links the hasher cannot follow, such as
+    /// cycles or targets outside the repository, are skipped rather than
+    /// making unrelated tasks look affected. Unrepresentable or unreadable
+    /// links mark the index ambiguous so callers fall back conservatively.
+    pub fn new(root: &AbsoluteSystemPath, scan_roots: &[String], literal_paths: &[String]) -> Self {
+        let canonical_root = std::fs::canonicalize(root.as_std_path())
+            .unwrap_or_else(|_| root.as_std_path().to_path_buf());
+        let mut index = Self {
+            by_target: HashMap::new(),
+            link_targets: HashMap::new(),
+            sorted_links: Vec::new(),
+            targets: Vec::new(),
+            lexical_targets: HashSet::new(),
+            conservative_links: HashMap::new(),
+            link_paths: HashSet::new(),
+            ignored_links: HashSet::new(),
+            visible_targets: HashSet::new(),
+            relevance_overflow: false,
+            tracked_links: OnceLock::new(),
+            ambiguous: false,
+        };
+        let mut visible_links = HashSet::new();
+        let mut visible_builder = ignore::WalkBuilder::new(root.as_std_path());
+        visible_builder
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .parents(false)
+            .require_git(false)
+            .follow_links(false);
+        visible_builder.filter_entry(|entry| {
+            let name = entry.file_name();
+            name != OsStr::new(".git") && name != OsStr::new("node_modules")
+        });
+        for entry in visible_builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            if let Ok(relative) = entry.path().strip_prefix(root.as_std_path())
+                && let Some(link_rel) = unix_relative(relative)
+            {
+                visible_links.insert(link_rel);
+            }
+        }
+        let tracked_paths = git_tracked_paths(root);
+        let tracked_symlinks: Vec<String> = tracked_paths
+            .iter()
+            .filter(|tracked_path| {
+                std::fs::symlink_metadata(root.as_std_path().join(tracked_path))
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            })
+            .cloned()
+            .collect();
+        let mut candidate_links = HashSet::new();
+        let mut walk_roots = Vec::new();
+        let mut seen_roots = HashSet::new();
+        let full_root_scan = scan_roots.iter().any(String::is_empty);
+        for relative in scan_roots {
+            if seen_roots.insert(relative.clone()) {
+                let path = root.as_std_path().join(relative);
+                if path.is_dir() {
+                    walk_roots.push(path);
+                }
+            }
+        }
+        for literal in literal_paths {
+            let mut pending = vec![literal.clone()];
+            let mut visited = HashSet::new();
+            let mut hops = 0usize;
+            while let Some(candidate) = pending.pop() {
+                if candidate.is_empty() || !visited.insert(candidate.clone()) {
+                    continue;
+                }
+                let mut current = root.as_std_path().to_path_buf();
+                let parts: Vec<&str> = candidate
+                    .split('/')
+                    .filter(|part| !part.is_empty() && *part != ".")
+                    .collect();
+                let mut prefix = String::new();
+                let mut hit_symlink = false;
+                let mut is_directory = !parts.is_empty();
+                for (index, part) in parts.iter().enumerate() {
+                    if *part == ".." {
+                        is_directory = false;
+                        break;
+                    }
+                    current.push(part);
+                    if prefix.is_empty() {
+                        prefix.push_str(part);
+                    } else {
+                        prefix.push('/');
+                        prefix.push_str(part);
+                    }
+                    match std::fs::symlink_metadata(&current) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            hit_symlink = true;
+                            candidate_links.insert(prefix.clone());
+                            hops += 1;
+                            if hops <= MAX_SYMLINK_HOPS
+                                && let Ok(Some((target, _))) = resolve_symlink_target(
+                                    root.as_std_path(),
+                                    &canonical_root,
+                                    &prefix,
+                                    MAX_SYMLINK_HOPS,
+                                    &mut Vec::new(),
+                                )
+                            {
+                                let rest = parts[index + 1..].join("/");
+                                let next = match (target.is_empty(), rest.is_empty()) {
+                                    (true, true) => String::new(),
+                                    (true, false) => rest,
+                                    (false, true) => target,
+                                    (false, false) => format!("{target}/{rest}"),
+                                };
+                                pending.push(next);
+                            }
+                            break;
+                        }
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) | Err(_) => {
+                            is_directory = false;
+                            break;
+                        }
+                    }
+                }
+                if !hit_symlink && is_directory && seen_roots.insert(candidate.clone()) {
+                    walk_roots.push(root.as_std_path().join(&candidate));
+                }
+            }
+        }
+        if !full_root_scan {
+            let mut targets = HashSet::new();
+            for link in visible_links.iter().chain(tracked_symlinks.iter()) {
+                if let Ok(Some((target, _))) = resolve_symlink_target(
+                    root.as_std_path(),
+                    &canonical_root,
+                    link,
+                    MAX_SYMLINK_HOPS,
+                    &mut Vec::new(),
+                ) {
+                    targets.insert(target);
+                }
+            }
+            for target in targets {
+                if seen_roots.insert(target.clone()) {
+                    let target_path = root.as_std_path().join(&target);
+                    if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                        walk_roots.push(target_path);
+                    }
+                }
+            }
+        }
+        while let Some(walk_root) = walk_roots.pop() {
+            let mut builder = ignore::WalkBuilder::new(&walk_root);
+            builder
+                .hidden(false)
+                .ignore(false)
+                .git_ignore(false)
+                .git_exclude(false)
+                .git_global(false)
+                .parents(false)
+                .require_git(false)
+                .follow_links(false);
+            builder.filter_entry(|entry| entry.file_name() != OsStr::new(".git"));
+            for entry in builder.build() {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let Ok(relative) = entry.path().strip_prefix(root.as_std_path()) else {
+                    continue;
+                };
+                let Some(link_rel) = unix_relative(relative) else {
+                    // A non-UTF-8 link path cannot be spelled as a logical change
+                    // path; stay conservative rather than drop aliases through it.
+                    index.ambiguous = true;
+                    continue;
+                };
+                candidate_links.insert(link_rel.clone());
+                if !full_root_scan
+                    && let Ok(Some((target, _))) = resolve_symlink_target(
+                        root.as_std_path(),
+                        &canonical_root,
+                        &link_rel,
+                        MAX_SYMLINK_HOPS,
+                        &mut Vec::new(),
+                    )
+                    && seen_roots.insert(target.clone())
+                {
+                    let target_path = root.as_std_path().join(&target);
+                    if std::fs::metadata(&target_path).is_ok_and(|metadata| metadata.is_dir()) {
+                        walk_roots.push(target_path);
+                    }
+                }
+            }
+        }
+        candidate_links.extend(visible_links.iter().cloned());
+        candidate_links.extend(tracked_symlinks);
+        let mut candidates: Vec<String> = candidate_links.into_iter().collect();
+        candidates.sort();
+        for link_rel in candidates {
+            index.link_paths.insert(link_rel.clone());
+            let tracked = tracked_paths.contains(&link_rel);
+            let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
+            let base_ignored =
+                !under_node_modules && !visible_links.contains(&link_rel) && !tracked;
+            let mut intermediates = Vec::new();
+            let resolved = resolve_symlink_target(
+                root.as_std_path(),
+                &canonical_root,
+                &link_rel,
+                MAX_SYMLINK_HOPS,
+                &mut intermediates,
+            );
+            for intermediate in &intermediates {
+                let parts: Vec<&str> = intermediate.split('/').collect();
+                for split in 1..=parts.len() {
+                    index
+                        .conservative_links
+                        .entry(parts[..split].join("/"))
+                        .or_default()
+                        .push(link_rel.clone());
+                }
+            }
+            match resolved {
+                Ok(Some((target, lexical))) => {
+                    let ignored = if under_node_modules {
+                        // Tracked links under node_modules participate in
+                        // default inputs, including when their target is
+                        // missing or changes type. Never follow them to
+                        // classify them.
+                        !tracked
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
+                    if lexical {
+                        index.lexical_targets.insert(target.clone());
+                    }
+                    if !ignored {
+                        index.visible_targets.insert(target.clone());
+                    }
+                    index.link_targets.insert(link_rel.clone(), target.clone());
+                    index.by_target.entry(target).or_default().push(link_rel);
+                }
+                Ok(None) => {
+                    let ignored = if under_node_modules {
+                        !tracked
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
+                }
+                Err(()) => {
+                    let ignored = if under_node_modules {
+                        !tracked
+                    } else {
+                        base_ignored
+                    };
+                    if ignored {
+                        index.ignored_links.insert(link_rel.clone());
+                    }
+                    index.ambiguous = true;
+                }
+            }
+        }
+        for links in index.by_target.values_mut() {
+            links.sort();
+            links.dedup();
+        }
+        for links in index.conservative_links.values_mut() {
+            links.sort();
+            links.dedup();
+        }
+        let mut relevant = std::mem::take(&mut index.visible_targets);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (target, links) in &index.by_target {
+                if relevant.contains(target) {
+                    continue;
+                }
+                if links.iter().any(|link| has_any_prefix(&relevant, link)) {
+                    relevant.insert(target.clone());
+                    grew = true;
+                }
+            }
+        }
+        index.visible_targets = relevant;
+        index.targets = index.by_target.keys().cloned().collect();
+        index.targets.sort();
+        index.sorted_links = index.link_targets.keys().cloned().collect();
+        index.sorted_links.sort();
+        let tracked_links: HashSet<String> = index
+            .link_paths
+            .intersection(&tracked_paths)
+            .cloned()
+            .collect();
+        let _ = index.tracked_links.set(tracked_links);
+        index
+    }
+
+    /// Treat links whose logical paths can match explicit task inputs or
+    /// tracked outputs as relevant origins, and close that relevance backward
+    /// through link targets using the remaining input suffix. This lets
+    /// ignored links be expanded only along paths a declared input actually
+    /// needs, including chains of ignored links.
+    pub fn mark_relevant_links(
+        &mut self,
+        is_relevant: &dyn Fn(&str) -> bool,
+        link_suffixes: &dyn Fn(&str) -> Vec<String>,
+    ) {
+        let mut relevant = std::mem::take(&mut self.visible_targets);
+        let mut pending: VecDeque<(String, String)> = VecDeque::with_capacity(8);
+        for (target, links) in &self.by_target {
+            let mut target_relevant = relevant.contains(target);
+            for link in links {
+                if !is_relevant(link) {
+                    continue;
+                }
+                target_relevant = true;
+                let suffixes = link_suffixes(link);
+                if suffixes.is_empty() {
+                    pending.push_back((target.clone(), "**".to_owned()));
+                } else {
+                    for suffix in suffixes {
+                        pending.push_back((target.clone(), suffix));
+                    }
+                }
+            }
+            if target_relevant {
+                relevant.insert(target.clone());
+            }
+        }
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut states = 0usize;
+        while let Some((target, suffix)) = pending.pop_front() {
+            if !visited.insert((target.clone(), suffix.clone())) {
+                continue;
+            }
+            states += 1;
+            if states > 8192 {
+                self.relevance_overflow = true;
+                self.visible_targets = relevant;
+                return;
+            }
+            let prefix = format!("{target}/");
+            let start = self
+                .sorted_links
+                .partition_point(|link| link.as_str() < prefix.as_str());
+            for link in &self.sorted_links[start..] {
+                if !link.starts_with(&prefix) {
+                    break;
+                }
+                let relative = &link[prefix.len()..];
+                let next_suffixes = pattern_suffixes_after_prefix(&suffix, relative);
+                if next_suffixes.is_empty() {
+                    continue;
+                }
+                let Some(next_target) = self.link_targets.get(link) else {
+                    continue;
+                };
+                relevant.insert(next_target.clone());
+                for next_suffix in next_suffixes {
+                    pending.push_back((next_target.clone(), next_suffix));
+                }
+            }
+        }
+        self.visible_targets = relevant;
+    }
+
+    /// Logical paths a change to `changed` can appear under through
+    /// repository-contained symlinks, plus a flag asking callers to select
+    /// conservatively when resolution failed or expansion exceeded its state
+    /// budget.
+    pub fn expand(
+        &self,
+        changed: &str,
+        is_relevant: &dyn Fn(&str) -> bool,
+    ) -> (Vec<SymlinkAlias>, bool) {
+        if self.ambiguous {
+            return (Vec::new(), true);
+        }
+        const MAX_STATES: usize = 8192;
+        let mut aliases = Vec::new();
+        let mut seen_aliases = HashSet::new();
+        let mut queued = HashSet::from([(changed.to_owned(), false, false)]);
+        let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new(), false, false)]);
+        if let Some(links) = self.conservative_links.get(changed) {
+            for link in links {
+                let ignored = self.alias_ignored(link, link, false);
+                let alias = SymlinkAlias {
+                    path: link.clone(),
+                    descendants: true,
+                    ignored,
+                };
+                if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                    aliases.push(alias.clone());
+                    if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
+                        && (!alias.ignored
+                            || self.has_visible_replacement(&alias.path)
+                            || is_relevant(&alias.path))
+                    {
+                        queue.push_back((alias.path, Vec::new(), alias.descendants, alias.ignored));
+                    }
+                }
+            }
+        }
+        if self.by_target.is_empty() {
+            if self.relevance_overflow && !aliases.is_empty() {
+                return (Vec::new(), true);
+            }
+            return (aliases, false);
+        }
+        let mut states = 0;
+        while let Some((path, used, carry_descendants, carry_ignored)) = queue.pop_front() {
+            states += 1;
+            if states > MAX_STATES {
+                return (Vec::new(), true);
+            }
+            let parts: Vec<&str> = path.split('/').collect();
+            for split in 0..=parts.len() {
+                let key = parts[..split].join("/");
+                if used.iter().any(|encountered| encountered == &key) {
+                    continue;
+                }
+                let Some(links) = self.by_target.get(&key) else {
+                    continue;
+                };
+                let rest = &parts[split..];
+                let mut next_used = used.clone();
+                next_used.push(key.clone());
+                next_used.sort();
+                let lexical = self.lexical_targets.contains(&key);
+                for link in links {
+                    let alias_path = if rest.is_empty() {
+                        link.clone()
+                    } else {
+                        format!("{link}/{}", rest.join("/"))
+                    };
+                    let ignored = self.alias_ignored(&alias_path, link, carry_ignored);
+                    let alias = SymlinkAlias {
+                        path: alias_path,
+                        descendants: rest.is_empty() || carry_descendants || lexical,
+                        ignored,
+                    };
+                    if seen_aliases.insert((alias.path.clone(), alias.descendants, alias.ignored)) {
+                        aliases.push(alias.clone());
+                        if queued.insert((alias.path.clone(), alias.descendants, alias.ignored))
+                            && (!alias.ignored
+                                || self.has_visible_replacement(&alias.path)
+                                || is_relevant(&alias.path))
+                        {
+                            queue.push_back((
+                                alias.path,
+                                next_used.clone(),
+                                alias.descendants,
+                                alias.ignored,
+                            ));
+                        }
+                    }
+                }
+            }
+            // A change to an ancestor of a link target (for example, deleting
+            // an intermediary symlink the target traversed) still breaks every
+            // path reached through that link.
+            let descendant_prefix = format!("{path}/");
+            let start = self
+                .targets
+                .partition_point(|target| target.as_str() < descendant_prefix.as_str());
+            for target in &self.targets[start..] {
+                if !target.starts_with(&descendant_prefix) {
+                    break;
+                }
+                let Some(links) = self.by_target.get(target) else {
+                    continue;
+                };
+                if used.iter().any(|encountered| encountered == target) {
+                    continue;
+                }
+                let mut next_used = used.clone();
+                next_used.push(target.clone());
+                next_used.sort();
+                for link in links {
+                    let ignored = self.alias_ignored(link, link, carry_ignored);
+                    let alias = SymlinkAlias {
+                        path: link.clone(),
+                        descendants: true,
+                        ignored,
+                    };
+                    if seen_aliases.insert((alias.path.clone(), true, alias.ignored)) {
+                        aliases.push(alias.clone());
+                        if queued.insert((alias.path.clone(), true, alias.ignored))
+                            && (!alias.ignored
+                                || self.has_visible_replacement(&alias.path)
+                                || is_relevant(&alias.path))
+                        {
+                            queue.push_back((alias.path, next_used.clone(), true, alias.ignored));
+                        }
+                    }
+                }
+            }
+        }
+        if self.relevance_overflow && !aliases.is_empty() {
+            return (Vec::new(), true);
+        }
+        (aliases, false)
+    }
+
+    fn alias_ignored(&self, path: &str, link: &str, carry_ignored: bool) -> bool {
+        self.ignored_links.contains(link)
+            || (carry_ignored && path.split('/').any(|part| part == "node_modules"))
+    }
+
+    fn has_visible_replacement(&self, path: &str) -> bool {
+        has_any_prefix(&self.visible_targets, path)
+    }
+
+    /// Whether an alias logical path reaches its target through a tracked
+    /// symlink. Matching tracked outputs requires this: the output hasher
+    /// ignores a link whose logical path and link ancestors are untracked.
+    pub fn alias_is_tracked(&self, alias: &str) -> bool {
+        let Some(tracked) = self.tracked_links.get() else {
+            return false;
+        };
+        let mut prefix = String::new();
+        for part in alias.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if self.link_paths.contains(&prefix) && tracked.contains(&prefix) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn git_tracked_paths(root: &AbsoluteSystemPath) -> HashSet<String> {
+    let Ok(cli) = crate::GitCli::new(root.as_std_path()) else {
+        return HashSet::new();
+    };
+    let Ok(output) = cli.output_in(root.as_std_path(), ["ls-files", "-z"]) else {
+        return HashSet::new();
+    };
+    output
+        .split(|byte| *byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect()
+}
+
+const MAX_SYMLINK_HOPS: usize = 64;
 
 /// Shares compiled globs between tasks.
 ///
@@ -95,8 +714,119 @@ impl CompiledEffectiveInputs {
         package_prefix: &str,
         tracked_change: bool,
     ) -> bool {
+        self.matches_declared(file, package, package_prefix)
+            || (tracked_change && self.matches_tracked_output(file))
+    }
+
+    /// Whether the task's declared inputs could match some path below `dir`.
+    /// Directory symlink targets whose descendants cannot be enumerated rely
+    /// on this conservative check.
+    pub fn matches_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        self.declared
+            .startup
+            .may_match_descendants_of(dir, package, package_prefix)
+            || self
+                .declared
+                .jit
+                .may_match_descendants_of(dir, package, package_prefix)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
+    }
+
+    /// Remaining explicit input or tracked output suffixes below `link`, for
+    /// propagating relevance through chains of ignored symlinks.
+    /// Resolved explicit input patterns, used to decide whether symlink
+    /// discovery must descend into ignored directories.
+    pub fn explicit_probe_patterns(&self) -> Vec<&str> {
+        let mut patterns = Vec::new();
+        patterns.extend(
+            self.declared
+                .startup
+                .inclusion_patterns
+                .iter()
+                .map(String::as_str),
+        );
+        patterns.extend(
+            self.declared
+                .jit
+                .inclusion_patterns
+                .iter()
+                .map(String::as_str),
+        );
+        if let Some(overrides) = self.declared.authored_overrides.as_ref() {
+            patterns.extend(overrides.inclusion_patterns.iter().map(String::as_str));
+        }
+        patterns
+    }
+
+    pub fn explicit_link_suffixes(&self, link: &str) -> Vec<String> {
+        let mut suffixes = Vec::new();
+        self.declared
+            .startup
+            .collect_link_suffixes(link, &mut suffixes);
+        self.declared.jit.collect_link_suffixes(link, &mut suffixes);
+        if let Some(overrides) = self.declared.authored_overrides.as_ref() {
+            overrides.collect_link_suffixes(link, &mut suffixes);
+        }
+        self.tracked_outputs
+            .collect_link_suffixes(link, &mut suffixes);
+        suffixes.sort();
+        suffixes.dedup();
+        suffixes
+    }
+
+    /// Whether explicit declared input patterns could match some path below
+    /// `dir`. Package-default inputs are excluded, for links under paths that
+    /// default hashing ignores.
+    pub fn matches_explicit_descendants_of(&self, dir: &str) -> bool {
+        self.declared.startup.patterns_may_match_descendants_of(dir)
+            || self.declared.jit.patterns_may_match_descendants_of(dir)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
+    }
+
+    /// Whether `file` matches the task's declared inputs.
+    pub fn matches_declared(&self, file: &str, package: &str, package_prefix: &str) -> bool {
         file_matches_compiled_inputs(file, package, package_prefix, &self.declared)
-            || (tracked_change && self.tracked_outputs.walk_matches(file))
+    }
+
+    /// Whether `file` matches explicit declared input patterns without the
+    /// package-default fallback.
+    pub fn matches_declared_explicit(
+        &self,
+        file: &str,
+        package: &str,
+        package_prefix: &str,
+    ) -> bool {
+        let location = if package.is_empty() || file.starts_with(package_prefix) {
+            Location::InPackage
+        } else {
+            Location::OutsidePackage
+        };
+        self.declared.startup.matches_explicit(file, location)
+            || self.declared.jit.matches_explicit(file, location)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.matches(file, location))
+    }
+
+    /// Whether `file` matches the task's independently tracked outputs.
+    pub fn matches_tracked_output(&self, file: &str) -> bool {
+        self.tracked_outputs.walk_matches(file)
+    }
+
+    /// Whether the task's independently tracked outputs could match some path
+    /// below `dir`.
+    pub fn matches_tracked_output_descendants_of(&self, dir: &str) -> bool {
+        self.tracked_outputs.patterns_may_match_descendants_of(dir)
     }
 }
 
@@ -118,6 +848,12 @@ struct ModeGlobs {
     stat_inclusions: Vec<CompiledGlob>,
     walked: Vec<CompiledGlob>,
     walk_exclusions: Vec<CompiledGlob>,
+    /// Resolved inclusion patterns, kept for deciding whether a symlink
+    /// directory's unknown descendants could match this mode.
+    inclusion_patterns: Vec<String>,
+    /// Literal inclusions matched with a single stat; walk exclusions do not
+    /// remove them.
+    literal_inclusions: Vec<String>,
     package_files: PackageFiles,
     /// True when any resolved inclusion can reach outside the package
     /// directory (e.g. from `$TURBO_ROOT$` expansion or `../` references).
@@ -138,6 +874,8 @@ enum PackageFiles {
 struct ExactGlobs {
     inclusions: Vec<CompiledGlob>,
     exclusions: Vec<CompiledGlob>,
+    inclusion_patterns: Vec<String>,
+    literal_inclusions: Vec<String>,
     reaches_outside_package: bool,
 }
 
@@ -266,8 +1004,10 @@ impl ModeGlobs {
                         continue;
                     }
                     mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    mode.inclusion_patterns.push(inclusion.as_str().to_string());
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
+                        mode.inclusion_patterns.push(directory.clone());
                         mode.walked
                             .push(cache.compile(inclusion.raw(), &directory)?);
                     }
@@ -289,17 +1029,21 @@ impl ModeGlobs {
                         continue;
                     }
                     mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    mode.inclusion_patterns.push(inclusion.as_str().to_string());
                     // The walker expands a literal inclusion that names a
                     // directory to everything inside it. Match both forms,
                     // since the path may be a directory in only one of the
                     // compared revisions.
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
+                        mode.inclusion_patterns.push(directory.clone());
                         mode.walked
                             .push(cache.compile(inclusion.raw(), &directory)?);
                     }
                     let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
                     if glob.is_invariant() {
+                        mode.literal_inclusions
+                            .push(unescape_literal(inclusion.as_str()));
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -340,10 +1084,12 @@ impl ModeGlobs {
                         mode.walk_exclusions.push(cache.compile(raw, &pattern)?);
                     }
                 } else {
+                    mode.inclusion_patterns.push(resolved.to_string());
                     if let Some(tree) = globwalk::directory_inclusion_tree(&resolved) {
                         mode.walked.push(cache.compile(raw, &tree)?);
                     }
                     if glob.is_invariant() {
+                        mode.literal_inclusions.push(unescape_literal(&resolved));
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -371,6 +1117,331 @@ impl ModeGlobs {
         any_match(&self.stat_inclusions, file_path)
             || (any_match(&self.walked, file_path) && !any_match(&self.walk_exclusions, file_path))
     }
+
+    fn matches_explicit(&self, file_path: &str, location: Location) -> bool {
+        if location == Location::OutsidePackage && !self.reaches_outside_package {
+            return false;
+        }
+        self.walk_matches(file_path)
+    }
+
+    fn excluded_at(&self, dir: &str) -> bool {
+        any_match(&self.walk_exclusions, dir)
+            || any_match(&self.walk_exclusions, &format!("{dir}/"))
+    }
+
+    fn literal_matches_under(&self, dir: &str) -> bool {
+        let dir_prefix = format!("{dir}/");
+        self.literal_inclusions
+            .iter()
+            .any(|pattern| pattern == dir || pattern.starts_with(&dir_prefix))
+    }
+
+    fn may_match_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        if self.literal_matches_under(dir) {
+            return true;
+        }
+        if self.excluded_at(dir) {
+            return false;
+        }
+        let dir_covers_package = package.is_empty()
+            || dir == package
+            || dir.starts_with(package_prefix)
+            || package.starts_with(&format!("{dir}/"));
+        if self.package_files == PackageFiles::AllUnlessExcluded && dir_covers_package {
+            return true;
+        }
+        self.patterns_may_match_descendants_of(dir)
+    }
+
+    fn patterns_may_match_descendants_of(&self, dir: &str) -> bool {
+        if self.literal_matches_under(dir) {
+            return true;
+        }
+        if self.excluded_at(dir) {
+            return false;
+        }
+        self.inclusion_patterns
+            .iter()
+            .any(|pattern| pattern_may_match_under(pattern, dir))
+    }
+
+    fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        for literal in &self.literal_inclusions {
+            out.extend(pattern_suffixes_after_prefix(literal, link));
+        }
+        if self.excluded_at(link) {
+            return;
+        }
+        for pattern in &self.inclusion_patterns {
+            out.extend(pattern_suffixes_after_prefix(pattern, link));
+        }
+    }
+}
+
+fn component_matches(pattern: &str, text: &str) -> bool {
+    if pattern.contains('[') || pattern.contains('{') {
+        return true;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_idx, mut text_idx) = (0, 0);
+    let mut star = None;
+    let mut star_text = 0;
+    while text_idx < text.len() {
+        if pattern_idx < pattern.len()
+            && (pattern[pattern_idx] == '?' || pattern[pattern_idx] == text[text_idx])
+        {
+            pattern_idx += 1;
+            text_idx += 1;
+        } else if pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
+            star = Some(pattern_idx);
+            star_text = text_idx;
+            pattern_idx += 1;
+        } else if let Some(star_idx) = star {
+            pattern_idx = star_idx + 1;
+            star_text += 1;
+            text_idx = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
+        pattern_idx += 1;
+    }
+    pattern_idx == pattern.len()
+}
+
+fn has_any_prefix(prefixes: &HashSet<String>, path: &str) -> bool {
+    if prefixes.contains("") {
+        return true;
+    }
+    let mut end = path.len();
+    loop {
+        if prefixes.contains(&path[..end]) {
+            return true;
+        }
+        match path[..end].rfind('/') {
+            Some(index) => end = index,
+            None => return false,
+        }
+    }
+}
+
+pub fn unescape_literal_path(pattern: &str) -> String {
+    unescape_literal(pattern)
+}
+
+fn unescape_literal(pattern: &str) -> String {
+    let mut unescaped = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                unescaped.push(next);
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    unescaped
+}
+
+/// The remaining pattern suffix after matching `prefix` against `pattern`.
+/// Returns an empty list when `pattern` cannot match any path starting with
+/// `prefix`; `"**"` means every descendant of the matched path is relevant.
+fn pattern_suffixes_after_prefix(pattern: &str, prefix: &str) -> Vec<String> {
+    let normalized = globwalk::fix_glob_pattern(pattern);
+    let pattern = normalized.as_ref();
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    if pattern == prefix {
+        return vec!["**".to_owned()];
+    }
+    if let Some(rest) = pattern
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        && !pattern.contains('{')
+        && !pattern.contains('[')
+        && !pattern.contains('\\')
+    {
+        return vec![rest.to_owned()];
+    }
+    if pattern.contains('{') || pattern.contains('[') || pattern.contains('\\') {
+        return if pattern_may_match_under(pattern, prefix) {
+            vec!["**".to_owned()]
+        } else {
+            Vec::new()
+        };
+    }
+    let pattern_parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let prefix_parts: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+    let add_globstar_closure = |states: &mut HashSet<usize>| {
+        loop {
+            let before = states.len();
+            for index in states.clone() {
+                if index < pattern_parts.len() && pattern_parts[index] == "**" {
+                    states.insert(index + 1);
+                }
+            }
+            if states.len() == before {
+                break;
+            }
+        }
+    };
+    let mut states = HashSet::from([0]);
+    add_globstar_closure(&mut states);
+    for prefix_part in &prefix_parts {
+        let mut next = HashSet::new();
+        for &index in &states {
+            if index == pattern_parts.len() {
+                continue;
+            }
+            let part = pattern_parts[index];
+            if part == "**" {
+                next.insert(index);
+            } else if component_matches(part, prefix_part) {
+                next.insert(index + 1);
+            }
+        }
+        add_globstar_closure(&mut next);
+        if next.is_empty() {
+            return Vec::new();
+        }
+        states = next;
+    }
+    let mut suffixes = Vec::new();
+    for &index in &states {
+        if index == pattern_parts.len() {
+            suffixes.push("**".to_owned());
+        } else {
+            suffixes.push(pattern_parts[index..].join("/"));
+        }
+    }
+    suffixes.sort();
+    suffixes.dedup();
+    suffixes
+}
+
+/// Whether a resolved inclusion glob could match some path below `dir`.
+fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
+    if pattern.contains('[') || pattern.contains(']') || pattern.contains('\\') {
+        return true;
+    }
+    let normalized = globwalk::fix_glob_pattern(pattern);
+    if normalized.contains('[') || normalized.contains(']') || normalized.contains('\\') {
+        return true;
+    }
+    let mut budget = 256usize;
+    brace_may_match_under(&normalized, dir, &mut budget).unwrap_or(true)
+}
+
+fn brace_may_match_under(pattern: &str, dir: &str, budget: &mut usize) -> Option<bool> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match split_brace_group(pattern) {
+        Err(()) => None,
+        Ok(None) => Some(pattern_components_may_match_under(pattern, dir)),
+        Ok(Some((prefix, alternatives, suffix))) => {
+            for alternative in alternatives {
+                let combined = format!("{prefix}{alternative}{suffix}");
+                match brace_may_match_under(&combined, dir, budget) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => return None,
+                }
+            }
+            Some(false)
+        }
+    }
+}
+
+fn split_brace_group(pattern: &str) -> Result<Option<(String, Vec<String>, String)>, ()> {
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut alternatives = Vec::new();
+    let mut start = 0usize;
+    for (index, ch) in pattern.char_indices() {
+        match ch {
+            '{' => {
+                if open.is_none() {
+                    open = Some(index);
+                    depth = 0;
+                    start = index + 1;
+                    alternatives.clear();
+                } else {
+                    depth += 1;
+                }
+            }
+            ',' if open.is_some() && depth == 0 => {
+                alternatives.push(pattern[start..index].to_owned());
+                start = index + 1;
+            }
+            '}' if open.is_some() => {
+                if depth == 0 {
+                    if alternatives.is_empty() {
+                        return Err(());
+                    }
+                    alternatives.push(pattern[start..index].to_owned());
+                    let open = open.ok_or(())?;
+                    return Ok(Some((
+                        pattern[..open].to_owned(),
+                        alternatives,
+                        pattern[index + 1..].to_owned(),
+                    )));
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if open.is_some() {
+        return Err(());
+    }
+    Ok(None)
+}
+
+fn pattern_components_may_match_under(pattern: &str, dir: &str) -> bool {
+    let pattern_parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let dir_parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    let add_globstar_closure = |states: &mut HashSet<usize>| {
+        loop {
+            let before = states.len();
+            for index in states.clone() {
+                if index < pattern_parts.len() && pattern_parts[index] == "**" {
+                    states.insert(index + 1);
+                }
+            }
+            if states.len() == before {
+                break;
+            }
+        }
+    };
+    let mut states = HashSet::from([0]);
+    add_globstar_closure(&mut states);
+    for dir_part in &dir_parts {
+        let mut next = HashSet::new();
+        for &index in &states {
+            if index == pattern_parts.len() {
+                continue;
+            }
+            let part = pattern_parts[index];
+            if part == "**" {
+                next.insert(index);
+            } else if component_matches(part, dir_part) {
+                next.insert(index + 1);
+            }
+        }
+        add_globstar_closure(&mut next);
+        if next.is_empty() {
+            return false;
+        }
+        states = next;
+    }
+    states.iter().any(|&index| index < pattern_parts.len())
 }
 
 fn add_walk_exclusions(
@@ -389,6 +1460,15 @@ fn add_walk_exclusions(
 }
 
 impl ExactGlobs {
+    fn collect_link_suffixes(&self, link: &str, out: &mut Vec<String>) {
+        for literal in &self.literal_inclusions {
+            out.extend(pattern_suffixes_after_prefix(literal, link));
+        }
+        for pattern in &self.inclusion_patterns {
+            out.extend(pattern_suffixes_after_prefix(pattern, link));
+        }
+    }
+
     fn from_spec(spec: &InputSpec, cache: &mut GlobCache) -> Result<Self, InvalidTaskInputGlob> {
         let InputSpecKind::Exact {
             inclusions,
@@ -404,10 +1484,19 @@ impl ExactGlobs {
             }
             let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
             exact.reaches_outside_package |= inclusion.reaches_outside_package();
+            exact
+                .inclusion_patterns
+                .push(inclusion.as_str().to_string());
+            if inclusion.is_literal() {
+                exact
+                    .literal_inclusions
+                    .push(unescape_literal(inclusion.as_str()));
+            }
             exact.inclusions.push(glob);
             if inclusion.is_literal()
                 && let Some(tree) = globwalk::exact_input_tree(inclusion.as_str())
             {
+                exact.inclusion_patterns.push(tree.clone());
                 exact
                     .inclusions
                     .push(cache.compile(inclusion.raw(), &tree)?);
@@ -432,6 +1521,15 @@ impl ExactGlobs {
         (location == Location::InPackage || self.reaches_outside_package)
             && !any_match(&self.exclusions, file_path)
             && any_match(&self.inclusions, file_path)
+    }
+
+    fn may_match_descendants_of(&self, dir: &str) -> bool {
+        if any_match(&self.exclusions, dir) || any_match(&self.exclusions, &format!("{dir}/")) {
+            return false;
+        }
+        self.inclusion_patterns
+            .iter()
+            .any(|pattern| pattern_may_match_under(pattern, dir))
     }
 }
 
@@ -489,6 +1587,129 @@ pub fn file_matches_compiled_inputs(
 
 fn any_match(globs: &[CompiledGlob], file_path: &str) -> bool {
     globs.iter().any(|glob| glob.is_match(file_path))
+}
+
+fn unix_relative(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn prepend_components(pending: &mut VecDeque<String>, path: &Path) -> Result<(), ()> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => components.push("..".to_owned()),
+            Component::Normal(part) => components.push(part.to_str().ok_or(())?.to_owned()),
+            Component::RootDir | Component::Prefix(_) => return Err(()),
+        }
+    }
+    for component in components.into_iter().rev() {
+        pending.push_front(component);
+    }
+    Ok(())
+}
+
+fn resolve_symlink_target(
+    root: &Path,
+    canonical_root: &Path,
+    link_rel: &str,
+    max_hops: usize,
+    intermediates: &mut Vec<String>,
+) -> Result<Option<(String, bool)>, ()> {
+    let link = root.join(link_rel);
+    let target = std::fs::read_link(&link).map_err(|_| ())?;
+    let mut lexical = false;
+    let mut resolved: Vec<String> = Vec::new();
+    let mut pending: VecDeque<String> = VecDeque::with_capacity(8);
+    if target.is_absolute() {
+        let Some(relative) = target
+            .strip_prefix(canonical_root)
+            .ok()
+            .or_else(|| target.strip_prefix(root).ok())
+        else {
+            return Ok(None);
+        };
+        prepend_components(&mut pending, relative)?;
+    } else {
+        let parent = link_rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        for part in parent.split('/').filter(|part| !part.is_empty()) {
+            resolved.push(part.to_owned());
+        }
+        prepend_components(&mut pending, &target)?;
+    }
+
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => {
+                if resolved.pop().is_none() {
+                    return Ok(None);
+                }
+            }
+            _ => {
+                let candidate = resolved
+                    .iter()
+                    .fold(canonical_root.to_path_buf(), |path, segment| {
+                        path.join(segment)
+                    })
+                    .join(&part);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > max_hops {
+                            return Ok(None);
+                        }
+                        let mut intermediate = resolved.clone();
+                        intermediate.push(part.clone());
+                        intermediates.push(intermediate.join("/"));
+                        let next = std::fs::read_link(&candidate).map_err(|_| ())?;
+                        if next.is_absolute() {
+                            let Some(relative) = next
+                                .strip_prefix(canonical_root)
+                                .ok()
+                                .or_else(|| next.strip_prefix(root).ok())
+                            else {
+                                return Ok(None);
+                            };
+                            resolved.clear();
+                            prepend_components(&mut pending, relative)?;
+                        } else {
+                            prepend_components(&mut pending, &next)?;
+                        }
+                    }
+                    Ok(_) => resolved.push(part),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        // Missing components and components below a regular
+                        // file cannot be symlinks; keep resolving lexically so
+                        // deleted target paths still map back to the link.
+                        lexical = true;
+                        resolved.push(part);
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+    }
+    if resolved
+        .iter()
+        .any(|part| turbopath::is_git_metadata_component(part))
+    {
+        return Ok(None);
+    }
+    Ok(Some((resolved.join("/"), lexical)))
 }
 
 #[cfg(test)]
@@ -1735,5 +2956,31 @@ mod tests {
         let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
         assert!(!selected.iter().any(|path| path == "shared/a.txt"));
         assert!(!matches(&compiled, "shared/a.txt"));
+    }
+
+    #[test]
+    fn descendant_overlap_handles_partial_unnormalized_and_braced_globs() {
+        assert!(pattern_may_match_under(
+            "packages/app/vendor*/**/*.ts",
+            "packages/app/vendor-a"
+        ));
+        assert!(pattern_may_match_under(
+            "packages/app/vendor/**.ts",
+            "packages/app/vendor/nested"
+        ));
+        assert!(pattern_may_match_under(
+            "{packages/app/vendor/nested,other/path}/**/*.ts",
+            "packages/app/vendor/nested"
+        ));
+        assert!(!pattern_may_match_under(
+            "packages/app/src/**/*.ts",
+            "packages/app/vendor"
+        ));
+        assert!(pattern_may_match_under(
+            r"packages/app/\{vendor,other\}/**/*.ts",
+            "packages/app/{vendor,other}"
+        ));
+        let many_groups = format!("{}/**/*.ts", "{a,b}/".repeat(30));
+        assert!(pattern_may_match_under(&many_groups, "a/a/a"));
     }
 }

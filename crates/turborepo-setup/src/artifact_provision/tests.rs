@@ -145,6 +145,33 @@ fn run(store: &TestStore, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn internal_tool_reuses_the_verified_tree_without_activating_shims() {
+    let bytes = archive();
+    let upstream = serve(vec![("/fixture-1.2.3.tar.gz", bytes.clone())]).await;
+    let transport = ArtifactTransport::loopback_http_for_tests(&upstream.origin).unwrap();
+    let plan = plan(entry("1.2.3", "fixture-1.2.3.tar.gz", &bytes, "tar-gz"));
+    let repo = tempfile::tempdir().unwrap();
+    let store = TestStore::open(repo.path());
+    let prepared = plan.download(&transport).await.unwrap();
+    let tool = plan.inventory_tool();
+    let root = store
+        .ensure_tree(tool, |tool, path| prepared.stage(tool, path))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("bin/fixture")).unwrap(),
+        SCRIPT
+    );
+    assert_eq!(
+        root,
+        store
+            .ensure_tree(tool, |_, _| panic!("restaged tool"))
+            .unwrap()
+    );
+    assert_eq!(store.store().sealed_tree(tool).unwrap(), Some(root));
+    assert!(!repo.path().join(".turbo/bin").exists());
+}
+
+#[tokio::test]
 async fn archives_install_with_resources_and_repeat_without_network() {
     let bytes = archive();
     let upstream = serve(vec![("/fixture-1.2.3.tar.gz", bytes.clone())]).await;

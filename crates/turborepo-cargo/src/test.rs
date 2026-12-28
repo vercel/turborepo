@@ -666,7 +666,7 @@ fn output_test_workspace(root: &AbsoluteSystemPath) -> CargoWorkspaceDetails {
             "aarch64-apple-darwin".to_string(),
             "x86_64-pc-windows-msvc".to_string(),
         ]),
-        compiler_identified: true,
+        compiler: Some("fixture compiler".into()),
         repository_config_alters_output_layout: false,
         repository_config_untracked: false,
         external_config_present: false,
@@ -684,6 +684,65 @@ fn output_test_package() -> CargoPackageDetails {
         }],
         manifest_alters_output_layout: false,
     }
+}
+
+#[test]
+fn build_state_tracks_compatibility_not_test_selection_or_workspace_edits() {
+    let (_tmp, root) = tempdir_root();
+    write(&root, &["Cargo.toml"], "[workspace]");
+    write(&root, &["Cargo.lock"], "version = 4");
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+    let plan = |command: &std::process::Command| {
+        build_state::plan(&root, &workspace, &package, "test", command, "v1")
+    };
+    let mut test = std::process::Command::new("cargo");
+    test.args(["test", "--package=app", "--locked"]);
+    let key = plan(&test).unwrap();
+    let (_other, other) = tempdir_root();
+    write(&other, &["Cargo.toml"], "[workspace]");
+    write(&other, &["Cargo.lock"], "version = 4");
+    let relocated = build_state::plan(
+        &other,
+        &output_test_workspace(&other),
+        &package,
+        "test",
+        &test,
+        "v1",
+    )
+    .unwrap();
+    assert_eq!(key.key, relocated.key);
+    write(&root, &["src", "lib.rs"], "// changed");
+    test.args(["--", "different_test"]);
+    assert_eq!(key, plan(&test).unwrap());
+    test.env("RUSTFLAGS", "-C opt-level=2");
+    assert_ne!(key, plan(&test).unwrap());
+    test.env("CARGO_NET_OFFLINE", "true");
+    assert!(plan(&test).unwrap().offline);
+    let mut build = std::process::Command::new("cargo");
+    build.args(["build", "--package=app", "--locked", "--release"]);
+    let release = build_state::plan(&root, &workspace, &package, "build", &build, "v1").unwrap();
+    assert_ne!(key, release);
+    write(&root, &["Cargo.lock"], "version = 4\n# changed");
+    assert_ne!(
+        release,
+        build_state::plan(&root, &workspace, &package, "build", &build, "v1").unwrap()
+    );
+    build.arg("--target-dir=other");
+    assert!(build_state::plan(&root, &workspace, &package, "build", &build, "v1").is_none());
+    assert_ne!(
+        plan(&test),
+        build_state::plan(&root, &workspace, &package, "test", &test, "v2")
+    );
+    for var in ["RUSTC_WRAPPER", "SCCACHE_DIR", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        let mut custom = std::process::Command::new("cargo");
+        custom
+            .args(["test", "--package=app", "--locked"])
+            .env(var, "user-setting");
+        assert!(plan(&custom).is_none());
+    }
+    write(&root, &["target", "debug", "live"], "existing state");
+    assert!(plan(&test).is_none());
 }
 
 fn workspace_with_config_influence(
@@ -2644,7 +2703,7 @@ async fn test_cargo_derived_task_io() {
         .derived_task_io(&app_ctx, "build", "../..", &deps, true, &context)
         .expect("entrypoint build derives IO");
     let mut unidentified_workspace = output_test_workspace(&root);
-    unidentified_workspace.compiler_identified = false;
+    unidentified_workspace.compiler = None;
     unidentified_workspace.host_target = None;
     unidentified_workspace.supported_targets.clear();
     let unidentified_contract = CargoTaskContract::new(

@@ -51,6 +51,7 @@ use turborepo_repository::{
     external_resolution::ExternalResolutionDomainId, prune_knowledge::PruneDomainId,
 };
 
+mod build_state;
 mod contributor;
 mod layout;
 mod metadata;

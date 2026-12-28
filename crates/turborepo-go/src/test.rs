@@ -346,6 +346,7 @@ fn discovery_probes_members_concurrently() {
             let member_start = Instant::now();
             go_mod_edit_json(&root, member_dir, &probe_env).unwrap();
             module_package_inputs(member_dir, &probe_env).unwrap();
+            module_imports(member_dir, &probe_env);
             total += member_start.elapsed();
         }
         serial = serial.min(total);
@@ -589,6 +590,330 @@ fn models_internal_relationships() {
     assert_eq!(
         api.relationships[0].target(),
         &turborepo_repository::relationships::RelationshipTarget::Internal("lib".to_string())
+    );
+}
+
+#[test]
+fn models_internal_relationships_from_workspace_imports_without_require_edges() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/api",
+                "example.com/api",
+                "module example.com/api\n\ngo 1.22\n",
+            ),
+            ("packages/lib", "example.com/lib", ""),
+            ("tools/independent", "example.com/independent", ""),
+        ],
+    );
+    join_relative_path(&root, "apps/api")
+        .unwrap()
+        .join_component("main.go")
+        .create_with_contents("package main\n\nfunc main() {}\n")
+        .unwrap();
+    join_relative_path(&root, "apps/api")
+        .unwrap()
+        .join_component("main_test.go")
+        .create_with_contents("package main_test\n\nimport _ \"example.com/lib\"\n")
+        .unwrap();
+    join_relative_path(&root, "packages/lib")
+        .unwrap()
+        .join_component("lib.go")
+        .create_with_contents("package lib\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let api = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/api")
+        .expect("api module");
+    assert_eq!(api.relationships.len(), 1);
+    assert_eq!(
+        api.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("lib".to_string())
+    );
+}
+
+#[test]
+fn workspace_test_imports_do_not_close_task_ordering_cycles() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/a",
+                "example.com/a",
+                "module example.com/a\n\ngo 1.22\n",
+            ),
+            ("packages/b", "example.com/b", ""),
+        ],
+    );
+    join_relative_path(&root, "apps/a")
+        .unwrap()
+        .join_component("a.go")
+        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
+        .unwrap();
+    let b_dir = join_relative_path(&root, "packages/b").unwrap();
+    b_dir
+        .join_component("b.go")
+        .create_with_contents("package b\n")
+        .unwrap();
+    b_dir
+        .join_component("b_test.go")
+        .create_with_contents("package b_test\n\nimport _ \"example.com/a\"\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let a = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/a")
+        .expect("a module");
+    let b = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/b")
+        .expect("b module");
+    assert_eq!(a.relationships.len(), 1);
+    assert_eq!(
+        a.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
+    );
+    assert!(a.relationships[0].orders_tasks());
+    assert_eq!(b.relationships.len(), 1);
+    assert_eq!(
+        b.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
+    );
+    assert!(!b.relationships[0].orders_tasks());
+    let a_ordering =
+        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
+    assert_eq!(a_ordering.len(), 1);
+    assert_eq!(a_ordering[0].0, "b");
+    assert!(
+        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_production_import_cycles_do_not_add_ordering_cycles() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/a",
+                "example.com/a",
+                "module example.com/a\n\ngo 1.22\n",
+            ),
+            ("packages/b", "example.com/b", ""),
+        ],
+    );
+    let a_dir = join_relative_path(&root, "apps/a").unwrap();
+    a_dir
+        .join_component("a.go")
+        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
+        .unwrap();
+    a_dir.join_component("sub").create_dir_all().unwrap();
+    a_dir
+        .join_components(&["sub", "sub.go"])
+        .create_with_contents("package sub\n")
+        .unwrap();
+    join_relative_path(&root, "packages/b")
+        .unwrap()
+        .join_component("b.go")
+        .create_with_contents("package b\n\nimport _ \"example.com/a/sub\"\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let a = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/a")
+        .expect("a module");
+    let b = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/b")
+        .expect("b module");
+    assert_eq!(a.relationships.len(), 1);
+    assert_eq!(
+        a.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
+    );
+    assert!(a.relationships[0].orders_tasks());
+    assert_eq!(b.relationships.len(), 1);
+    assert_eq!(
+        b.relationships[0].target(),
+        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
+    );
+    assert!(!b.relationships[0].orders_tasks());
+    let a_ordering =
+        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
+    assert_eq!(a_ordering.len(), 1);
+    assert_eq!(a_ordering[0].0, "b");
+    assert!(
+        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
+            .is_empty()
+    );
+}
+
+#[test]
+fn incomplete_import_metadata_falls_back_to_all_workspace_members() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_workspace(
+        &root,
+        &[
+            (
+                "apps/api",
+                "example.com/api",
+                "module example.com/api\n\ngo 1.22\n",
+            ),
+            ("packages/lib", "example.com/lib", ""),
+            ("tools/independent", "example.com/independent", ""),
+        ],
+    );
+    join_relative_path(&root, "apps/api")
+        .unwrap()
+        .join_component("main.go")
+        .create_with_contents("package main\n\nimport _ \"bad path\"\nfunc main() {}\n")
+        .unwrap();
+    join_relative_path(&root, "packages/lib")
+        .unwrap()
+        .join_component("lib.go")
+        .create_with_contents("package lib\n")
+        .unwrap();
+    join_relative_path(&root, "tools/independent")
+        .unwrap()
+        .join_component("independent.go")
+        .create_with_contents("package independent\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
+    let api = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/api")
+        .expect("api module");
+    let mut targets = api
+        .relationships
+        .iter()
+        .filter_map(|relationship| match relationship.target() {
+            turborepo_repository::relationships::RelationshipTarget::Internal(target) => {
+                Some(target.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    targets.sort();
+    assert_eq!(targets, ["independent", "lib"]);
+    assert!(
+        api.relationships
+            .iter()
+            .all(|relationship| !relationship.orders_tasks()),
+        "unknown import closures must not invent task ordering edges"
+    );
+}
+
+#[test]
+fn import_targets_match_module_prefixes_on_segment_boundaries() {
+    let modules = HashSet::from([
+        "example.com/team/api/v2".to_string(),
+        "example.com/lib".to_string(),
+    ]);
+    let replacements = HashMap::from([(
+        "example.com/alias".to_string(),
+        "example.com/lib".to_string(),
+    )]);
+
+    let external = HashSet::new();
+    assert_eq!(
+        internal_target_for_import("example.com/lib", &modules, &replacements, &external),
+        Some("example.com/lib")
+    );
+    assert_eq!(
+        internal_target_for_import("example.com/lib/sub", &modules, &replacements, &external),
+        Some("example.com/lib")
+    );
+    assert_eq!(
+        internal_target_for_import("example.com/liberal", &modules, &replacements, &external),
+        None
+    );
+    assert_eq!(
+        internal_target_for_import("example.com/alias/sub", &modules, &replacements, &external),
+        Some("example.com/lib")
+    );
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/team/api/v2/internal",
+            &modules,
+            &replacements,
+            &external
+        ),
+        Some("example.com/team/api/v2")
+    );
+    let external = HashSet::from(["example.com/lib/plugin".to_string()]);
+    assert_eq!(
+        internal_target_for_import("example.com/lib/plugin", &modules, &replacements, &external),
+        None
+    );
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/lib/plugin/sub",
+            &modules,
+            &replacements,
+            &external
+        ),
+        None
+    );
+    assert_eq!(
+        internal_target_for_import("example.com/lib/other", &modules, &replacements, &external),
+        Some("example.com/lib")
+    );
+    let alias_external = HashSet::from(["example.com/alias".to_string()]);
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/alias/sub",
+            &modules,
+            &replacements,
+            &alias_external
+        ),
+        Some("example.com/lib")
+    );
+    let nested_members = HashSet::from(["example.com/lib/plugin".to_string()]);
+    let parent_external = HashSet::from(["example.com/lib".to_string()]);
+    assert_eq!(
+        internal_target_for_import(
+            "example.com/lib/plugin/sub",
+            &nested_members,
+            &HashMap::new(),
+            &parent_external
+        ),
+        Some("example.com/lib/plugin")
     );
 }
 
@@ -2294,6 +2619,124 @@ fn module_inputs_resolve_through_a_symlinked_repository_path() {
     assert_eq!(
         root_source_inputs,
         Some(HashSet::from(["main.go".to_string()]))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_member_does_not_fail_large_workspace_discovery() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    root.create_dir_all().unwrap();
+    let target = root.join_components(&["services", "linked"]);
+    target.create_dir_all().unwrap();
+    std::os::unix::fs::symlink(
+        target.as_std_path(),
+        root.join_component("linked-api").as_std_path(),
+    )
+    .unwrap();
+
+    let mut layout = (0..64)
+        .map(|index| {
+            (
+                format!("services/svc{index}"),
+                format!("example.com/svc{index}"),
+                String::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    layout.push((
+        "linked-api".to_string(),
+        "example.com/linked".to_string(),
+        String::new(),
+    ));
+    write_workspace(
+        &root,
+        &layout
+            .iter()
+            .map(|(dir, module_path, contents)| {
+                (dir.as_str(), module_path.as_str(), contents.as_str())
+            })
+            .collect::<Vec<_>>(),
+    );
+    target
+        .join_component("main.go")
+        .create_with_contents("package main\n\nimport _ \"bad path\"\nfunc main() {}\n")
+        .unwrap();
+
+    let workspace = discover_workspace(&root).expect("symlinked member discovery succeeds");
+    assert_eq!(workspace.modules.len(), 65);
+    let linked = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/linked")
+        .expect("linked module");
+    assert_eq!(linked.runnable_target, None);
+    assert!(linked.root_source_inputs.is_none());
+    assert!(
+        workspace
+            .modules
+            .iter()
+            .any(|module| module.module_path == "example.com/svc0")
+    );
+}
+
+#[test]
+fn generated_dependency_placeholder_does_not_fail_large_workspace_discovery() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    let mut layout = (0..64)
+        .map(|index| {
+            (
+                format!("services/svc{index}"),
+                format!("example.com/svc{index}"),
+                String::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    layout.push((
+        "apps/api".to_string(),
+        "example.com/api".to_string(),
+        "module example.com/api\n\ngo 1.22\n".to_string(),
+    ));
+    write_workspace(
+        &root,
+        &layout
+            .iter()
+            .map(|(dir, module_path, contents)| {
+                (dir.as_str(), module_path.as_str(), contents.as_str())
+            })
+            .collect::<Vec<_>>(),
+    );
+    join_relative_path(&root, "apps/api")
+        .unwrap()
+        .join_component("main.go")
+        .create_with_contents(
+            "package main\n\nimport _ \"example.com/api/generated\"\nfunc main() {}\n",
+        )
+        .unwrap();
+
+    let workspace =
+        discover_workspace(&root).expect("generated dependencies must not fail discovery");
+    assert_eq!(workspace.modules.len(), 65);
+    let api = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/api")
+        .expect("api module");
+    assert!(
+        !api.relationships.is_empty()
+            && api
+                .relationships
+                .iter()
+                .all(|relationship| !relationship.orders_tasks()),
+        "incomplete generated-package probes must add only input-only fallback relationships"
     );
 }
 

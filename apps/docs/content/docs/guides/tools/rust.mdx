@@ -269,6 +269,20 @@ Automatic output caching stores only the exact final `bin`, `cdylib`, and `stati
 
 Library builds default to `cache: false` because their Cargo-internal artifacts are not stable Turborepo outputs. Enabling library build caching requires an explicit `cache: true`; configure `outputs` as needed to describe restorable artifacts. `outputs` alone does not override the uncached default.
 
+#### Reusing compiler results on a cache miss
+
+When you edit a test, Turborepo still runs Cargo on a task cache miss. On a fresh worker, Turborepo can restore one archive of [sccache](https://github.com/mozilla/sccache) entries before Cargo starts. sccache decides which compiler results it can reuse. An exact task hit skips both tools.
+
+Each run uses a private copy of the compiler cache. If a successful run adds entries, Turborepo saves the full archive under the same key. Runs that only reuse entries skip the upload. Concurrent uploads replace the archive rather than merging their changes.
+
+Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
+
+CI workers can share the archive across different checkout paths. Turborepo tells sccache to ignore the checkout root when matching compiler entries. Crates that read `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` with `env!` or `option_env!` still rebuild when those paths change. This protection does not cover [procedural macros that read paths directly from the environment](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md).
+
+This applies to inferred, cacheable `build` and `test` commands on x64 and Arm64 macOS and Linux. Turborepo uses the default `target/` directory and skips the compiler cache if the profile already exists or you configured a compiler wrapper. It downloads a pinned sccache release into the user tool store on first use and verifies its checksum. If the tool is unavailable, Cargo runs normally.
+
+Compiler archives use your task cache settings. Only share a cache with trusted writers. Restoring a large archive over a slow connection can take longer than compiling locally.
+
 #### Layouts
 
 Turborepo resolves exact outputs for these layouts:

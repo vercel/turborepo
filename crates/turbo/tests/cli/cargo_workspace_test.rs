@@ -1691,6 +1691,125 @@ fn test_command_override_on_cargo_packages() {
     );
 }
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+#[ignore = "downloads the pinned sccache release into an isolated store"]
+fn cargo_reuses_compiler_entries_and_refreshes_only_for_new_results() {
+    let first = cargo_tempdir();
+    let second = cargo_tempdir();
+    let store = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    for dir in [first.path(), second.path()] {
+        setup_cargo_pure_workspace(dir);
+        configure_build_without_outputs(dir);
+        // lib-a is portable. The second library must keep its own manifest path.
+        let dep = dir.join("crates/location");
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname='location'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/lib.rs"),
+            r#"pub const PATH: &str = env!("CARGO_MANIFEST_DIR");"#,
+        )
+        .unwrap();
+        let app = dir.join("crates/app/Cargo.toml");
+        let manifest = fs::read_to_string(&app).unwrap();
+        fs::write(
+            app,
+            format!("{manifest}\nlocation = {{ path = '../location' }}\n"),
+        )
+        .unwrap();
+        assert_command_success(
+            &cargo_command(dir)
+                .args(["generate-lockfile", "--offline"])
+                .output()
+                .unwrap(),
+            "generate lockfile",
+        );
+    }
+    let build = |dir: &Path| {
+        // Match Cargo's working directory spelling for the checkout-local
+        // CARGO_HOME, including on macOS where /var aliases /private/var.
+        let dir = dir.canonicalize().unwrap();
+        // Let Cargo build the path dependency. A preceding lib-a#build
+        // would populate the profile, which we intentionally never replace.
+        let output = run_turbo_with_env(
+            &dir,
+            &[
+                "run",
+                "app#build",
+                "--only",
+                "--cache=local:rw",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-vv",
+            ],
+            &[
+                ("TURBO_TOOL_STORE", store.path().to_str().unwrap()),
+                ("CARGO_INCREMENTAL", "0"),
+                ("CARGO_NET_OFFLINE", "false"),
+            ],
+        );
+        assert_command_success(&output, "app build");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let cold = build(first.path());
+    assert!(cold.contains("saving compiler cache"), "{cold}");
+    let dir = second.path();
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        r#"fn main() { println!("edited {} {}", lib_a::greeting(), location::PATH); }"#,
+    )
+    .unwrap();
+    let warm = build(dir);
+    assert!(
+        warm.contains("app:build: cache miss") && warm.contains("restored compiler cache"),
+        "{warm}"
+    );
+    assert!(warm.contains("sccache cache hits: 1"), "{warm}");
+    assert!(warm.contains("saving compiler cache"), "{warm}");
+    let binary = cargo_binary(dir, &["target", "debug"]);
+    let result = std::process::Command::new(&binary).output().unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        format!(
+            "edited hello from lib-a {}",
+            dir.join("crates/location")
+                .canonicalize()
+                .unwrap()
+                .display()
+        )
+    );
+    // Another app edit misses the task cache. Both libraries should now be
+    // available, including the location-specific entry from the second build.
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        r#"fn main() { println!("again {} {}", lib_a::greeting(), location::PATH); }"#,
+    )
+    .unwrap();
+    let reused = build(dir);
+    assert!(reused.contains("app:build: cache miss"), "{reused}");
+    assert!(reused.contains("sccache cache hits: 2"), "{reused}");
+    assert!(!reused.contains("saving compiler cache"), "{reused}");
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    let hit = build(dir);
+    assert!(hit.contains("app:build: cache hit"), "{hit}");
+    assert!(!hit.contains("restored compiler cache"));
+    assert!(binary.is_file());
+    assert!(!dir.join("target/debug/deps").exists());
+}
+
 /// A pure Cargo workspace with no root package.json builds a task graph, with
 /// no JavaScript project involved.
 #[test]
