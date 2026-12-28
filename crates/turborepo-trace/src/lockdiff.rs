@@ -103,6 +103,9 @@ pub(crate) struct PackageChange {
 pub(crate) struct Effects {
     /// Changed packages.
     pub packages: Vec<PackageChange>,
+    /// First-party packages changed for every importer without materializing
+    /// an importers vector per package.
+    pub unscoped_packages: Vec<PackageId>,
     /// File changes to drop (lockfiles diffed precisely).
     pub drop: BTreeSet<String>,
     /// Readable notes for `--format json` and `--stats`.
@@ -521,15 +524,8 @@ pub(crate) fn effects(
                 (true, true, true) => "changed",
             };
             if eco == "npm" && (old.is_none() || new.is_none()) {
-                for p in &all_first {
-                    n += 1;
-                    fx.packages.push(PackageChange {
-                        package: *p,
-                        importers: all_first.clone(),
-                        source: c.path.clone(),
-                        reason: "lockfile changed, external graph unavailable",
-                    });
-                }
+                n += all_first.len();
+                fx.unscoped_packages.extend_from_slice(&all_first);
             }
             fx.notes.push(format!(
                 "{}: {why}: all {n} {eco} package(s) changed for {} importer(s)",
