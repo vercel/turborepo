@@ -181,6 +181,10 @@ fn unavailable_resolution_domain(
     code: &str,
     message: String,
 ) -> ExternalResolutionDomain {
+    let fallback_inputs = [
+        AnchoredSystemPathBuf::try_from("package.json").expect("static path is valid"),
+        definition_source.clone(),
+    ];
     ExternalResolutionDomain::new(
         RESOLUTION_DOMAIN.clone(),
         ToolchainId::JAVASCRIPT,
@@ -189,9 +193,7 @@ fn unavailable_resolution_domain(
         [definition_source],
         ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(code, message)),
     )
-    .with_fallback_inputs([
-        AnchoredSystemPathBuf::try_from("package.json").expect("static path is valid")
-    ])
+    .with_fallback_inputs(fallback_inputs)
 }
 
 fn package_resolutions(

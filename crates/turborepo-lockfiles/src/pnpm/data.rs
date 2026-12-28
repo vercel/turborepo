@@ -1975,6 +1975,14 @@ impl PnpmLockfile {
             let mut resolution = None;
             let mut platform = ViewPlatform::default();
             let mut flags = ViewFlags::default();
+            metadata_spent = metadata_spent.saturating_add(std::mem::size_of::<ViewPackage>());
+            if metadata_spent > limit {
+                return Err(super::Error::SnapshotMetadataExpansion {
+                    spent: metadata_spent,
+                    limit,
+                }
+                .into());
+            }
             if let Some(info) = info {
                 metadata_spent = metadata_spent.saturating_add(package_metadata_bytes(info));
                 if metadata_spent > limit {
