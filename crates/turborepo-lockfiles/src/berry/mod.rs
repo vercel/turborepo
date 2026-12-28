@@ -15,6 +15,7 @@ use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
+use rustc_hash::FxHashMap;
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
@@ -1021,7 +1022,7 @@ impl crate::TransitiveEdgeResolver for BerryEdgeResolver<'_> {
 }
 
 impl Lockfile for BerryLockfile {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
@@ -1039,7 +1040,7 @@ impl Lockfile for BerryLockfile {
         self.resolve_package_from(workspace_locator, name, version)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,
@@ -2567,5 +2568,103 @@ mod test {
             elapsed < std::time::Duration::from_secs(5),
             "reading {COUNT} distinct resolutions took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_tracing_does_not_record_dependency_credentials() {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureFields<'a>(&'a mut Vec<String>);
+
+        impl tracing::field::Visit for CaptureFields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={value:?}", field.name()));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push(format!("{}={value}", field.name()));
+            }
+        }
+
+        #[derive(Default)]
+        struct CapturedSpans(Mutex<Vec<(String, Vec<String>)>>);
+
+        struct CaptureSubscriber(Arc<CapturedSpans>);
+
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                let mut fields = Vec::new();
+                span.record(&mut CaptureFields(&mut fields));
+                self.0
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push((span.metadata().name().to_string(), fields));
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+        }
+
+        const SECRET: &str = "sentinel-berry-dependency-token";
+        let credential_url = format!("https://user:{SECRET}@example.com/org/repo.git#abc123");
+        let yaml = format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  languageName: unknown
+  linkType: soft
+
+"secret-pkg@{credential_url}":
+  version: 1.0.0
+  resolution: "secret-pkg@{credential_url}"
+  checksum: 10c0-abc123
+  languageName: node
+  linkType: hard
+"#
+        );
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, None).unwrap();
+
+        let captured = Arc::new(CapturedSpans::default());
+        let subscriber = CaptureSubscriber(Arc::clone(&captured));
+        tracing::subscriber::with_default(subscriber, || {
+            let resolved = lockfile
+                .resolve_package("packages/a", "secret-pkg", &credential_url)
+                .unwrap();
+            assert!(resolved.is_some());
+            let dependencies = lockfile
+                .all_dependencies(&format!("secret-pkg@{credential_url}"))
+                .unwrap();
+            assert!(dependencies.is_some());
+        });
+
+        let spans = captured.0.lock().unwrap();
+        for name in ["resolve_package", "all_dependencies"] {
+            assert!(
+                spans.iter().any(|(span, _)| span == name),
+                "expected {name} span to be recorded"
+            );
+        }
+        for (span, fields) in spans.iter() {
+            for field in fields {
+                assert!(
+                    !field.contains(SECRET),
+                    "{span} recorded a credential-bearing argument: {field}"
+                );
+            }
+        }
     }
 }
