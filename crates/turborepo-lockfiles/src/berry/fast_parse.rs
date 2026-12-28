@@ -1,28 +1,7 @@
-//! Fast-path parser for Berry (yarn 2+) lockfiles.
-//!
-//! Berry lockfiles are machine-generated, line-oriented YAML with a rigid
-//! shape: double-quoted descriptor keys, one entry body indent level, at
-//! most two levels of nested string/bool maps, and plain scalars for the
-//! remaining fields. `serde_yaml_ng` routes all of it through a general
-//! YAML scanner; this module parses the subset directly into the
-//! `Map<String, Entry>` the existing `TryFrom<Map<String, Entry>>` for
-//! [`LockfileData`](super::super::LockfileData) consumes, so the semantic
-//! layer (metadata split, resolution requirement) is shared.
-//!
-//! Correctness strategy mirrors the pnpm and yarn v1 fast parsers:
-//! anything outside the modeled subset returns `None` and the caller falls
-//! back to the serde path — including scalar forms whose YAML typing could
-//! diverge from raw text (floats, exotic radixes, booleans and nulls in
-//! string positions), so the fast path never fabricates a value the parser
-//! of record would type differently or reject. Differential tests enforce
-//! agreement on everything the fast path accepts.
-
 use std::collections::BTreeMap;
 
 use super::{DependencyMeta, Entry};
 
-/// Attempt to parse a Berry lockfile into raw entries. `None` means the
-/// input is outside the fast subset and the serde path must decide.
 pub(crate) fn parse(input: &str) -> Option<BTreeMap<String, Entry>> {
     let mut entries = BTreeMap::new();
     if input.len() >= PARALLEL_PARSE_MIN_BYTES {
@@ -37,7 +16,6 @@ pub(crate) fn parse(input: &str) -> Option<BTreeMap<String, Entry>> {
                     Some(chunk_entries)
                 })
                 .collect::<Option<Vec<_>>>()?;
-            // Chunk order is document order, so later duplicates still win.
             for (key, entry) in parsed.into_iter().flatten() {
                 entries.insert(key, entry);
             }
@@ -50,12 +28,8 @@ pub(crate) fn parse(input: &str) -> Option<BTreeMap<String, Entry>> {
     Some(entries)
 }
 
-/// Minimum input size before splitting into parallel chunks; below this
-/// rayon dispatch costs more than the sequential scan.
 const PARALLEL_PARSE_MIN_BYTES: usize = 256 * 1024;
 
-/// Parses consecutive top-level entries, handing each to `emit` in document
-/// order. `None` means the input is outside the fast subset.
 fn parse_entries(input: &str, mut emit: impl FnMut(String, Entry)) -> Option<()> {
     let mut parser = Parser {
         rest: input,
@@ -71,14 +45,6 @@ fn parse_entries(input: &str, mut emit: impl FnMut(String, Entry)) -> Option<()>
     Some(())
 }
 
-/// Splits `input` into about `chunk_count` slices; every slice after the
-/// first begins at a top-level entry line (column zero, not blank, a comment,
-/// or whitespace).
-///
-/// A column-zero content line always ends the previous entry and starts a
-/// new one in [`parse_entries`], so the parser carries no state across such
-/// a boundary: parsing the chunks independently and concatenating their
-/// entries is identical to one sequential pass, including which inputs bail.
 fn entry_chunks(input: &str, chunk_count: usize) -> Vec<&str> {
     let bytes = input.as_bytes();
     let target = input.len() / chunk_count;
@@ -109,7 +75,6 @@ fn entry_chunks(input: &str, chunk_count: usize) -> Vec<&str> {
 
 struct Parser<'a> {
     rest: &'a str,
-    /// One-line lookahead: (indent, content).
     line: Option<(usize, &'a str)>,
 }
 
@@ -136,7 +101,6 @@ impl<'a> Parser<'a> {
             let value_text = rest.strip_prefix(' ').unwrap_or(rest);
 
             if value_text.is_empty() {
-                // Nested block.
                 match field.as_str() {
                     "dependencies" => entry.dependencies = Some(self.parse_string_map(4)?),
                     "peerDependencies" => entry.peer_dependencies = Some(self.parse_string_map(4)?),
@@ -145,8 +109,6 @@ impl<'a> Parser<'a> {
                     "peerDependenciesMeta" => {
                         entry.peer_dependencies_meta = Some(self.parse_meta_map()?)
                     }
-                    // Unknown nested blocks would be ignored by serde, but
-                    // validating their shape isn't worth it; bail.
                     _ => return None,
                 }
                 continue;
@@ -161,18 +123,14 @@ impl<'a> Parser<'a> {
                 "checksum" => entry.checksum = Some(value),
                 "conditions" => entry.conditions = Some(value),
                 "cacheKey" => entry.cache_key = Some(value),
-                // Unknown scalar fields are ignored, as serde does.
                 _ => {}
             }
         }
 
-        // `version` is the only required Entry field; missing means the
-        // serde path reports the error.
         entry.version = version?;
         Some((key, entry))
     }
 
-    /// `name: value` scalar pairs at the given indent.
     fn parse_string_map(&mut self, indent_want: usize) -> Option<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         while let Some((indent, _)) = self.peek_line()? {
@@ -198,7 +156,6 @@ impl<'a> Parser<'a> {
         Some(map)
     }
 
-    /// `name:` blocks of boolean fields (dependenciesMeta shape).
     fn parse_meta_map(&mut self) -> Option<BTreeMap<String, DependencyMeta>> {
         let mut map = BTreeMap::new();
         while let Some((indent, _)) = self.peek_line()? {
@@ -251,8 +208,6 @@ impl<'a> Parser<'a> {
         Some(map)
     }
 
-    /// Next content line as (indent, content), skipping blanks and
-    /// comments. Outer `None` = bail, inner `None` = end of input.
     #[allow(clippy::option_option)]
     fn peek_line(&mut self) -> Option<Option<(usize, &'a str)>> {
         if self.line.is_some() {
@@ -295,9 +250,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// A map key: double-quoted (no escapes in the subset) or a plain scalar
-/// ending at the first colon. Returns the key and the rest starting at the
-/// colon.
 fn scan_key(s: &str) -> Option<(String, &str)> {
     if let Some(inner) = s.strip_prefix('"') {
         let end = memchr::memchr2(b'"', b'\\', inner.as_bytes())?;
@@ -312,7 +264,6 @@ fn scan_key(s: &str) -> Option<(String, &str)> {
     Some((key.to_string(), &s[end..]))
 }
 
-/// A scalar in a `String` position occupying the rest of the line.
 fn scan_string_value(s: &str) -> Option<String> {
     if let Some(inner) = s.strip_prefix('"') {
         let end = memchr::memchr2(b'"', b'\\', inner.as_bytes())?;
@@ -325,11 +276,6 @@ fn scan_string_value(s: &str) -> Option<String> {
     Some(s.to_string())
 }
 
-/// Accept a plain scalar only when its raw text is exactly what
-/// `serde_yaml_ng` produces for a `String` field: no YAML typing surprises
-/// (bools and nulls error, floats and exotic radixes may normalize), no
-/// comment/flow/indicator ambiguity. Integers without leading zeros
-/// stringify as their raw text, so they pass (`__metadata.version: 8`).
 fn plain_scalar_ok(s: &str) -> Option<()> {
     if s.is_empty() {
         return None;
@@ -356,9 +302,6 @@ fn plain_scalar_ok(s: &str) -> Option<()> {
     ) {
         return None;
     }
-    // Scalars YAML types as numbers can normalize away from their raw
-    // text; only those bail. Anything non-numeric is a string whose raw
-    // text is preserved.
     let core = s.strip_prefix('-').unwrap_or(s);
     if s.starts_with('+')
         || core.starts_with("0x")
@@ -401,8 +344,6 @@ mod tests {
     use super::*;
     use crate::berry::LockfileData;
 
-    /// The fast path must accept the input and produce the same
-    /// `LockfileData` as the serde path.
     fn assert_fast_matches_serde(input: &str) {
         let fast = parse(input).expect("fast path must accept this input");
         let fast_data = LockfileData::try_from(fast).expect("fast entries convert");
@@ -434,9 +375,6 @@ mod tests {
 
     #[test]
     fn test_plain_scalar_typing_differential() {
-        // Semver ranges and version-ish strings that flirt with YAML
-        // numeric/null typing but are strings: `~16`, `3 || 4 || 5`,
-        // leading-zero ints, package name `nan`.
         assert_fast_matches_serde(&format!(
             "{HEADER}\"a@npm:^1\":\n  version: 1.2.3\n  resolution: \"a@npm:1.2.3\"\n  \
              peerDependencies:\n    react: ~16\n    webpack: 3 || 4 || 5\n    nan: 2\n    zero: \
@@ -467,24 +405,19 @@ mod tests {
 
     #[test]
     fn test_bails_outside_subset() {
-        // Typed scalars in string positions.
         assert_falls_back(&format!(
             "{HEADER}\"a@npm:^1\":\n  version: 1.5\n  resolution: \"a@npm:1.5\"\n"
         ));
         assert_falls_back(&format!(
             "{HEADER}\"a@npm:^1\":\n  version: true\n  resolution: \"a@npm:x\"\n"
         ));
-        // Escapes in quoted strings.
         assert_falls_back(&format!(
             "{HEADER}\"a\\\"b@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n"
         ));
-        // Unknown nested blocks.
         assert_falls_back(&format!(
             "{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n  unknownBlock:\n    \
              key: value\n"
         ));
-        // Empty nested blocks are YAML null, not empty maps: the serde
-        // path yields `None` for map fields and errors for meta structs.
         assert_falls_back(&format!(
             "{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n  dependencies:\n  \
              languageName: node\n"
@@ -500,12 +433,9 @@ mod tests {
             "{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n  \
              peerDependenciesMeta:\n    react:\n  languageName: node\n"
         ));
-        // CRLF input.
         assert_falls_back("__metadata:\r\n  version: 8\r\n");
     }
 
-    /// A lockfile large enough for the chunked path, with nested maps and
-    /// comments/blank lines around entry boundaries.
     fn large_lockfile() -> String {
         let mut input = HEADER.to_string();
         let mut i = 0;
@@ -550,7 +480,6 @@ mod tests {
 
     #[test]
     fn test_chunked_parse_bails_like_sequential() {
-        // A rejected line in a later chunk must reject the whole document.
         let mut input = large_lockfile();
         input.push_str("\"late@npm:^1\":\n  version: 1.0.0\n\tresolution: \"late@npm:1.0.0\"\n");
         assert!(entry_chunks(&input, 8).len() > 1);
@@ -559,10 +488,6 @@ mod tests {
 
     #[test]
     fn test_semantic_errors_use_serde_path() {
-        // Structurally fine but semantically wrong (missing metadata /
-        // missing resolution): the fast path parses the entries, but
-        // `from_bytes` must fall back so the serde path reports its own
-        // error.
         let missing_metadata = "\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n";
         assert!(parse(missing_metadata).is_some());
         assert!(LockfileData::from_bytes(missing_metadata.as_bytes()).is_err());
