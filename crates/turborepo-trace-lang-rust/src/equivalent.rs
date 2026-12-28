@@ -2,6 +2,8 @@
 //! simple doc prose; keep tokens, runnable doctests, and macro-visible
 //! doc comments. Malformed or position-sensitive files never match.
 
+use turborepo_trace_core::lexkit::brackets::Matches;
+
 use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
 
 /// Compare compiler inputs, not raw file contents. Readers that consume bytes
@@ -35,17 +37,26 @@ fn analyze(src: &str) -> Option<Source<'_>> {
     if !issues.is_empty() || !balanced(&tokens) || sensitive(bytes, &tokens) {
         return None;
     }
+    let mates = BRACKETS
+        .mates(tokens.len(), |i| tokens[i].kind)
+        .unwrap_or_else(|| vec![None; tokens.len()]);
     // Rustdoc joins attributes across comments and other attributes. Avoid
     // guessing which item a derive, proc macro or code block belongs to.
     if !docs.is_empty()
         && !docs.iter().any(|(_, comment)| possible_code(comment))
-        && !macro_attrs(bytes, &tokens)
+        && !macro_attrs(bytes, &tokens, &mates)
     {
-        let calls = macro_calls(&tokens);
-        docs.retain(|(next, _)| {
+        let calls = macro_calls(&tokens, &mates);
+        // Comments arrive and macro calls are recorded in source order, and
+        // calls do not overlap, so one forward cursor suffices.
+        let mut call = 0;
+        docs.retain(|&(next, _)| {
+            while call < calls.len() && calls[call].1 < next {
+                call += 1;
+            }
             calls
-                .iter()
-                .any(|&(start, end)| (start..=end).contains(next))
+                .get(call)
+                .is_some_and(|&(start, end)| (start..=end).contains(&next))
         });
     }
     let code = tokens
@@ -119,7 +130,16 @@ fn sensitive(src: &[u8], t: &[Tok]) -> bool {
     })
 }
 
-fn macro_calls(t: &[Tok]) -> Vec<(usize, usize)> {
+fn close_within(mates: &Matches, open: usize, limit: usize, fallback: usize) -> usize {
+    mates
+        .get(open)
+        .copied()
+        .flatten()
+        .filter(|&close| close < limit)
+        .unwrap_or(fallback)
+}
+
+fn macro_calls(t: &[Tok], mates: &Matches) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut end = 0;
     for i in 1..t.len().saturating_sub(1) {
@@ -135,9 +155,7 @@ fn macro_calls(t: &[Tok]) -> Vec<(usize, usize)> {
             ) {
                 continue;
             }
-            let c = BRACKETS
-                .close_from(open, t.len(), |k| t[k].kind)
-                .unwrap_or(t.len() - 1);
+            let c = close_within(mates, open, t.len(), t.len().saturating_sub(1));
             out.push((i + 2, c));
             end = c;
         }
@@ -159,7 +177,7 @@ fn has_word(s: &str, w: &str) -> bool {
     s.split_whitespace().any(|x| x == w)
 }
 
-fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize) -> bool {
+fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, mates: &Matches) -> bool {
     let mut i = start;
     if t.get(i).is_some_and(|x| x.is_punct(b':')) {
         i += 2;
@@ -178,9 +196,7 @@ fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize) -> bool {
         if !t.get(i + 1).is_some_and(|x| x.is_punct(b'(')) {
             return false;
         }
-        let close = BRACKETS
-            .close_from(i + 1, end, |k| t[k].kind)
-            .unwrap_or(end);
+        let close = close_within(mates, i + 1, end, end);
         return (i + 2..close).any(|k| {
             matches!(t[k].kind, TokKind::Ident | TokKind::RawIdent)
                 && !has_word(DERIVES, std::str::from_utf8(t[k].bytes(src)).unwrap_or(""))
@@ -192,7 +208,7 @@ fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize) -> bool {
     !(has_word(BUILTINS, n) || n.starts_with("rustc_"))
 }
 
-fn macro_attrs(src: &[u8], t: &[Tok]) -> bool {
+fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
     for i in 0..t.len() {
         if !t[i].is_punct(b'#') {
             continue;
@@ -202,10 +218,8 @@ fn macro_attrs(src: &[u8], t: &[Tok]) -> bool {
         if !t.get(open).is_some_and(|x| x.is_punct(b'[')) {
             continue;
         }
-        let close = BRACKETS
-            .close_from(open, t.len(), |k| t[k].kind)
-            .unwrap_or(t.len() - 1);
-        if attr_visible(src, t, open + 1, close) {
+        let close = close_within(mates, open, t.len(), t.len().saturating_sub(1));
+        if attr_visible(src, t, open + 1, close, mates) {
             return true;
         }
     }
@@ -301,5 +315,63 @@ mod tests {
             "#[track_caller]\nfn f() {}",
             "#[track_caller]\nfn f() {}"
         ));
+    }
+
+    #[test]
+    fn signed_exponent_whitespace_is_a_code_change() {
+        assert!(!runtime_equivalent(
+            "const X: f64 = 1e+2;",
+            "const X: f64 = 1e + 2;"
+        ));
+        assert!(!runtime_equivalent(
+            "const X: f64 = 1e-2;",
+            "const X: f64 = 1e - 2;"
+        ));
+        assert!(!runtime_equivalent(
+            "const X: f64 = 1.5e+2;",
+            "const X: f64 = 1.5e+ 2;"
+        ));
+        assert!(runtime_equivalent(
+            "const X: f64 = 1e+2;",
+            "const X: f64=1e+2;"
+        ));
+        assert!(runtime_equivalent(
+            "const X: u32 = 0x1e+2;",
+            "const X: u32 = 0x1e + 2;"
+        ));
+    }
+
+    #[test]
+    fn nested_builtin_attributes_with_docs_stay_linear() {
+        let depth = 50_000;
+        let mut before = String::from("/// prose\n");
+        for _ in 0..depth {
+            before.push_str("#[allow(");
+        }
+        before.push('x');
+        for _ in 0..depth {
+            before.push_str(")]");
+        }
+        let after = before.replacen("/// prose", "/// other", 1);
+        let start = std::time::Instant::now();
+        assert!(runtime_equivalent(&before, &after));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "nested attributes took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn doc_filtering_among_macro_calls_stays_linear() {
+        let before = "m!(); /// prose\n".repeat(100_000);
+        let after = "m!(); /// other\n".repeat(100_000);
+        let start = std::time::Instant::now();
+        assert!(runtime_equivalent(&before, &after));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "doc filtering took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -257,10 +257,23 @@ pub(crate) fn tokenize_with_comments(
             }
             b'0'..=b'9' => {
                 let s = i;
+                let radix = src[s] == b'0'
+                    && matches!(
+                        src.get(s + 1),
+                        Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                    );
                 i += 1;
                 loop {
                     while i < n && is_ident_continue(src[i]) {
+                        let exponent = !radix && matches!(src[i], b'e' | b'E');
                         i += 1;
+                        if exponent
+                            && i + 1 < n
+                            && matches!(src[i], b'+' | b'-')
+                            && src[i + 1].is_ascii_digit()
+                        {
+                            i += 1;
+                        }
                     }
                     if i + 1 < n && src[i] == b'.' && src[i + 1].is_ascii_digit() {
                         i += 1;
@@ -586,6 +599,23 @@ mod tests {
         assert_eq!(k[2], (TokKind::Num, "1.5e3".into()));
         assert_eq!(k[3], (TokKind::Num, "0x_ff".into()));
         assert_eq!(k[4], (TokKind::Num, "1".into()));
+    }
+
+    #[test]
+    fn signed_exponents_stay_in_one_number_token() {
+        let nums = |src: &str| {
+            kinds(src)
+                .into_iter()
+                .filter_map(|(kind, text)| (kind == TokKind::Num).then_some(text))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        assert_eq!(nums("1e+2"), "1e+2");
+        assert_eq!(nums("1.5E-3"), "1.5E-3");
+        assert_eq!(nums("1e2+3"), "1e2|3");
+        assert_eq!(nums("0x1e+2"), "0x1e|2");
+        assert_eq!(nums("1e + 2"), "1e|2");
+        assert_eq!(nums("1e+ 2"), "1e|2");
     }
 
     #[test]
