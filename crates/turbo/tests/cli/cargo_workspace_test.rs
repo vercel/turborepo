@@ -1698,6 +1698,16 @@ fn test_command_override_on_cargo_packages() {
 #[test]
 #[ignore = "downloads the pinned sccache release into an isolated store"]
 fn cargo_reuses_compiler_entries_and_refreshes_only_for_new_results() {
+    for incremental in ["0", "1"] {
+        check_compiler_reuse(incremental);
+    }
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn check_compiler_reuse(incremental: &str) {
     let first = cargo_tempdir();
     let second = cargo_tempdir();
     let store = tempfile::tempdir().unwrap();
@@ -1752,7 +1762,8 @@ fn cargo_reuses_compiler_entries_and_refreshes_only_for_new_results() {
             ],
             &[
                 ("TURBO_TOOL_STORE", store.path().to_str().unwrap()),
-                ("CARGO_INCREMENTAL", "0"),
+                ("CI", "true"),
+                ("CARGO_INCREMENTAL", incremental),
                 ("CARGO_NET_OFFLINE", "false"),
             ],
         );
