@@ -2,8 +2,6 @@ use super::*;
 
 #[test]
 fn test_package_task_syntax_filters_workspaces() {
-    // When using "app1#build" syntax with all workspaces, the engine should
-    // produce the same graph as when only "app1" is in the workspace list.
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(
@@ -27,7 +25,6 @@ fn test_package_task_syntax_filters_workspaces() {
     .collect();
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Simulate `turbo run app1#build` without --filter (all workspaces passed in)
     let engine_all_workspaces = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_tasks(Some(Spanned::new(TaskName::from("app1#build"))))
         .with_workspaces(vec![
@@ -38,7 +35,6 @@ fn test_package_task_syntax_filters_workspaces() {
         .build()
         .unwrap();
 
-    // Simulate `turbo run build --filter=app1` (only app1 in workspaces)
     let engine_filtered = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_tasks(Some(Spanned::new(TaskName::from("build"))))
         .with_workspaces(vec![PackageName::from("app1")])
@@ -55,8 +51,6 @@ fn test_package_task_syntax_filters_workspaces() {
 
 #[test]
 fn test_package_task_syntax_mixed_with_plain_task() {
-    // "turbo run app1#build lint" should run app1#build only for app1,
-    // but lint for all workspaces.
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(
@@ -106,8 +100,6 @@ fn test_package_task_syntax_mixed_with_plain_task() {
 
 #[test]
 fn test_multiple_package_tasks_target_different_packages() {
-    // "turbo run app1#build app2#test" with all workspaces should only
-    // process each package-qualified task for its target package.
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(
@@ -155,9 +147,6 @@ fn test_multiple_package_tasks_target_different_packages() {
 
 #[test]
 fn test_root_task_with_package_task_syntax_and_all_workspaces() {
-    // When mixing a root-enabled task ("rootlint") with a package-qualified
-    // task ("app1#build") and all workspaces, the root task should only run
-    // on root, and the package-qualified task only on its target package.
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(
@@ -234,9 +223,6 @@ fn test_root_task_with_double_slash_hash_cli_syntax() {
     .collect();
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // The key difference from the existing test: the CLI task uses
-    // "//#root-level-call" syntax (with the //#  prefix), not just
-    // "root-level-call".
     let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_tasks(Some(Spanned::new(TaskName::from("//#root-level-call"))))
         .with_root_tasks(vec![TaskName::from("//#root-level-call")])
@@ -252,7 +238,6 @@ fn test_root_task_with_double_slash_hash_cli_syntax() {
 
 #[test]
 fn test_root_task_double_slash_hash_mixed_with_package_task() {
-    // Verify that `//#roottask` syntax works alongside `package#task` syntax.
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(
@@ -333,8 +318,6 @@ fn test_empty_workspaces_with_invalid_task_errors() {
         "expected MissingTasks error for non-existent task with empty workspaces, got: {result:?}"
     );
 }
-
-// --- Cyclic package graph tests (see #2559) ---
 
 #[test]
 fn test_cyclic_package_graph_without_task_cycle_succeeds() {

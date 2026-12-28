@@ -1,11 +1,3 @@
-//! Go scope selection at the filter and inference boundary.
-//!
-//! Every case builds repository knowledge from in-memory observation inputs
-//! (`RepositoryContributor` plus the discovery/manifest seams), so no test here
-//! invokes `go` or the assembled `turbo` binary. End-to-end coverage for real
-//! Go execution, caching, pruning, pass-through arguments, and process
-//! behaviour lives in `crates/turbo/tests/go_workspace_test.rs`.
-
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, sync::Arc};
@@ -29,9 +21,6 @@ use turborepo_scope::{
     parse_target_selectors,
 };
 
-/// Native scopes observed in memory: `api` depends on `lib`, `service/v2` is a
-/// versioned identity, and `independent` shares no relationship with any of
-/// them.
 struct GoFixtureContributor {
     root: AbsoluteSystemPathBuf,
 }
@@ -115,7 +104,6 @@ fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .unwrap()
 }
 
-/// A JavaScript package that shares a directory with the `lib` Go module.
 fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     let javascript = root.join_components(&["packages", "lib", "package.json"]);
     let response = turborepo_repository::discovery::DiscoveryResponse {
@@ -158,7 +146,6 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .unwrap()
 }
 
-/// Reports a fixed change set for the `HEAD` affected range.
 struct HeadChanges(Vec<&'static str>);
 
 impl GitChangeDetector for HeadChanges {

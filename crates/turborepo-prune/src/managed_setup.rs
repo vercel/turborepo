@@ -1,4 +1,3 @@
-//! Prune owns copying policy; setup owns the validated provenance schema.
 use std::{
     collections::BTreeSet,
     fs::{self, File, Metadata},
@@ -42,10 +41,6 @@ fn linked(metadata: &Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-/// Validate every component, not only a canonical path's containment. Setup
-/// readers reject links too, including links within the repository. Like
-/// prune's other file copies, this assumes directories are not concurrently
-/// replaced.
 fn validate_path(root: &Path, relative: &str, source: bool) -> Result<PathBuf, Error> {
     let mut path = root.to_path_buf();
     let parts: Vec<_> = relative.split('/').collect();
@@ -73,9 +68,6 @@ fn validate_path(root: &Path, relative: &str, source: bool) -> Result<PathBuf, E
     Ok(path)
 }
 
-/// Validate every output component back to a trusted canonical anchor, even
-/// outside the repository. Do not canonicalize a user-selected output parent:
-/// doing so would hide its symlinks before validation.
 fn validate_output_directory(directory: &Path) -> Result<(), Error> {
     let anchor = directory
         .ancestors()
@@ -141,8 +133,6 @@ impl ManagedSetup {
         self.lock_bytes.is_some()
     }
 
-    /// Complete source and destination preflight before Prune::new creates any
-    /// output. Disabled setup and an absent lock preserve legacy behavior.
     pub(super) fn plan(input: &PruneInput) -> Result<Self, Error> {
         if !input.future_flags.experimental_setup {
             return Ok(Self::default());
@@ -167,8 +157,6 @@ impl ManagedSetup {
                     .map(|declaration| declaration.file.as_str())
             }))
             .collect();
-        // Docker's install layer also needs the root opt-in. It receives the
-        // pruned config later, not an unpruned copy with stale task references.
         for config in [CONFIG_FILE, CONFIG_FILE_JSONC] {
             match fs::symlink_metadata(root.join(config)) {
                 Ok(_) => {
@@ -205,11 +193,6 @@ impl ManagedSetup {
         })
     }
 
-    /// Copy before ecosystem rendering so root manifests/configuration can
-    /// still be pruned. Copying package.json afterwards would restore removed
-    /// workspaces, dependencies and patches; copying it here also preserves it
-    /// when there is no JS renderer. Never rewrite lock resolution or
-    /// integrity.
     pub(super) fn copy(&self, prune: &Prune) -> Result<(), super::Error> {
         let Some(bytes) = &self.lock_bytes else {
             return Ok(());

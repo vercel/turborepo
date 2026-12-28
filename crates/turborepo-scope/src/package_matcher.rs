@@ -1,9 +1,3 @@
-//! Matching a parsed selector's package-name and directory constraints.
-//!
-//! Both the package resolver and the task-level filter matcher evaluate a
-//! selector through [`PackageMatcher`], so each pattern and directory glob is
-//! validated and matched with one policy.
-
 use std::collections::HashSet;
 
 use globwalk::{Matcher, PatternSet};
@@ -18,7 +12,6 @@ use crate::{
 
 struct PackageNameMatcher {
     glob: SimpleGlob,
-    /// Exact selectors resolve to concrete graph identities once.
     exact: Option<Vec<PackageName>>,
 }
 
@@ -69,8 +62,6 @@ impl<'a> PackageMatcher<'a> {
                         err: Box::new(err),
                     }
                 })?;
-                // The prefix is a system path; keep leading `.` and `..` components
-                // while rejecting absolute paths.
                 let base = base.to_str().ok_or_else(|| {
                     ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
                         base.to_string_lossy().into_owned(),
@@ -81,7 +72,6 @@ impl<'a> PackageMatcher<'a> {
                         base.to_string(),
                     ))
                 })?;
-                // need to join this with globbing's current dir :)
                 let path = turbo_root.resolve(&base);
                 if !path.exists() {
                     return Err(ResolutionError::DirectoryDoesNotExist(path));
@@ -97,7 +87,6 @@ impl<'a> PackageMatcher<'a> {
             None
         } else {
             let glob = SimpleGlob::new(&selector.name_pattern)?;
-            // Validate against the whole graph, not just the directory/Git range.
             let exact = if glob.is_exact() {
                 let matches = pkg_graph.resolve_package_selector(&selector.name_pattern);
                 if matches.is_empty() {

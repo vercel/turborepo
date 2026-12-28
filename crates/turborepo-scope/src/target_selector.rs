@@ -13,12 +13,7 @@ pub struct GitRange {
     pub from_ref: Option<String>,
     pub to_ref: Option<String>,
     pub include_uncommitted: bool,
-    // Allow unknown objects to be included in the range, without returning an error.
-    // this is useful for shallow clones where objects may not exist.
-    // When this happens, we assume that everything has changed.
     pub allow_unknown_objects: bool,
-    // Calculate diff between merge base of the two refs and the second ref
-    // (this is usually what you want for detecting changes)
     pub merge_base: bool,
 }
 
@@ -77,10 +72,6 @@ impl FromStr for TargetSelector {
             None => (false, raw_selector),
         };
 
-        // Decode a quoted label before interpreting any selector syntax. JSON
-        // escapes and syntax-like characters inside the string are literal.
-        // Parse the remaining grammar with a safe placeholder, then restore the
-        // decoded label and original raw selector.
         let tag_selector = selector
             .strip_prefix("...")
             .map_or(selector, |rest| rest.strip_prefix('^').unwrap_or(rest));
@@ -102,8 +93,6 @@ impl FromStr for TargetSelector {
                 suffix
             );
             let mut parsed = Self::from_str(&normalized)?;
-            // Reject junk after the closing quote, including the legacy
-            // package-name fallback for malformed directory/range syntax.
             if parsed.tag.as_deref() != Some("__quoted_tag__") {
                 return Err(InvalidSelectorError::InvalidQuotedTag(
                     raw_selector.to_string(),
@@ -146,17 +135,6 @@ impl FromStr for TargetSelector {
             (false, selector)
         };
 
-        // We explicitly allow empty git ranges so we can return a more targeted error
-        // below
-        //
-        // Regex for parsing target selector syntax.
-        // Syntax: `[name_pattern]{directory}[git_range]`
-        // Pattern breakdown:
-        // - `(?P<name>...)` - Package name/pattern (cannot start with `.` or contain
-        //   `{}[]`)
-        // - `(\{(?P<directory>[^}]*)\})?` - Optional directory in curly braces
-        // - `(?P<commits>(?:\.{3})?\[[^\]]*\])?` - Optional git range in square
-        //   brackets, optionally prefixed with `...` for match_dependencies
         let captures = regex!(
             r"^(?P<name>tag:[^{}\[\]]*?|[^.](?:[^{}\[\]]*[^{}\[\].])?)?(\{(?P<directory>[^}]*)})?(?P<commits>(?:\.{3})?\[[^\]]*\])?$"
         )
@@ -176,8 +154,6 @@ impl FromStr for TargetSelector {
                         ..Default::default()
                     })
                 } else {
-                    // A tag ending in a single dot is not a package name just
-                    // because it does not fit the legacy package-name regex.
                     let tag = selector.strip_prefix("tag:");
                     if tag == Some("") {
                         return Err(InvalidSelectorError::EmptyTag);
@@ -235,7 +211,6 @@ impl FromStr for TargetSelector {
                 commits.as_str()
             };
 
-            // strip the square brackets
             let commits_str = commits_str
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
@@ -273,8 +248,6 @@ impl FromStr for TargetSelector {
                     merge_base: false,
                 }
             } else {
-                // If only the start of the range is specified, we assume that
-                // we want to include uncommitted changes
                 GitRange {
                     from_ref: Some(commits_str.to_string()),
                     to_ref: None,

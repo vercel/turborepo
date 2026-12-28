@@ -1,7 +1,3 @@
-//! Command provider infrastructure for task execution.
-//!
-//! This module provides the trait and factory for creating commands to execute
-//! tasks.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::{HashMap, HashSet};
@@ -18,12 +14,8 @@ use turborepo_repository::{
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskArgs, TaskCommandOverride};
 
-/// Dependency that brings a package its own `microfrontends` proxy binary.
 const MICROFRONTENDS_PACKAGE: &str = "@vercel/microfrontends";
 
-/// Whether a microfrontends config path could leave the repository once joined
-/// onto a package directory. The path is already a relative unix path, so only
-/// its segments can still point outside.
 fn config_path_escapes_repository(path: &RelativeUnixPath) -> bool {
     path.as_str().contains('\\')
         || path.as_str().split('/').any(|component| component == "..")
@@ -185,21 +177,12 @@ pub struct ToolchainCommandProvider<'a> {
     package_graph: &'a PackageGraph,
     task_args: TaskArgs<'a>,
     mfe_configs: Option<&'a MicrofrontendsConfigs>,
-    /// Resolved `command` overrides by task, from the engine's task
-    /// definitions. An argv replaces the native catalog resolution; an
-    /// opt-out makes the task an explicit no-op.
     command_overrides: HashMap<TaskId<'static>, TaskCommandOverride>,
-    /// The arguments the run adds to the native command of a task, from the
-    /// engine's task definitions (`TaskDefinition::added_args`).
     added_args: HashMap<TaskId<'static>, Vec<String>>,
-    /// Lazily resolved package-manager binary path for JS framing.
     package_manager_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
     managed_path: bool,
-    /// Lazily resolved cargo binary path for Cargo framing.
     cargo_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
-    /// Lazily resolved uv binary path for Python framing.
     uv_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
-    /// Lazily resolved go binary path for Go framing.
     go_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
 }
 
@@ -238,10 +221,6 @@ impl<'a> ToolchainCommandProvider<'a> {
         self
     }
 
-    /// Managed dispatch resolves only through the freshly authorized task
-    /// PATH, whose managed bin comes first, and never falls back to the host
-    /// PATH. On Windows the managed exports are `.exe` hard links and `.cmd`
-    /// forwarders, found through PATHEXT like any other PATH lookup.
     fn lookup(
         &self,
         name: &str,
@@ -274,8 +253,6 @@ impl<'a> ToolchainCommandProvider<'a> {
         }
     }
 
-    /// Cargo, uv and Go stay optional here: a missing tool is reported by the
-    /// native command resolver with its own guidance.
     fn tool_binary<'b>(
         &self,
         cell: &'b std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
@@ -320,10 +297,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
     ) -> Result<Option<Command>, E> {
         let package_context = self.package_context(task_id)?;
 
-        // A resolved `command` override is authoritative in both
-        // directions: an opt-out is an explicit no-op (same outcome as a
-        // missing script), and an argv replaces native-catalog resolution
-        // while retaining ecosystem framing.
         let command_override = self.command_overrides.get(task_id);
         let override_command = match command_override {
             Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => return Ok(None),
@@ -352,7 +325,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
                     Some(NativeCommandProgram::Tool(_)) | None => (None, None),
                 }
             };
-            // What the run adds narrows the native command only.
             let added_args = match (override_command, self.added_args.get(task_id)) {
                 (None, Some(added_args)) => added_args.as_slice(),
                 _ => &[],
@@ -402,8 +374,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
 
         apply_environment(&mut cmd, environment);
 
-        // If the task has an associated proxy, then we indicate this to the underlying
-        // task via an env var
         if self
             .mfe_configs
             .is_some_and(|mfe_configs| mfe_configs.task_has_mfe_proxy(task_id))
@@ -418,8 +388,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             cmd.env("TURBO_PORT", port.to_string());
         }
 
-        // If this task is using the Turborepo proxy (not @vercel/microfrontends),
-        // set the local port value in an env var
         if let Some(mfe_configs) = self.mfe_configs
             && mfe_configs.task_uses_turborepo_proxy(task_id)
             && let Some(port) = mfe_configs.dev_task_port(task_id)
@@ -427,8 +395,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             cmd.env("TURBO_MFE_PORT", port.to_string());
         }
 
-        // We always open stdin and the scheduler will close it depending on task
-        // configuration
         cmd.open_stdin();
 
         Ok(Some(cmd))
@@ -566,7 +532,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProx
         let package_context = self.validated_package_context(task_id)?;
         let has_custom_proxy = package_context.native_tasks().defines("proxy");
 
-        // Check if package depends on @vercel/microfrontends via declarations.
         let has_mfe_dependency = self
             .package_graph
             .has_dependency_declaration(package_context.package(), MICROFRONTENDS_PACKAGE);
@@ -657,7 +622,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProx
                 "microfrontends"
             };
 
-            // TODO: leverage package manager to find the local proxy
             let program = package_dir.join_components(&["node_modules", ".bin", bin_name]);
             let mut cmd = Command::new(program.as_std_path());
             cmd.current_dir(package_dir).args(args).open_stdin();
@@ -665,8 +629,6 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProx
             Some(cmd)
         } else {
             debug!("MicroFrontendProxyProvider::command - using Turborepo built-in proxy");
-            // No custom proxy and no @vercel/microfrontends dependency.
-            // The Turborepo proxy will be started separately.
             None
         };
 
@@ -699,9 +661,6 @@ mod tests {
 
     use super::*;
 
-    /// The microfrontends configurations a repository with a `web` package and
-    /// a repository root proxy would load: both name `docs-app` as their
-    /// local application, and the config file sits in `configs/`.
     fn mfe_configs(config_dir: &str) -> MicrofrontendsConfigs {
         let config_for = || {
             let mut config = MfeConfig::from_str(
@@ -976,7 +935,6 @@ mod tests {
             CommandProvider::<CommandProviderError>::command(&provider, &task, &environment)
                 .is_err()
         );
-        // The authorized task PATH is not a new override for ordinary repos.
         let ordinary = MicroFrontendProxyProvider::new(&graph, tasks.iter(), &config);
         let result =
             CommandProvider::<CommandProviderError>::command(&ordinary, &task, &environment);
@@ -1026,10 +984,8 @@ mod tests {
             .unwrap();
         assert_eq!(command.program(), cargo.as_std_path().as_os_str());
         assert!(command_stdout(command).await.starts_with("managed-cargo "));
-        // A managed task PATH without cargo never falls back to the host's.
         let empty = path_only(root.as_str());
         assert!(native_command(&provider().with_managed_path(), "member", &empty).is_err());
-        // Ordinary repositories keep the process-PATH lookup.
         let ordinary = native_command(&provider(), "member", &managed);
         match which::which("cargo") {
             Ok(host) => assert_eq!(ordinary.unwrap().unwrap().program(), host.as_os_str()),
@@ -1037,9 +993,6 @@ mod tests {
         }
     }
 
-    /// The prefetch probe only asks whether a task has a command, so it must
-    /// not resolve anything: in a managed run it is asked with no task PATH,
-    /// where any resolution would fail.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_probe_resolves_no_binary() {
@@ -1067,10 +1020,8 @@ mod tests {
 
         let mut factory: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
         factory.add_provider(provider(HashMap::new()));
-        // Answered from the task definition, without a task PATH.
         assert!(factory.has_command(&build));
         assert!(!factory.has_command(&TaskId::new("web", "test")));
-        // The dispatch that follows still resolves the package manager.
         let command = factory
             .command(&build, &path_only(bin.as_str()))
             .unwrap()
@@ -1078,12 +1029,10 @@ mod tests {
         assert_eq!(command.program(), npm.as_std_path().as_os_str());
         assert!(command_stdout(command).await.starts_with("managed-npm "));
 
-        // A task PATH without the binary still fails closed.
         let mut unset: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
         unset.add_provider(provider(HashMap::new()));
         assert!(unset.command(&build, &path_only(no_bin.as_str())).is_err());
 
-        // An override decides the answer without the catalog.
         let mut opt_out: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
         opt_out.add_provider(provider(HashMap::from([(
             build.clone(),
@@ -1108,7 +1057,6 @@ mod tests {
             ..Default::default()
         };
         let graph = package_graph(&root, &package_dir, package).await;
-        // Setup's Windows exports are `.exe` hard links and `.cmd` forwarders.
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let npm = bin.join_component("npm.cmd");

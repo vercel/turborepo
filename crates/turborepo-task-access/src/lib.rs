@@ -23,12 +23,8 @@ use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
 use turborepo_unescape::UnescapedString;
 
-// Environment variable key that will be used to enable, and set the expected
-// trace location
 const TASK_ACCESS_ENV_KEY: &str = "TURBOREPO_TRACE_FILE";
-/// File name where the task is expected to leave a trace result
 const TASK_ACCESS_TRACE_NAME: &str = "trace.json";
-/// File name where the task is expected to leave a trace result
 const TURBO_CONFIG_FILE: &str = "turbo.json";
 
 #[derive(Debug, thiserror::Error)]
@@ -149,7 +145,6 @@ impl TaskAccessTraceFile {
     }
 
     pub fn can_cache(&self, repo_root: &AbsoluteSystemPathBuf) -> bool {
-        // network
         if self.accessed.network {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -159,12 +154,10 @@ impl TaskAccessTraceFile {
             return false;
         }
 
-        // file system
         for unescaped_str in &self.accessed.file_paths {
             match AbsoluteSystemPathBuf::new(unescaped_str.to_string()) {
                 Ok(path) => {
                     let relation = path.relation_to_path(repo_root);
-                    // only paths within the repo can be automatically cached
                     if relation == PathRelation::Parent || relation == PathRelation::Divergent {
                         turborepo_log::warn(
                             turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -243,9 +236,7 @@ impl TaskAccess {
         let trace_by_task = Arc::new(Mutex::new(HashMap::<String, TaskAccessTraceFile>::new()));
         let mut config_cache = Option::<ConfigCache>::None;
 
-        // we only want to setup the config cacher if task access tracing is enabled
         if enabled {
-            // make sure .turbo is ignored
             match ensure_turbo_is_gitignored(&repo_root) {
                 Ok(_) => debug!("Automatically added .turbo to .gitignore"),
                 Err(e) => {
@@ -344,8 +335,6 @@ impl TaskAccess {
         }
     }
 
-    // Whether we can cache the given task, returning None if task access isn't
-    // enabled or the trace can't be found
     pub fn can_cache(&self, task_hash: &str, task_id: &str) -> Option<bool> {
         if !self.is_enabled() {
             return None;
@@ -360,7 +349,6 @@ impl TaskAccess {
     }
 
     async fn to_file(&self) -> Result<(), ToFileError> {
-        // if task access tracing is not enabled, we don't need to do anything
         if !self.is_enabled() {
             return Ok(());
         }
@@ -374,7 +362,6 @@ impl TaskAccess {
                 RawTurboJson::from_task_access_trace(&trace_by_task)
             };
             if traced_config.is_some() {
-                // convert the traced_config to json and write the file to disk
                 let traced_config_json = serde_json::to_string_pretty(&traced_config)?;
                 let file_path = self.repo_root.join_components(&TASK_ACCESS_CONFIG_PATH);
                 let mut file = File::create(file_path).map_err(|source| ToFileError::IO {

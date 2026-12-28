@@ -1,9 +1,3 @@
-//! Guard against scripts that start another `turbo` run.
-//!
-//! A root task whose script invokes `turbo` starts a run inside the run that
-//! dispatched it. The scheduler reads the command string before it spawns the
-//! task and stops the run if the script would loop.
-
 /// Check for Turbo invocations that can execute tasks recursively.
 ///
 /// This is a conservative check, not a shell interpreter. For shell constructs
@@ -33,8 +27,6 @@ fn is_turbo_binary(program: &str) -> bool {
                 .any(|name| binary.eq_ignore_ascii_case(name)))
 }
 
-/// Split unquoted shell operators before parsing words, so `echo turbo` and
-/// `echo ready&&turbo run build` have different executable positions.
 fn split_commands(command: &str) -> Option<Vec<&str>> {
     let mut commands = Vec::new();
     let mut start = 0;
@@ -144,9 +136,6 @@ fn invokes_tasks(words: &[String]) -> bool {
                         _ => return true,
                     }
                 }
-                // These inspect the repository without dispatching its tasks.
-                // Keep run, watch, shorthand tasks, exec, and unknown commands
-                // guarded rather than treating every subcommand as safe.
                 return !args.next().is_some_and(|arg| {
                     matches!(arg, "boundaries" | "query" | "ls" | "info" | "bin")
                 });

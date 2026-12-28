@@ -216,7 +216,6 @@ impl<'a> CacheReader<'a> {
         let mut restored_symlinks =
             Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks, new_manifest)?;
         restored.append(&mut restored_symlinks);
-        // Every entry has landed, so the link graph is final.
         #[cfg(any(unix, windows))]
         dir_cache.validate_restored_symlinks(anchor)?;
         Ok(())
@@ -244,7 +243,6 @@ impl<'a> CacheReader<'a> {
                 })?)?;
             let processed_sourcename =
                 canonicalize_linkname(anchor, &processed_name, processed_name.as_path())?;
-            // symlink must have a linkname
             let linkname = entry
                 .link_name()
                 .map_err(|source| crate::cache_archive::Error::IO {
@@ -286,7 +284,6 @@ impl<'a> CacheReader<'a> {
     }
 }
 
-/// Returns the restored path, plus the outcome for regular files.
 fn restore_entry<T: Read>(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
@@ -305,8 +302,6 @@ fn restore_entry<T: Read>(
     }
 }
 
-/// Records a symlink the restore just wrote, with the target it was written
-/// with, so the next fetch's fast path notices it being removed or retargeted.
 fn record_symlink<T: Read>(
     manifest: &mut RestoreManifest,
     key: String,
@@ -505,9 +500,7 @@ mod tests {
             path: AnchoredSystemPathBuf,
         },
         Symlink {
-            // The path of the symlink itself
             link_path: AnchoredSystemPathBuf,
-            // The target of the symlink
             link_target: AnchoredSystemPathBuf,
         },
         Fifo {
@@ -517,13 +510,8 @@ mod tests {
 
     struct TestCase {
         name: &'static str,
-        // The files we start with
         input_files: Vec<TarFile>,
-        // The expected files (there will be more files than `expected_output`
-        // since we want to check entries of symlinked directories)
         expected_files: Vec<TarFile>,
-        // What we expect to get from CacheArchive::restore, either a
-        // Vec of restored files, or an error (represented as a string)
         expected_output: Result<Vec<AnchoredSystemPathBuf>, String>,
     }
 
@@ -563,7 +551,6 @@ mod tests {
 
                     tar_writer.append_link(&mut header, link_file, link_target)?;
                 }
-                // We don't support this, but we need to add it to a tar for testing purposes
                 TarFile::Fifo { path } => {
                     let mut header = tar::Header::new_gnu();
                     header.set_entry_type(tar::EntryType::Fifo);
@@ -648,7 +635,6 @@ mod tests {
                 body: b"malicious hook".to_vec(),
             },
             RawTarEntry::Directory { path },
-            // A missing target also exercises the deferred-symlink path.
             RawTarEntry::Symlink {
                 link_path: path,
                 link_target: "missing",
@@ -664,8 +650,6 @@ mod tests {
                 .expect_err("Git metadata entry must be rejected");
             assert!(
                 matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
-                    // The path parser already rejects some Windows aliases
-                    // before they reach the Git metadata check.
                     || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_, _))
             );
             assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
@@ -727,8 +711,6 @@ mod tests {
                 reader.restore(&anchor, None),
                 Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
             ));
-            // The symlink itself is harmless and must have been restored;
-            // rejection must happen at the subsequent write destination.
             assert_eq!(
                 fs::read_link(output_dir.path().join("alias"))?,
                 Path::new(".git")
@@ -934,8 +916,6 @@ mod tests {
         Ok(())
     }
 
-    /// A manifest that disagrees with its archive about what an entry is
-    /// must not spare the archive's regular file from being written.
     #[cfg(unix)]
     #[test]
     fn restore_writes_regular_file_recorded_as_symlink() -> Result<()> {
@@ -1001,10 +981,6 @@ mod tests {
         Ok(())
     }
 
-    /// A `..` component is resolved by the kernel after the symlink it
-    /// follows, so a link accepted through an ordinary directory is retargeted
-    /// when a later entry replaces that directory with a symlink. The link must
-    /// not survive the rest of the restore.
     #[cfg(unix)]
     #[test]
     fn restore_rejects_link_retargeted_by_later_directory_replacement() -> Result<()> {
@@ -1655,7 +1631,6 @@ mod tests {
             path: &str,
             entry_type: tar::EntryType,
         ) -> Result<()> {
-            // Bypass tar::Builder's path validation to model an untrusted artifact.
             let mut tar_bytes = generate_raw_tar_with_unsafe_path(path, b"");
             let mut header = Header::from_byte_slice(&tar_bytes[..512]).clone();
             header.set_entry_type(entry_type);
@@ -1867,8 +1842,6 @@ mod tests {
 
         #[test]
         fn test_unicode_dot_lookalike_in_path() -> Result<()> {
-            // U+FF0E is a fullwidth period that could be confused with '.'
-            // If normalization occurs, "．．/escape" could become "../escape"
             let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
                 path: "\u{FF0E}\u{FF0E}/escape",
                 body: b"escaped".to_vec(),
@@ -1880,8 +1853,6 @@ mod tests {
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
             let result = reader.restore(anchor, None).map(|(f, _)| f);
-            // Fullwidth dots are not ASCII dots so this won't form a real
-            // traversal. The key assertion is no file escapes the anchor.
             if result.is_ok() {
                 let parent_escape = output_dir.path().parent().unwrap().join("escape");
                 assert!(
@@ -1920,8 +1891,6 @@ mod tests {
 
         #[test]
         fn test_nfc_vs_nfd_normalization() -> Result<()> {
-            // e-acute as NFC (U+00E9) vs NFD (e + combining acute U+0301)
-            // Two entries that look the same but differ in normalization could collide
             let tar_bytes = generate_raw_tar(&[
                 RawTarEntry::Directory {
                     path: "caf\u{00E9}",
@@ -1986,7 +1955,6 @@ mod tests {
 
             let _ = reader.restore(anchor, None).map(|(f, _)| f);
 
-            // The only thing that matters is /etc/passwd wasn't overwritten
             assert!(
                 !std::path::Path::new("/etc/passwd")
                     .metadata()
@@ -2000,7 +1968,6 @@ mod tests {
 
         #[test]
         fn test_unicode_bidi_override_in_path() -> Result<()> {
-            // Right-to-left override (U+202E) can visually disguise path names
             let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
                 path: "legit/\u{202E}dcba/file",
                 body: b"bidi".to_vec(),
@@ -2011,7 +1978,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // We don't necessarily reject bidi characters, but must not escape
             let result = reader.restore(anchor, None).map(|(f, _)| f);
             if result.is_ok() {
                 let parent = output_dir.path().parent().unwrap();
@@ -2143,8 +2109,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // May fail with IO error due to path length limits,
-            // but should not panic or cause undefined behavior
             let _ = reader.restore(anchor, None).map(|(f, _)| f);
 
             Ok(())
@@ -2224,8 +2188,6 @@ mod tests {
 
         #[test]
         fn test_concurrent_restore_with_symlink_attack() -> Result<()> {
-            // One "archive" tries to create a symlink escape while
-            // another writes through the same path name.
             let output_dir = tempdir()?;
             let anchor_path = output_dir.path().to_string_lossy().into_owned();
 
@@ -2580,7 +2542,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Should not panic
             let result = reader.restore(anchor, None).map(|(f, _)| f);
             assert!(
                 result.is_err() || result.unwrap().is_empty(),
@@ -2618,7 +2579,6 @@ mod tests {
 
             let mut buf = Vec::new();
 
-            // First entry: safe_file (valid, uses the builder)
             {
                 let mut inner_buf = Vec::new();
                 let mut builder = tar::Builder::new(&mut inner_buf);
@@ -2634,7 +2594,6 @@ mod tests {
                 buf.write_all(&inner_buf[..inner_buf.len() - 1024]).unwrap();
             }
 
-            // Second entry: ../escaped_file (malicious, written raw)
             {
                 let path = "../escaped_file";
                 let body = b"malicious";
@@ -3065,7 +3024,6 @@ mod tests {
             src_runtime.create_dir_all()?;
             let dist = anchor.join_component("dist");
             dist.create_dir_all()?;
-            // Use an absolute symlink target (matches the actual bug report)
             std::os::unix::fs::symlink(
                 src_runtime.as_path(),
                 dist.join_component("runtime").as_path(),
@@ -3101,8 +3059,6 @@ mod tests {
         #[test]
         fn test_pre_existing_intermediate_symlink_replaced() -> Result<()> {
             let input_dir = tempdir()?;
-            // No explicit directory entries — only the file. This exercises
-            // the safe_mkdir_file -> safe_mkdir_all path.
             let archive_path = generate_tar(
                 &input_dir,
                 &[TarFile::File {
@@ -3119,7 +3075,6 @@ mod tests {
             real_b.create_dir_all()?;
             let a = anchor.join_component("a");
             a.create_dir_all()?;
-            // Intermediate component "b" is a symlink
             std::os::unix::fs::symlink("../real_b", a.join_component("b").as_path())?;
 
             let mut cache_reader = CacheReader::open(&archive_path)?;
@@ -3158,11 +3113,9 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // The symlink target must exist for the first restore
             let src_runtime = anchor.join_component("src").join_component("runtime");
             src_runtime.create_dir_all()?;
 
-            // First tar: simulates dev:prepare creating a symlink
             let tar1_dir = tempdir()?;
             let tar1_path = generate_tar(
                 &tar1_dir,
@@ -3189,7 +3142,6 @@ mod tests {
                 "dist/runtime should be a symlink after first restore"
             );
 
-            // Second tar: simulates build overriding with real files
             let tar2_dir = tempdir()?;
             let tar2_path = generate_tar(
                 &tar2_dir,
@@ -3266,7 +3218,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Pre-existing symlink pointing OUTSIDE the anchor
             std::os::unix::fs::symlink(
                 &*outside_dir_path,
                 anchor.join_component("dist").as_path(),
@@ -3319,8 +3270,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Pre-existing symlink at the same path (should be clobbered by
-            // the tar's own symlink, not converted to a directory)
             let target = anchor.join_component("target");
             target.create_dir_all()?;
             let link = anchor.join_component("link");

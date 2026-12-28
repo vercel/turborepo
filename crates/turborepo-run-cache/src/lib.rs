@@ -135,14 +135,8 @@ pub struct RunCache {
     repo_root: AbsoluteSystemPathBuf,
     output_watcher: Option<Arc<dyn OutputWatcher>>,
     ui: ColorConfig,
-    /// The Git state each written entry records, captured in the background at
-    /// run start.
     scm_state: LazyGitState,
-    /// When using `outputLogs: "errors-only"`, show task hashes when tasks
-    /// complete successfully. Controlled by the `errorsOnlyShowHash` future
-    /// flag.
     errors_only_show_hash: bool,
-    /// The run's event stream; cache failures are reported on it.
     run_events: RunEventSender,
 }
 
@@ -158,7 +152,6 @@ pub struct TaskCacheContext<'task, 'package> {
     pub hash: &'task str,
 }
 
-/// Trait used to output cache information to user
 impl RunCache {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -266,9 +259,6 @@ impl RunCache {
     /// earlier tasks. Each task still restores its own artifact when it runs.
     /// `hashes` is only called when a prefetch can happen.
     pub fn prefetch_remote(&self, hashes: impl FnOnce() -> Vec<String>, concurrency: usize) {
-        // Never fetch where `restore_outputs` wouldn't: with reads disabled,
-        // in dry runs, or with an output watcher, which can skip the fetch
-        // when outputs are unchanged.
         if self.reads_disabled || self.is_dry_run || self.output_watcher.is_some() {
             return;
         }
@@ -289,13 +279,10 @@ impl RunCache {
                 warn!("{}", warning);
             }
         }
-        // Ignore errors coming from cache already shutting down
         self.cache.start_shutdown().await
     }
 }
 
-/// Recognize managed, identity-suffixed log files inside .turbo.
-/// Ordinary user artifacts (including other .log files) are not filtered out.
 fn is_scoped_task_log(path: &AbsoluteSystemPath) -> bool {
     let Some(parent) = path.as_std_path().parent() else {
         return false;
@@ -386,21 +373,6 @@ fn expand_symlinked_output_roots(
     Ok(followed_outputs)
 }
 
-/// Finds the deepest literal segment of `pattern` that is itself a symlink and
-/// splits the pattern there.
-///
-/// The portion up to and including that symlinked segment becomes the `prefix`
-/// (which is later resolved to its real path), and the remainder — including
-/// any further literal segments and the glob — becomes the `suffix`.
-///
-/// We must inspect *every* literal segment rather than only the deepest literal
-/// prefix: a `symlink_metadata` (lstat) on the full literal prefix follows any
-/// symlinks among the intermediate segments, so a symlink that is not the final
-/// literal segment would otherwise be reported as a plain directory and missed.
-/// This happens in practice for workspace packages located behind symlinked
-/// directories (e.g. `packages/nested` -> `../external/nested`), where an
-/// output glob like `packages/nested/deep-pkg/dist/**` has its symlink at an
-/// intermediate segment.
 fn split_at_deepest_symlinked_prefix(
     repo_root: &AbsoluteSystemPath,
     pattern: &str,
@@ -482,11 +454,7 @@ pub struct TaskCache {
     ui: ColorConfig,
     task_id: TaskId<'static>,
     warnings: Arc<Mutex<Vec<String>>>,
-    /// When using `outputLogs: "errors-only"`, show task hashes when tasks
-    /// complete successfully. Controlled by the `errorsOnlyShowHash` future
-    /// flag.
     errors_only_show_hash: bool,
-    /// The run's event stream; cache failures are reported on it.
     run_events: RunEventSender,
 }
 
@@ -499,7 +467,6 @@ impl TaskCache {
         self.caching_disabled
     }
 
-    /// Will read log file and write to output a line at a time
     fn replay_log_file(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.log_file_path.exists() {
             let writer = self.display_writer(task_handle.writer(OutputChannel::Stdout));
@@ -527,12 +494,6 @@ impl TaskCache {
         Ok(())
     }
 
-    /// Report a cache status to the run's sinks through the task's handle,
-    /// and write its line to the task output stream.
-    ///
-    /// The line renders as plain text with the task's prefix — matching the
-    /// old `PrefixedUI::output()` behavior. An empty message still reports
-    /// the cache result, which log persistence needs, but writes no line.
     fn write_status(&self, task_handle: &mut TaskHandle, message: &str, result: CacheOutcome) {
         task_handle.cache_status(message, result, log_output_logs(self.task_output_logs));
         if !message.is_empty() {
@@ -541,8 +502,6 @@ impl TaskCache {
         }
     }
 
-    /// Wrap a writer that displays task output, live or replayed, so both
-    /// honor a user's request for no color. The log file keeps the raw bytes.
     fn display_writer<W: Write>(&self, writer: W) -> ColorStripWriter<W> {
         ColorStripWriter::new(writer, self.ui.color_disabled_by_user())
     }
@@ -554,9 +513,6 @@ impl TaskCache {
         let mut log_writer = LogWriter::default();
 
         let cache_enabled = !self.caching_disabled && !self.run_cache.writes_disabled;
-        // We need the log file when caching is enabled (normal case), but also
-        // when the output mode is errors-only so that on_error can replay the
-        // log file to show the output of a failed task.
         let needs_log_file = cache_enabled || self.task_output_logs == OutputLogsMode::ErrorsOnly;
 
         if needs_log_file {
@@ -656,11 +612,6 @@ impl TaskCache {
         let validated_inclusions = self.user_output_globs.validated_inclusions()?;
         let validated_exclusions = self.user_output_globs.validated_exclusions()?;
 
-        // If an output watcher is connected, check whether outputs have changed
-        // since they were last written. When outputs are already on disk and
-        // unchanged, we can skip the cache restore entirely — avoiding file writes
-        // that would otherwise trigger the file watcher and cause an infinite
-        // rebuild loop in `turbo watch`.
         let output_patterns = PatternSet::new(&validated_inclusions, &validated_exclusions);
 
         let has_changed_outputs = if let Some(output_watcher) = &self.output_watcher {
@@ -704,9 +655,6 @@ impl TaskCache {
         };
 
         let cache_status = if has_changed_outputs {
-            // Note that we currently don't use the output globs when restoring, but we
-            // could in the future to avoid doing unnecessary file I/O. We also
-            // need to pass along the exclusion globs as well.
             let cache_status = self
                 .run_cache
                 .cache
@@ -1048,17 +996,13 @@ impl ConfigCache {
         }
     }
 
-    // The config hash is used for task access tracing, and is keyed off of all
-    // files in the repository
     pub fn calculate_config_hash(
         scm: &SCM,
         repo_root: &AbsoluteSystemPathBuf,
     ) -> Result<String, ConfigHashError> {
-        // empty path to get all files
         let anchored_root =
             AnchoredSystemPath::new("").map_err(|_| ConfigHashError::InvalidBase)?;
 
-        // empty inputs to get all files
         let inputs: Vec<String> = vec![];
         let hash_object = scm
             .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None)
@@ -1072,10 +1016,6 @@ impl ConfigCache {
     }
 }
 
-/// The Git state a written entry records. Every write that knows the run's Git
-/// state asks here first, so one entry's provenance is decided in one place:
-/// a write that runs while the background capture is still going waits for it
-/// rather than recording nothing.
 async fn recorded_git_state(scm_state: &LazyGitState) -> (Option<String>, Option<String>) {
     let state = scm_state.get_resolved().await;
     (
@@ -1084,9 +1024,6 @@ async fn recorded_git_state(scm_state: &LazyGitState) -> (Option<String>, Option
     )
 }
 
-/// Build a "cache hit produced by sha: <sha>" or "cache hit produced by sha:
-/// <sha> (dirty)" message for verbose logging. Returns `None` when no SHA is
-/// available.
 fn format_sha_context(meta: Option<&CacheHitMetadata>) -> Option<String> {
     meta.and_then(|m| m.sha.as_deref()).map(|sha| {
         let dirty = meta.and_then(|m| m.dirty_hash.as_deref()).is_some();
@@ -1098,11 +1035,6 @@ fn format_sha_context(meta: Option<&CacheHitMetadata>) -> Option<String> {
     })
 }
 
-/// Translate a task's configured output verbosity into the value sinks
-/// receive with its cache status.
-///
-/// A cache hit ends without ever reporting a started task, so the cache status
-/// is what carries the verbosity that log persistence needs.
 fn log_output_logs(mode: OutputLogsMode) -> OutputLogs {
     match mode {
         OutputLogsMode::Full => OutputLogs::Full,
@@ -1624,7 +1556,6 @@ mod test {
         (sink, handle)
     }
 
-    /// Mock OutputWatcher that records calls and returns configurable results.
     struct MockOutputWatcher {
         changed_outputs: Result<HashSet<String>, &'static str>,
         notify_result: Result<(), &'static str>,
@@ -1725,10 +1656,6 @@ mod test {
         PatternSet::new(include, exclude)
     }
 
-    // The OutputWatcher trait defines the contract that both the DaemonClient
-    // (current) and the in-process GlobWatcher (future) must satisfy. These
-    // tests characterize the exact behaviors that TaskCache relies on.
-
     #[tokio::test]
     async fn output_watcher_no_changes_returns_empty_set() {
         let watcher = MockOutputWatcher::returning_no_changes();
@@ -1757,14 +1684,11 @@ mod test {
 
     #[tokio::test]
     async fn output_watcher_get_error_is_recoverable() {
-        // When get_changed_outputs fails, the caller should fall back to
-        // treating all outputs as changed (normal cache restore path).
         let watcher = MockOutputWatcher::returning_get_error();
         let result = watcher
             .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
             .await;
         assert!(result.is_err());
-        // The error should be displayable for logging
         let err = result.unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("watcher unavailable"));
@@ -1786,8 +1710,6 @@ mod test {
 
     #[tokio::test]
     async fn output_watcher_notify_error_is_recoverable() {
-        // When notify_outputs_written fails, the caller should log and
-        // continue — it's not a fatal error.
         let watcher = MockOutputWatcher::returning_notify_error();
         let result = watcher
             .notify_outputs_written("abc123".into(), patterns(&["dist/**"], &[]), 0)
@@ -1797,12 +1719,8 @@ mod test {
 
     #[tokio::test]
     async fn output_watcher_unchanged_then_notify_then_check_again() {
-        // Simulates the lifecycle: outputs are on disk and unchanged, then
-        // a cache restore writes new files and notifies, then a subsequent
-        // check should reflect the new state.
         let watcher = MockOutputWatcher::returning_no_changes();
 
-        // First check: nothing changed
         let result = watcher
             .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
@@ -1810,15 +1728,12 @@ mod test {
         assert!(result.is_empty());
         assert_eq!(watcher.get_changed_calls(), 1);
 
-        // Notify after restore
         watcher
             .notify_outputs_written("hash1".into(), patterns(&["dist/**"], &[]), 500)
             .await
             .unwrap();
         assert_eq!(watcher.notify_calls(), 1);
 
-        // Second check: still unchanged in this mock (real GlobWatcher would
-        // track actual file changes between calls)
         let result = watcher
             .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
@@ -1829,8 +1744,6 @@ mod test {
 
     #[tokio::test]
     async fn output_watcher_different_hashes_are_independent() {
-        // Each task hash should be tracked independently. Getting changed
-        // outputs for one hash should not affect another.
         let watcher = MockOutputWatcher::returning_all_changed(vec!["dist/**".into()]);
 
         let result1 = watcher
@@ -1848,7 +1761,6 @@ mod test {
 
     #[tokio::test]
     async fn output_watcher_error_type_is_send_sync() {
-        // OutputWatcherError must be Send + Sync for use across async boundaries
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<OutputWatcherError>();
     }
@@ -2016,9 +1928,6 @@ mod test {
             .create_with_contents("cached-output\n")
             .unwrap();
 
-        // The save runs while the Git state is still being captured, so it
-        // waits for the capture rather than storing an entry without
-        // provenance.
         let resolver = scm_state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2152,8 +2061,6 @@ mod test {
         assert!(output.contains("error-output"));
     }
 
-    /// A cache status travels on the task's handle, so a sink sees the same
-    /// status the user sees as text, and sees it once.
     #[tokio::test]
     async fn cache_status_is_reported_through_the_task_handle() {
         let temp = tempdir().unwrap();
@@ -2181,9 +2088,6 @@ mod test {
         assert_eq!(sink.output_string(), format!("{status}\n"));
     }
 
-    /// Grouped log order holds a task's output until it ends. The cache status
-    /// must not wait with it, or a grouped run reports a hit only once the task
-    /// it describes is over.
     #[tokio::test]
     async fn grouped_log_order_does_not_delay_the_cache_status() {
         let temp = tempdir().unwrap();
@@ -2226,7 +2130,6 @@ mod test {
             let mut live = Vec::new();
             {
                 let mut writer = task_cache.output_writer(&mut live).unwrap();
-                // Split inside the escape code, as chunked child output can.
                 writer.write_all(&COLORED[..9]).unwrap();
                 writer.write_all(&COLORED[9..]).unwrap();
                 writer.flush().unwrap();
@@ -2383,7 +2286,6 @@ mod test {
             b"new"
         );
 
-        // A new entry can replace an evicted entry without growing the cache.
         let replacement = "c".repeat(64);
         std::fs::remove_file(updated.directory.path().join(&file)).unwrap();
         std::fs::write(updated.directory.path().join(&replacement), b"replacement").unwrap();
@@ -2564,10 +2466,6 @@ mod test {
     #[tokio::test]
     #[cfg(unix)]
     async fn save_outputs_follows_intermediate_symlinked_dir() {
-        // A workspace package located behind a symlinked directory: `packages/nested`
-        // is a symlink to `external/nested`, while `deep-pkg/dist` underneath it are
-        // real directories. The symlink is an *intermediate* literal segment of the
-        // output glob, so it must still be followed when caching outputs.
         let temp = tempdir().unwrap();
         let repo_dir = temp.path().join("repo");
         std::fs::create_dir_all(repo_dir.join("external/nested/deep-pkg/dist")).unwrap();

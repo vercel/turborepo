@@ -1,5 +1,3 @@
-//! Cargo scope and affectedness planning from injected repository observations.
-//! No Cargo metadata process, Rust compiler, or assembled turbo binary is used.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, sync::Arc};

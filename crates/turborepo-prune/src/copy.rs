@@ -1,9 +1,3 @@
-//! Copying repository files and directories into a pruned workspace.
-//!
-//! Copies honor the repository's ignore files and preserve file metadata. A
-//! [`CopyPlan`] copies every selected package from one walk of the repository
-//! instead of one walk per package.
-
 use std::{
     collections::{HashMap, HashSet},
     fs::{DirBuilder, FileType, Permissions},
@@ -27,32 +21,17 @@ pub enum Error {
     Walk(#[from] ignore::Error),
 }
 
-/// One path found beneath a source directory during a walk.
 struct PlannedEntry {
-    /// Path of the entry relative to the source directory.
     suffix: AnchoredSystemPathBuf,
     kind: PlannedEntryKind,
 }
 
 #[derive(Clone)]
 enum PlannedEntryKind {
-    /// Permissions are captured during the walk so the copy can recreate the
-    /// directory without a second `stat`.
     Directory(Permissions),
     File(FileType),
 }
 
-/// Copies of directories out of one repository, sharing a single walk.
-///
-/// Honoring the ignore files that live *above* a source directory means
-/// anchoring the walk at the repository root. Walking from the root once per
-/// source re-reads every directory on the way down and recompiles every ignore
-/// file above it, so the cost of copying `n` packages grows with
-/// `n * repository fan-out`. Planning the copies together walks the repository
-/// once and hands each source the entries that belong to it.
-///
-/// Sources that were not planned, or that do not resolve their ignore rules
-/// from a shared root, are walked on demand by [`CopyPlan::copy`].
 pub(crate) struct CopyPlan {
     use_gitignore: bool,
     gitignore_root: Option<AbsoluteSystemPathBuf>,
@@ -66,7 +45,6 @@ fn load_ignore_snapshot(root: &AbsoluteSystemPath) -> Arc<IgnoreSnapshot> {
 }
 
 impl CopyPlan {
-    /// A plan that walks every source on demand.
     pub(crate) fn unplanned(
         use_gitignore: bool,
         gitignore_root: Option<&AbsoluteSystemPath>,
@@ -84,8 +62,6 @@ impl CopyPlan {
         }
     }
 
-    /// Resolve the contents of every source directory that shares a walk root
-    /// with the others, so that copying them performs one walk in total.
     pub(crate) fn new<'a>(
         srcs: impl IntoIterator<Item = &'a AbsoluteSystemPath>,
         use_gitignore: bool,
@@ -96,9 +72,6 @@ impl CopyPlan {
             return Ok(plan);
         };
 
-        // Only sources that resolve their ignore rules from the shared root
-        // benefit from a shared walk. Anything else keeps walking itself,
-        // which is what it would have done on its own anyway.
         let shared: Vec<&AbsoluteSystemPath> = srcs
             .into_iter()
             .filter(|src| walk_root_for(src, use_gitignore, Some(root)) == root)
@@ -130,7 +103,6 @@ impl CopyPlan {
         Ok(plan)
     }
 
-    /// Copy `src` into `dst`, reusing the planned walk when there is one.
     pub(crate) fn copy(
         &self,
         src: impl AsRef<AbsoluteSystemPath>,
@@ -170,9 +142,6 @@ impl CopyPlan {
     }
 }
 
-/// Where a copy of `src` has to start walking for its ignore rules to match
-/// what git would do. Parent `.gitignore` files need to be evaluated from
-/// their own directory so rooted patterns keep the same meaning.
 fn walk_root_for<'a>(
     src: &'a AbsoluteSystemPath,
     use_gitignore: bool,
@@ -190,13 +159,6 @@ fn walk_root_for<'a>(
     }
 }
 
-/// Walk `walk_root` once and record the entries belonging to each source in
-/// `srcs`. Every source must be `walk_root` or live beneath it.
-///
-/// Each source's entries are recorded so that a directory comes before
-/// anything inside it. A `parallel` walk reads directories and records entries
-/// on several threads, then orders each source's entries by depth, which keeps
-/// that guarantee.
 fn collect_entries(
     walk_root: &AbsoluteSystemPath,
     srcs: &[&AbsoluteSystemPath],
@@ -218,7 +180,6 @@ fn collect_entries(
     );
 
     if walk_from_root {
-        // Directories that have to be descended into to reach a source.
         let mut approaches: HashSet<PathBuf> = HashSet::new();
         for src in srcs {
             for ancestor in src.as_std_path().ancestors().skip(1) {
@@ -266,8 +227,6 @@ fn collect_entries(
     }
 
     for (owner, mut entries) in found.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        // A directory is shallower than everything beneath it, so ordering by
-        // depth creates each directory before anything is copied into it.
         entries.sort_unstable_by_key(|(depth, _)| *depth);
         let recorded = out
             .entry(AbsoluteSystemPath::from_std_path(&owner)?.to_owned())
@@ -283,10 +242,6 @@ fn collect_entries(
     Ok(())
 }
 
-/// Decide whether a walked entry is copied, and how.
-///
-/// Returns `None` for entries that belong to no source, broken symlinks,
-/// special files, and I/O errors, which skip the path being walked.
 fn classify_entry(
     sources: &HashSet<PathBuf>,
     entry: Result<ignore::DirEntry, ignore::Error>,
@@ -294,8 +249,6 @@ fn classify_entry(
     let entry = match entry {
         Err(e) => {
             if e.io_error().is_some() {
-                // Matches go behavior where we translate path errors
-                // into skipping the path we're currently walking
                 return Ok(None);
             } else {
                 return Err(e.into());
@@ -313,13 +266,11 @@ fn classify_entry(
         None => entry.metadata()?.file_type(),
     };
 
-    // Note that we also don't currently copy broken symlinks
     if file_type.is_symlink()
         && AbsoluteSystemPath::from_std_path(entry.path())?
             .stat()
             .is_err()
     {
-        // If we have a broken link, skip this entry
         return Ok(None);
     }
 
@@ -328,14 +279,12 @@ fn classify_entry(
     } else if file_type.is_file() || file_type.is_symlink() {
         PlannedEntryKind::File(file_type)
     } else {
-        // Skip special files (sockets, FIFOs, device nodes)
         return Ok(None);
     };
 
     Ok(Some((entry.into_path(), kind)))
 }
 
-/// Record `path` for every source that contains it.
 fn record_entry(
     sources: &HashSet<PathBuf>,
     path: &Path,
@@ -354,7 +303,6 @@ fn record_entry(
     Ok(())
 }
 
-/// Planned entries of one source, each with its depth below the source.
 type DepthEntries = Vec<(usize, PlannedEntry)>;
 
 struct CollectVisitorBuilder<'s> {
@@ -374,8 +322,6 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for CollectVisitorBuilder<'s> {
     }
 }
 
-/// Records one walker thread's entries per source and hands them over when the
-/// thread finishes, so threads do not contend on every entry.
 struct CollectVisitor<'s> {
     sources: &'s HashSet<PathBuf>,
     local: HashMap<PathBuf, DepthEntries>,
@@ -434,7 +380,6 @@ impl Drop for CollectVisitor<'_> {
     }
 }
 
-/// The sources that contain `path`, nearest first. A source contains itself.
 fn owning_sources<'a>(
     sources: &'a HashSet<PathBuf>,
     path: &'a Path,
@@ -443,8 +388,6 @@ fn owning_sources<'a>(
         .filter(move |ancestor| sources.contains(*ancestor))
 }
 
-/// Below this many files a source is copied on the calling thread; handing a
-/// handful of copies to the thread pool costs more than it saves.
 const PARALLEL_COPY_MIN_FILES: usize = 16;
 
 fn copy_entries(
@@ -469,10 +412,6 @@ fn copy_entries(
         return Ok(());
     }
 
-    // Copying a file is dominated by per-file system calls rather than by
-    // bytes moved, and every copy is independent of the others. Directories
-    // are created in walk order, which visits a directory before anything
-    // inside it, so each file's parent exists by the time its copy is spawned.
     let first_error: Mutex<Option<Error>> = Mutex::new(None);
     rayon::scope(|scope| {
         for entry in entries {
@@ -515,10 +454,6 @@ fn record_first_error(slot: &Mutex<Option<Error>>, error: Error) {
     }
 }
 
-/// Copy a file whose parent directory was already created from the plan.
-///
-/// The parent is only created here if the copy reports it missing, which
-/// saves the two `ensure_dir` system calls per file on the common path.
 fn copy_planned_file(
     from: &AbsoluteSystemPath,
     from_type: FileType,
@@ -639,7 +574,6 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // src exists, dst doesn't
         src_file.create_with_contents("src").map_err(|source| {
             crate::copy::Error::Io(turbopath::IoError::new("test_basic_copy_file", source))
         })?;
@@ -660,7 +594,6 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // create symlink target
         src_target
             .create_with_contents("target")
             .map_err(|source| {
@@ -692,7 +625,6 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // create symlink target
         src_symlink.symlink_to_dir(src_target.as_path())?;
 
         copy_file(&src_symlink, &dst_file)?;
@@ -723,7 +655,6 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // src exists, dst doesn't
         src_file.create_with_contents("src").map_err(|source| {
             crate::copy::Error::Io(turbopath::IoError::new("test_copy_file_with_perms", source))
         })?;
@@ -737,18 +668,6 @@ mod tests {
 
     #[test]
     fn test_recursive_copy() -> Result<(), Error> {
-        // Directory layout:
-        //
-        // <src>/
-        //   b
-        //   child/
-        //     a
-        //     link -> ../b
-        //     broken -> missing
-        //     circle -> ../child
-        //     other -> ../sibling
-        //   sibling/
-        //     c
         let (_src_tmp, src_dir) = tmp_dir()?;
 
         let sibling_dir = src_dir.join_component("sibling");
@@ -792,7 +711,6 @@ mod tests {
 
         CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
-        // Ensure double copy doesn't error
         CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
         let dst_child_path = dst_dir.join_component("child");
@@ -822,7 +740,6 @@ mod tests {
                 crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
             })?
             .count();
-        // We don't copy the broken symlink so there are only 4 entries
         assert_eq!(num_files, 4);
 
         let dst_other_path = dst_child_path.join_component("other");
@@ -843,16 +760,6 @@ mod tests {
     #[test_case(true)]
     #[test_case(false)]
     fn test_recursive_copy_gitignore(use_gitignore: bool) -> Result<(), Error> {
-        // Directory layout:
-        //
-        // <src>/
-        //   .gitignore
-        //   invisible.txt <- ignored
-        //   dist/ <- ignored
-        //     output.txt
-        //   child/
-        //     seen.txt
-        //     .hidden
         let (_src_tmp, src_dir) = tmp_dir()?;
         // Need to create this for `.gitignore` to be respected
         src_dir
@@ -1099,10 +1006,6 @@ mod tests {
         Ok(())
     }
 
-    /// A repository whose ignore rules exercise every place the walk root
-    /// matters: a root ignore file, a package-level ignore file, a negation
-    /// that only the nearest ignore file can express, and an anchored root
-    /// pattern that must not match the same relative path in another package.
     fn ignore_fixture() -> Result<(tempfile::TempDir, AbsoluteSystemPathBuf), Error> {
         let (tmp, root) = tmp_dir()?;
         root.join_component(".git")
@@ -1173,7 +1076,6 @@ mod tests {
         [["apps", "web"], ["apps", "docs"], ["packages", "ui"]]
     }
 
-    /// Every path under `dir`, relative to it, sorted.
     fn listing(dir: &AbsoluteSystemPath) -> Result<Vec<String>, Error> {
         fn collect(
             base: &AbsoluteSystemPath,
@@ -1254,15 +1156,11 @@ mod tests {
 
         for dst in [&web_dst, &docs_dst] {
             assert!(dst.join_components(&["src", "index.ts"]).exists());
-            // `node_modules` from the root ignore file
             assert!(!dst.join_component("node_modules").exists());
-            // `*.log` from the root ignore file, and the nearer negation of it
             assert!(dst.join_components(&["logs", "keep.log"]).exists());
             assert!(!dst.join_components(&["logs", "drop.log"]).exists());
         }
 
-        // `/apps/web/coverage` is anchored at the root, so it must not take
-        // the identically named directory in another package with it.
         assert!(
             !web_dst
                 .join_components(&["coverage", "report.txt"])
@@ -1306,7 +1204,6 @@ mod tests {
         let web = root.join_components(&["apps", "web"]);
         let ui = root.join_components(&["packages", "ui"]);
 
-        // Only `web` is planned; `ui` has to fall back to its own walk.
         let plan = CopyPlan::new([web.as_ref()], true, Some(&root))?;
 
         let (_ui_tmp, planned_dst) = tmp_dir()?;

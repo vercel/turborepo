@@ -11,11 +11,8 @@
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::unwrap_used))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 #![allow(clippy::disallowed_macros)]
-// Scope resolution shares a large structured error with its filters;
-// Clippy reports 14 production sites. Boxing would alter its error API.
 #![allow(clippy::result_large_err)]
 
-// Module declarations
 mod change_detector;
 pub mod filter;
 mod package_matcher;

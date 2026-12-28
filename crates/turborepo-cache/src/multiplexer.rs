@@ -45,9 +45,6 @@ impl CacheMultiplexer {
         let use_fs_cache = opts.cache.local.should_use();
         let use_http_cache = opts.cache.remote.should_use();
 
-        // Since the above two flags are not mutually exclusive it is possible to
-        // configure yourself out of having a cache. We should tell you about it
-        // but we shouldn't fail your build for that reason.
         if !use_fs_cache && !use_http_cache {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
@@ -115,9 +112,6 @@ impl CacheMultiplexer {
         }
     }
 
-    /// Treats the remote cache as read-only for the rest of the run, as if
-    /// `remote:r` had been configured. Reads are unaffected, and a run that
-    /// already skips remote writes is left unchanged.
     pub(crate) fn disable_remote_writes(&self) {
         if let Some((http, actions)) = &self.remote
             && actions.write
@@ -130,9 +124,6 @@ impl CacheMultiplexer {
         self.remote.as_ref().map(|(http, _)| http.requests())
     }
 
-    /// Writes `key` to every store that can write. `sha` and `dirty_hash` are
-    /// recorded with the entry as the caller supplied them; the cache does not
-    /// resolve Git state itself.
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub(crate) async fn put(
@@ -301,9 +292,6 @@ impl CacheMultiplexer {
             };
 
             if let Some(artifact) = backfill_artifact {
-                // A backfilled entry records the Git state of the hit that
-                // produced it, not the writing run's: the artifact belongs to
-                // the commit the source store reported.
                 for earlier in &self.stores[..index] {
                     if earlier.availability().can_write() {
                         let _ = earlier
@@ -326,11 +314,6 @@ impl CacheMultiplexer {
         Ok(None)
     }
 
-    /// Starts downloading the remote artifacts for `keys` (in order) ahead of
-    /// the tasks that will fetch them, so remote round trips overlap instead
-    /// of waiting for each task's dependencies. `keys` is only called when the
-    /// remote cache is readable. Keys with a local cache entry are skipped,
-    /// since `fetch` restores those locally.
     pub(crate) fn prefetch_remote(&self, keys: impl FnOnce() -> Vec<String>, concurrency: usize) {
         let Some((http, actions)) = &self.remote else {
             return;
@@ -674,7 +657,6 @@ mod tests {
         );
         remote_hit.assert_calls_async(1).await;
 
-        // An explicit `remote:r` is already read-only and stays untouched.
         let mut read_only_opts = both_write_opts();
         read_only_opts.cache.remote.write = false;
         let cache = mock_server_multiplexer(&read_only_opts, &root, &server)?;
@@ -691,8 +673,6 @@ mod tests {
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "local fallback")?;
 
-        // A failed 403 recovery disables the HTTP cache, even though remote
-        // reads and writes remain enabled in the original configuration.
         let cache = test_multiplexer(&both_write_opts(), &repo_root_path, 1);
         cache.remote.as_ref().unwrap().0.disable_after_forbidden();
         assert_eq!(
@@ -792,11 +772,6 @@ mod tests {
         Ok(())
     }
 
-    /// With local and remote writes both enabled, one canonical archive must
-    /// be built: the bytes installed locally are exactly the bytes uploaded.
-    /// A rejected upload is the remote store's failure, and the run answers it
-    /// by policy. The entry stays in the local cache, uploads stop for the rest
-    /// of the run, and a later write does not repeat the rejected request.
     #[tokio::test]
     async fn test_rejected_upload_keeps_the_local_entry_and_stops_uploads() -> Result<()> {
         let server = httpmock::MockServer::start_async().await;
@@ -890,8 +865,6 @@ mod tests {
         Ok(())
     }
 
-    /// A remote hit with local writes enabled installs the verified remote
-    /// archive bytes locally instead of re-encoding restored files.
     #[tokio::test]
     async fn test_fetch_installs_remote_archive_bytes() -> Result<()> {
         let (port, handle) = start_mock().await;
@@ -917,8 +890,6 @@ mod tests {
 
         let uploaded = remote_bytes(port, hash).await;
 
-        // Remove the local archive and the outputs so the fetch must be a
-        // remote hit that restores and re-installs.
         std::fs::remove_file(repo_root_path.join_components(&[
             ".turbo",
             "cache",
@@ -951,9 +922,6 @@ mod tests {
         Ok(())
     }
 
-    /// A remote hit is restored below the anchor the caller names, as a local
-    /// hit is, and not below the repository root when the two differ: with
-    /// and without the local cache taking the downloaded archive.
     #[tokio::test]
     async fn test_remote_fetch_restores_below_the_anchor() -> Result<()> {
         let (port, handle) = start_mock().await;
@@ -976,7 +944,6 @@ mod tests {
             cache
                 .put(&anchor, hash, std::slice::from_ref(&file), 42, None, None)
                 .await?;
-            // The fetch must be a remote hit that restores the file.
             let _ = std::fs::remove_file(repo_root_path.join_components(&[
                 ".turbo",
                 "cache",
@@ -1007,8 +974,6 @@ mod tests {
 
     type PutFailure = (WriteFailureDisposition, fn() -> CacheError);
 
-    /// What a fake store holds for one key: the archive bytes, the task
-    /// duration, and the provenance the writer recorded with it.
     struct Entry {
         bytes: bytes::Bytes,
         duration: u64,
@@ -1780,8 +1745,6 @@ mod tests {
             )
             .await?;
 
-        // Drop the local entry and its output, so the fetch is a remote hit
-        // that the cache backfills into the local store.
         std::fs::remove_file(root.join_components(&[
             ".turbo",
             "cache",
@@ -1799,8 +1762,6 @@ mod tests {
         assert_eq!(files, vec![file.clone()]);
         assert_eq!(std::fs::read(root.resolve(&file))?, br#"{"tasks":{}}"#);
 
-        // The backfilled entry belongs to the commit the remote reported, not
-        // to the run that copied it.
         let meta_path = root.join_components(&[".turbo", "cache", &format!("{hash}-meta.json")]);
         let meta: serde_json::Value = serde_json::from_str(&meta_path.read_to_string()?)?;
         assert_eq!(meta["sha"], "artifact-sha");

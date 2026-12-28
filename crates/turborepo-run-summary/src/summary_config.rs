@@ -1,5 +1,3 @@
-//! What a run summary needs from a run's resolved options.
-
 use turborepo_types::DryRunMode;
 
 /// The resolved options a run summary reads.

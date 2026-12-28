@@ -1,5 +1,3 @@
-//! The opt-in task-aware closure for package-scoped prune.
-
 use std::{cell::RefCell, collections::HashSet};
 
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PruneDependencyMode};
@@ -8,10 +6,6 @@ use turborepo_turbo_json::{TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use super::{Error, PruneInput};
 
-/// Remember configuration owners consulted by the engine as well as task
-/// owners: a package configuration can extend another package without depending
-/// on any of its tasks. That configuration must still exist in the pruned
-/// repository.
 struct PruneLoader {
     loader: TurboJsonLoader,
     config_owners: RefCell<HashSet<PackageName>>,
@@ -50,11 +44,6 @@ pub(super) fn retain_task_dependencies(
     };
 
     loop {
-        // Positional scopes are packages, not task selectors: conservatively
-        // discover every task in each retained package, including inherited and
-        // toolchain-registered tasks. Do not load unrelated package configs.
-        // Root stays an implicit install seed, not a task entrypoint; root tasks
-        // are traversed only when a retained package's tasks depend on them.
         let workspaces = retained
             .iter()
             .filter(|package| !matches!(package, PackageName::Root))
@@ -76,10 +65,6 @@ pub(super) fn retain_task_dependencies(
         let next = package_graph
             .prune_relationships()
             .package_closure(&seeds.into_iter().collect::<Vec<_>>(), mode)?;
-        // The set only grows. Newly retained task/config owners need their
-        // install dependencies (including required peers), whose tasks may in
-        // turn require further packages. Keep task edges out of PackageGraph:
-        // an acyclic task graph can project to a cyclic package graph.
         if next.len() == retained.len() {
             return Ok(next);
         }

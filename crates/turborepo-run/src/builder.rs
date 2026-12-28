@@ -50,10 +50,6 @@ use crate::{
     plan::{self, PlannedTasks, RunEngine, SelectionStrategy, TaskPlanningInput},
 };
 
-/// Root lockfiles whose base-revision content change detection may read.
-/// Prefetching one that the package manager does not use only costs an
-/// unused `git show` when that file changed; a lockfile missing from this
-/// list is still read on demand, just not ahead of time.
 const CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -66,13 +62,7 @@ const CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
 
 struct RepoDiscovery {
     run_telemetry: GenericEventBuilder,
-    /// The requested options with single-package mode resolved against the
-    /// discovered execution scopes. Boxed so the discovery result stays out of
-    /// the watcher coordinator's async future size.
     opts: Box<Opts>,
-    /// Boxed for the same reason as `opts`: the workspace owns the parsed
-    /// configuration and graph handles, and the discovery result stays out of
-    /// the watcher coordinator's async future size.
     workspace: Box<Workspace>,
     task_access_enabled: bool,
     lazy_plan: Option<LazyPlan>,
@@ -82,10 +72,6 @@ struct RepoDiscovery {
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
 }
 
-/// Preserve requested/inferred mode intent, but let graph construction veto
-/// single-package execution when contributors provide other scopes. A root-only
-/// graph must not promote an empty workspace into single-package mode. The
-/// structural graph sentinel is not an execution scope.
 fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
     graph.resolved_single_package(requested)
 }
@@ -131,47 +117,22 @@ pub struct RunBuilder {
     color_config: ColorConfig,
     version: &'static str,
     http_client: SharedHttpClient,
-    // In watch mode, we can have a changed package that we want to serve as an entrypoint.
-    // We will then prune away any tasks that do not depend on tasks inside
-    // this package.
     entrypoint_packages: Option<HashSet<PackageName>>,
 
-    // In query, we don't want to validate the engine. Defaults to `true`
     should_validate_engine: bool,
-    // If true, we will add all tasks to the graph, even if they are not specified
     add_all_tasks: bool,
-    // When running under `turbo watch`, an output watcher is needed so that
-    // the run cache can register output globs and skip restoring outputs
-    // that are already on disk. Without this, cache restores write files
-    // that trigger the file watcher, causing an infinite rebuild loop.
     output_watcher: Option<Arc<dyn turborepo_run_cache::OutputWatcher>>,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-    // In watch mode with `watchUsingTaskInputs`, the file watcher provides
-    // the set of changed files that triggered the rebuild. Used to filter
-    // the engine down to only tasks whose declared inputs match.
     changed_files_for_watch: Option<HashSet<turbopath::AnchoredSystemPathBuf>>,
-    // Package listing needs SCM queries for affected filters, but never hashes files or uses
-    // cache provenance. Skip the repository-wide work that only serves those consumers.
     skip_repo_index_and_scm_state: bool,
     skip_external_dependencies: bool,
-    // Change-detection queries a command makes through `Run::scm` itself after the build
-    // (`turbo trace`), started with the scope's own queries. They do not narrow the scope.
     change_prefetch: Vec<turborepo_scm::git::ChangedFilesRequest>,
-    // The repository shape is kept across watch reruns, so graph-dependent
-    // planning must see every owner's authoritative discovery rather than an
-    // inventory snapshot the retained workspace can no longer complete.
     complete_graph: bool,
     managed_environment: Option<Arc<crate::ManagedRun>>,
-    // Narrows the inferred test tasks of the run to the tests a change can
-    // affect.
     affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
-    /// The run's parsed repository files, shared by graph construction,
-    /// global hashing, and change detection.
     repo_files: RepoFiles,
     root_config: Option<RootConfig>,
-    /// The `--filter` selectors, parsed once at construction.
     filter_selectors: Arc<[TargetSelector]>,
-    /// Whether the finished run should keep a typed report for the caller.
     report_requested: bool,
 }
 
@@ -183,11 +144,8 @@ impl RunBuilder {
     ) -> Result<Self, Error> {
         let http_client = http_client.unwrap_or_default();
         let processes = ProcessManager::new(
-            // We currently only use a pty if the following are met:
-            // - we're attached to a tty
-            turborepo_stdio::stdout().is_terminal() &&
-            // - if we're on windows, we're using the UI
-            (!cfg!(windows) || matches!(input.opts.run_opts.output.presenter, UIMode::Tui)),
+            turborepo_stdio::stdout().is_terminal()
+                && (!cfg!(windows) || matches!(input.opts.run_opts.output.presenter, UIMode::Tui)),
             turborepo_signals::listeners::has_wrapper_ctrl_c(),
         );
 
@@ -352,12 +310,6 @@ impl RunBuilder {
         self.opts.run_opts.dry_run.is_none() && !self.graph_requested()
     }
 
-    /// The scan prefix for untracked-file discovery: the repo root anchored
-    /// to the git root. When the repo is nested inside a larger git
-    /// repository this restricts the scan to the repo's subtree; when the
-    /// two coincide it is empty and the scan walks the whole repository.
-    /// Every package lives under the repo root (enforced at discovery), so
-    /// this single prefix covers exactly what per-package prefixes used to.
     fn repo_prefix_for_repo_index(
         repo_root: &AbsoluteSystemPath,
         index_root: &AbsoluteSystemPath,
@@ -365,17 +317,6 @@ impl RunBuilder {
         Ok(index_root.anchor(repo_root)?.to_unix())
     }
 
-    /// Whether this run might scope its untracked-file discovery to the
-    /// selected packages' directories.
-    ///
-    /// Decided from options alone, before any graph or engine work, so runs
-    /// that can never scope keep today's eager whole-repo scan without
-    /// waiting on a decision. Scoping requires a narrow explicit package
-    /// selection: include `--filter` patterns without `--affected`, no
-    /// package inference, no watch-mode changed files, not single-package
-    /// mode, no task-level filtering (which builds the engine across every
-    /// package before pruning), and not `--add-all-tasks`. Exclude-only
-    /// filters select (nearly) every package and cannot scope either.
     fn untracked_scoping_candidate(&self) -> bool {
         !self.opts.run_opts.single_package
             && self
@@ -392,21 +333,6 @@ impl RunBuilder {
             && !self.selection_strategy().filter_using_tasks()
     }
 
-    /// Directory prefixes, relative to the git root, that cover every file
-    /// input this run will hash; `None` when the run is not provably
-    /// package-scoped and untracked discovery must walk the whole repo.
-    ///
-    /// The run hashes files through the repo index for each participating
-    /// task's package directory (tasks without `inputs`, and
-    /// `$TURBO_DEFAULT$`, hash everything under the package) and for the
-    /// root package's internal dependencies, which fold into the global
-    /// hash that every task hash includes.
-    ///
-    /// Scoping is refused whenever a hashed input can reach outside those
-    /// directories: root tasks hash relative to the repo root,
-    /// `globalDependencies` reach the whole repo, and `$TURBO_ROOT$` or
-    /// `..`-relative input globs (the engine stores `$TURBO_ROOT$`
-    /// references in rewritten `../` form) escape their package.
     fn untracked_scan_prefixes(
         repo_root: &AbsoluteSystemPath,
         git_root: Option<&AbsoluteSystemPath>,
@@ -415,25 +341,18 @@ impl RunBuilder {
         root_turbo_json: &TurboJson,
         filter_mode: &FilterMode,
     ) -> Option<Vec<RelativeUnixPathBuf>> {
-        // Only an explicit include selection is narrow. Unfiltered and
-        // exclude-only runs select (nearly) every package and would gain
-        // nothing from scoping.
         if filter_mode != &FilterMode::ExplicitSelection {
             return None;
         }
         if !root_turbo_json.global_deps_for_hash().is_empty() {
             return None;
         }
-        // A manual SCM has no git root to anchor prefixes against (and its
-        // untracked population is a no-op); keep the whole-repo decision.
         let git_root = git_root?;
 
         let mut package_dirs: Vec<&AnchoredSystemPath> = Vec::new();
         let mut seen_packages: HashSet<PackageName> = HashSet::new();
         for task_id in engine.task_ids() {
             let package = PackageName::from(task_id.package());
-            // Root tasks hash files relative to the repo root, which is not
-            // a package subtree.
             if package == PackageName::Root {
                 return None;
             }
@@ -447,15 +366,11 @@ impl RunBuilder {
             let context = pkg_dep_graph.package_task_context(&package)?;
             package_dirs.push(context.directory());
         }
-        // The root package's internal dependencies are hashed into the
-        // global hash for every monorepo run; cover their directories even
-        // when none of their tasks participate.
         package_dirs.extend(pkg_dep_graph.root_internal_package_dependencies_paths());
 
         let mut prefixes = Vec::with_capacity(package_dirs.len());
         for dir in package_dirs {
             let prefix = git_root.anchor(&repo_root.resolve(dir)).ok()?.to_unix();
-            // An empty prefix is the git root itself, not a package subtree.
             if prefix.as_str().is_empty() {
                 return None;
             }
@@ -463,34 +378,12 @@ impl RunBuilder {
         }
         prefixes.sort_unstable();
         prefixes.dedup();
-        // `UntrackedScope` reads an empty prefix list as a full walk; an
-        // empty selection has nothing to hash, but keep the whole-repo scan
-        // so degenerate runs match non-scoped behavior exactly.
         if prefixes.is_empty() {
             return None;
         }
         Some(prefixes)
     }
 
-    /// Whether this run must narrow against a complete graph snapshot rather
-    /// than an inventory graph.
-    ///
-    /// Graph-dependent queries — dependency (`pkg...`) or dependents
-    /// (`...pkg`) expansion, match-dependencies, git ranges — and
-    /// affectedness, watch reruns, and whole-graph engines (`add_all_tasks`)
-    /// have answers that depend on edges and task catalogues only
-    /// authoritative discovery provides, so every unloaded owner is loaded up
-    /// front: the accepted conservative tradeoff of lazy native discovery.
-    ///
-    /// The no-turbo-json loader path is also complete-graph: it infers the
-    /// repository's task set from every scope's native catalogue, which is a
-    /// task-catalogue query over all scopes.
-    ///
-    /// Strict task entrypoint selection is likewise a whole-repo catalogue
-    /// query: it asks whether any scope's catalogue participates in each
-    /// requested task, and an inventory-only catalogue would silently answer
-    /// no. Loading up front preserves the eager baseline exactly — a generic
-    /// flag semantic, with no per-toolchain knowledge here.
     fn requires_complete_graph_snapshot(
         &self,
         selectors: &[TargetSelector],
@@ -506,10 +399,6 @@ impl RunBuilder {
                 && (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some()))
     }
 
-    /// The change-detection queries scope resolution will make for
-    /// `--affected` and git-range `--filter`s, with the same arguments, so
-    /// they can start before the package graph exists, and those of
-    /// [`Self::prefetch_changed_files`].
     fn change_prefetch_requests(&self) -> Vec<turborepo_scm::git::ChangedFilesRequest> {
         let scope_opts = &self.opts.scope_opts;
         let affected = scope_opts
@@ -555,25 +444,18 @@ impl RunBuilder {
 
     fn run_telemetry(&self, telemetry: &CommandEventBuilder) -> GenericEventBuilder {
         let run_telemetry = GenericEventBuilder::new(telemetry.telemetry()).with_parent(telemetry);
-        // Pulled from initAnalyticsClient in run.go
         let is_linked = turborepo_api_client::is_linked(&self.api_auth);
         run_telemetry.track_is_linked(is_linked);
         run_telemetry.track_arg_usage(
             "dangerously_allow_missing_package_manager",
             self.opts.repo_opts.allow_no_package_manager,
         );
-        // we only track the remote cache if we're linked because this defaults to
-        // Vercel
         if is_linked {
             run_telemetry.track_remote_cache(&self.opts.api_client_opts.api_url);
         }
         run_telemetry.track_ci(turborepo_ci::Vendor::get_name());
         run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
 
-        // The daemon is no longer used for `turbo run`. It provided no measurable
-        // performance benefit and added IPC overhead. `turbo watch` does not use it
-        // either, because it watches files in process. The daemon remains for the
-        // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
         run_telemetry.track_run_type(self.opts.run_opts.dry_run.is_some());
         run_telemetry
@@ -587,11 +469,6 @@ impl RunBuilder {
             tokio::sync::oneshot::Receiver<Option<Vec<RelativeUnixPathBuf>>>,
         >,
     ) -> turborepo_scm::RepoGitIndex {
-        // Candidate runs wait here for the scope decision:
-        // `Some(prefixes)` walks only those subtrees (relative to the git root),
-        // while `None` is today's whole-repo scan. A dropped sender means the
-        // run failed before deciding; the whole-repo fallback matches
-        // non-scoped runs.
         let scoped_prefixes = match untracked_scan_scope_rx {
             Some(rx) => rx.blocking_recv().ok().flatten(),
             None => None,
@@ -602,13 +479,10 @@ impl RunBuilder {
                 Ok(repo_prefix) => vec![repo_prefix],
                 Err(e) => {
                     tracing::debug!("failed to compute repo prefix for untracked files: {e}");
-                    // Leave untracked entries unpopulated, as before.
                     Vec::new()
                 }
             }
         });
-        // The span covers the walk itself; how long the run had to wait for the
-        // population is visible in the `repo_index_untracked_await` barrier span.
         let _span = tracing::info_span!("populate_repo_index_untracked").entered();
         if let Err(e) = scm.populate_repo_index_untracked(&mut index, &prefixes) {
             tracing::debug!("failed to populate untracked files: {e}");
@@ -637,7 +511,6 @@ impl RunBuilder {
             if skip_repo_index {
                 return None;
             }
-            // The tracked half of the repo index only needs `.git/index`.
             let tracked_index = {
                 let _span = tracing::info_span!("build_tracked_repo_index_gix").entered();
                 scm.build_tracked_repo_index_eager()
@@ -658,26 +531,6 @@ impl RunBuilder {
         telemetry: &CommandEventBuilder,
         probe_env: &turborepo_repository::toolchain::ProbeEnv,
     ) -> Result<RepoDiscovery, Error> {
-        // SCM detection, the tracked repo index, and untracked-file discovery
-        // all run on one background task, overlapping package graph and
-        // engine construction. The SCM handle is sent back as soon as it
-        // exists so the main flow never waits behind the scans.
-        //
-        // Untracked discovery historically waited for the package graph to
-        // compute package prefixes, but the scan scope was always exactly
-        // the repo-root subtree: every package lives under the repo root
-        // (enforced at discovery), the root package's prefix is always in
-        // the set, and `UntrackedScope` deduplicates nested prefixes.
-        // Scanning the repo-root prefix directly is equivalent and needs
-        // nothing from the graph.
-        //
-        // Narrow filtered runs can do better: when every file input the run
-        // will hash is provably package-local, the walk only needs the
-        // selected packages' subtrees. That is only provable after the
-        // engine is built, so candidate runs hold the untracked population
-        // until the main flow sends its scope decision (below). Runs that
-        // cannot scope based on their options alone never wait, keeping
-        // today's eager whole-repo scan.
         let untracked_scoping_candidate = self.untracked_scoping_candidate();
         if !untracked_scoping_candidate {
             tracing::debug!("untracked-file scan scope: whole repo (not a scoping candidate)");
@@ -697,9 +550,6 @@ impl RunBuilder {
             let prefetch_summary_scm_state = self.opts.run_opts.dry_run.is_some();
             tokio::task::spawn_blocking(move || {
                 let scm = SCM::from_options(&repo_root, scm_options);
-                // Change detection needs nothing from the package graph, so
-                // its git subprocesses overlap graph construction. Scope
-                // resolution consumes the results through this SCM handle.
                 if !change_prefetch_requests.is_empty() {
                     let lockfile_candidates = CHANGE_PREFETCH_LOCKFILES
                         .iter()
@@ -707,10 +557,6 @@ impl RunBuilder {
                         .collect();
                     scm.prefetch_changes(change_prefetch_requests, lockfile_candidates);
                 }
-                // A dry run executes no tasks, so nothing can move `HEAD`
-                // before its summary is built. Resolve the summary's SCM state
-                // (a git subprocess outside CI) now, overlapping graph
-                // construction, instead of after the scheduler finishes.
                 let scm_state_prefetch = prefetch_summary_scm_state.then(|| {
                     ScmStatePrefetch::spawn(&EnvironmentVariableMap::infer(), &scm, &repo_root)
                 });
@@ -718,7 +564,6 @@ impl RunBuilder {
                     let _ = scm_tx.send((scm, scm_state_prefetch));
                     return None;
                 }
-                // The tracked half of the repo index only needs `.git/index`.
                 let tracked_index = {
                     let _span = tracing::info_span!("build_tracked_repo_index_gix").entered();
                     scm.build_tracked_repo_index_eager()
@@ -733,15 +578,8 @@ impl RunBuilder {
                 ))
             })
         };
-        // A pure native workspace (experimentalCargoWorkspaces,
-        // experimentalPythonWorkspaces, or experimentalGoWorkspaces, no root
-        // package.json) has no JavaScript root manifest. A *missing* file is only
-        // tolerated in those modes; a malformed one always fails, and a missing
-        // one without native support keeps the original hard error.
         let graph_features =
             RepositoryLoader::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
-        // Revalidate at the CLI/config boundary; shim inference is a separate
-        // process-scoped observation. Reuse this decision for graph construction.
         let root_observation = graph_features.observe_root(&self.repo_root)?;
         let root_package_json = root_observation.root_package_json().cloned();
         let run_telemetry = self.run_telemetry(telemetry);
@@ -751,10 +589,6 @@ impl RunBuilder {
 
         session::warm_http_client(&self.opts, &self.api_auth, &self.http_client, true);
 
-        // A task run at the repository root with no package selection
-        // selects every package, so its first settlement pass loads
-        // every native owner: start their toolchain subprocesses now
-        // so they overlap inventory construction.
         let loads_every_owner = !self.opts.run_opts.tasks.is_empty()
             && self.filter_selectors.is_empty()
             && self.opts.scope_opts.affected_range.is_none()
@@ -778,10 +612,6 @@ impl RunBuilder {
                 let (graph, plan) = graph.into_parts();
                 (graph, Some(plan))
             }
-            // if we can't find the package.json, it is a bug, and we should report it.
-            // likely cause is that package discovery watching is not up to date.
-            // note: there _is_ a false positive from a race condition that can occur
-            //       from toctou if the package.json is deleted, but we'd like to know
             Err(turborepo_repository::package_graph::Error::PackageJson(
                 package_json::Error::Io { source: io, .. },
             )) if io.kind() == ErrorKind::NotFound => {
@@ -809,23 +639,14 @@ impl RunBuilder {
         }
         repo_telemetry.track_size(pkg_dep_graph.len());
 
-        // The SCM handle arrives as soon as detection and the tracked index
-        // build finish; the untracked scan continues in the background and
-        // is joined just before the first repo-index consumer.
         let (scm, scm_state_prefetch) = {
             let _span = tracing::info_span!("scm_task_await").entered();
             match scm_rx.await {
                 Ok(scm) => scm,
-                Err(_) => {
-                    // The sender only drops without sending if the SCM task
-                    // panicked; that panic surfaces when the repo-index task
-                    // is joined below. Detect inline so the run reaches that
-                    // point.
-                    (
-                        SCM::from_options(&self.repo_root, self.opts.scm_options()),
-                        None,
-                    )
-                }
+                Err(_) => (
+                    SCM::from_options(&self.repo_root, self.opts.scm_options()),
+                    None,
+                ),
             }
         };
         let micro_frontend_configs = {
@@ -838,14 +659,6 @@ impl RunBuilder {
             }
         };
 
-        // Graph-dependent queries (dependency/dependent expansion, git
-        // ranges), affectedness, watch reruns, whole-graph engines, and the
-        // no-turbo-json inference loader cannot narrow against an inventory:
-        // load every unloaded owner up front -- the accepted conservative
-        // tradeoff of lazy native discovery. This must happen before the
-        // turbo.json loader is constructed: the no-turbo-json loader infers
-        // the repository's task set from every scope's native catalogue, and
-        // an inventory scope would capture an empty (guessed) catalogue.
         if let Some(plan) = lazy_plan.as_mut()
             && self.requires_complete_graph_snapshot(
                 &self.filter_selectors,
@@ -988,9 +801,6 @@ impl RunBuilder {
                 &planned.engine,
             )
             .await;
-            // A narrowed command replaces its expansion. Rebuild from the
-            // settled inventory rather than dropping nodes that might also
-            // be explicitly requested or shared by another dependent.
             let unexpanded: HashSet<_> = narrowed
                 .keys()
                 .filter(|id| {
@@ -1027,8 +837,6 @@ impl RunBuilder {
         })
     }
 
-    /// Chooses the turbo.json loader for this repository shape and reports
-    /// whether task access tracing is enabled.
     fn build_turbo_json_loader(
         &self,
         pkg_dep_graph: &PackageGraph,
@@ -1047,11 +855,6 @@ impl RunBuilder {
         let reader =
             TurboJsonReader::new(self.repo_root.clone()).with_root_config(self.root_config.clone());
 
-        // The loader captures topology-stable inputs from the graph — scope
-        // directories and root scripts — and reads package configs lazily per
-        // package. It never captures hash-relevant contracts: those reach the
-        // engine from the graph passed to task planning, which by then is
-        // authoritative for every scope the run consults.
         let turbo_json_loader = {
             let _span = tracing::info_span!("turbo_json_loader_setup").entered();
             if task_access_enabled {
@@ -1075,9 +878,7 @@ impl RunBuilder {
                 TurboJsonLoader::single_package(reader, root_turbo_json_path.clone(), root_scripts)
             } else if self.root_config.is_none()
                 && !root_turbo_json_path.exists()
-                &&
-            // Infer a turbo.json if allowing no turbo.json is explicitly allowed or if MFE configs are discovered
-            (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some())
+                && (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some())
             {
                 let package_scripts = pkg_dep_graph
                     .package_task_contexts()
@@ -1125,7 +926,6 @@ impl RunBuilder {
         Ok((turbo_json_loader, task_access_enabled))
     }
 
-    /// Scopes the untracked-file scan to the final engine and validates it.
     fn finalize_engine(
         &self,
         planned: &PlannedTasks,
@@ -1141,11 +941,6 @@ impl RunBuilder {
             filter_mode,
             ..
         } = planned;
-        // The engine is final: every task the run will hash is known. Send
-        // the untracked scan its scope. Provably package-local runs walk
-        // only the participating packages' directories (plus the root
-        // package's internal dependencies); everything else keeps today's
-        // whole-repo scan.
         if let Some(scope_tx) = untracked_scan_scope_tx {
             let scoped_prefixes = Self::untracked_scan_prefixes(
                 &self.repo_root,
@@ -1164,13 +959,9 @@ impl RunBuilder {
                     tracing::debug!("untracked-file scan scope: whole repo (not provably scoped)")
                 }
             }
-            // A send failure means the scan task is already gone; there is
-            // nothing left to decide.
             let _ = scope_tx.send(scoped_prefixes);
         }
 
-        // Validate after all filtering so the persistent task count reflects
-        // the actual tasks that will execute, not the full pre-filter engine.
         if !self.opts.run_opts.parallel && self.should_validate_engine {
             engine
                 .validate(
@@ -1185,8 +976,6 @@ impl RunBuilder {
         Ok(())
     }
 
-    /// Discover the repository and validate configuration shared by every
-    /// command, whether or not it opens a full run session.
     async fn discover_resolved(
         mut self,
         telemetry: &CommandEventBuilder,
@@ -1573,11 +1362,6 @@ impl RunBuilder {
     }
 }
 
-/// Report a discovery failure on the run event stream without a session.
-///
-/// The run's telemetry event carries the error directly, as it did before the
-/// stream existed; the sink is attached only for this event so nothing else
-/// can observe it twice.
 fn emit_discovery_error(
     run_telemetry: &turborepo_telemetry::events::generic::GenericEventBuilder,
     error: TrackedErrors,
@@ -1593,15 +1377,6 @@ fn emit_discovery_error(
     });
 }
 
-/// Whether every file this task hashes stays inside its package directory.
-///
-/// `$TURBO_ROOT$` references are rewritten to `..`-relative globs before
-/// reaching the engine, so any `..` path segment (or a surviving
-/// `$TURBO_ROOT$` token) marks an input that escapes the package. Exclusion
-/// globs only remove files, and dependency-output globs hash freshly
-/// produced outputs without the repo index, so neither is checked. JIT
-/// globs are hashed through the repo index at visitation time and must obey
-/// the same rule as eager globs.
 fn task_inputs_are_package_local(inputs: &TaskInputs) -> bool {
     inputs
         .all_globs()
@@ -1610,8 +1385,6 @@ fn task_inputs_are_package_local(inputs: &TaskInputs) -> bool {
         .all(|glob| !glob_escapes_package(glob))
 }
 
-/// Whether an input glob, interpreted relative to the task's package
-/// directory, can match files outside that directory.
 fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
 }
@@ -1805,18 +1578,15 @@ mod untracked_scoping_tests {
 
     #[test]
     fn default_and_package_relative_inputs_are_package_local() {
-        // A task with no `inputs` hashes everything under the package.
         assert!(task_inputs_are_package_local(&TaskInputs::default()));
         assert!(task_inputs_are_package_local(&inputs(&[
             "src/**",
             "README.md"
         ])));
-        // Exclusions only remove files.
         assert!(task_inputs_are_package_local(&inputs(&[
             "src/**", "!dist/**"
         ])));
         assert!(task_inputs_are_package_local(&inputs(&["!../../dist/**"])));
-        // Literal names containing dots are not parent references.
         assert!(task_inputs_are_package_local(&inputs(&[
             "a..b.txt",
             "v1.0.0.txt"
@@ -1825,11 +1595,9 @@ mod untracked_scoping_tests {
 
     #[test]
     fn escaping_inputs_are_not_package_local() {
-        // `$TURBO_ROOT$` is rewritten to `..`-relative paths in the engine.
         assert!(!task_inputs_are_package_local(&inputs(&[
             "../../config.json"
         ])));
-        // Defensive: a surviving `$TURBO_ROOT$` token also escapes.
         assert!(!task_inputs_are_package_local(&inputs(&[
             "$TURBO_ROOT$/config.json"
         ])));
@@ -1936,8 +1704,6 @@ mod origins_match_tests {
     fn empty_javascript_workspace_preserves_multi_package_mode() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
-        // An unnamed JavaScript root with no discovered packages still has a
-        // root execution scope, but does not imply single-package mode.
         let graph = package_graph_with_dependencies(&repo_root, &[]);
         assert_eq!(
             graph
@@ -1952,8 +1718,6 @@ mod origins_match_tests {
         assert!(!single_package);
         assert!(resolved_single_package(true, &graph));
 
-        // A qualified root task is valid workspace configuration but rejected
-        // by the single-package loader. Assert the actual loader semantics.
         std::fs::write(
             repo_root.join_component("turbo.json"),
             r#"{"tasks":{"//#build":{}}}"#,
@@ -2759,8 +2523,6 @@ mod origins_match_tests {
     fn task_level_affected_filter_matches_root_inputs_without_globalizing_package_json() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
-        // A lockfile that parses keeps external resolution exact, so the root
-        // manifest is not a global-hash fallback.
         std::fs::write(
             repo_root.join_component("package-lock.json"),
             r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
@@ -2813,7 +2575,6 @@ mod origins_match_tests {
     fn scoped_preload_packages_follows_topological_dependency_closure() {
         let temp_folder = tempfile::TempDir::new().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp_folder.path()).unwrap();
-        // a -> b -> c and d -> b
         let graph = package_graph_with_dependencies(&root, &[("a", "b"), ("b", "c"), ("d", "b")]);
 
         let closure = |seeds: &[&str]| {
@@ -2824,9 +2585,7 @@ mod origins_match_tests {
 
         assert_eq!(closure(&["a"]), ["a", "b", "c"]);
         assert_eq!(closure(&["d"]), ["b", "c", "d"]);
-        // A dependency-free package preloads only itself.
         assert_eq!(closure(&["c"]), ["c"]);
-        // Multiple seeds are unioned and deduplicated.
         assert_eq!(closure(&["a", "d"]), ["a", "b", "c", "d"]);
     }
 
@@ -3050,8 +2809,6 @@ mod retained_workspace_tests {
     }
 }
 
-/// Generic lazy-loading decision tests. Selector classification is purely
-/// structural — no language is named, no toolchain is special-cased.
 #[cfg(test)]
 mod lazy_selector_tests {
     use turborepo_scope::TargetSelector;
@@ -3064,9 +2821,6 @@ mod lazy_selector_tests {
 
     #[test]
     fn package_level_selectors_do_not_require_a_complete_graph() {
-        // Exact names, name globs, directories, and negation resolve against
-        // inventory identities alone; the existing scope resolver handles
-        // them without edges.
         for patterns in [
             vec!["web"],
             vec!["@repo/*"],

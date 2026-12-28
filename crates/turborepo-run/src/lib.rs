@@ -152,8 +152,6 @@ impl PendingRepoIndex {
 pub(crate) struct RunServices {
     pub(crate) processes: ProcessManager,
     pub(crate) signal_handler: SignalHandler,
-    // CLI and watch pass this in; keep it alive for the duration of the run
-    // until query-server ownership and shutdown behavior are reviewed.
     #[allow(dead_code)]
     pub(crate) query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     pub(crate) shutdown_started_emitted: Arc<AtomicBool>,
@@ -165,31 +163,18 @@ pub struct Run {
     session: RunSession,
     remote_cache_status: RemoteCacheStatus,
     services: RunServices,
-    /// Whether the caller asked for a typed report of the finished run.
     report_requested: bool,
-    /// The report from the most recent visit, when one was requested.
     report: Arc<std::sync::Mutex<Option<SummaryReport>>>,
 }
 
-/// Task hashes keyed by task identity, as a dry-run summary reports them.
 type TaskHashes = HashMap<QueryTaskId, QueryTaskHash>;
 
-/// The pre-execution hash inputs for a run.
-///
-/// These are the expensive parts of hashing that do not depend on which tasks
-/// run or on their order: package file hashes, global file inputs, internal
-/// and external dependency hashes, and the global hash. Execution hands them
-/// to the scheduler; a query hashes tasks from them. Computing them once per
-/// run keeps both paths in agreement.
 pub(crate) struct RunHashInputs {
     package_inputs_hashes: PackageInputsHashes,
     external_deps_hashes: Option<HashMap<String, String>>,
-    /// Every global hash input, collected once for the whole run.
     global: GlobalInputs,
     global_hashes: GlobalHashes,
-    /// The environment tasks inherit from the global configuration.
     task_env: EnvironmentVariableMap,
-    /// Task hashes derived from the inputs above, computed on first request.
     task_hashes: OnceLock<Arc<TaskHashes>>,
 }
 
@@ -213,14 +198,11 @@ fn summary_config(run_opts: &opts::RunOpts) -> SummaryConfig {
 }
 
 impl RunHashInputs {
-    /// Hash and hash reason for every task in the run's Task Graph.
     fn task_hashes(&self, plan: &TaskPlan) -> Result<Arc<TaskHashes>, TaskHashError> {
         if let Some(task_hashes) = self.task_hashes.get() {
             return Ok(task_hashes.clone());
         }
         let task_hashes = Arc::new(self.calculate_task_hashes(plan)?);
-        // Racing first callers both compute the same hashes; the first result
-        // stored is kept.
         Ok(self.task_hashes.get_or_init(|| task_hashes).clone())
     }
 
@@ -247,8 +229,6 @@ impl RunHashInputs {
             global_env_mode,
         );
 
-        // Query reports the hashes a dry-run summary reports: a task whose
-        // hash waits for a dependency is deferred with its reason.
         let mut computed = turborepo_blocking::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
             hash_plan.compute(engine, &plan.run_telemetry, true)
@@ -283,14 +263,10 @@ impl RunHashInputs {
     }
 }
 
-// The join handle covers the render thread plus its sink-restoring
-// watchdog; render errors are logged there, not surfaced to the caller.
 type UIResult<T> = Result<Option<(T, JoinHandle<()>)>, Error>;
 
 type TuiResult = UIResult<TuiSender>;
 
-/// The cache endpoint shown in messages: scheme, host, and port only, or a
-/// placeholder when the URL cannot be parsed.
 fn sanitized_cache_endpoint(api_url: &str) -> String {
     let Ok(url) = url::Url::parse(api_url) else {
         return "<configured remote cache>".to_string();
@@ -375,8 +351,6 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
     }
 }
 
-/// The run summary's record of the global hash, made from the same inputs
-/// the run's cache key came from.
 fn summarize_global_hash<'a>(
     inputs: &'a GlobalInputs,
     env_at_execution_start: &'a EnvironmentVariableMap,
@@ -405,7 +379,6 @@ fn summarize_global_hash<'a>(
             .iter()
             .map(|(path, hash)| (path.clone(), hash.clone()))
             .collect(),
-        // This can be empty in single package mode
         hash_of_external_dependencies: inputs
             .root_external_dependencies_hash
             .as_deref()
@@ -466,9 +439,6 @@ impl Run {
         self.report.lock().ok().and_then(|slot| slot.clone())
     }
 
-    /// Emit run prelude through `turborepo_log`. In stream mode,
-    /// `TerminalSink` writes these to stdout; in TUI mode, `TuiSink`
-    /// captures them for the log panel.
     pub(crate) fn emit_run_prelude_logs(&self) {
         let pad = "   ";
         turborepo_log::info(
@@ -580,8 +550,6 @@ impl Run {
         &self.plan.workspace.root_turbo_json
     }
 
-    // Produces the transitive closure of the filtered packages,
-    // i.e. the packages relevant for this run.
     #[instrument(skip(self), ret)]
     pub fn get_relevant_packages(&self) -> HashSet<PackageName> {
         let packages: Vec<_> = self.plan.filtered_pkgs.iter().cloned().collect();
@@ -594,8 +562,6 @@ impl Run {
             .collect()
     }
 
-    // Produces a map of tasks to the packages where they're defined.
-    // Used to print a list of potential tasks to run. Obeys the `--filter` flag
     pub fn get_potential_tasks(&self) -> Result<BTreeMap<String, Vec<String>>, Error> {
         let mut tasks = BTreeMap::new();
         for context in self.pkg_dep_graph().package_task_contexts() {
@@ -603,8 +569,6 @@ impl Run {
             if !self.plan.filtered_pkgs.contains(name) {
                 continue;
             }
-            // Authored scripts and registered native tasks both come from the
-            // native-task catalog produced at repository construction.
             for native_task in context.native_tasks().tasks() {
                 if !native_task.participates() && !native_task.registered() {
                     continue;
@@ -669,7 +633,6 @@ impl Run {
         }
 
         let task_names = self.plan.engine.tasks_with_command(self.pkg_dep_graph());
-        // If there aren't any tasks to run, then shouldn't start the UI
         if task_names.is_empty() {
             return Ok(None);
         }
@@ -690,9 +653,6 @@ impl Run {
             terminal_sink,
         )?;
 
-        // The terminal UI owns the pane size, so every task's pseudoterminal
-        // starts at it. Reading it here keeps the size in one place instead of
-        // asking the UI again from the code that visits the graph.
         if let Some(pane_size) = sender
             .pane_size()
             .instrument(tracing::debug_span!("configure_pane_size"))
@@ -703,10 +663,6 @@ impl Run {
                 .set_pty_size(pane_size.rows, pane_size.cols);
         }
 
-        // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
-        // shutdown, render errors, and panics all drop the guard and restore
-        // streaming automatically. This task surfaces render errors and panics
-        // in tracing.
         let handle = tokio::spawn(async move {
             match handle.await {
                 Ok(Err(e)) => tracing::error!("error encountered rendering tui: {e}"),
@@ -725,9 +681,6 @@ impl Run {
         is_watch: bool,
         proxy_shutdown: Option<microfrontends_proxy::ProxyShutdown>,
     ) -> Result<i32, Error> {
-        // Dry runs start resolving the summary's SCM state (a git subprocess)
-        // during repo discovery. Hand it to the tracker so the summary
-        // doesn't spawn git after the scheduler finishes.
         let scm_state_prefetch = self
             .plan
             .scm_state_prefetch
@@ -759,8 +712,6 @@ impl Run {
         .with_report(self.report_requested);
 
         let run_opts = &self.plan.opts.run_opts;
-        // The task graph reads execution settings from a plain struct the run
-        // builds here, not from the CLI's option type.
         let exec = ExecConfig {
             pass_through_args: &run_opts.pass_through_args,
             tasks: &run_opts.tasks,
@@ -826,8 +777,6 @@ impl Run {
             .max()
             .unwrap_or(if errors.is_empty() { 0 } else { 1 });
 
-        // Task-scoped so sinks can attribute the failure to its task — e.g.
-        // the single-task stream filter drops errors from other tasks.
         for err in &errors {
             turborepo_log::error(
                 turborepo_log::Source::task(err.task_id()),
@@ -838,13 +787,6 @@ impl Run {
 
         self.cleanup_proxy(proxy_shutdown).await;
 
-        // When a proxy is present, the signal handler only stops processes on OS
-        // signal. For normal completion without user interruption, we need an
-        // explicit stop here.
-        //
-        // In watch mode, persistent tasks run as fire-and-forget background
-        // processes that outlive the visit() call. The watch coordinator
-        // manages their lifecycle via RunStopper, so we must not kill them here.
         if !is_watch {
             self.services.processes.stop().await;
         }
@@ -883,12 +825,6 @@ impl Run {
     }
 }
 
-/// Forward the terminal UI's pane size to a run's task processes.
-///
-/// The size the UI has already published is applied before this returns. A
-/// rerun reuses the UI without starting it again, so its tasks must not start
-/// at the whole terminal's size while the spawned task waits to be scheduled.
-/// Later changes are forwarded as they arrive.
 fn spawn_pty_resize_listener(
     processes: ProcessManager,
     mut pane_size_rx: tokio::sync::watch::Receiver<Option<tui::event::PaneSize>>,
@@ -1082,8 +1018,6 @@ impl turborepo_query_api::QueryRun for TaskPlan {
             .and_then(|config| config.tags.as_ref())
             .map(|tags| {
                 tags.iter()
-                    // Package tags retain JSON escapes from the config parser.
-                    // Decode once at the query access boundary.
                     .filter_map(|tag| {
                         turborepo_unescape::UnescapedString::from_escaped(tag.as_inner().clone())
                             .ok()
@@ -1224,11 +1158,7 @@ impl turborepo_query_api::QueryRun for TaskPlan {
             .map_err(|e| turborepo_query_api::AffectedPackagesError::Scm(Box::new(e)))?
         {
             Ok(files) => Ok(files),
-            Err(_invalid_range) => {
-                // If git range is invalid, return empty set — the affected packages
-                // computation will handle reporting all-packages-changed separately.
-                Ok(turborepo_types::TaskInputChanges::default())
-            }
+            Err(_invalid_range) => Ok(turborepo_types::TaskInputChanges::default()),
         }
     }
 
@@ -1522,10 +1452,6 @@ mod tests {
         );
     }
 
-    /// A rerun reuses the terminal UI without starting it again, so the size
-    /// the UI already published has to reach the run's process manager before a
-    /// task's process starts. This runtime is current-thread, so the spawned
-    /// listener cannot run before the child below reads the size.
     #[cfg(unix)]
     #[tokio::test]
     async fn pty_resize_listener_applies_the_pane_size_before_a_task_starts() {

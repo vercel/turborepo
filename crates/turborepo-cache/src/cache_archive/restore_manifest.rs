@@ -14,19 +14,10 @@ use crate::{ArchivePathRemap, format::generate_temp_path};
 
 const MANIFEST_VERSION: u32 = 2;
 
-/// Records the size, mtime, and mode of each file, every directory, and the
-/// target of each symlink in a cache archive's outputs, as they were on disk
-/// when the archive was saved or restored. Used to skip redundant writes on
-/// subsequent restores of the same hash, and to skip the restore entirely
-/// when every recorded entry still matches.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RestoreManifest {
     #[serde(default)]
     version: u32,
-    /// symlink path (relative to anchor) -> link target, in unix form, for
-    /// each entry in `files` with `is_symlink` set. Readers that predate
-    /// symlink entries see those as empty files that never match, so they
-    /// never treat a symlink as unchanged.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     link_targets: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -39,8 +30,6 @@ pub(crate) struct RestoreManifest {
     pub order: Vec<String>,
 }
 
-/// Returned by [`RestoreManifest::read_at_most`] for a manifest over the
-/// caller's size limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ManifestTooLarge;
 
@@ -73,8 +62,6 @@ impl RestoreManifest {
         Self::default()
     }
 
-    /// Records every entry in `paths` (relative to `anchor`) as it currently
-    /// is on disk: regular files, directories, and symlinks.
     #[cfg(test)]
     pub(crate) fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
         let mut manifest = Self::new();
@@ -97,10 +84,6 @@ impl RestoreManifest {
         manifest
     }
 
-    /// Check if a file on disk matches the manifest entry.
-    /// Returns true only if the file exists and has the expected size,
-    /// mtime, and permissions matching what we recorded when we last
-    /// wrote it.
     pub(crate) fn file_matches(&self, path: &str, disk_path: &AbsoluteSystemPath) -> bool {
         let Some(expected) = self.files.get(path) else {
             return false;
@@ -151,7 +134,6 @@ impl RestoreManifest {
         duration.as_nanos() as i128 == expected.mtime_nanos
     }
 
-    /// Record a file that was just written to disk.
     pub(crate) fn record_file(
         &mut self,
         path: String,
@@ -160,8 +142,6 @@ impl RestoreManifest {
         self.record_file_metadata(path, &disk_path.symlink_metadata()?)
     }
 
-    /// Record a file that was just written to disk, using metadata already
-    /// obtained for it (e.g. from the open file handle after the last write).
     pub(crate) fn record_file_metadata(
         &mut self,
         path: String,
@@ -200,7 +180,6 @@ impl RestoreManifest {
         Ok(())
     }
 
-    /// Record a directory entry in the manifest.
     pub(crate) fn record_dir(&mut self, path: String) {
         self.order.push(path.clone());
         self.files.insert(
@@ -215,7 +194,6 @@ impl RestoreManifest {
         );
     }
 
-    /// Record a symlink entry and its target in the manifest.
     pub(crate) fn record_symlink(&mut self, path: String, target: &str) {
         self.link_targets
             .insert(path.clone(), target.into_unix().into_string());
@@ -236,11 +214,6 @@ impl RestoreManifest {
         self.applied_remaps.insert(archive_unix, disk_unix);
     }
 
-    /// Check every file in the manifest against disk. If ALL match,
-    /// return the list of file paths (suitable for returning from fetch
-    /// without opening the tar). Returns None if any file is stale, if
-    /// the manifest predates recording every kind of entry, or if its
-    /// recorded remaps do not match `remap`.
     pub(crate) fn validate_all(
         &self,
         anchor: &AbsoluteSystemPath,
@@ -262,9 +235,6 @@ impl RestoreManifest {
                 return None;
             }
         }
-        // Use the order vec when present so the returned list matches
-        // the original archive order. Fall back to HashMap keys for
-        // manifests written before order tracking was added.
         let keys: Vec<&str> = if self.order.len() == self.files.len() {
             self.order.iter().map(|s| s.as_str()).collect()
         } else {
@@ -295,15 +265,10 @@ impl RestoreManifest {
         serde_json::from_str(&contents).ok()
     }
 
-    /// Like [`Self::read`], but returns `Err(ManifestTooLarge)` without
-    /// reading the file when it is larger than `max_bytes`.
     pub(crate) fn read_at_most(
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
-        // The manifest comes from the checkout: it is opened as a regular file
-        // and read one byte past the limit, so a link to a stream is refused and
-        // a file that keeps growing is too large instead of read in full.
         let Ok(file) = turbopath::open_regular_file(path.as_path()) else {
             return Ok(None);
         };
@@ -319,9 +284,6 @@ impl RestoreManifest {
     }
 
     pub(crate) fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
-        // A restored archive can leave a link in the cache directory, naming
-        // Git metadata as its target. A fresh name, created exclusively, is
-        // what keeps this write off that link.
         let tmp_path = generate_temp_path(path);
         let file = std::fs::OpenOptions::new()
             .write(true)

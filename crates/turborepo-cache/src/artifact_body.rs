@@ -62,28 +62,12 @@ impl Artifact {
     }
 }
 
-/// Artifacts smaller than this are kept in memory during transfers. Larger
-/// ones roll over to an anonymous temporary file (unlinked on creation where
-/// the platform supports it) so retained payload memory stays bounded no
-/// matter how large the compressed artifact is.
 pub(crate) const ARTIFACT_MEMORY_THRESHOLD: usize = 8 * 1024 * 1024;
 
-/// 256 KB chunk size for reading/writing artifact bodies. Larger chunks
-/// reduce per-chunk overhead (mutex locks in UploadProgress, hyper body
-/// framing) which improves throughput for large artifacts compared to small
-/// buffers.
 pub(crate) const ARTIFACT_CHUNK_BYTES: usize = 256 * 1024;
 
-/// The compressed artifact body, either in memory (small) or spooled to an
-/// anonymous temporary file (large). A single built archive can be shared by
-/// the local filesystem cache and the remote cache so identical bytes are
-/// installed, signed, and uploaded exactly once.
 pub(crate) enum ArtifactBody {
-    /// Small artifact held in memory; retries are a cheap `Bytes` refcount
-    /// bump.
     InMemory(bytes::Bytes),
-    /// Large artifact spooled to an anonymous temporary file; consumers read
-    /// it back from the start through fresh handles in bounded chunks.
     OnDisk(std::fs::File),
 }
 
@@ -128,12 +112,9 @@ impl ArtifactBody {
         ))
     }
 
-    /// Converts a spooled artifact into its shared representation, keeping
-    /// small artifacts in memory and large ones on disk.
     pub(crate) fn from_spool(mut spool: tempfile::SpooledTempFile) -> std::io::Result<Self> {
         if spool.is_rolled() {
             let mut file = spool.into_file()?;
-            // Rewind so the first consumer reads from the start.
             file.seek(SeekFrom::Start(0))?;
             Ok(ArtifactBody::OnDisk(file))
         } else {
@@ -172,12 +153,6 @@ impl ArtifactBody {
         }
     }
 
-    /// A fresh reader positioned at the start of the archive, independent of
-    /// every other reader, so several consumers can read at once. Readers are
-    /// cheap: a `Bytes` refcount bump in memory or a `dup` of the spool file
-    /// on disk, read with positional reads at the reader's own offset. The
-    /// on-disk variant is buffered so consumers issuing small reads (like
-    /// tar header parsing) do not turn into per-block syscalls.
     pub(crate) fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
         match self {
             ArtifactBody::InMemory(bytes) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
@@ -188,15 +163,11 @@ impl ArtifactBody {
         }
     }
 
-    /// Copies the complete archive bytes to `writer`, reading from the start
-    /// in bounded chunks regardless of where previous consumers stopped.
     pub(crate) fn copy_to(&self, mut writer: impl Write) -> std::io::Result<()> {
         std::io::copy(&mut self.reader()?, &mut writer)?;
         Ok(())
     }
 
-    /// A fresh bounded stream over the archive bytes, so every upload attempt
-    /// sends byte-identical content.
     pub(crate) fn stream(&self) -> turborepo_api_client::Result<UploadStream> {
         match self {
             ArtifactBody::InMemory(bytes) => Ok(Box::pin(chunked_byte_stream(
@@ -204,9 +175,6 @@ impl ArtifactBody {
                 ARTIFACT_CHUNK_BYTES,
             ))),
             ArtifactBody::OnDisk(file) => {
-                // Positional reads keep every upload attempt independent of
-                // other readers, like the local cache install that runs at
-                // the same time.
                 let reader = PositionalReader::new(file).map_err(|source| {
                     turborepo_api_client::Error::ReadError {
                         operation: "stream",
@@ -237,9 +205,6 @@ impl ArtifactBody {
     }
 }
 
-/// Reads a file from its own offset with positional reads. Duplicated file
-/// handles share one OS file position, so readers that seek and read would
-/// interfere when they run at the same time; these don't.
 struct PositionalReader {
     file: std::fs::File,
     offset: u64,
@@ -282,9 +247,6 @@ fn read_at(mut file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Re
     file.read(buf)
 }
 
-/// Yields zero-copy `Bytes` slices of `chunk_size` from an already-in-memory
-/// buffer. Each `.slice()` call is O(1) -- it bumps the `Bytes` refcount
-/// rather than copying data.
 fn chunked_byte_stream(
     buf: bytes::Bytes,
     chunk_size: usize,
@@ -309,7 +271,6 @@ mod tests {
 
     use super::*;
 
-    /// Archives `files` with the single-pass writer, for comparison.
     fn single_pass_archive(
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
@@ -330,8 +291,6 @@ mod tests {
         let dist = anchor.join_component("dist");
         dist.create_dir_all()?;
 
-        // Compressible output: compressed on a worker thread, small enough
-        // compressed to stay in memory.
         let text: String = (0..300_000)
             .map(|line| format!("export const value_{line} = {};\n", line * 31 % 977))
             .collect();
@@ -348,7 +307,6 @@ mod tests {
         body.reader()?.read_to_end(&mut built)?;
         assert!(built == single_pass_archive(&anchor, &files)?);
 
-        // Incompressible output: large enough compressed to spill to disk.
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let noise: Vec<u8> = (0..ARTIFACT_MEMORY_THRESHOLD + (2 << 20))
             .map(|_| {
@@ -385,8 +343,6 @@ mod tests {
         let body = std::sync::Arc::new(ArtifactBody::from_spool(spool)?);
         assert!(matches!(*body, ArtifactBody::OnDisk(_)));
 
-        // Local installs copy the body on blocking threads while the upload
-        // streams it.
         let copies: Vec<_> = (0..3)
             .map(|_| {
                 let body = body.clone();
@@ -417,7 +373,6 @@ mod tests {
         let body = ArtifactBody::from_spool(spool)?;
         assert!(matches!(body, ArtifactBody::OnDisk(_)));
 
-        // The local cache consumes the body before the remote cache signs it.
         let mut local_archive = Vec::new();
         body.copy_to(&mut local_archive)?;
         assert_eq!(local_archive, bytes);

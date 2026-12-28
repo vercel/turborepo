@@ -1,7 +1,3 @@
-//! Generic lazy-loading tests: engine construction over a graph that still
-//! carries inventory-only scopes. The fake contributor uses only the open
-//! `ToolchainId` — no language is named.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -31,9 +27,6 @@ use turborepo_task_id::{TaskId, TaskName};
 use super::{MockLockfile, TestTurboJsonLoader, turbo_json};
 use crate::{BuilderError, EngineBuilder, MissingTaskError, TaskNode};
 
-/// A native contributor that is inventory-only until loaded: its inventory
-/// names one scope; full discovery contributes a real `check` command task.
-/// Open toolchain id — no language is named.
 struct LazyNativeContributor {
     repo_root: AbsoluteSystemPathBuf,
     full_calls: Arc<AtomicUsize>,
@@ -101,8 +94,6 @@ impl RepositoryContributor for LazyNativeContributor {
     }
 }
 
-/// A package.json scope with an explicitly contributed cross-language edge.
-/// Loading this contributor must not load the target's native task catalogue.
 struct DeclaredDependencyContributor {
     repo_root: AbsoluteSystemPathBuf,
     name: &'static str,
@@ -292,8 +283,6 @@ fn current_thread_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// The inventory graph: authoritative JavaScript (`root` + `web`) plus the
-/// native contributor's inventory-only scope.
 fn inventory_graph(
     repo_root: &AbsoluteSystemPathBuf,
     web: PackageJson,
@@ -448,9 +437,6 @@ fn dependency_outputs_validation_waits_for_demanded_task_owner() {
 fn topological_dependency_through_declared_native_dep_loads_real_metadata() {
     let repo = TempDir::new().unwrap();
     let repo_root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
-    // `web` has an explicit cross-language relationship, not an npm dependency
-    // on a native manifest. Load that relationship while leaving the target's
-    // catalogue inventory-only; `^check` must demand the real native metadata.
     let runtime = current_thread_runtime();
     let contributor = LazyNativeContributor::new(&repo_root);
     let full_calls = contributor.full_calls.clone();
@@ -503,8 +489,6 @@ fn topological_dependency_through_declared_native_dep_loads_real_metadata() {
         "the inventory pass must not create a guessed commandless native task"
     );
 
-    // Load the demanded owner and rebuild: the `^check` edge now resolves to
-    // the authoritative native task.
     let owners = HashSet::from([ToolchainId::new("lazy-native")]);
     let loaded = runtime.block_on(plan.load(&owners)).unwrap();
     assert_eq!(
@@ -589,9 +573,6 @@ async fn javascript_scoped_selections_do_not_load_native_contributors() {
         ),
     ]));
 
-    // CLI selection forms resolve to a JavaScript workspace and task before
-    // engine construction. Exercise those resolved cases at the planning seam:
-    // none may demand authoritative discovery from an unselected native owner.
     for (selection, task) in [
         ("package-name filter", "build"),
         ("directory filter", "build"),
@@ -616,8 +597,6 @@ async fn javascript_scoped_selections_do_not_load_native_contributors() {
         assert_eq!(python.full_calls(), 0, "{selection} loaded uv");
     }
 
-    // Prove the counters observe real authoritative loads rather than merely
-    // being disconnected from package-graph construction.
     plan.load(&native_owners).await.unwrap();
     assert_eq!(go.full_calls(), 1);
     assert_eq!(cargo.full_calls(), 1);
@@ -632,10 +611,6 @@ fn whole_workspace_enumeration_never_demands_unselected_owners() {
     let package_graph = inventory_graph(&repo_root, web_package_json(&[]), contributor);
     let loader = plain_loader();
 
-    // Repository-wide enumeration is given every loaded namespace; the
-    // inventory-only scope is excluded because package-level selection
-    // already loaded every scope the query named. Enumeration alone must
-    // not demand unrelated native owners.
     let (engine, demands) = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_workspaces(vec![PackageName::Root, PackageName::from("web")])
         .add_all_tasks()
@@ -671,10 +646,6 @@ fn normal_build_surfaces_unloaded_consultations_instead_of_ignoring_them() {
     );
 }
 
-/// A still-missing unqualified task whose repo-wide search reaches an
-/// inventory-only catalogue: the verdict is deferred to the owner's
-/// authoritative discovery, never guessed — and once loaded, a genuinely
-/// unknown task errors exactly as the eager baseline does.
 #[test]
 fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
     let repo = TempDir::new().unwrap();
@@ -699,9 +670,6 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
         .into_parts();
     let loader = plain_loader();
 
-    // First pass: `doesnotexist` is defined by no loaded scope or config
-    // chain, and the native catalogue is unread. The pass defers the verdict
-    // by demanding the owner instead of guessing either way.
     let (_engine, demands) = web_build_builder(&repo_root, &graph, &loader, "doesnotexist")
         .build_with_unloaded_demands()
         .unwrap();
@@ -711,8 +679,6 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
         "the repo-wide search reaches the native catalogue and defers to it"
     );
 
-    // Load and re-probe: the native catalogue does not define the task, so
-    // the baseline missing-task diagnostic fires with the exact name.
     let owners = HashSet::from([ToolchainId::new("lazy-native")]);
     let loaded = runtime.block_on(plan.load(&owners)).unwrap();
     let error = web_build_builder(&repo_root, &loaded, &loader, "doesnotexist")
@@ -727,11 +693,6 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
     assert_eq!(full_calls.load(Ordering::SeqCst), 1);
 }
 
-/// An unqualified task that only the native catalogue defines, requested for
-/// a selection that does not include the native scope: after the deferral
-/// loads the owner, the probe proves the task defined, so the run proceeds
-/// with zero tasks — exactly the eager baseline (the task exists, but no
-/// selected package has it).
 #[test]
 fn unqualified_task_defined_only_by_native_catalogue_settles_to_zero_tasks() {
     let repo = TempDir::new().unwrap();
@@ -779,9 +740,6 @@ fn unqualified_task_defined_only_by_native_catalogue_settles_to_zero_tasks() {
     assert_eq!(full_calls.load(Ordering::SeqCst), 1);
 }
 
-/// A qualified missing task names one scope; its verdict never depends on
-/// other scopes' catalogues, so it errors on the first pass and no native
-/// owner is ever invoked.
 #[test]
 fn qualified_missing_js_task_errors_without_loading_other_owners() {
     let repo = TempDir::new().unwrap();
@@ -809,13 +767,6 @@ fn qualified_missing_js_task_errors_without_loading_other_owners() {
     );
 }
 
-/// Strict task entrypoint selection asks, per requested task, whether any
-/// scope's catalogue participates in it (`command_task_entrypoints`). An
-/// inventory-only catalogue silently answers no, which would change the
-/// selected JavaScript orchestration versus the eager baseline — so the run
-/// treats the flag as a complete-graph catalogue query and loads every
-/// owner before selection. This pins those catalogue semantics with the
-/// generic fake.
 #[test]
 fn strict_entrypoint_catalogue_query_answers_only_from_loaded_owners() {
     let repo = TempDir::new().unwrap();
@@ -857,10 +808,6 @@ fn strict_entrypoint_catalogue_query_answers_only_from_loaded_owners() {
     );
 }
 
-/// The root's internal dependencies are file-hashed into every task, so the
-/// run's construction loop must settle their closure: an inventory-only
-/// member has unknown outgoing edges, and loading its owner can grow the
-/// closure further. This test pins the graph facts that drive that loading.
 #[test]
 fn root_internal_native_dependency_joins_the_closure_before_hashing() {
     let repo = TempDir::new().unwrap();
@@ -868,8 +815,6 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
     let runtime = current_thread_runtime();
     let contributor = LazyNativeContributor::new(&repo_root);
     let full_calls = contributor.full_calls.clone();
-    // Root npm dependencies target package.json scopes. An explicit relationship
-    // from that package can still put a native scope in the transitive closure.
     let root = PackageJson {
         dependencies: Some(
             [("bridge", "workspace:*")]
@@ -903,8 +848,6 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
         .unwrap();
     assert_eq!(full_calls.load(Ordering::SeqCst), 0);
 
-    // The root -> bridge -> native relationships put the inventory-only native
-    // scope in the closure whose directories the run hashes for every task.
     let closure = graph.root_internal_package_dependencies();
     assert!(
         closure
@@ -919,8 +862,6 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
          directory set, are unknown until its owner loads"
     );
 
-    // Loading the owner settles the closure member: no scope of the hashed
-    // closure remains inventory-only, so the hashed directory set is final.
     let owners = HashSet::from([ToolchainId::new("lazy-native")]);
     let loaded = runtime.block_on(plan.load(&owners)).unwrap();
     let closure = loaded.root_internal_package_dependencies();

@@ -205,8 +205,6 @@ fn actually_restore_symlink<'a>(
     Ok(processed_name)
 }
 
-// canonicalize_linkname determines (lexically) what the resolved path on the
-// system will be when linkname is restored verbatim.
 pub(crate) fn canonicalize_linkname(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,

@@ -248,8 +248,6 @@ fn assert_observation(case: &str, walker: &str, expected: Expected, actual: &Obs
     }
 }
 
-/// Records each walker's current answer over shared fixtures so a later
-/// migration has to decide which behavior to keep before an answer changes.
 #[test]
 fn test_extends_walkers_table() {
     let cases = vec![

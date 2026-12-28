@@ -1,11 +1,3 @@
-//! Task execution logic for Turborepo.
-//!
-//! This module contains the core task execution infrastructure, including:
-//! - `TaskExecutor`: Executes a single task with caching, output handling, and
-//!   error collection
-//! - Result types (`ExecOutcome`, `TaskOutcome`, `SuccessOutcome`,
-//!   `InternalError`)
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -29,9 +21,6 @@ use turborepo_types::{ContinueMode, StopExecution};
 
 use crate::TaskHook;
 
-/// Per-group mutexes for commands marked with a serial group (see
-/// [`Command::serial_group`]). At most one command per group runs at a time,
-/// process-wide.
 fn serial_group_lock(group: &str) -> Arc<tokio::sync::Mutex<()>> {
     static GROUPS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut groups = GROUPS
@@ -41,9 +30,6 @@ fn serial_group_lock(group: &str) -> Arc<tokio::sync::Mutex<()>> {
     groups.entry(group.to_string()).or_default().clone()
 }
 
-// Allow normal output draining to finish quietly before emitting one
-// diagnostic. This delay never stops draining or changes when a task is allowed
-// to finish.
 const OUTPUT_WAIT_STATUS_DELAY: Duration = Duration::from_secs(5);
 
 async fn wait_for_output<T>(
@@ -78,17 +64,10 @@ fn emit_output_wait_status(log: &turborepo_log::LogHandle, task_id: &str) {
 /// These are the signed i32 representations of the unsigned NT status codes.
 #[cfg(windows)]
 mod windows_oom {
-    /// STATUS_NO_MEMORY (0xC0000017) - insufficient memory to complete
-    /// operation
     pub(crate) const STATUS_NO_MEMORY: i32 = 0xC0000017_u32 as i32;
-    /// STATUS_STACK_OVERFLOW (0xC00000FD) - stack overflow, often
-    /// memory-related
     pub(crate) const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32;
-    /// STATUS_COMMITMENT_LIMIT (0xC000012D) - system committed memory limit
-    /// reached
     pub(crate) const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32;
 
-    /// Check if an exit code indicates an out-of-memory condition on Windows.
     pub(crate) fn is_oom_exit_code(code: i32) -> bool {
         matches!(
             code,
@@ -96,7 +75,6 @@ mod windows_oom {
         )
     }
 
-    /// Get a human-readable description of the Windows OOM exit code.
     pub(crate) fn oom_description(code: i32) -> &'static str {
         match code {
             STATUS_NO_MEMORY => "STATUS_NO_MEMORY: insufficient memory",
@@ -107,7 +85,6 @@ mod windows_oom {
     }
 }
 
-/// Get a description for an OOM-related exit code, if applicable.
 fn oom_description(code: i32) -> Option<&'static str> {
     #[cfg(windows)]
     {
@@ -126,10 +103,6 @@ fn oom_description(code: i32) -> Option<&'static str> {
         }
     }
 }
-
-// =============================================================================
-// Result Types
-// =============================================================================
 
 /// The outcome of task execution.
 #[derive(Debug)]
@@ -205,7 +178,6 @@ pub struct CacheRecord {
     pub expanded_outputs: Option<Vec<AnchoredSystemPathBuf>>,
 }
 
-// =============================================================================
 /// Executes a single task.
 ///
 /// This struct encapsulates all the logic for executing a task, including:
@@ -220,30 +192,24 @@ pub struct CacheRecord {
 /// [`TaskHook`] so automatic caching works without this crate depending on
 /// `turborepo-task-access`.
 pub struct TaskExecutor {
-    // Task identification
     pub task_id: TaskId<'static>,
     pub task_id_for_display: String,
     pub task_hash: String,
 
-    // Execution
     pub cmd: Command,
     pub execution_env: EnvironmentVariableMap,
     pub manager: ProcessManager,
     pub managed_environment: Option<Arc<dyn crate::ManagedEnvironment>>,
     pub takes_input: bool,
 
-    // Configuration
     pub continue_on_error: ContinueMode,
 
-    // Cache
     pub task_cache: TaskCache,
 
     pub task_hook: Arc<dyn TaskHook>,
 
-    // Platform env validation
     pub platform_env: PlatformEnv,
 
-    // Run-event handle; task failures are reported on it.
     pub run_events: RunEventSender,
 }
 
@@ -277,13 +243,8 @@ impl TaskExecutor {
             .await;
         let task_duration = task_start.elapsed();
 
-        // Flush any buffered output before reporting the terminal lifecycle
-        // event to sinks.
         task_handle.finish(task_result_for_outcome(&result));
 
-        // Report the stop result as early as possible after output is flushed.
-        // For cache hits, this unblocks dependent tasks before the tracker
-        // bookkeeping runs, shaving latency off the critical path.
         match &result {
             Ok(ExecOutcome::Success(_)) => on_result(Ok(())),
             Ok(ExecOutcome::Task { .. }) => {
@@ -297,10 +258,6 @@ impl TaskExecutor {
 
         let should_save = should_save_outputs_after_execute(&result);
 
-        // Tracker bookkeeping happens after the stop result so dependents can
-        // start while we update summaries, and before cache saving so the
-        // task's recorded end_time does not include waiting for Git state
-        // capture or cache writes.
         let execution = match &result {
             Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Some(tracker.cached().await),
             Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError)) => {
@@ -339,9 +296,6 @@ impl TaskExecutor {
             Err(e) => return Err(e),
         };
 
-        // Cache save runs after the stop result and summary timestamp so
-        // dependent tasks can start and recorded durations reflect task
-        // execution while we walk the filesystem and write to cache.
         if should_save
             && self
                 .task_hook
@@ -434,18 +388,11 @@ impl TaskExecutor {
             cmd.envs(cache.environment());
         }
 
-        // The task is only presented as running once its process is about
-        // to exist. Everything before this point — cache restore, waiting
-        // on the serial group — happens while the task is still pending,
-        // and cache hits finish without ever starting.
         task_handle.started(self.task_cache.output_logs());
 
-        // Recheck at the actual spawn boundary, after cache waits and serial
-        // group acquisition. Selection-time validation is not a lease.
         if let Some(tools) = &self.managed_environment {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
-        // Spawn the process
         let mut process =
             match self
                 .manager
@@ -504,9 +451,6 @@ impl TaskExecutor {
             None
         };
 
-        // Create output writer and pipe outputs.
-        // The stdout_writer is scoped so that TaskHandleWriter drops before
-        // the error handling section, which needs &mut task_handle for emit().
         let exit_status = {
             let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
             let mut stdout_writer = self.task_cache.output_writer(writer).inspect_err(|_| {
@@ -514,8 +458,6 @@ impl TaskExecutor {
             })?;
 
             let mut exit_observer = process.clone();
-            // Report through the run logger, not the task's grouped/cached output:
-            // otherwise a held-open task could hide its own waiting diagnostic.
             let log =
                 turborepo_log::log(turborepo_log::Source::turbo(turborepo_log::Subsystem::Run));
             let result = wait_for_output(
@@ -557,7 +499,6 @@ impl TaskExecutor {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
                     tracing::debug!("error reading logs: {e}");
                 }
-                // Check if this looks like an OOM-related exit code
                 let message = if let Some(oom_desc) = oom_description(code) {
                     format!(
                         "command {} was killed (exit code {}): {}, likely ran out of memory",
@@ -656,8 +597,6 @@ impl TaskExecutor {
         continue_on_error: ContinueMode,
         _message: &str,
     ) {
-        // In strict mode (Never), the run-level error summary already
-        // reports the failure — no need to duplicate it here.
         if matches!(
             continue_on_error,
             ContinueMode::Always | ContinueMode::DependenciesSuccessful
@@ -671,8 +610,6 @@ impl TaskExecutor {
     }
 }
 
-/// Cache I/O can await a remote fetch or another setup transaction. A hit is
-/// not success until the original managed selection is current after that wait.
 async fn validated_restore<F: std::future::Future>(
     restore: F,
     tools: Option<&dyn crate::ManagedEnvironment>,
@@ -775,7 +712,7 @@ mod tests {
             let path = directory.path().join("generation");
             std::fs::write(&path, b"selected generation").unwrap();
             let tools = FileGeneration(path.clone());
-            tools.revalidate().unwrap(); // Selection before the restore wait.
+            tools.revalidate().unwrap();
             let (started, waiting) = oneshot::channel();
             let (resume, resumed) = oneshot::channel();
             let restore = async {
@@ -842,7 +779,6 @@ mod tests {
         );
         tokio::pin!(wait);
         assert_pending(wait.as_mut()).await;
-        // A running task must not produce post-exit waiting diagnostics.
         tokio::time::advance(Duration::from_secs(10)).await;
         assert_pending(wait.as_mut()).await;
         assert!(collector.events().is_empty());
@@ -866,8 +802,6 @@ mod tests {
         );
         assert!(event.message().contains("docs#typecheck"));
         assert!(event.message().contains("stdout or stderr open"));
-        // Keeping output open longer must neither repeat the message nor end
-        // the wait. Completion still comes only from the output future.
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(10)).await;
             assert_pending(wait.as_mut()).await;
@@ -1470,7 +1404,6 @@ mod tests {
             .to_realpath()
             .unwrap();
 
-        // First run populates the local cache.
         let (first_async_cache, first_cache) = build_task_cache(
             &repo_root,
             "build",
@@ -1505,7 +1438,6 @@ mod tests {
         assert_eq!(cb_rx.await.unwrap(), Ok(()));
         first_async_cache.wait().await.unwrap();
 
-        // Second run hits the cache and must finish without ever emitting Started.
         let (_second_async_cache, second_cache) = build_task_cache(
             &repo_root,
             "build",
@@ -1888,9 +1820,6 @@ mod tests {
         assert!(output_pos < finished_pos);
     }
 
-    /// Regression test for #12393 and closed-sink stdin ownership: when sinks
-    /// decline stdin (stream mode or a disconnected terminal UI), the executor
-    /// keeps the returned handle alive so persistent children do not see EOF.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn execute_holds_returned_pty_stdin_open_when_sinks_decline() {

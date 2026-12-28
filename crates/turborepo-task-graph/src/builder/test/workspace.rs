@@ -384,5 +384,3 @@ fn test_workspace_config_dependency_resolution_and_cross_workspace_deps() {
         }
     );
 }
-
-// Test task-level extends: false to opt out of inherited tasks
