@@ -1,4 +1,4 @@
-use std::{any::Any, str::FromStr};
+use std::{any::Any, str::FromStr, sync::Arc};
 
 use semver::Version;
 use serde::Deserialize;
@@ -315,16 +315,30 @@ impl Yarn1Lockfile {
                 };
             }
         }
+        let mut shared_ids: std::collections::HashMap<String, Arc<str>> =
+            std::collections::HashMap::with_capacity(ids.len());
+        let ids: Vec<Arc<str>> = ids
+            .into_iter()
+            .map(|id| match shared_ids.get(&id) {
+                Some(shared) => Arc::clone(shared),
+                None => {
+                    let shared: Arc<str> = Arc::from(id.as_str());
+                    shared_ids.insert(id, Arc::clone(&shared));
+                    shared
+                }
+            })
+            .collect();
         let mut descriptors = std::collections::BTreeMap::new();
         for (i, key) in keys.iter().enumerate() {
             for descriptor in split_descriptors(key) {
-                descriptors.insert(descriptor, ids[i].clone());
+                descriptors.insert(descriptor, Arc::clone(&ids[i]));
             }
         }
         let mut packages = Vec::with_capacity(keys.len());
         for (i, key) in keys.iter().enumerate() {
             let entry = &self.inner[*key];
-            let mut pkg = ViewPackage::new(ids[i].clone(), names[i].clone(), entry.version.clone());
+            let mut pkg =
+                ViewPackage::new(ids[i].to_string(), names[i].clone(), entry.version.clone());
             pkg.integrity = entry.integrity.clone();
             pkg.resolution = entry.resolved.clone();
             for (section, kind) in [
@@ -333,7 +347,7 @@ impl Yarn1Lockfile {
             ] {
                 for (name, range) in section.iter().flatten() {
                     let target = match descriptors.get(&format!("{name}@{range}")) {
-                        Some(id) => ViewTarget::Package(id.clone()),
+                        Some(id) => ViewTarget::Package(id.to_string()),
                         None => ViewTarget::Unresolved(range.clone()),
                     };
                     pkg.dependencies.push(ViewEdge {
