@@ -13,7 +13,7 @@ concept = "Questions to git: changed files, old file contents, branch, and workt
 workspace = true
 
 [dependencies]
-bstr = "1.4.0"
+bstr = { version = "1.4.0", default-features = false, features = ["std"] }
 globwalk = { workspace = true }
 hex = { workspace = true }
 ignore = { workspace = true }
