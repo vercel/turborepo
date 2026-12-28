@@ -145,6 +145,10 @@ impl CompilerCache {
         Ok(server)
     }
 
+    fn socket(&self) -> PathBuf {
+        self.control.path().join("socket")
+    }
+
     pub fn environment(&self) -> Vec<(&'static str, OsString)> {
         let mut vars = vec![
             ("RUSTC_WRAPPER", self.binary.clone().into_os_string()),
@@ -152,10 +156,7 @@ impl CompilerCache {
                 "SCCACHE_CONF",
                 self.control.path().join("config").into_os_string(),
             ),
-            (
-                "SCCACHE_SERVER_UDS",
-                self.control.path().join("socket").into_os_string(),
-            ),
+            ("SCCACHE_SERVER_UDS", self.socket().into_os_string()),
             ("SCCACHE_BASEDIRS", self.basedirs.clone()),
             // Crates that embed these values via env! must rebuild after a move.
             (
@@ -193,7 +194,19 @@ impl CompilerCache {
     }
 
     pub fn finish(mut self, task: &mut TaskCache) {
-        let stopped = block_in_place(|| self.control("--stop-server")).unwrap_or(false);
+        let stopped = block_in_place(|| match self.control("--stop-server") {
+            Ok(true) => true,
+            // A long test can outlive the idle timeout. sccache leaves its
+            // socket behind, so check for a listener, not just the file.
+            #[cfg(unix)]
+            Ok(false) => std::os::unix::net::UnixStream::connect(self.socket()).is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                )
+            }),
+            _ => false,
+        });
         let seed = self.seed.take();
         if stopped {
             task.pending_state = seed;
@@ -252,4 +265,34 @@ fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
         )?);
     }
     Ok(files)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn failed_stop_preserves_entries_only_after_the_server_exits() {
+    use std::os::unix::net::UnixListener;
+
+    let repo = private_dir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path()).unwrap();
+    let mut task = crate::test::task_cache_for_outputs(&root, vec![]);
+    let entry = "a".repeat(64);
+    for running in [true, false] {
+        let key = format!("server-running-{running}");
+        let seed = task.load_seed(key.clone()).await.unwrap().unwrap();
+        fs::write(seed.directory.path().join(&entry), b"compiled").unwrap();
+        let cache = CompilerCache {
+            // Model --stop-server returning a nonzero status in both cases.
+            binary: "/usr/bin/false".into(),
+            basedirs: repo.path().into(),
+            control: private_dir().unwrap(),
+            seed: Some(seed),
+        };
+        let listener = UnixListener::bind(cache.socket()).unwrap();
+        let _live = running.then_some(listener);
+        cache.finish(&mut task);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let restored = task.load_seed(key).await.unwrap().unwrap();
+        assert_eq!(restored.directory.path().join(&entry).exists(), !running);
+    }
 }

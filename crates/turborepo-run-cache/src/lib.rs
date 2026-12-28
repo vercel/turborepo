@@ -1465,7 +1465,7 @@ mod test {
         ));
     }
 
-    fn task_cache_for_outputs(
+    pub(super) fn task_cache_for_outputs(
         repo_root: &AbsoluteSystemPathBuf,
         outputs: Vec<String>,
     ) -> TaskCache {
