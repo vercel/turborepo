@@ -43,7 +43,5 @@ http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
 tempfile = { workspace = true }
-# The client test exercises the certificate policy, so the test build asks for
-# `rustls-tls` and for the loopback chain that proves it.
 turborepo-http = { workspace = true, features = ["rustls-tls", "test-support"] }
 turborepo-vercel-api-mock = { workspace = true }

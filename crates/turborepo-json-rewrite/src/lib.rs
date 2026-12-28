@@ -58,11 +58,9 @@ pub fn set_path(
 ) -> Result<String, RewriteError> {
     let root = get_root(json_document_string)?;
 
-    // Find the token we'll be modifying and its path from the root.
     let current_path = &mut vec![];
     let (closest_path, closest_node) = get_closest_node(&root, path, current_path);
 
-    // Pull the token metadata off of the token.
     let (property_count, range): (usize, jsonc_parser::common::Range) = match closest_node {
         jsonc_parser::ast::Value::Object(literal) => (literal.properties.len(), literal.range),
         jsonc_parser::ast::Value::StringLit(literal) => (0, literal.range),
@@ -73,25 +71,17 @@ pub fn set_path(
     };
     let is_closest_node_obj = matches!(closest_node, jsonc_parser::ast::Value::Object(_));
 
-    // Figure out what we should be generating:
-    // - An object to be assigned to an existing member. ("object")
-    // - A member to add to an existing object. ("member")
     assert!(
         path.len() >= closest_path.len(),
         "closest path should never be greater than requested path"
     );
     let missing_path_elements = path.len() - closest_path.len();
     let generate_type: GenerateType = match missing_path_elements {
-        // We just replace the current node with the json_value
         0 => GenerateType::Object,
-        // We just need to add a member to the current object with json_value
         _ if is_closest_node_obj => GenerateType::Member,
-        // Closest node isn't an object and must be replaced
         _ => GenerateType::Object,
     };
 
-    // Identify the token replacement metadata: start, end, and possible trailing
-    // join character
     let (start, end, separator) = match generate_type {
         GenerateType::Object => {
             let start = range.start;
@@ -107,8 +97,6 @@ pub fn set_path(
         }
     };
 
-    // Generate the serialized JSON to insert into the document.
-    // We synthesize objects for missing path segments.
     let missing_path_segments = &path[closest_path.len()..];
     let computed_object = match (generate_type, missing_path_segments) {
         (_, []) => json_value.to_owned(),
@@ -118,7 +106,6 @@ pub fn set_path(
         }
     };
 
-    // Generate a new document!
     let mut output: String = json_document_string.to_owned();
     output.replace_range(start..end, &computed_object);
 
@@ -154,22 +141,17 @@ fn get_closest_node<'a>(
     target_path: &[&str],
     current_path: &'a mut Vec<&'a str>,
 ) -> (&'a Vec<&'a str>, &'a jsonc_parser::ast::Value<'a>) {
-    // No target_path? We've arrived.
     if target_path.is_empty() {
         return (current_path, current_node);
     }
 
     match current_node {
-        // Only objects can have key paths.
         jsonc_parser::ast::Value::Object(obj) => {
-            // Grab the last property (member) which matches the current target_path
-            // element.
             let object_property = obj.properties.iter().rev().find(|property| {
                 let current_property_name = property.name.as_str();
                 target_path[0] == current_property_name
             });
 
-            // See if we found a matching key. If so, recurse.
             match object_property {
                 Some(property) => {
                     let next_current_node = &property.value;
@@ -178,13 +160,11 @@ fn get_closest_node<'a>(
                     next_current_path.push(next_property_name);
                     let next_target_path = &target_path[1..];
 
-                    // Tail call!
                     get_closest_node(next_current_node, next_target_path, next_current_path)
                 }
                 None => (current_path, current_node),
             }
         }
-        // All other node types are complete.
         _ => (current_path, current_node),
     }
 }
@@ -232,22 +212,16 @@ pub fn unset_path(
 ) -> Result<Option<String>, RewriteError> {
     let root = get_root(json_document_string)?;
 
-    // The key path can appear multiple times. This a vec that contains each time it
-    // occurs.
     let path_ranges = find_all_paths(&root, path, match_case_sensitive);
 
     if path_ranges.is_empty() {
         return Ok(None);
     }
 
-    // We mutate this as we go.
     let mut output: String = json_document_string.to_owned();
 
-    // We could either join overlapping ranges, or just carry it over.
-    // This elects to carry it over.
     let mut last_start_position = None;
 
-    // We iterate in reverse since we're mutating the string.
     path_ranges.iter().rev().for_each(|range| {
         let end = match last_start_position {
             Some(last_start_position) => {
@@ -285,15 +259,11 @@ fn find_all_paths<'a>(
 ) -> Vec<Range> {
     let mut ranges: Vec<Range> = vec![];
 
-    // Early exit when it's impossible to have matching ranges.
     if target_path.is_empty() {
         return ranges;
     }
 
-    // We can only find paths on objects.
     if let jsonc_parser::ast::Value::Object(obj) = current_node {
-        // We need a reference to the previous and next property to identify if we're
-        // looking at the first or last node which need special handling.
         let mut properties_iterator = obj.properties.iter().peekable();
 
         let mut previous_property: Option<&jsonc_parser::ast::ObjectProp<'_>> = None;
@@ -307,32 +277,21 @@ fn find_all_paths<'a>(
             };
 
             if should_rewrite {
-                // target_path == 1? We've arrived at a node to remove.
                 if target_path.len() == 1 {
                     let next_property = properties_iterator.peek();
 
-                    // We calculate the range based off the adjacent nodes.
-                    // This is required to ensure that we capture things like commas.
-
-                    // If this property follows another property, remove starting from the end of
-                    // that property.
                     let start = if let Some(previous_property) = previous_property {
                         previous_property.range.end
                     } else {
                         property.range.start
                     };
 
-                    // If this property precedes another property, remove all the way to the start
-                    // of that property.
                     let end = if let Some(next_property) = next_property {
                         next_property.range.start
                     } else {
                         property.range.end
                     };
 
-                    // The comma will _always_ be in the range. If we're the first or last, we want
-                    // to remove it. If we are somewhere in the middle, we need
-                    // to insert a comma to replace the comma we ate.
                     let replacement_char = if previous_property.is_none() || next_property.is_none()
                     {
                         ""
@@ -346,7 +305,6 @@ fn find_all_paths<'a>(
                         replacement_char: replacement_char.to_owned(),
                     });
                 } else {
-                    // We must recurse.
                     let next_current_node = &property.value;
                     let next_target_path = &target_path[1..];
 
@@ -448,7 +406,6 @@ mod test {
         adjacent_nodes_trailing_comma: (
             r#"{ "before": {}, "tags": { "id": "one" }, "tags": { "id": "two" }, }"#,
             &["tags"],
-            // If it had a trailing comma to start, it may continue to have one.
             Some("{ \"before\": {}, }")
         ),
         parent_node: (

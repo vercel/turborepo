@@ -25,57 +25,45 @@ fn env_is_set(name: &str) -> bool {
 
 /// Detection heuristics in priority order, matching `@vercel/detect-agent`.
 fn detect() -> Option<&'static str> {
-    // 1. Explicit self-identification — highest priority.
     if let Ok(val) = env::var("AI_AGENT") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            // Leak the trimmed string so we can return a &'static str.
-            // This runs exactly once per process (OnceLock).
             return Some(Box::leak(trimmed.to_string().into_boxed_str()));
         }
     }
 
-    // 2. Cursor (editor integrated terminal)
     if env_is_set("CURSOR_TRACE_ID") {
         return Some("cursor");
     }
 
-    // 3. Cursor CLI agent mode
     if env_is_set("CURSOR_AGENT") {
         return Some("cursor-cli");
     }
 
-    // 4. Google Gemini CLI
     if env_is_set("GEMINI_CLI") {
         return Some("gemini");
     }
 
-    // 5. OpenAI Codex sandbox
     if env_is_set("CODEX_SANDBOX") {
         return Some("codex");
     }
 
-    // 6. Augment agent
     if env_is_set("AUGMENT_AGENT") {
         return Some("augment-cli");
     }
 
-    // 7. OpenCode
     if env_is_set("OPENCODE_CLIENT") || env_is_set("OPENCODE") {
         return Some("opencode");
     }
 
-    // 8. Claude Code (Anthropic) — two env var spellings
     if env_is_set("CLAUDECODE") || env_is_set("CLAUDE_CODE") {
         return Some("claude");
     }
 
-    // 9. Replit
     if env_is_set("REPL_ID") {
         return Some("replit");
     }
 
-    // 10. Devin — detected via filesystem marker
     if Path::new(DEVIN_LOCAL_PATH).exists() {
         return Some("devin");
     }

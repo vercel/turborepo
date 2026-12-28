@@ -255,8 +255,6 @@ pub struct LogoutOptions<T> {
     pub path: Option<AbsoluteSystemPathBuf>,
 }
 
-// Device-flow sessions live in Turbo's auth.json. We still fall back to the
-// legacy config.json slot for non-OAuth tokens and older persisted sessions.
 fn load_auth_tokens(paths: &AuthPaths) -> Result<crate::AuthTokens, Error> {
     let (tokens, _) = load_auth_tokens_with_logout_state(paths)?;
     Ok(tokens)
@@ -406,9 +404,6 @@ async fn exchange_legacy_auth_token(
 }
 
 fn can_refresh_token(auth_tokens: &crate::AuthTokens) -> bool {
-    // Recovery may run after the access token has been corrupted or rejected,
-    // so refreshability has to be derived from the stored refresh token rather
-    // than the access-token prefix.
     auth_tokens.refresh_token.is_some()
 }
 
@@ -677,7 +672,6 @@ mod tests {
     /// variables: the tests of one binary run as threads of one process.
     pub(super) static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-    // Mock the turborepo_dirs functions for testing
     fn create_mock_vercel_config_dir() -> AbsoluteSystemPathBuf {
         let tmp_dir = tempdir().expect("Failed to create temp dir");
         AbsoluteSystemPathBuf::try_from(tmp_dir.keep()).expect("Failed to create path")
@@ -1364,25 +1358,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_expired_token_with_refresh_token_is_refreshable() {
-        // This focuses on the local gating logic. The HTTP refresh itself is
-        // covered elsewhere.
-
         let vercel_config_dir = create_mock_vercel_config_dir();
         let current_time = current_unix_time_secs();
 
-        // Setup expired vca_ token with refresh token
         let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_expired_token_123",
             Some("refresh_token_456"),
-            Some(current_time - 3600), // Expired 1 hour ago
+            Some(current_time - 3600),
         );
 
-        // Read the auth tokens to verify the setup
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
-        // Any expired token with a refresh token should be refreshable, even if
-        // the access token itself is later corrupted.
         assert!(auth_tokens.is_expired());
         assert!(auth_tokens.refresh_token.is_some());
         assert!(can_refresh_token(&auth_tokens));
@@ -1394,22 +1381,17 @@ mod tests {
         let turbo_config_dir = create_mock_turbo_config_dir();
         let current_time = current_unix_time_secs();
 
-        // Setup expired non-vca token with refresh token
         let auth_path = setup_auth_file(
             &vercel_config_dir,
             "legacy_token_123",
             Some("refresh_token_456"),
-            Some(current_time - 3600), // Expired 1 hour ago
+            Some(current_time - 3600),
         );
 
-        // Setup fallback turbo config token
         setup_turbo_config_file(&turbo_config_dir, "turbo_fallback_token");
 
-        // Read the auth tokens to verify the setup
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
-        // Recovery should use the refresh token rather than relying on the
-        // current access-token prefix.
         assert!(auth_tokens.is_expired());
         assert!(
             !auth_tokens
@@ -1429,21 +1411,17 @@ mod tests {
         let turbo_config_dir = create_mock_turbo_config_dir();
         let current_time = current_unix_time_secs();
 
-        // Setup expired vca_ token WITHOUT refresh token
         let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_expired_token_123",
-            None,                      // No refresh token
-            Some(current_time - 3600), // Expired 1 hour ago
+            None,
+            Some(current_time - 3600),
         );
 
-        // Setup fallback turbo config token
         setup_turbo_config_file(&turbo_config_dir, "turbo_fallback_token");
 
-        // Read the auth tokens to verify the setup
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
-        // Verify the token is expired, has vca_ prefix, but no refresh token
         assert!(auth_tokens.is_expired());
         assert!(
             auth_tokens
@@ -1454,9 +1432,6 @@ mod tests {
                 .starts_with("vca_")
         );
         assert!(auth_tokens.refresh_token.is_none());
-
-        // Even vca_ tokens should fall back to turbo config if they don't have
-        // a refresh token
     }
 
     #[tokio::test]
@@ -1464,18 +1439,15 @@ mod tests {
         let vercel_config_dir = create_mock_vercel_config_dir();
         let current_time = current_unix_time_secs();
 
-        // Setup non-expired vca_ token
         let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_valid_token_123",
             Some("refresh_token_456"),
-            Some(current_time + 3600), // Expires 1 hour from now
+            Some(current_time + 3600),
         );
 
-        // Read the auth tokens to verify the setup
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
-        // Verify the token is NOT expired
         assert!(!auth_tokens.is_expired());
         assert!(
             auth_tokens
@@ -1485,9 +1457,6 @@ mod tests {
                 .expose()
                 .starts_with("vca_")
         );
-
-        // Non-expired tokens should be returned as-is without any refresh
-        // attempt
     }
 
     #[tokio::test]
@@ -1495,18 +1464,15 @@ mod tests {
         let vercel_config_dir = create_mock_vercel_config_dir();
         let current_time = current_unix_time_secs();
 
-        // Setup non-expired legacy token
         let auth_path = setup_auth_file(
             &vercel_config_dir,
             "legacy_token_123",
             Some("refresh_token_456"),
-            Some(current_time + 3600), // Expires 1 hour from now
+            Some(current_time + 3600),
         );
 
-        // Read the auth tokens to verify the setup
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
-        // Verify the token is NOT expired
         assert!(!auth_tokens.is_expired());
         assert!(
             !auth_tokens
@@ -1516,8 +1482,6 @@ mod tests {
                 .expose()
                 .starts_with("vca_")
         );
-
-        // Non-expired legacy tokens should be returned as-is
     }
 
     #[tokio::test]

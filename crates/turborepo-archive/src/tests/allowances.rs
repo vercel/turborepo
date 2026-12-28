@@ -45,7 +45,6 @@ fn tar_name_residue_is_ignored_only_when_allowed() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names, ["os.py"]);
-    // The name before the NUL is still checked.
     fails(with(renamed(r"pkg\os.py", "x"), RESIDUE), UnsafePath);
 }
 
@@ -113,7 +112,6 @@ fn linux_keeps_case_distinct_names_below_the_allowed_dir() {
         assert_eq!(fs::read(root.join(path)).unwrap(), bytes.as_bytes());
     }
     fails(with(terminfo(&[]), Allowances::default()), PathConflict);
-    // Links resolve to the exact spelling only.
     let alias = (
         "pkg/share/terminfo/E/alias",
         Kind::Symlink,
@@ -121,7 +119,6 @@ fn linux_keeps_case_distinct_names_below_the_allowed_dir() {
         "eterm",
     );
     fails(with(terminfo(&[alias]), TERMINFO), UnsafeLink);
-    // Exact duplicates, other spellings of the dir, and paths outside it.
     for names in [
         ["pkg/share/terminfo/e/x", "pkg/share/terminfo/e/x"],
         ["pkg/share/Terminfo/x", "pkg/share/terminfo/y"],
