@@ -263,9 +263,20 @@ pub(crate) fn tokenize_with_comments(
                         Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
                     );
                 i += 1;
+                let mut suffix_started = false;
+                let mut seen_exponent = false;
                 loop {
                     while i < n && is_ident_continue(src[i]) {
-                        let exponent = !radix && matches!(src[i], b'e' | b'E');
+                        let exponent = !radix
+                            && !suffix_started
+                            && !seen_exponent
+                            && matches!(src[i], b'e' | b'E');
+                        if src[i].is_ascii_alphabetic() && !exponent {
+                            suffix_started = true;
+                        }
+                        if exponent {
+                            seen_exponent = true;
+                        }
                         i += 1;
                         if exponent
                             && i + 1 < n
@@ -619,6 +630,9 @@ mod tests {
         assert_eq!(nums("1e+_2"), "1e+_2");
         assert_eq!(nums("1E-_2"), "1E-_2");
         assert_eq!(nums("1e+ _2"), "1e");
+        assert_eq!(nums("1usize+_alias"), "1usize");
+        assert_eq!(nums("1isize-_alias"), "1isize");
+        assert_eq!(nums("1e2f64"), "1e2f64");
     }
 
     #[test]
