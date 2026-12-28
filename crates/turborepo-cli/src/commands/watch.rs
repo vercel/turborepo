@@ -1,6 +1,3 @@
-use std::sync::Arc;
-
-use turborepo_query_api::QueryServer;
 use turborepo_shim::Handoff;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
@@ -16,7 +13,6 @@ pub(crate) struct Watch<'a> {
     pub execution_args: ExecutionArgs,
     pub experimental_write_cache: bool,
     pub args: &'a Args,
-    pub query_server: Option<Arc<dyn QueryServer>>,
     pub logger: &'a TurboSubscriber,
     pub handoff: &'a Handoff,
 }
@@ -48,7 +44,6 @@ impl CliCommand for Watch<'_> {
             select_managed,
             self.experimental_write_cache,
             event,
-            self.query_server,
             self.logger,
             verbosity,
             self.handoff.global_warning().map(str::to_owned),

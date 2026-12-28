@@ -8,7 +8,6 @@ use std::{
 use chrono::{DateTime, Local};
 use tracing::Instrument;
 use turbopath::AbsoluteSystemPath;
-use turborepo_cache::AsyncCache;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_query_api::TaskHashError;
@@ -52,8 +51,6 @@ pub struct TaskPlan {
     pub(crate) start_at: DateTime<Local>,
     pub(crate) observability_enabled: bool,
     pub(crate) report_requested: bool,
-    #[allow(dead_code)]
-    pub(crate) held_cache: Option<AsyncCache>,
 }
 
 impl TaskPlan {

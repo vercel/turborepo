@@ -152,8 +152,6 @@ impl PendingRepoIndex {
 pub(crate) struct RunServices {
     pub(crate) processes: ProcessManager,
     pub(crate) signal_handler: SignalHandler,
-    #[allow(dead_code)]
-    pub(crate) query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     pub(crate) shutdown_started_emitted: Arc<AtomicBool>,
 }
 

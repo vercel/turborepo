@@ -1393,7 +1393,7 @@ impl PackageGraph {
         domain: &crate::external_resolution::ExternalResolutionDomain,
         cache: &mut HashMap<ExternalResolutionDomainId, ResolutionFingerprint>,
     ) -> Option<ResolutionFingerprint> {
-        use xxhash_rust::xxh64::xxh64;
+        use xxhash_rust::xxh64::{Xxh64, xxh64};
 
         if domain.fallback_inputs().is_empty() {
             return None;
@@ -1402,19 +1402,19 @@ impl PackageGraph {
             return Some(fingerprint.clone());
         }
         let domain_root = self.repo_root().resolve(domain.root());
-        let mut combined = Vec::new();
+        let mut hasher = Xxh64::new(0);
         for input in domain.fallback_inputs() {
-            combined.extend_from_slice(input.as_str().as_bytes());
-            combined.push(0);
+            hasher.update(input.as_str().as_bytes());
+            hasher.update(&[0]);
             match std::fs::read(domain_root.resolve(input)) {
                 Ok(contents) => {
-                    combined.push(1);
-                    combined.extend_from_slice(&xxh64(&contents, 0).to_be_bytes());
+                    hasher.update(&[1]);
+                    hasher.update(&xxh64(&contents, 0).to_be_bytes());
                 }
-                Err(_) => combined.push(2),
+                Err(_) => hasher.update(&[2]),
             }
         }
-        let fingerprint = ResolutionFingerprint::new(format!("{:016x}", xxh64(&combined, 0)));
+        let fingerprint = ResolutionFingerprint::new(format!("{:016x}", hasher.digest()));
         cache.insert(domain.id().clone(), fingerprint.clone());
         Some(fingerprint)
     }
