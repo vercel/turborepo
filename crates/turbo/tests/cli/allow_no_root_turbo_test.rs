@@ -58,14 +58,12 @@ fn test_allow_no_turbo_json_caching_disabled() {
     )
     .unwrap();
 
-    // First run
     run_turbo_with_env(
         tempdir.path(),
         &["test", "--experimental-allow-no-turbo-json"],
         &[("MY_VAR", "foo")],
     );
 
-    // Second run should still bypass cache
     let output = run_turbo_with_env(
         tempdir.path(),
         &["test", "--experimental-allow-no-turbo-json"],

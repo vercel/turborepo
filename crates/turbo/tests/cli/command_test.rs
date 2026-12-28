@@ -20,7 +20,6 @@ fn test_no_args_prints_help() {
     let output = run_turbo(tempdir.path(), &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    // `arg_required_else_help` prints help to stderr (clap parity).
     assert!(
         stderr.contains("The build system that makes ship happen")
             && stderr.contains("Usage: turbo")
@@ -316,10 +315,6 @@ fn test_test_run_from_the_environment_refuses_setup() {
     );
 }
 
-/// Runs `turbo login --sso-team my-team` with a stored token, in a repository
-/// whose `turbo.json` points at a self-hosted Remote Cache that accepts that
-/// token for `my-team`, and returns what it printed. `remote_cache` holds any
-/// further `remoteCache` fields.
 fn self_hosted_sso_login(remote_cache: &str) -> String {
     let server = httpmock::MockServer::start();
     server.mock(|when, then| {
@@ -345,9 +340,6 @@ fn self_hosted_sso_login(remote_cache: &str) -> String {
         }));
     });
 
-    // `loginUrl` is what makes this a self-hosted login. Setting it in
-    // `turbo.json` also means a rejected token ends in an error: a login URL
-    // from there is never opened in a browser.
     let url = server.base_url();
     let repo = tempfile::tempdir().unwrap();
     fs::write(

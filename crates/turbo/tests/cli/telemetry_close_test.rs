@@ -12,8 +12,6 @@ use serde_json::Value;
 use crate::common::docs_upstream::{CA_PATH, DocsUpstream};
 use crate::common::{setup, turbo_command};
 
-/// Variables that would let `maintain_agent_guidance` write a file into the
-/// fixture repository before the command runs.
 const AGENT_ENV: &[&str] = &[
     "AI_AGENT",
     "CURSOR_TRACE_ID",
@@ -35,9 +33,6 @@ struct TelemetryRun {
     events: Vec<Value>,
 }
 
-/// Runs `turbo` with standard telemetry enabled, a user config directory
-/// outside the repository, debug output of every flushed event, and a local
-/// proxy that accepts connections but never answers.
 fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> TelemetryRun {
     let proxy = TcpListener::bind("127.0.0.1:0").expect("bind telemetry proxy");
     proxy.set_nonblocking(true).expect("nonblocking proxy");

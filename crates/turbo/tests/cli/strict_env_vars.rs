@@ -4,8 +4,6 @@ use std::{fs, path::Path};
 
 use crate::common::{combined_output, replace_turbo_json, run_turbo, run_turbo_with_env, setup};
 
-/// Get all task hashes as a sorted string. When the global hash (including
-/// env mode) changes, all task hashes change.
 fn all_task_hashes(dir: &Path, extra_args: &[&str]) -> String {
     let mut args = vec!["run", "build", "--dry=json"];
     args.extend_from_slice(extra_args);
@@ -37,13 +35,10 @@ fn setup_strict_env() -> tempfile::TempDir {
     setup::setup_integration_test(tempdir.path(), "strict_env_vars", "npm@10.5.0", false).unwrap();
     // This fixture uses Node, not POSIX shell syntax. Use npm's native shell:
     // an unqualified `bash` on Windows can resolve to the WSL launcher instead
-    // of Git Bash. Changing the task script alone would still leave npm
-    // launching Bash through the shared setup's script-shell override.
+    // of Git Bash.
     fs::write(tempdir.path().join(".npmrc"), "update-notifier=false\n").unwrap();
     tempdir
 }
-
-// --- global-hash-strict.t ---
 
 #[test]
 fn test_global_hash_strict() {
@@ -51,21 +46,16 @@ fn test_global_hash_strict() {
 
     let baseline = all_task_hashes(tempdir.path(), &[]);
     let with_flag = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
-    // Default is already strict
     assert_eq!(baseline, with_flag);
 
-    // Empty passthrough config → same (empty array is no-op in strict mode)
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
     let empty_global = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
     assert_eq!(with_flag, empty_global);
 
-    // Add passthrough value → changes
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
     let with_global = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
     assert_ne!(empty_global, with_global);
 }
-
-// --- global-hash-loose.t ---
 
 #[test]
 fn test_global_hash_loose() {
@@ -73,43 +63,31 @@ fn test_global_hash_loose() {
 
     let baseline = all_task_hashes(tempdir.path(), &[]);
     let with_flag = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
-    // Loose differs from default strict
     assert_ne!(baseline, with_flag);
 
-    // Empty passthrough config → same as loose alone (loose doesn't care about
-    // config)
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
     let empty_global = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
     assert_eq!(with_flag, empty_global);
 
-    // Add passthrough value → still same (loose doesn't care)
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
     let with_global = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
     assert_eq!(with_flag, with_global);
 }
 
-// --- global-hash-infer.t ---
-
 #[test]
 fn test_global_hash_default_mode() {
-    // The default env mode is strict, so this test verifies config changes
-    // affect hashes under the default mode.
     let tempdir = setup_strict_env();
 
     let baseline = all_task_hashes(tempdir.path(), &[]);
 
-    // Empty passthrough → same (empty array is no-op)
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
     let empty_global = all_task_hashes(tempdir.path(), &[]);
     assert_eq!(baseline, empty_global);
 
-    // Add passthrough value → changes
     replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
     let with_global = all_task_hashes(tempdir.path(), &[]);
     assert_ne!(empty_global, with_global);
 }
-
-// --- usage-strict.t ---
 
 #[test]
 fn test_usage_strict() {
@@ -131,7 +109,6 @@ fn test_usage_strict() {
         "apps/my-app/out.txt"
     };
 
-    // Default config: no vars available in strict mode
     let output = run_turbo_with_env(
         tempdir.path(),
         &["build", "-vv", "--env-mode=strict"],
@@ -148,7 +125,6 @@ fn test_usage_strict() {
         "strict default: no vars should be available, got: {out}"
     );
 
-    // With all.json: declared vars available, others not
     replace_turbo_json(tempdir.path(), "strict_env_vars/all.json");
     let output = run_turbo_with_env(
         tempdir.path(),
@@ -170,8 +146,6 @@ fn test_usage_strict() {
     );
 }
 
-// --- usage-loose.t ---
-
 #[test]
 fn test_usage_loose() {
     let tempdir = setup_strict_env();
@@ -190,7 +164,6 @@ fn test_usage_loose() {
         "apps/my-app/out.txt"
     };
 
-    // Loose mode: all vars available
     let output = run_turbo_with_env(
         tempdir.path(),
         &["build", "-vv", "--env-mode=loose"],
@@ -203,7 +176,6 @@ fn test_usage_loose() {
         "loose: all vars should be available, got: {out}"
     );
 
-    // With all.json: still all vars available
     replace_turbo_json(tempdir.path(), "strict_env_vars/all.json");
     let output = run_turbo_with_env(
         tempdir.path(),
@@ -218,9 +190,6 @@ fn test_usage_loose() {
     );
 }
 
-// Fail fast if either npm's script shell or the task starts relying on Bash
-// again. Shadow every real Bash (including Windows' WSL launcher) with this
-// test executable, which rejects Bash's arguments instead of hanging.
 #[test]
 fn test_usage_does_not_require_bash() {
     let tempdir = setup_strict_env();
@@ -248,13 +217,10 @@ fn test_usage_does_not_require_bash() {
     }
 }
 
-// --- dry-json.t ---
-
 #[test]
 fn test_strict_env_dry_json() {
     let tempdir = setup_strict_env();
 
-    // Default: passthrough is null
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success());
     let json: serde_json::Value =
@@ -263,7 +229,6 @@ fn test_strict_env_dry_json() {
     assert!(env_vars["passthrough"].is_null());
     assert!(env_vars["globalPassthrough"].is_null());
 
-    // With all.json: passthrough is []
     replace_turbo_json(tempdir.path(), "strict_env_vars/all.json");
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success());

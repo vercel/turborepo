@@ -82,16 +82,12 @@ fn test_profile_generates_valid_trace() {
 
 #[test]
 fn test_profile_before_the_command_generates_the_same_trace() {
-    // A run flag may come before the command. Start-up reads the line the parse
-    // reads, so this placement still writes the profile.
     let (tempdir, _) = setup_and_run(&["--profile=leading.trace", "build"]);
     assert_valid_trace_and_markdown(tempdir.path(), "leading.trace");
 }
 
 #[test]
 fn test_profile_on_a_task_named_trace_generates_the_trace() {
-    // With the gate off, `turbo trace` is a task named trace. Start-up reads the
-    // line the parse reads, so the profile it was asked for still appears.
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
     let output = run_turbo_with_env(
@@ -109,9 +105,6 @@ fn test_profile_on_a_task_named_trace_generates_the_trace() {
 
 #[test]
 fn test_profile_on_the_configuration_question_generates_the_trace() {
-    // `turbo --concurrency=5 --profile=cfg.trace config` asks for the
-    // configuration the run would use. Start-up reads the line the parse reads,
-    // so the profile it was asked for still appears.
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
     let output = run_turbo(

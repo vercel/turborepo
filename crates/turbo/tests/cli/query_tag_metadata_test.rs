@@ -26,7 +26,6 @@ fn query_tags_decodes_escaped_package_and_task_labels_once() {
         (r"line\nlabel", "line\nlabel"),
         (r"caf\u00e9", "café"),
         (r"\uD83D\uDE80", "🚀"),
-        // A literal backslash followed by 'n' must not become a newline.
         (r"literal\\n", r"literal\n"),
     ];
     let raw_tags = cases
@@ -34,7 +33,6 @@ fn query_tags_decodes_escaped_package_and_task_labels_once() {
         .map(|(encoded, _)| format!("\"{encoded}\""))
         .collect::<Vec<_>>()
         .join(",");
-    // Preserve the JSON escape spellings to exercise the real config parser.
     std::fs::write(
         tempdir.path().join("packages/app/turbo.json"),
         format!(

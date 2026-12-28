@@ -16,10 +16,6 @@ fn test_new_package_in_lockfile_filter() {
     )
     .unwrap();
 
-    // Add the exact importer pnpm v7 would write, reusing the existing
-    // has-symbols resolution. This keeps the lockfile-filter regression
-    // deterministic without invoking pnpm or relying on a populated package
-    // store.
     let lockfile_path = tempdir.path().join("pnpm-lock.yaml");
     let lockfile = fs::read_to_string(&lockfile_path).unwrap();
     let mut lockfile_lines = lockfile.lines().map(str::to_owned).collect::<Vec<_>>();
@@ -63,8 +59,6 @@ fn test_new_package_in_lockfile_filter() {
         "pnpm lockfile importer must record the package specifier and resolution:\n{importer}"
     );
 
-    // --skip-infer ensures the smoke exercises the repository-built CLI rather
-    // than delegating to the fixture's declared local turbo dependency.
     let config_dir = tempfile::tempdir().unwrap();
     let output = turbo_command(tempdir.path())
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())

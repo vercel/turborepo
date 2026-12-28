@@ -38,11 +38,9 @@ fn test_dry_run_task_details() {
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Check my-app task details
     assert!(stdout.contains("my-app#build"));
     assert!(stdout.contains("echo building"));
 
-    // Check util task details
     assert!(stdout.contains("util#build"));
     assert!(stdout.contains("Env Vars"));
     assert!(stdout.contains("NODE_ENV"));
@@ -53,16 +51,12 @@ fn test_dry_run_env_var_not_in_output() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Set NODE_ENV and verify it doesn't leak into the output as "Environment
-    // Variables"
     let output = run_turbo_with_env(
         tempdir.path(),
         &["run", "build", "--dry", "--filter=util"],
         &[("NODE_ENV", "banana")],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // "Environment Variables" header should NOT appear in dry-run output for
-    // output
     assert!(
         !stdout.contains("Environment Variables"),
         "should not contain 'Environment Variables' header: {stdout}"
@@ -94,16 +88,12 @@ fn test_dry_json_plan_serializes_without_execution_output() {
 
 #[test]
 fn test_dry_run_cache_hit_after_real_run() {
-    // Regression test for https://github.com/vercel/turborepo/issues/9044
-    // After a real run populates the cache, --dry=json should report HIT.
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // First: real run to populate cache
     let output = run_turbo(tempdir.path(), &["run", "build"]);
     assert!(output.status.success(), "real run should succeed");
 
-    // Second: dry run should see cache hits
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success(), "dry run should succeed");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -114,7 +104,6 @@ fn test_dry_run_cache_hit_after_real_run() {
     for task in tasks {
         let task_id = task["taskId"].as_str().unwrap_or("<unknown>");
         let command = task["command"].as_str().unwrap_or("");
-        // Skip tasks that don't have a real command (transit nodes, etc.)
         if command == "<NONEXISTENT>" {
             continue;
         }
@@ -128,12 +117,9 @@ fn test_dry_run_cache_hit_after_real_run() {
 
 #[test]
 fn test_dry_run_respects_cache_false() {
-    // When a task has cache:false, --dry=json should report MISS,
-    // matching what a normal run would do (cache bypass).
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Replace turbo.json with a config that disables caching for build
     std::fs::write(
         tempdir.path().join("turbo.json"),
         r#"{
@@ -151,11 +137,9 @@ fn test_dry_run_respects_cache_false() {
         &["commit", "-am", "disable cache", "--quiet"],
     );
 
-    // Real run (cache won't be written since cache:false)
     let output = run_turbo(tempdir.path(), &["run", "build"]);
     assert!(output.status.success());
 
-    // Dry run should also report MISS since caching is disabled
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);

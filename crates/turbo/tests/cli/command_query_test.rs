@@ -47,7 +47,6 @@ fn assert_single_package_affected_tasks(affected_using_task_inputs: bool) {
         &["-c", "commit.gpgsign=false", "commit", "-qm", "Initial"],
     );
 
-    // Single-package tasks must be discovered even with no changes.
     let output = run_turbo(
         dir,
         &[

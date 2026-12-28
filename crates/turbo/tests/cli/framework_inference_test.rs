@@ -73,7 +73,6 @@ fn test_env_exclusion_overrides_inference() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_framework(tempdir.path());
 
-    // Add env exclusion pattern to turbo.json
     let turbo_json = tempdir.path().join("turbo.json");
     let contents = fs::read_to_string(&turbo_json).unwrap();
     let mut json: serde_json::Value = serde_json::from_str(&contents).unwrap();
@@ -89,7 +88,6 @@ fn test_env_exclusion_overrides_inference() {
     let inferred = &result["tasks"][0]["environmentVariables"]["inferred"];
     assert_eq!(inferred, &serde_json::json!([]));
 
-    // Framework is still detected
     assert_eq!(result["tasks"][0]["framework"], "nextjs");
 }
 
@@ -98,7 +96,6 @@ fn test_global_env_exclusion_overrides_inference() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_framework(tempdir.path());
 
-    // Use globalEnv exclusion instead of task-level
     fs::write(
         tempdir.path().join("turbo.json"),
         r#"{
@@ -127,9 +124,6 @@ fn test_global_env_exclusion_keeps_task_env_in_hash() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_framework(tempdir.path());
 
-    // Opt out of inferred NEXT_PUBLIC_* globally, but declare one of them on
-    // the task. The task can read it through the builtin NEXT_* pass-through,
-    // so it has to stay in the hash.
     fs::write(
         tempdir.path().join("turbo.json"),
         r#"{

@@ -209,8 +209,6 @@ fn config_does_not_offer_api_overrides_as_credential_authorization() {
             (Some("https://vercel.com/api"), None),
             (None, Some(CLI_API)),
         ] {
-            // Use the normal entrypoint so shim inference runs before the
-            // command applies --api, just as it does for users.
             let mut cmd = crate::common::turbo_command(repo.path());
             cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
             if let Some(api) = cli_api {

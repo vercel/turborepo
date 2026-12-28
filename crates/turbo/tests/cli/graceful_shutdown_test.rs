@@ -33,9 +33,6 @@ mod unix {
     const START_TIMEOUT: Duration = Duration::from_secs(15);
     const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
     const MAX_PTY_OUTPUT_BYTES: usize = 256 * 1024;
-    /// Upper bound on how long a fixture process may run before it kills its
-    /// own process group. This is a hang backstop, not a pass condition: the
-    /// graceful tests still finish only after the release file is written.
     const FIXTURE_WATCHDOG_SECS: u64 = 60;
 
     struct ChildGuard {
@@ -51,10 +48,6 @@ mod unix {
             self.child.as_mut().expect("child guard consumed")
         }
 
-        /// Wait for a task to write its readiness marker, reporting turbo's
-        /// output if the run exits first or never gets there. Without this the
-        /// only signal is a bare marker-file timeout, which hides startup
-        /// failures such as an unusable package manager.
         fn wait_for_startup_marker(&mut self, path: &Path, timeout: Duration) {
             let start = Instant::now();
             loop {
@@ -67,7 +60,6 @@ mod unix {
                     .expect("failed waiting for child exit")
                     .is_some();
                 if exited {
-                    // The marker may have landed in the same tick turbo exited.
                     if path.exists() {
                         return;
                     }
@@ -88,7 +80,6 @@ mod unix {
             }
         }
 
-        /// Stop the run if it is still alive and return everything it wrote.
         fn collect_output(&mut self) -> String {
             let Some(mut child) = self.child.take() else {
                 return String::new();
@@ -113,9 +104,6 @@ mod unix {
                 .expect("failed waiting for child output")
         }
 
-        /// Assert turbo is still running. Used to prove the CLI waits for
-        /// in-flight task cleanup instead of exiting as soon as it forwards a
-        /// shutdown request.
         fn assert_still_running(&mut self) {
             let status = self
                 .child_mut()
@@ -128,8 +116,6 @@ mod unix {
         }
     }
 
-    /// Writes a blocked task's `release` file on drop so a failed assertion
-    /// cannot leave the task tree waiting forever.
     struct ReleaseGuard {
         path: PathBuf,
     }
@@ -188,8 +174,6 @@ mod unix {
             }
         }
 
-        /// Wait for a task to write its readiness marker, reporting the pty
-        /// transcript if turbo exits first or never gets there.
         fn wait_for_startup_marker(&mut self, path: &Path, timeout: Duration) {
             let start = Instant::now();
             loop {
@@ -204,7 +188,6 @@ mod unix {
                     .expect("failed waiting for pty child")
                     .is_some();
                 if exited {
-                    // The marker may have landed in the same tick turbo exited.
                     if path.exists() {
                         return;
                     }
@@ -280,7 +263,6 @@ mod unix {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            // Do not hang a failing test behind a descendant that kept the pty.
             if let Some(reader_thread) = self.reader_thread.take()
                 && reader_thread.is_finished()
             {
@@ -298,16 +280,6 @@ mod unix {
         }
     }
 
-    /// Stage the shutdown fixture with `script_name` wired up as `app-a`'s
-    /// persistent `dev` task.
-    ///
-    /// This deliberately uses a dedicated integration fixture rather than one
-    /// of the published examples: examples are version-bumped on their own
-    /// cadence, and a `packageManager` pin that outruns the Node.js version
-    /// this suite runs on takes every test here down with it. The fixture's pin
-    /// is owned by the test suite, and `turborepo-tests/integration/**` is a
-    /// declared input of the Rust test task, so changing it invalidates the
-    /// cached task.
     fn setup_shutdown_fixture(script_name: &str, script_contents: &str) -> (TempDir, PathBuf) {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let test_dir = tempdir.path().to_path_buf();
@@ -347,14 +319,6 @@ mod unix {
         (tempdir, test_dir)
     }
 
-    /// A task that only finishes its SIGINT cleanup once the test writes a
-    /// `release` file. The task owns its background descendant: on shutdown it
-    /// waits for the external `release`, signals the private
-    /// `descendant.release`, and reaps the child before reporting cleanup done.
-    /// The descendant ignores INT and TERM and only exits when released, so
-    /// cleanup is coordinated by the parent rather than by inherited signals.
-    /// Every loop carries a watchdog deadline and the parent advertises
-    /// readiness only after the descendant has published `descendant.ready`.
     fn blocked_cleanup_script(label: &str) -> String {
         format!(
             r#"#!/usr/bin/env bash
@@ -1096,13 +1060,8 @@ while true; do sleep 0.2 || true; done
         let task_child_pid = wait_for_pid_file(&child_pid_file, START_TIMEOUT);
         let mut task_guard = TaskTreeGuard::new(task_child_pid);
 
-        // SIGTERM goes to the native turbo PID. The supervisor turns this into
-        // a graceful SIGINT request to the task; this test asserts boundary
-        // behavior, not byte-for-byte forwarding of the incoming signal.
         send_signal(child.child_mut().id() as i32, Signal::SIGTERM);
 
-        // Reaching the task trap means turbo accepted the signal and asked the
-        // task to shut down.
         child.wait_for_startup_marker(&cleanup_started_file, START_TIMEOUT);
         child.assert_still_running();
 
@@ -1140,11 +1099,6 @@ while true; do sleep 0.2 || true; done
         task_guard.disarm();
     }
 
-    /// SIGHUP reaches turbo as a process-directed signal while its output pipes
-    /// stay open. This does not model a terminal physically disappearing: the
-    /// supervisor's stdout/stderr are redirected pipes, and a disappearing
-    /// terminal would not close them. It only exercises the supervisor's hangup
-    /// listener.
     #[test]
     fn native_turbo_sighup_waits_for_graceful_task_cleanup() {
         let (_tempdir, test_dir) =
@@ -1245,9 +1199,6 @@ done
         let turbo_pid = child.child_mut().id() as i32;
         send_signal(turbo_pid, Signal::SIGINT);
 
-        // The stubborn task acknowledges the graceful request but never exits,
-        // so turbo must still be waiting before a second signal arrives. Two OS
-        // signals here are two real signals, not assumed to be two key presses.
         child.wait_for_startup_marker(&cleanup_started_file, START_TIMEOUT);
         child.assert_still_running();
 
@@ -1280,9 +1231,6 @@ done
         task_guard.disarm();
     }
 
-    /// Direct native `turbo run` versus the installed npm package, whose
-    /// launcher resolves its platform binary like a real install rather than
-    /// the source wrapper plus `TURBO_BINARY_PATH` used above.
     mod packaged_parity {
         use std::os::unix::process::ExitStatusExt;
 
@@ -1302,12 +1250,7 @@ done
 
         #[derive(Clone, Copy, Debug)]
         enum Stop {
-            /// A Ctrl+C keypress, or without a terminal SIGINT to the
-            /// foreground process group: both reach the wrapper and native
-            /// turbo.
             CtrlC,
-            /// SIGTERM to the entrypoint PID only, as a process manager sends
-            /// it.
             Term,
             Hangup,
         }
@@ -1315,7 +1258,6 @@ done
         enum Run {
             Pipes(Option<CapturedProcess>),
             Pty {
-                // Declared first so a failure kills the group before the pty.
                 group: TaskTreeGuard,
                 child: PtyTurbo,
             },
@@ -1418,7 +1360,6 @@ done
 
             fn finish(mut self, timeout: Duration) -> Outcome {
                 let start = Instant::now();
-                // The pty path reports its own timeout with the transcript.
                 while matches!(self, Self::Pipes(_)) && !self.exited() {
                     if start.elapsed() > timeout {
                         self.fail(&format!("entrypoint did not exit within {timeout:?}"));
@@ -1463,9 +1404,6 @@ done
             }
         }
 
-        /// Every process below the entrypoint once the task is ready: the
-        /// wrapper's native child, the package manager, the task, and its
-        /// descendant. Guards kill the task groups if an assertion fails.
         struct Tree {
             pids: Vec<i32>,
             guards: Vec<TaskTreeGuard>,
@@ -1553,8 +1491,6 @@ done
             command
         }
 
-        /// Starts the blocked-cleanup task and returns once its descendant
-        /// runs.
         fn start_blocked(
             launcher: &ProcessLauncher,
             entry: Entrypoint,
@@ -1602,7 +1538,6 @@ process.exit(Number(process.env.PARITY_EXIT));
 "#,
                         )
                         .unwrap();
-                        // Invoke below the root so discovery, not cwd, finds it.
                         let mut cmd = command(&launcher, entry, &root);
                         cmd.current_dir(&app)
                             .args(["--env-mode=loose", "--"])
@@ -1696,8 +1631,6 @@ process.exit(Number(process.env.PARITY_EXIT));
             }
         }
 
-        /// A group SIGTERM or SIGHUP reaches native turbo directly and again
-        /// through the npm wrapper's forward. That must count as one request.
         #[test]
         fn group_directed_sigterm_and_sighup_wait_for_one_graceful_cleanup() {
             let launcher = ProcessLauncher::new();
@@ -1769,13 +1702,9 @@ process.exit(Number(process.env.PARITY_EXIT));
         fn second_stop_request_force_kills_without_orphans() {
             let launcher = ProcessLauncher::new();
             for terminal in [Terminal::Pipes, Terminal::Pty] {
-                // SIGTERM then SIGTERM is not a parity case: see
-                // `npm_wrapper_does_not_escalate_repeated_sigterm`.
                 for (first, second) in [(Stop::CtrlC, Stop::CtrlC), (Stop::CtrlC, Stop::Term)] {
                     for entry in ENTRIES {
                         eprintln!("case: {entry:?} {terminal:?} {first:?}+{second:?}");
-                        // Never released: the second request, not the timeout,
-                        // must end the run.
                         let (_tempdir, root, mut run, tree) =
                             start_blocked(&launcher, entry, terminal);
                         let app = root.join("apps/app-a");
@@ -1803,11 +1732,6 @@ process.exit(Number(process.env.PARITY_EXIT));
             }
         }
 
-        /// Escalation through the npm wrapper is not supported: the wrapper
-        /// forwards only the first SIGTERM to native turbo, so a second one
-        /// does not force kill. This pins that behavior so changing it
-        /// is deliberate, and checks the run still finishes its
-        /// graceful cleanup without orphans.
         #[test]
         fn npm_wrapper_does_not_escalate_repeated_sigterm() {
             let launcher = ProcessLauncher::new();

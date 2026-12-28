@@ -1,5 +1,3 @@
-//! Small PTY adapter for the black-box TUI tests. Ghostty stays on the test
-//! thread; the reader only transports bytes and never owns native render state.
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
@@ -188,7 +186,6 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
-        // Establish the Drop guard before any further fallible setup.
         let mut session = Self {
             terminal,
             render,
@@ -299,7 +296,6 @@ impl Session {
         loop {
             self.drain()?;
             if let Some(status) = self.child.try_wait()? {
-                // Let the reader deliver the final terminal-restoration bytes.
                 let drain_deadline = Instant::now() + Duration::from_millis(200);
                 while self
                     .reader
@@ -329,14 +325,11 @@ impl Session {
         let running = matches!(self.child.try_wait(), Ok(None));
         if let Some(pid) = self.child.process_id() {
             let root = Pid::from_raw(pid as i32);
-            // portable-pty makes the owned child a session leader. Fixture tasks
-            // retain that session across groups/reparenting; detached sessions
-            // are deliberately out of scope. Query/signal PID races remain.
+            // portable-pty makes the owned child a session leader.
             let owned = |candidate: u32| {
                 // SAFETY: getsid only queries a process ID; it owns no memory.
                 unsafe { libc::getsid(candidate as i32) == pid as i32 }
             };
-            // Do not scan under a root PID known to have been reused after reap.
             if running || kill(root, None) == Err(nix::errno::Errno::ESRCH) {
                 let pids: BTreeSet<u32> = {
                     #[cfg(target_os = "linux")]
@@ -362,7 +355,6 @@ impl Session {
                             .unwrap_or_default()
                     }
                 };
-                // A set avoids duplicates; no parent traversal means no cycles.
                 for candidate in pids.into_iter().rev() {
                     if candidate != pid && owned(candidate) {
                         let _ = kill(Pid::from_raw(candidate as i32), Signal::SIGKILL);
@@ -374,7 +366,6 @@ impl Session {
                 let _ = kill(root, Signal::SIGKILL);
             }
         }
-        // Only use the fallback while the owned child is confirmed unreaped.
         // portable-pty 0.9's Unix kill has a bounded 200ms grace period.
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();

@@ -15,7 +15,6 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
-/// The test CA trust anchor, named in `SSL_CERT_FILE` for the child binary.
 pub(crate) const CA_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/docs_upstream/ca.pem"
@@ -28,9 +27,6 @@ const DOCS_ORIGINS: [&str; 2] = [
     "v2-7-5-canary-12.turborepo.dev:443",
 ];
 
-/// A TLS-terminating CONNECT proxy that answers the versioned docs origins
-/// with one fixed search response. Other origins receive a refusal so a test
-/// observes every request the binary makes.
 pub(crate) struct DocsUpstream {
     proxy: String,
     requests: Arc<AtomicUsize>,
@@ -58,7 +54,6 @@ impl DocsUpstream {
         let paths = Arc::new(Mutex::new(Vec::new()));
         let counted = requests.clone();
         let recorded = paths.clone();
-        // Detached: the accept loop ends with the test process.
         thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let (tls, counted, recorded) = (tls.clone(), counted.clone(), recorded.clone());
@@ -124,7 +119,6 @@ fn tunnel(
     stream.flush()
 }
 
-/// Bounded HTTP head read, byte by byte so nothing past the head is consumed.
 fn read_head(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0];

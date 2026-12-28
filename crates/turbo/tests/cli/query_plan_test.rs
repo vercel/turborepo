@@ -150,7 +150,6 @@ fn test_query_plan_deduplicates_dependencies_and_preserves_all_edges() {
         json!([{ "fullName": "util#build" }])
     );
 
-    // The existing affected-task list still omits non-executable leaf tasks.
     let affected = json["data"]["affectedTasks"]["items"].as_array().unwrap();
     assert!(!affected.iter().any(|item| item["fullName"] == "util#leaf"));
 }

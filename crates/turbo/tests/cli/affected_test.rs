@@ -399,8 +399,6 @@ fn test_affected_query_reads_resolved_scm_refs() {
         .unwrap();
     assert_eq!(items.len(), 1, "{json}");
 
-    // `scmBase` in the local configuration is the same source `turbo run
-    // --affected` reads, so a base of HEAD sees no change.
     fs::create_dir_all(tempdir.path().join(".turbo")).unwrap();
     fs::write(
         tempdir.path().join(".turbo/config.json"),
@@ -415,7 +413,6 @@ fn test_affected_query_reads_resolved_scm_refs() {
         .unwrap();
     assert_eq!(items.len(), 0, "{json}");
 
-    // `--base` overrides the resolved ref.
     let output = run_turbo(
         tempdir.path(),
         &["query", "affected", "--packages", "--base", "main"],
@@ -526,8 +523,6 @@ fn test_filter_merge_base_range_with_filter_using_tasks() {
     );
 }
 
-// ── affectedTasks tests ──
-
 #[test]
 fn test_affected_tasks_nothing_on_new_branch() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -562,7 +557,6 @@ fn test_affected_tasks_file_change() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let items = json["data"]["affectedTasks"]["items"].as_array().unwrap();
 
-    // my-app has build and maybefails scripts — both should be affected
     let my_app_tasks: Vec<&str> = items
         .iter()
         .filter(|i| i["package"]["name"] == "my-app")
@@ -577,7 +571,6 @@ fn test_affected_tasks_file_change() {
         "my-app#maybefails should be affected: {items:?}"
     );
 
-    // All my-app tasks should have TaskFileChanged reason
     for item in items.iter().filter(|i| i["package"]["name"] == "my-app") {
         assert_eq!(
             item["reason"]["__typename"], "TaskFileChanged",
@@ -591,7 +584,6 @@ fn test_affected_tasks_global_dep_change() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());
 
-    // Change foo.txt which is a globalDependency
     fs::write(tempdir.path().join("foo.txt"), "changed").unwrap();
 
     let output = run_turbo(
@@ -604,14 +596,12 @@ fn test_affected_tasks_global_dep_change() {
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let length = json["data"]["affectedTasks"]["length"].as_i64().unwrap();
-    // All tasks should be affected when a globalDependency changes
     assert!(
         length > 0,
         "all tasks should be affected when globalDependency changes"
     );
 
     let items = json["data"]["affectedTasks"]["items"].as_array().unwrap();
-    // All should have GlobalDepsChanged reason
     for item in items {
         assert_eq!(
             item["reason"]["__typename"], "TaskGlobalDepsChanged",
@@ -647,14 +637,12 @@ fn test_affected_tasks_filter_by_task_name() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected_tasks_fixture(tempdir.path());
 
-    // Change a source file — all tasks in lib-a should be affected
     fs::write(
         tempdir.path().join("packages/lib-a/index.ts"),
         "export const changed = true;",
     )
     .unwrap();
 
-    // Without filter — should include build, test, and typecheck
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -669,7 +657,6 @@ fn test_affected_tasks_filter_by_task_name() {
         "should have at least build + test + typecheck for lib-a: got {all_count}"
     );
 
-    // With filter — only test tasks
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -701,14 +688,12 @@ fn test_affected_tasks_excludes_packages_without_script() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected_tasks_fixture(tempdir.path());
 
-    // Change a file in lib-no-test (which has build + typecheck but NOT test)
     fs::write(
         tempdir.path().join("packages/lib-no-test/index.ts"),
         "export const changed = true;",
     )
     .unwrap();
 
-    // affectedTasks(tasks: ["test"]) should NOT include lib-no-test
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -726,8 +711,6 @@ fn test_affected_tasks_excludes_packages_without_script() {
         );
     }
 
-    // affectedTasks (no filter) should also not include phantom test task for
-    // lib-no-test
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -745,7 +728,6 @@ fn test_affected_tasks_excludes_packages_without_script() {
         "lib-no-test#test should not appear — no test script in package.json"
     );
 
-    // But lib-no-test's real tasks (build, typecheck) SHOULD still appear
     let has_build = items
         .iter()
         .any(|item| item["package"]["name"] == "lib-no-test" && item["name"] == "build");
@@ -875,8 +857,6 @@ fn test_affected_tasks_matches_run_with_command_overrides() {
     }
 }
 
-// ── turbo run --affected + affectedUsingTaskInputs future flag ──
-
 const TURBO_JSON_WITH_TASK_INPUTS_FLAG: &str = r#"{
   "$schema": "https://turborepo.dev/schema.json",
   "tasks": {
@@ -899,11 +879,8 @@ const TURBO_JSON_WITH_TASK_INPUTS_FLAG: &str = r#"{
 }
 "#;
 
-/// Sets up the `affected_tasks_inputs` fixture with the
-/// `affectedUsingTaskInputs` future flag enabled.
 fn setup_task_level_affected(dir: &Path) {
     setup::setup_integration_test(dir, "affected_tasks_inputs", "npm@10.5.0", false).unwrap();
-    // Enable the future flag before branching so it's on main.
     fs::write(dir.join("turbo.json"), TURBO_JSON_WITH_TASK_INPUTS_FLAG).unwrap();
     fs::write(dir.join("shared.txt"), "original").unwrap();
     git(dir, &["add", "."]);
@@ -914,7 +891,6 @@ fn setup_task_level_affected(dir: &Path) {
     git(dir, &["checkout", "-b", "my-branch"]);
 }
 
-/// Returns `None` for a deferred task, whose hash a dry run cannot compute.
 fn typecheck_hash(dir: &Path) -> Option<String> {
     let output = run_turbo(dir, &["run", "typecheck", "--filter=lib-a", "--dry=json"]);
     assert!(
@@ -1151,8 +1127,6 @@ fn test_task_level_affected_root_package_json_without_lockfile() {
     let dir = tempdir.path();
     setup::setup_integration_test(dir, "affected_tasks_inputs", "npm@10.5.0", false).unwrap();
     fs::write(dir.join("turbo.json"), TURBO_JSON_WITH_TASK_INPUTS_FLAG).unwrap();
-    // Without a lockfile, external resolution is unavailable and the global
-    // hash falls back to the root manifest.
     fs::remove_file(dir.join("package-lock.json")).unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-m", "drop the lockfile", "--quiet"]);
@@ -1160,7 +1134,6 @@ fn test_task_level_affected_root_package_json_without_lockfile() {
 
     let before = typecheck_hash(dir).expect("eager hash before edit");
 
-    // A dependency only the root manifest names, with no lockfile to record it.
     let root_pkg = dir.join("package.json");
     let mut pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&root_pkg).unwrap()).unwrap();
@@ -1184,8 +1157,6 @@ fn test_task_level_affected_root_package_json_not_global() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_task_level_affected(tempdir.path());
 
-    // root package.json is not in the global hash when a lockfile exists,
-    // so changing it should not cause all tasks to be affected.
     let root_pkg = tempdir.path().join("package.json");
     let contents = fs::read_to_string(&root_pkg).unwrap();
     let mut pkg: serde_json::Value = serde_json::from_str(&contents).unwrap();
@@ -1220,8 +1191,6 @@ fn test_task_level_affected_filter_limits_scheduled_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_task_level_affected(tempdir.path());
 
-    // Both independent packages are affected, but only the filtered package
-    // should remain an execution entrypoint.
     fs::write(
         tempdir.path().join("packages/lib-a/index.ts"),
         "export const changed = true;",
@@ -1263,8 +1232,6 @@ fn test_task_level_affected_filter_does_not_promote_execution_dependency() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_task_level_affected(tempdir.path());
 
-    // app-a#build is affected and depends on lib-a#build. Filtering to lib-a
-    // must not promote that unaffected execution dependency to an entrypoint.
     fs::write(
         tempdir.path().join("packages/app-a/index.ts"),
         "export const changed = true;",
@@ -1321,9 +1288,6 @@ fn test_task_level_affected_filter_reports_task_input_package() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_task_level_affected(tempdir.path());
 
-    // This root file is not a package-level change, but it is an explicit task
-    // input for test. Task-level affectedness must drive both scheduling and
-    // the reported package list.
     fs::write(tempdir.path().join("shared.txt"), "changed").unwrap();
 
     let output = run_turbo(
@@ -1445,8 +1409,6 @@ fn test_root_package_json_change_does_not_globally_affect_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected_tasks_fixture(tempdir.path());
 
-    // root package.json is not in the global hash (when a lockfile exists),
-    // so changing it should not mark all tasks as affected.
     let root_pkg = tempdir.path().join("package.json");
     let contents = fs::read_to_string(&root_pkg).unwrap();
     let mut pkg: serde_json::Value = serde_json::from_str(&contents).unwrap();
@@ -1470,7 +1432,6 @@ fn test_affected_tasks_with_explicit_base() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected_tasks_fixture(tempdir.path());
 
-    // Commit a change, then query with base=HEAD to see no tasks affected
     fs::write(
         tempdir.path().join("packages/lib-a/index.ts"),
         "export const changed = true;",
@@ -1512,16 +1473,11 @@ fn test_affected_with_nonexistent_task_errors() {
     });
 }
 
-// Query construction and success exit-code behavior are tested in-process.
-// Keep this binary smoke for the query-error exit code.
-
 #[test]
 fn test_query_affected_exit_code_error_returns_2() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());
 
-    // An invalid --base ref should produce a query error, which exits 2
-    // (distinct from exit 1 meaning "affected results found").
     let output = run_turbo(
         tempdir.path(),
         &[
@@ -1593,10 +1549,8 @@ fn test_affected_with_filter_ls() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());
 
-    // Change util → affected = {util, my-app}
     fs::write(tempdir.path().join("packages/util/new.js"), "hello").unwrap();
 
-    // turbo ls --affected --filter=my-app should list only my-app
     let output = run_turbo(tempdir.path(), &["ls", "--affected", "--filter=my-app"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1607,14 +1561,8 @@ fn test_affected_with_filter_ls() {
     );
 }
 
-// ── task-level affected detection scopes lockfile changes ──
-
 const LOCKFILE_SCOPING_TASKS: [&str; 2] = ["build", "lint"];
 
-/// pnpm lockfile-aware fixture where `b`'s `function-bind` resolution can be
-/// bumped (`pnpm-lock.patch`) independently of the root's `turbo` resolution
-/// (`turbo-bump.patch`). `a#build` depends on `b#build`, so it is a task-level
-/// dependent of `b`, while `a#lint` is unrelated to `b`.
 fn setup_lockfile_scoping(dir: &Path, future_flag: &str) {
     crate::common::setup_lockfile_test(dir, "pnpm");
     fs::write(
@@ -1674,7 +1622,6 @@ fn task_ids_from_dry_run(output: &std::process::Output) -> std::collections::BTr
         .collect()
 }
 
-/// Tasks `turbo query affectedTasks` reports for the last commit.
 fn task_ids_from_affected_tasks_query(dir: &Path) -> std::collections::BTreeSet<String> {
     let tasks = LOCKFILE_SCOPING_TASKS
         .iter()
@@ -1699,9 +1646,6 @@ fn task_ids_from_affected_tasks_query(dir: &Path) -> std::collections::BTreeSet<
         .collect()
 }
 
-/// Tasks selected for the last commit by `run --affected`, by
-/// `turbo query affectedTasks`, and, with `filterUsingTasks`, by an explicit
-/// `--filter=[HEAD~1]` git range.
 fn lockfile_scoping_selections(
     dir: &Path,
     future_flag: &str,
@@ -1739,14 +1683,10 @@ fn test_task_level_affected_scopes_lockfile_change_to_resolved_packages() {
         let dir = tempdir.path();
         setup_lockfile_scoping(dir, future_flag);
 
-        // Only `b`'s function-bind resolution changes.
         crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind");
 
         for (selector, tasks) in lockfile_scoping_selections(dir, future_flag) {
-            // `--affected` and `affectedTasks` add dependents of affected
-            // tasks; a bare git-range filter selects only the directly
-            // affected tasks.
             let expected: &[&str] = match selector {
                 "--affected" | "affectedTasks" => &["a#build", "b#build", "b#lint"],
                 _ => &["b#build", "b#lint"],
@@ -1769,8 +1709,6 @@ fn test_task_level_affected_root_lockfile_change_selects_all_tasks() {
         let dir = tempdir.path();
         setup_lockfile_scoping(dir, future_flag);
 
-        // The root's `turbo` resolution changes, which invalidates every
-        // package.
         crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "turbo-bump.patch");
         commit_all(dir, "bump root turbo");
 
@@ -1796,14 +1734,10 @@ fn test_task_level_affected_reads_lockfile_at_merge_base_of_diverged_base() {
         setup_lockfile_scoping(dir, future_flag);
         git(dir, &["branch", "-M", "main"]);
 
-        // The feature branch bumps `b`'s function-bind resolution...
         git(dir, &["checkout", "-b", "feature", "--quiet"]);
         crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind on feature");
 
-        // ...and the base branch later lands the same bump independently, so
-        // its tip lockfile equals the feature lockfile while the merge base
-        // still has the old resolution.
         git(dir, &["checkout", "main", "--quiet"]);
         crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind on main");

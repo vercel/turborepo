@@ -13,10 +13,6 @@ fn ls_dir(dir: &Path) -> Vec<String> {
     entries
 }
 
-/// Golden inventory of a pruned tree: relative path, content hash, and kind.
-///
-/// Directories are recorded as `dir`; files include a sha256 of their bytes
-/// and a portable permission class (`ro` / `rw`). Paths use forward slashes.
 fn inventory_tree(root: &Path) -> String {
     fn walk(base: &Path, current: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<_> = fs::read_dir(current)
@@ -37,8 +33,6 @@ fn inventory_tree(root: &Path) -> String {
                 walk(base, &path, out);
             } else if meta.is_file() {
                 let bytes = fs::read(&path).expect("read file");
-                // Stable FNV-1a fingerprint — good enough for golden inventories
-                // without pulling a crypto hash into the turbo test crate.
                 let mut hash: u64 = 0xcbf29ce484222325;
                 for byte in &bytes {
                     hash ^= u64::from(*byte);
@@ -72,7 +66,6 @@ fn prune_retained_packages(stdout: &str) -> Vec<String> {
     packages
 }
 
-/// An installable, registry-free workspace with task-only dependency owners.
 fn setup_task_aware_prune(dir: &Path, flag: Option<bool>) {
     use serde_json::json;
 
@@ -136,7 +129,6 @@ fn setup_task_aware_prune(dir: &Path, flag: Option<bool>) {
         "build": {}, "generate": {}, "prepare": {},
         "web#build": {"dependsOn": ["tool#generate"]},
         "tool#generate": {"dependsOn": ["leaf#generate"]},
-        // A valid task DAG whose projection has a web -> tool -> leaf -> web cycle.
         "leaf#generate": {"dependsOn": ["web#prepare"]},
         "web#prepare": {"dependsOn": ["//#prepare"]},
         "//#prepare": {"dependsOn": ["root-tool#generate"]},
@@ -147,8 +139,6 @@ fn setup_task_aware_prune(dir: &Path, flag: Option<bool>) {
         config["futureFlags"] = json!({"affectedUsingTaskInputs": flag});
     }
     fs::write(dir.join("turbo.json"), config.to_string()).unwrap();
-    // This task is not reached by tool#generate. It becomes an entrypoint only
-    // after the install closure retains tool-install in a subsequent pass.
     fs::write(
         dir.join("packages/tool-install/turbo.json"),
         json!({
@@ -164,8 +154,6 @@ fn setup_task_aware_prune(dir: &Path, flag: Option<bool>) {
 
 #[test]
 fn test_prune_task_aware_flag_off_preserves_package_closure() {
-    // Keep pairwise CLI coverage for omitted versus explicit-off flags and
-    // production mode. The full planning matrix now lives in the prune crate.
     for (flag, production) in [(None, false), (Some(false), true)] {
         let tempdir = tempfile::tempdir().unwrap();
         setup_task_aware_prune(tempdir.path(), flag);
@@ -242,8 +230,6 @@ fn test_prune_task_aware_inherited_package_configuration() {
     let tempdir = tempfile::tempdir().unwrap();
     let dir = tempdir.path();
     setup_task_aware_prune(dir, Some(true));
-    // Override web#build with an inherited package configuration, including an
-    // array extension. The config owner has no manifest or task edge from web.
     fs::write(
         dir.join("packages/config/turbo.json"),
         json!({
@@ -310,8 +296,6 @@ fn test_prune_production_docker_excludes_dev_dependencies() {
     assert_eq!(json_packages, vec!["shared".to_string()]);
     assert!(!tempdir.path().join("out/json/packages/util").exists());
 }
-
-// --- vlt ---
 
 const VLT_LOCKFILE: &str = r#"{
   "lockfileVersion": 1,
@@ -388,7 +372,6 @@ fn test_prune_vlt() {
         fs::read_to_string(out.join("vlt.json")).unwrap(),
         fs::read_to_string(dir.join("vlt.json")).unwrap()
     );
-    // everything but `other` and its dependency
     assert_eq!(
         fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
         r#"{
@@ -490,8 +473,6 @@ fn shared_names_inherit_the_declaring_toolchains_config() {
         summary["tasks"][0]["resolvedTaskDefinition"]["env"],
         serde_json::json!(["INHERITED"])
     );
-    // The qualified spelling must still work after pruning removes the Rust
-    // namesake and the config package returns to its unqualified graph ID.
     fs::write(
         dir.join("packages/web/turbo.json"),
         r#"{"extends":["//","javascript:config"]}"#,
@@ -514,8 +495,6 @@ fn prune_vlt_with_shared_names(target: &str) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     setup_vlt_prune(dir);
-    // The root links devtool by range, while app uses workspace:*. The
-    // omitted Rust lib must not cause the retained JS lib to be stripped.
     let manifest = dir.join("package.json");
     let mut root: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
@@ -640,8 +619,6 @@ fn test_prune_vlt_production() {
     );
 }
 
-/// Writes a vlt project: the root manifest, `vlt.json` when it declares the
-/// workspaces, the lockfile, and a `packages/<name>` for each workspace.
 fn setup_vlt_project(
     dir: &Path,
     vlt_json: Option<serde_json::Value>,
@@ -706,8 +683,6 @@ const VLT_LINKS_LOCKFILE: &str = r#"{
 }
 "#;
 
-/// `ui` has an optional peer and `req` a required one. `app` uses `is-odd`,
-/// whose `is-number` dependency vlt satisfies with the workspace of that name.
 fn setup_vlt_links(dir: &Path) {
     use serde_json::json;
 
@@ -782,7 +757,6 @@ fn test_prune_vlt_workspace_linked_by_registry_package() {
     let output = run_turbo(dir, &["prune", "app"]);
     assert!(output.status.success(), "{}", combined_output(&output));
     let out = dir.join("out");
-    // no manifest names `is-number`: the lockfile is what links it to `is-odd`
     assert_eq!(ls_dir(&out.join("packages")), ["app", "is-number"]);
     assert_eq!(
         fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
@@ -810,7 +784,6 @@ fn test_prune_vlt_docker() {
     let output = run_turbo(dir, &["prune", "app", "--docker"]);
     assert!(output.status.success(), "{}", combined_output(&output));
     let out = dir.join("out");
-    // what an install layer needs: manifests, lockfile and vlt.json
     assert_eq!(
         ls_dir(&out.join("json/packages")),
         ["app", "devtool", "lib"]
@@ -828,8 +801,6 @@ fn test_prune_vlt_docker() {
     }
 }
 
-// `left-pad` is a dependency of `other` and a devDependency of `app`, and
-// the root has an optional dependency that was not installed.
 const VLT_FLAGS_LOCKFILE: &str = r#"{
   "lockfileVersion": 1,
   "options": {},
@@ -868,8 +839,6 @@ fn test_prune_vlt_root_dependencies_and_flags() {
 
     let output = run_turbo(dir, &["prune", "app"]);
     assert!(output.status.success(), "{}", combined_output(&output));
-    // the root keeps its edges, and without `other` nothing but a
-    // devDependency leads to `left-pad`
     assert_eq!(
         fs::read_to_string(dir.join("out/vlt-lock.json")).unwrap(),
         r#"{
@@ -930,7 +899,6 @@ fn test_prune_vlt_workspaces_in_package_json() {
         fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
         VLT_SMALL_LOCKFILE
     );
-    // there is no vlt.json to carry along
     assert!(!out.join("vlt.json").exists());
     assert!(!out.join("pnpm-workspace.yaml").exists());
 }
@@ -988,7 +956,6 @@ fn test_prune_vlt_production_plain_range_on_workspace() {
     assert!(output.status.success(), "{}", combined_output(&output));
     let out = dir.join("out");
     assert_eq!(ls_dir(&out.join("packages")), ["app"]);
-    // the manifest and the lockfile agree that `devtool` is gone
     let app: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(out.join("packages/app/package.json")).unwrap())
             .unwrap();
@@ -1004,8 +971,6 @@ fn test_prune_vlt_production_plain_range_on_workspace() {
 "#
     );
 }
-
-// --- docker.t ---
 
 #[test]
 fn test_prune_docker() {
@@ -1023,7 +988,6 @@ fn test_prune_docker() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Added web"));
 
-    // out/json contents
     let json_entries = ls_dir(&tempdir.path().join("out/json"));
     assert_eq!(
         json_entries,
@@ -1038,7 +1002,6 @@ fn test_prune_docker() {
         ]
     );
 
-    // out/full contents
     let full_entries = ls_dir(&tempdir.path().join("out/full"));
     assert_eq!(
         full_entries,
@@ -1053,14 +1016,12 @@ fn test_prune_docker() {
         ]
     );
 
-    // out contents
     let out_entries = ls_dir(&tempdir.path().join("out"));
     assert_eq!(
         out_entries,
         vec!["full", "json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]
     );
 
-    // pnpm patches in package.json
     let pkg_json: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(tempdir.path().join("out/json/package.json")).unwrap(),
     )
@@ -1198,7 +1159,6 @@ snapshots:
       version: 3.0.1"#
             );
             assert!(!contents.contains("apps/app-b:"));
-            // is-odd remains a root dependency, but not a default-catalog reference.
             assert!(contents.contains("is-odd@3.0.1:"));
             let expected_workspace = workspace.replace("  - apps/*", "- apps/*");
             let workspace_paths = if docker {
@@ -1228,8 +1188,6 @@ snapshots:
     }
 }
 
-/// npm 12 patch files and declarations follow the pruned lockfile in both
-/// layouts, including when the removed patch belongs to an optional peer.
 /// Regressions for https://github.com/vercel/turborepo/issues/14426 and
 /// https://github.com/vercel/turborepo/issues/14469.
 #[test]
@@ -1240,9 +1198,6 @@ fn test_prune_npm_patches() {
             let tempdir = tempfile::tempdir().unwrap();
             let dir = tempdir.path();
             setup::copy_fixture("npm_patches", dir).unwrap();
-            // Model a transitive optional peer that is hoisted only because
-            // another workspace (web) depends on it. Pruning docs must not
-            // retain that peer or its patch merely because it can be resolved.
             let lockfile_path = dir.join("package-lock.json");
             let mut lockfile: serde_json::Value =
                 serde_json::from_slice(&fs::read(&lockfile_path).unwrap()).unwrap();
@@ -1316,9 +1271,7 @@ fn test_prune_npm_patches() {
 }
 
 /// Unlike catalogs, pnpm prunes release-age exclusions after installation, and
-/// they do not participate in frozen-lockfile validation. Preserve the policy
-/// even when its entries reference packages or versions removed from the
-/// lockfile.
+/// they do not participate in frozen-lockfile validation.
 #[test]
 fn test_prune_pnpm_minimum_release_age_exclude_prune() {
     for exclude_prune in [None, Some(false), Some(true)] {
@@ -1399,8 +1352,6 @@ snapshots:
             assert!(contents.contains("apps/app-a:"));
             assert!(!contents.contains("apps/app-b:"));
             assert!(contents.contains("is-odd@3.0.1:"));
-            // Keep the transitive version, but remove the excluded version that
-            // was only used by app-b. Neither change should rewrite the policy.
             assert!(contents.contains("is-number@6.0.0:"));
             assert!(!contents.contains("is-number@7.0.0:"));
             let workspace_paths = if docker {
@@ -1496,14 +1447,12 @@ patchedDependencies:
 /// Regression test for https://github.com/vercel/turborepo/issues/13301
 ///
 /// pnpm supports semver ranges in `patchedDependencies` keys (e.g.
-/// `is-number@<=7.0.0`). Prune must keep patches whose range matches a
-/// package in the pruned closure.
+/// `is-number@<=7.0.0`).
 #[test]
 fn test_prune_docker_keeps_version_range_patches() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::copy_fixture("monorepo_with_root_dep", tempdir.path()).unwrap();
 
-    // Rewrite the exact patch key to a semver range everywhere it's declared.
     for file in ["pnpm-lock.yaml", "package.json"] {
         let path = tempdir.path().join(file);
         let contents = fs::read_to_string(&path).unwrap();
@@ -1547,8 +1496,6 @@ fn test_prune_docker_keeps_version_range_patches() {
     );
 }
 
-/// A symlink followed by `..` must be resolved by the filesystem, not
-/// eliminated lexically before checking containment.
 #[cfg(unix)]
 #[test]
 fn test_prune_rejects_patch_symlink_parent_traversal() {
@@ -1563,8 +1510,6 @@ fn test_prune_rejects_patch_symlink_parent_traversal() {
             fs::write(&secret, "host contents must not be exported\n").unwrap();
             std::os::unix::fs::symlink(outside.path().join("child"), dir.join("patches/link"))
                 .unwrap();
-            // The lexically normalized path points to this harmless decoy;
-            // filesystem resolution of link/.. instead reaches the host file.
             fs::write(dir.join("patches/host.patch"), "repository decoy\n").unwrap();
             let malicious_path = "patches/link/../host.patch";
             let lockfile = if fixture == "npm_patches" {
@@ -1606,8 +1551,6 @@ fn test_prune_rejects_patch_symlink_parent_traversal() {
     }
 }
 
-/// Safe source symlinks must resolve before `..`, while output paths must
-/// use their validated normalized components rather than a pre-existing link.
 #[cfg(unix)]
 #[test]
 fn test_prune_copies_patch_to_validated_destination() {
@@ -1823,8 +1766,6 @@ fn test_prune_docker_creates_bin_stubs() {
     );
 }
 
-// --- out-dir.t ---
-
 #[test]
 fn test_prune_out_dir() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -1957,8 +1898,6 @@ fn test_prune_respects_root_gitignore_in_workspaces() {
     );
 }
 
-// --- produces-valid-turbo-json.t ---
-
 #[test]
 fn test_prune_produces_valid_turbo_json() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -1970,17 +1909,14 @@ fn test_prune_produces_valid_turbo_json() {
     )
     .unwrap();
 
-    // Prune docs
     let output = run_turbo(tempdir.path(), &["prune", "docs"]);
     assert!(output.status.success());
 
-    // Pruned turbo.json should not have tasks referencing pruned workspaces
     let pruned_turbo: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tempdir.path().join("out/turbo.json")).unwrap())
             .unwrap();
     assert!(pruned_turbo["tasks"]["build"].is_object());
 
-    // Verify turbo can read the produced turbo.json
     let output = run_turbo(&tempdir.path().join("out"), &["build", "--dry=json"]);
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1993,10 +1929,8 @@ fn test_prune_produces_valid_turbo_json() {
     packages.sort();
     assert_eq!(packages, vec!["docs", "shared", "util"]);
 
-    // Add remoteCache fields
     let _ = fs::remove_dir_all(tempdir.path().join("out"));
     let turbo_json_path = tempdir.path().join("turbo.json");
-    // Strip comments (turbo.json has // comments which aren't valid JSON)
     let raw = fs::read_to_string(&turbo_json_path).unwrap();
     let stripped: String = raw
         .lines()
@@ -2023,7 +1957,6 @@ fn test_prune_produces_valid_turbo_json() {
     assert_eq!(pruned["remoteCache"]["timeout"], 1000);
     assert_eq!(pruned["remoteCache"]["apiUrl"], "my-domain.com/cache");
 
-    // Set enabled to false
     let _ = fs::remove_dir_all(tempdir.path().join("out"));
     turbo["remoteCache"]["enabled"] = serde_json::json!(false);
     fs::write(
@@ -2038,8 +1971,6 @@ fn test_prune_produces_valid_turbo_json() {
             .unwrap();
     assert_eq!(pruned["remoteCache"]["enabled"], false);
 }
-
-// --- composable-config.t ---
 
 #[test]
 fn test_prune_composable_config() {
@@ -2058,7 +1989,6 @@ fn test_prune_composable_config() {
     let output = run_turbo(tempdir.path(), &["prune", "docs"]);
     assert!(output.status.success(), "{}", combined_output(&output));
 
-    // Run turbo inside pruned output
     let output = run_turbo(&tempdir.path().join("out"), &["run", "new-task"]);
     assert!(output.status.success(), "{}", combined_output(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2066,8 +1996,6 @@ fn test_prune_composable_config() {
     assert!(stdout.contains("building"));
     assert!(stdout.contains("1 successful, 1 total"));
 }
-
-// --- JSONC configuration materialization ---
 
 #[test]
 fn test_prune_copies_jsonc_configuration() {
@@ -2095,29 +2023,23 @@ fn test_prune_copies_jsonc_configuration() {
     );
 }
 
-// --- resolutions.t ---
-
 #[test]
 fn test_prune_resolutions() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::copy_fixture("berry_resolutions", tempdir.path()).unwrap();
 
-    // Prune a: should have resolved is-odd
     let output = run_turbo(tempdir.path(), &["prune", "a"]);
     assert!(output.status.success());
     let yarn_lock = fs::read_to_string(tempdir.path().join("out/yarn.lock")).unwrap();
     assert!(yarn_lock.contains("\"is-odd@npm:3.0.0\":"));
     assert!(yarn_lock.contains("resolution: \"is-odd@npm:3.0.0\""));
 
-    // Prune b: should NOT have the override
     let output = run_turbo(tempdir.path(), &["prune", "b"]);
     assert!(output.status.success());
     let yarn_lock = fs::read_to_string(tempdir.path().join("out/yarn.lock")).unwrap();
     assert!(yarn_lock.contains("\"is-odd@npm:^3.0.1\":"));
     assert!(yarn_lock.contains("resolution: \"is-odd@npm:3.0.1\""));
 }
-
-// --- global-dependencies.t ---
 
 #[test]
 fn test_prune_copies_global_dependencies_with_future_flag() {
@@ -2130,7 +2052,6 @@ fn test_prune_copies_global_dependencies_with_future_flag() {
     )
     .unwrap();
 
-    // Create root-level files that will be referenced by globalDependencies
     fs::write(
         tempdir.path().join("tsconfig.json"),
         r#"{"compilerOptions":{}}"#,
@@ -2140,7 +2061,6 @@ fn test_prune_copies_global_dependencies_with_future_flag() {
     fs::write(tempdir.path().join("config/base.json"), "{}").unwrap();
     fs::write(tempdir.path().join("config/ignore-me.md"), "ignored").unwrap();
 
-    // Rewrite turbo.json with globalDependencies and the future flag enabled
     let turbo_json = serde_json::json!({
         "globalDependencies": ["tsconfig.json", "config/**", "!config/**/*.md"],
         "futureFlags": {
@@ -2163,7 +2083,6 @@ fn test_prune_copies_global_dependencies_with_future_flag() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Global dependency files should be in the output
     assert!(
         tempdir.path().join("out/tsconfig.json").exists(),
         "tsconfig.json should be in pruned output"
@@ -2173,7 +2092,6 @@ fn test_prune_copies_global_dependencies_with_future_flag() {
         "config/base.json should be in pruned output"
     );
 
-    // Excluded file should NOT be in the output
     assert!(
         !tempdir.path().join("out/config/ignore-me.md").exists(),
         "config/ignore-me.md should be excluded from pruned output"
@@ -2197,7 +2115,6 @@ fn test_prune_skips_global_dependencies_without_future_flag() {
     )
     .unwrap();
 
-    // turbo.json with globalDependencies but NO future flag
     let turbo_json = serde_json::json!({
         "globalDependencies": ["tsconfig.json"],
         "tasks": {
@@ -2213,7 +2130,6 @@ fn test_prune_skips_global_dependencies_without_future_flag() {
     let output = run_turbo(tempdir.path(), &["prune", "web"]);
     assert!(output.status.success());
 
-    // Without the flag, global dependency files should NOT be copied
     assert!(
         !tempdir.path().join("out/tsconfig.json").exists(),
         "tsconfig.json should NOT be in pruned output without future flag"
@@ -2259,7 +2175,6 @@ fn test_prune_global_dependencies_docker() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // In docker mode, global dependency files should be in both full and json
     assert!(
         tempdir.path().join("out/full/tsconfig.json").exists(),
         "tsconfig.json should be in out/full/"
@@ -2281,7 +2196,6 @@ fn test_prune_global_deps_does_not_overwrite_pruned_turbo_json() {
     )
     .unwrap();
 
-    // A glob that matches turbo.json itself
     let turbo_json = serde_json::json!({
         "globalDependencies": ["*.json"],
         "futureFlags": {
@@ -2306,23 +2220,15 @@ fn test_prune_global_deps_does_not_overwrite_pruned_turbo_json() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // The pruned turbo.json should NOT contain tasks for non-pruned workspaces.
-    // If the original was copied over the pruned version, it would still be the
-    // full config (which is fine here since we only have web tasks, but the key
-    // point is that it went through prune_tasks).
     let pruned_contents = fs::read_to_string(tempdir.path().join("out/turbo.json")).unwrap();
     let pruned: serde_json::Value = serde_json::from_str(&pruned_contents).unwrap();
     let tasks = pruned["tasks"].as_object().unwrap();
 
-    // The pruned turbo.json should have gone through prune_tasks, so it should
-    // be a valid JSON object (not the JSONC original with comments).
     assert!(
         tasks.contains_key("build"),
         "pruned turbo.json should contain generic tasks"
     );
 }
-
-// --- key-order.t ---
 
 #[test]
 fn test_prune_preserves_package_json_key_order() {
@@ -2346,28 +2252,22 @@ fn test_prune_preserves_package_json_key_order() {
     let pruned: serde_json::Value = serde_json::from_str(&pruned_contents).unwrap();
     let pruned_keys: Vec<_> = pruned.as_object().unwrap().keys().cloned().collect();
 
-    // The fixture has non-alphabetical key order (name, packageManager,
-    // devDependencies, pnpm). Verify prune doesn't sort them.
     assert_eq!(
         original_keys, pruned_keys,
         "pruned package.json should preserve original key order"
     );
 }
 
-// --- yarn-pnp.t ---
-
 #[test]
 fn test_prune_yarn_pnp() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::copy_fixture("berry_resolutions", tempdir.path()).unwrap();
 
-    // Remove linker override
     let _ = fs::remove_file(tempdir.path().join(".yarnrc.yml"));
 
     let output = run_turbo(tempdir.path(), &["prune", "a"]);
     assert!(output.status.success());
 
-    // .pnp.cjs should NOT be in output
     let out_entries = ls_dir(&tempdir.path().join("out"));
     assert!(
         !out_entries.contains(&".pnp.cjs".to_string()),
@@ -2376,11 +2276,6 @@ fn test_prune_yarn_pnp() {
     assert_eq!(out_entries, vec!["package.json", "packages", "yarn.lock"]);
 }
 
-// --- pnpm per-workspace lockfile ---
-
-/// Initialize a git repo without overwriting the fixture's .npmrc.
-/// The standard `setup_git` replaces .npmrc with npm boilerplate, which would
-/// destroy the `shared-workspace-lockfile=false` setting the fixture needs.
 fn init_git_preserving_npmrc(dir: &Path) {
     let npmrc = fs::read_to_string(dir.join(".npmrc")).ok();
     setup::setup_git(dir).unwrap();
@@ -2412,7 +2307,6 @@ fn test_prune_pnpm_per_workspace_lockfile() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Per-workspace lockfiles should be preserved for included workspaces
     assert!(
         tempdir.path().join("out/apps/web/pnpm-lock.yaml").exists(),
         "web's per-workspace lockfile should be in pruned output"
@@ -2432,20 +2326,17 @@ fn test_prune_pnpm_per_workspace_lockfile() {
         "config's per-workspace lockfile should be in pruned output"
     );
 
-    // Excluded workspace should not be present
     assert!(
         !tempdir.path().join("out/apps/docs").exists(),
         "docs should not be in pruned output"
     );
 
-    // Root lockfile should be the original (just the "." importer)
     let root_lockfile = fs::read_to_string(tempdir.path().join("out/pnpm-lock.yaml")).unwrap();
     assert!(
         root_lockfile.contains(".: {}"),
         "root lockfile should be the original with only the root importer"
     );
 
-    // .npmrc should be unmodified
     let npmrc = fs::read_to_string(tempdir.path().join("out/.npmrc")).unwrap();
     assert!(
         npmrc.contains("shared-workspace-lockfile=false"),
@@ -2466,7 +2357,6 @@ fn test_prune_pnpm_per_workspace_lockfile_docker() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // full/ should have per-workspace lockfiles
     assert!(
         tempdir
             .path()
@@ -2482,7 +2372,6 @@ fn test_prune_pnpm_per_workspace_lockfile_docker() {
         "ui's lockfile should be in out/full/"
     );
 
-    // json/ should also have per-workspace lockfiles (needed for pnpm install)
     assert!(
         tempdir
             .path()
@@ -2498,21 +2387,18 @@ fn test_prune_pnpm_per_workspace_lockfile_docker() {
         "ui's lockfile should be in out/json/"
     );
 
-    // Root lockfile at out/ level should be the original
     let root_lockfile = fs::read_to_string(tempdir.path().join("out/pnpm-lock.yaml")).unwrap();
     assert!(
         root_lockfile.contains(".: {}"),
         "root lockfile should be the original"
     );
 
-    // json/ root lockfile should also be the original
     let json_lockfile = fs::read_to_string(tempdir.path().join("out/json/pnpm-lock.yaml")).unwrap();
     assert!(
         json_lockfile.contains(".: {}"),
         "json root lockfile should be the original"
     );
 
-    // .npmrc should be unmodified in both directories
     let full_npmrc = fs::read_to_string(tempdir.path().join("out/full/.npmrc")).unwrap();
     assert!(
         full_npmrc.contains("shared-workspace-lockfile=false"),
@@ -2577,9 +2463,6 @@ fn test_prune_pnpm_v11_multi_document_lockfile() {
     );
 }
 
-/// Golden fixture covering retained packages, relative file set, content
-/// hashes, and standard/Docker layer placement for the separated JS render +
-/// layout path.
 #[test]
 fn test_prune_docker_golden_inventory() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -2645,20 +2528,10 @@ fn test_prune_standard_golden_inventory() {
     );
 }
 
-// --- file: dependencies ---
-
-/// Prepare the shared file-dependency fixture for a prune run: the shared
-/// vendored package gains a symlink, a read-only file, and a `.gitignore` with
-/// an ignored sibling.
-///
 /// The read-only file is the observable for "copied once per destination":
 /// re-copying the same source over an existing read-only destination file
 /// fails with `EACCES`, so a prune that duplicates shared `file:` dependency
 /// copies cannot succeed.
-///
-/// The ignore files are written here, after `setup_integration_test` has
-/// committed the fixture, so they don't affect how the fixture itself is
-/// checked into the repository.
 fn setup_shared_file_dependency(dir: &Path) {
     let vendored_lib = dir.join("vendored/sdk/lib");
     fs::write(vendored_lib.join(".gitignore"), "ignored.txt\n").unwrap();
@@ -2680,8 +2553,6 @@ fn setup_shared_file_dependency(dir: &Path) {
 }
 
 fn assert_shared_file_dependency_copied(root: &Path, vendored_dir: &Path) {
-    // Shared dependency contents are identical to the source in every
-    // destination, including the read-only file.
     for file in [
         "package.json",
         "lib/index.js",
@@ -2696,16 +2567,13 @@ fn assert_shared_file_dependency_copied(root: &Path, vendored_dir: &Path) {
         assert_eq!(copied, expected, "{file} should match the source");
     }
 
-    // Ignore rules inside the vendored package are still respected.
     assert!(
         !vendored_dir.join("vendored/sdk/lib/ignored.txt").exists(),
         "gitignored vendored file should not be copied into {}",
         vendored_dir.display()
     );
-    // The vendored .gitignore itself travels with the package.
     assert!(vendored_dir.join("vendored/sdk/lib/.gitignore").exists());
 
-    // Symlinks inside the vendored package are copied as symlinks.
     #[cfg(unix)]
     {
         let link = vendored_dir.join("vendored/sdk/lib/link.js");
@@ -2716,8 +2584,6 @@ fn assert_shared_file_dependency_copied(root: &Path, vendored_dir: &Path) {
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("index.js"));
     }
 
-    // A `file:` dependency referenced by only one workspace is not
-    // over-deduplicated away.
     assert!(
         vendored_dir.join("vendored/other/asset.txt").exists(),
         "single-workspace file: dependency should be copied into {}",
@@ -2737,10 +2603,6 @@ fn test_prune_docker_copies_shared_file_dependency_once_per_destination() {
     .unwrap();
     setup_shared_file_dependency(tempdir.path());
 
-    // Retains web and docs, which both depend on `file:../../vendored/sdk`.
-    // Before shared sources were deduplicated, the second copy of the
-    // read-only vendored file into the same destination failed with
-    // `EACCES` on Unix.
     let output = run_turbo(tempdir.path(), &["prune", "web", "docs", "--docker"]);
     assert!(
         output.status.success(),
@@ -2756,7 +2618,6 @@ fn test_prune_docker_copies_shared_file_dependency_once_per_destination() {
     for destination in ["full", "json"] {
         assert_shared_file_dependency_copied(tempdir.path(), &out.join(destination));
     }
-    // Both retained workspaces are present in both destinations.
     for destination in ["full", "json"] {
         for app in ["web", "docs"] {
             assert!(out.join(destination).join("apps").join(app).exists());

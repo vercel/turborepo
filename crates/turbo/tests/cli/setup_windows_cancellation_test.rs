@@ -1,11 +1,3 @@
-//! Native Windows: interrupt `turbo setup` through the standalone binary and
-//! the installed npm wrapper while the managed Node download is blocked. A
-//! loopback proxy accepts the CONNECT tunnel and never answers, so the real
-//! binary holds its setup transaction without contacting nodejs.org.
-//!
-//! Direct turbo and a plain wrapper receive Ctrl+C as a console event. Under a
-//! package manager with a terminal, the wrapper reads Ctrl+C in raw mode and
-//! relays it over its fd 3 pipe instead.
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 #![allow(clippy::disallowed_methods)]
@@ -52,22 +44,17 @@ const CTRL_C_EXIT: i32 = 0xC000013Au32 as i32;
 enum Launch {
     Standalone,
     Wrapper,
-    /// The wrapper under a package manager script marker. With a terminal
-    /// this selects the raw-mode Ctrl+C pipe.
     WrapperUnderNpm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stop {
-    /// A console Ctrl+C on a dedicated hidden console.
     Console,
-    /// Ctrl+C typed into a ConPTY.
     Pty,
     /// A supervisor's TerminateProcess; Windows has no SIGTERM.
     Terminate,
 }
 
-/// Accepts proxy tunnels, reports each request line, and never answers.
 fn stalled_proxy() -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -86,7 +73,6 @@ fn stalled_proxy() -> (String, mpsc::Receiver<String>) {
     (url, rx)
 }
 
-/// A Node-only managed repository with a committed Windows x64 lock.
 fn fixture(root: &Path) {
     let prefix = "node-v24.0.0-win-x64";
     let lock = serde_json::json!({"schemaVersion": 0, "tools": {"node": {
@@ -110,7 +96,6 @@ fn fixture(root: &Path) {
         ),
         (".nvmrc", "24.0.0\n".to_owned()),
         (".gitignore", "/.turbo/\n".to_owned()),
-        // Canonical bytes, so local setup has no reason to rewrite the lock.
         ("turbo.lock", format!("{lock}\n")),
     ] {
         std::fs::write(root.join(name), contents).unwrap();
@@ -118,12 +103,10 @@ fn fixture(root: &Path) {
     common::git(root, &["init", "--quiet"]);
 }
 
-/// The tool store each test's setup uses, outside its repository.
 fn store(root: &Path) -> PathBuf {
     root.parent().unwrap().join("store")
 }
 
-/// Repository files with contents, plus the shape of ignored setup state.
 fn state(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
     let (mut files, mut setup) = (BTreeMap::new(), Vec::new());
     let mut pending = vec![root.to_path_buf()];
@@ -152,8 +135,6 @@ fn state(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
     (files, setup)
 }
 
-/// Start from a minimal Windows environment with owned profile folders so
-/// cancellation tests do not inherit contributor-specific configuration.
 fn command(launcher: &ProcessLauncher, launch: Launch, root: &Path, proxy: &str) -> Command {
     let entry = match launch {
         Launch::Standalone => Entrypoint::Standalone,
@@ -172,7 +153,6 @@ fn command(launcher: &ProcessLauncher, launch: Launch, root: &Path, proxy: &str)
             command.env(key, value);
         }
     }
-    // The launcher's quieting settings, minus its npm_config_* overrides.
     for key in [
         "TURBO_NO_UPDATE_NOTIFIER",
         "TURBO_TELEMETRY_DISABLED",
@@ -195,8 +175,6 @@ fn command(launcher: &ProcessLauncher, launch: Launch, root: &Path, proxy: &str)
         .env("ALL_PROXY", proxy)
         .env("NO_PROXY", "");
     if launch == Launch::WrapperUnderNpm {
-        // A script marker that selects the wrapper's pipe, as npm_config_*
-        // settings would when launched by a package manager.
         command.env("npm_lifecycle_event", "setup");
     }
     command
@@ -234,8 +212,6 @@ fn image_name(handle: HANDLE) -> String {
 struct Tree(Vec<(u32, HANDLE)>);
 
 impl Tree {
-    /// The entrypoint and everything below it: the wrapper's native child and
-    /// anything setup started.
     fn capture(root: u32) -> Self {
         let mut table = Vec::new();
         // SAFETY: Plain ToolHelp enumeration into an owned, sized entry.
@@ -405,7 +381,6 @@ impl Run {
                 input.write_all(b"\x03").unwrap();
                 input.flush().unwrap();
             }
-            // Turbo's helper raises Ctrl+C on the entrypoint's console only.
             Self::Console(process) => {
                 let status = Command::new(&launcher.standalone)
                     .args(["__internal_windows_ctrl_c", "ctrl_c"])
@@ -425,7 +400,6 @@ impl Run {
     }
 }
 
-/// Starts setup and returns once it is blocked on the Node download.
 fn start_blocked(
     launcher: &ProcessLauncher,
     launch: Launch,
@@ -488,8 +462,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 (Run::Console(process), Stop::Terminate) => process.child.kill().unwrap(),
                 _ => run.stop(&launcher),
             }
-            // Setup has no graceful phase: one interrupt ends it promptly,
-            // with no second Ctrl+C or force escalation needed.
             let started = Instant::now();
             let code = loop {
                 if let Some(code) = run.exit_code() {
@@ -513,8 +485,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 after, before,
                 "committed files, including turbo.lock\n{context}"
             );
-            // Only the reusable writer lock remains in the repository, and the
-            // store holds no published tree, environment or record.
             assert_eq!(
                 setup,
                 [".turbo/", ".turbo/setup-lock/", ".turbo/setup-lock/writer"],
@@ -529,8 +499,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 common::setup::installed(&root, &store).is_none(),
                 "{context}"
             );
-            // A retry reaches the download again instead of waiting on a stale
-            // writer lock or rejecting the interrupted state.
             let (Run::Console(mut retry), retry_tree) =
                 start_blocked(&launcher, Launch::Standalone, Stop::Terminate, &root)
             else {
@@ -553,8 +521,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
     }
 }
 
-/// Ambient npm registry settings do not prevent the wrapper from checking
-/// managed tool readiness without starting a transaction or making requests.
 #[test]
 fn npm_configuration_does_not_affect_read_only_tool_check() {
     if common::windows_arm64_host() {

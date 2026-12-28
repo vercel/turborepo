@@ -1,7 +1,3 @@
-//! CLI contracts for generic native repository bootstrap, not native execution.
-//! Plain `ls` should need only in-process package inventories. Every invocation
-//! uses an empty PATH, so a regression requiring Cargo, uv, Go, or a JavaScript
-//! package manager fails instead of being hidden by the host's installed tools.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{fs, path::Path, process::Output};
@@ -57,10 +53,7 @@ const GO: Workspace = Workspace {
 
 fn fixture(workspace: Workspace) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    // Copy only; do not install packages or initialize/commit a Git repository.
-    // These fixtures contain local-only manifests and any required lock data.
     crate::common::setup::copy_fixture(workspace.fixture, dir.path()).unwrap();
-    // Bound inference to this fixture, without invoking Git or creating commits.
     fs::create_dir(dir.path().join(".git")).unwrap();
     assert!(!dir.path().join("package.json").exists());
     write_config(&dir.path().join("turbo.json"), workspace, true);
@@ -80,8 +73,6 @@ fn write_config(path: &Path, workspace: Workspace, enabled: bool) {
 }
 
 fn unrelated_package_json(dir: &Path) {
-    // Deliberately no packageManager/workspaces: native bootstrap must not need
-    // irrelevant JavaScript metadata to supply a package manager or root mode.
     fs::write(
         dir.join("package.json"),
         r#"{"name":"unrelated-js-package","private":true}"#,
@@ -161,7 +152,6 @@ fn nested_member_package_json(workspace: Workspace) {
     let dir = fixture(workspace);
     let member = dir.path().join(workspace.member);
     unrelated_package_json(&member);
-    // A package-level config must not steal the root's native opt-in either.
     fs::write(
         member.join("turbo.json"),
         r#"{"extends":["//"],"tasks":{}}"#,
@@ -179,7 +169,6 @@ fn explicit_config(workspace: Workspace, absolute: bool) {
     let dir = fixture(workspace);
     let custom = dir.path().join("selected.json");
     write_config(&custom, workspace, true);
-    // Only the selected, nonstandard filename enables native discovery.
     write_config(&dir.path().join("turbo.json"), workspace, false);
     unrelated_package_json(&dir.path().join(workspace.member));
     for relative_cwd in ["", workspace.member] {
@@ -227,7 +216,6 @@ fn invalid_enabled_marker_is_not_ignored(workspace: Workspace) {
     let dir = fixture(workspace);
     unrelated_package_json(&dir.path().join(workspace.member));
     fs::write(dir.path().join(workspace.marker), workspace.invalid_marker).unwrap();
-    // Also cover the tempting fallback to a valid, irrelevant JS root.
     for root_package_json in [false, true] {
         if root_package_json {
             unrelated_package_json(dir.path());
@@ -304,7 +292,6 @@ fn displaced_native_config_selects_flags_not_root() {
         let external = tempfile::tempdir().unwrap();
         let configs = dir.path().join("configs");
         fs::create_dir(&configs).unwrap();
-        // The selected file is authoritative even when defaults cannot be read.
         fs::write(dir.path().join("turbo.json"), "{").unwrap();
         unrelated_package_json(&dir.path().join(workspace.member));
         for custom in [

@@ -12,7 +12,7 @@ fn run_telemetry_in_repo(
 ) -> Output {
     let mut cmd = turbo_command(repo);
     cmd.env("TURBO_CONFIG_DIR_PATH", config_dir)
-        .env("DO_NOT_TRACK", "0"); // override: allow telemetry commands to function
+        .env("DO_NOT_TRACK", "0");
     for (key, value) in env {
         cmd.env(key, value);
     }

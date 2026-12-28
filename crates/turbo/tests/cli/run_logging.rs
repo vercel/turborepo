@@ -38,8 +38,6 @@ fn test_github_actions_grouped_logging_smoke() {
     );
 }
 
-// --- log-prefix.t ---
-
 #[test]
 fn test_log_prefix_modes() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -210,8 +208,6 @@ fn timestamps_mode_keeps_existing_turbo_json_spelling() {
     );
 }
 
-// --- https://github.com/vercel/turborepo/issues/15033 ---
-
 #[test]
 fn test_no_color_strips_task_output_live_and_replayed() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -256,12 +252,10 @@ fn test_no_color_strips_task_output_live_and_replayed() {
     assert!(hit);
     assert_eq!(line, "app-a:paint: color=red");
 
-    // Without a request for no color, the replay keeps the recorded codes.
     let (hit, line) = paint_line(&[], &[]);
     assert!(hit);
     assert!(line.ends_with("color=\x1b[31mred\x1b[39m"), "{line:?}");
 
-    // Live output is stripped too, even when the task emits color.
     let (hit, line) = paint_line(&["--no-color", "--force"], &[("FORCE_COLOR", "3")]);
     assert!(!hit);
     assert_eq!(line, "app-a:paint: color=red");

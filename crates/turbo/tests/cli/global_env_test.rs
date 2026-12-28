@@ -11,7 +11,6 @@ fn test_baseline_cache_hit() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_basic(tempdir.path());
 
-    // First run: cache miss
     let output1 = run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=util", "--output-logs=hash-only"],
@@ -19,7 +18,6 @@ fn test_baseline_cache_hit() {
     let stdout1 = String::from_utf8_lossy(&output1.stdout);
     assert!(stdout1.contains("cache miss"));
 
-    // Second run: cache hit
     let output2 = run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=util", "--output-logs=hash-only"],

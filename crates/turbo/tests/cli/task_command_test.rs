@@ -1,9 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-//! End-to-end tests for the task `command` override
-//! (`futureFlags.experimentalTaskCommand`): the argv in turbo.json replaces
-//! the toolchain's own resolution.
-
 use std::fs;
 
 use crate::common::{combined_output, git, run_turbo, setup};
@@ -23,8 +19,6 @@ fn test_excluded_dependency_does_not_execute() {
     let root = tempdir.path();
     setup_with_turbo_json(root, r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#);
 
-    // my-app -> util -> another: excluding the leaf must not run its script,
-    // while util still runs before my-app. No experimental command flag is set.
     for (directory, dependency) in [
         ("packages/another", None),
         ("packages/util", Some("another")),
@@ -121,8 +115,6 @@ fn test_command_defines_task_without_script() {
         }"#,
     );
 
-    // No package.json script named `saluton` exists anywhere: the command
-    // is the definition.
     let output = run_turbo(tempdir.path(), &["run", "saluton", "--filter=util"]);
     let combined = combined_output(&output);
     assert!(output.status.success(), "run failed: {combined}");
@@ -168,7 +160,6 @@ fn test_unscoped_command_shadowed_by_script() {
         }"#,
     );
 
-    // util authors a `build` script; the unscoped default must lose to it.
     let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
     let combined = combined_output(&output);
     assert!(output.status.success(), "run failed: {combined}");
@@ -195,7 +186,6 @@ fn test_per_toolchain_map_fans_out() {
         }"#,
     );
 
-    // The javascript key grants `greet` to every JS package.
     let output = run_turbo(tempdir.path(), &["run", "greet", "--filter=util"]);
     let combined = combined_output(&output);
     assert!(output.status.success(), "run failed: {combined}");
@@ -244,7 +234,6 @@ fn test_command_change_invalidates_cache() {
     let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
     assert!(output.status.success());
 
-    // Same command: cache hit.
     let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
     let combined = combined_output(&output);
     assert!(
@@ -252,7 +241,6 @@ fn test_command_change_invalidates_cache() {
         "unchanged command should hit cache: {combined}"
     );
 
-    // Changed argv: the task hash must change.
     fs::write(tempdir.path().join("turbo.json"), turbo_json("second")).unwrap();
     git(
         tempdir.path(),
@@ -266,9 +254,6 @@ fn test_command_change_invalidates_cache() {
     );
 }
 
-/// Two native members of different toolchains, neither with a package
-/// `turbo.json`, share the root config chain. Each must still resolve the
-/// unscoped per-toolchain `command` map against its own toolchain.
 #[test]
 fn test_per_toolchain_map_resolves_each_members_own_toolchain() {
     if !crate::common::require_tool("go") {

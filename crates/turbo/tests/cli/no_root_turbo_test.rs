@@ -9,7 +9,6 @@ fn test_fails_without_turbo_json() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Rename turbo.json so it can't be found
     fs::rename(
         tempdir.path().join("turbo.json"),
         tempdir.path().join("turborepo.json"),
@@ -63,7 +62,6 @@ fn test_root_turbo_json_env_var_with_cache_hit() {
     )
     .unwrap();
 
-    // First run via flag to prime the cache
     run_turbo(
         tempdir.path(),
         &[
@@ -73,7 +71,6 @@ fn test_root_turbo_json_env_var_with_cache_hit() {
         ],
     );
 
-    // Second run via env var should be a cache hit
     let output = run_turbo_with_env(
         tempdir.path(),
         &["build", "--filter=my-app"],

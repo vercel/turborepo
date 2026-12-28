@@ -4,13 +4,6 @@ use std::{collections::HashSet, fs, path::Path};
 
 use crate::common::{git, run_turbo, setup};
 
-/// Writes the shared fixture: `basic_monorepo` plus the scripts and task
-/// definitions used by these tests.
-///
-/// `filter_using_tasks` toggles the future flag. `declare_with` adds a
-/// `with` sibling to a task that no run in this file requests, which forces
-/// the repository-wide (general) filter path without changing any run's
-/// task set.
 fn setup_fixture(dir: &Path, filter_using_tasks: bool, declare_with: bool) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
 
@@ -48,9 +41,6 @@ fn setup_fixture(dir: &Path, filter_using_tasks: bool, declare_with: bool) {
         }
     });
     if declare_with {
-        // The task is never requested and no task depends on it, so the
-        // sibling is never scheduled. Its mere presence opts this repository
-        // out of the package-scoped filter path.
         turbo_json["tasks"]["zzz-never-requested"] = serde_json::json!({ "with": ["another#dev"] });
     }
     fs::write(
@@ -62,8 +52,6 @@ fn setup_fixture(dir: &Path, filter_using_tasks: bool, declare_with: bool) {
     git(dir, &["commit", "-m", "package scope fixture", "--quiet"]);
 }
 
-/// Adds the inert `with` declaration to an existing fixture, switching
-/// subsequent runs to the general filter path.
 fn force_general_path(dir: &Path) {
     let mut turbo_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("turbo.json")).unwrap()).unwrap();
@@ -75,7 +63,6 @@ fn force_general_path(dir: &Path) {
     .unwrap();
 }
 
-/// Runs `turbo run <args> --dry=json` and returns `(taskId, hash)` pairs.
 fn dry_task_records(dir: &Path, args: &[&str]) -> Vec<(String, String)> {
     let mut command = vec!["run"];
     command.extend_from_slice(args);
@@ -113,9 +100,6 @@ fn dry_task_ids(dir: &Path, args: &[&str]) -> HashSet<String> {
         .collect()
 }
 
-/// Runs the same command on the package-scoped path and on the general path
-/// (by adding the inert `with` declaration) and asserts both paths produce
-/// the same tasks and hashes.
 fn assert_fast_path_matches_general_path(dir: &Path, args: &[&str]) -> Vec<(String, String)> {
     let fast = dry_task_records(dir, args);
     force_general_path(dir);
@@ -334,14 +318,11 @@ fn quoted_tag_filters_match_arbitrary_package_and_task_labels() {
             );
         }
         assert_eq!(dry_task_ids(dir, &["build", "--filter=tag:ci."]), expected);
-        // A decoded control character and the text of its JSON escape are
-        // distinct labels; matching raw package strings would conflate them.
         let escaped_text = format!(
             "--filter=tag:{}",
             serde_json::to_string("line\\n\\t\\u0000").unwrap()
         );
         assert!(dry_task_ids(dir, &["build", &escaped_text]).is_empty());
-        // Literal ellipses in the label are distinct from graph modifiers.
         assert_eq!(
             dry_task_ids(dir, &["build", r#"--filter=tag:"ci..."^..."#]),
             HashSet::from(["util#build".to_string()])
@@ -431,8 +412,6 @@ fn adding_tag_filter_preserves_package_affected_semantics() {
     setup_tag_fixture(dir, false);
     let mut json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("turbo.json")).unwrap()).unwrap();
-    // The changed file is outside build inputs: default --affected must still
-    // select the package, rather than implicitly enabling task-input matching.
     json["tasks"]["build"]["inputs"] = serde_json::json!(["src/**"]);
     fs::write(
         dir.join("turbo.json"),
@@ -517,8 +496,6 @@ fn only_filter_matches_general_path_for_exclude_selectors() {
         &["build", "--filter=my-app", "--filter=!util", "--only"],
     );
     let task_ids: HashSet<_> = records.into_iter().map(|(task_id, _)| task_id).collect();
-    // Excluding `util` only removes it from the entrypoint set; its `build`
-    // task remains reachable as a `^build` dependency of `my-app#build`.
     assert_eq!(
         task_ids,
         HashSet::from(["my-app#build".to_string(), "util#build".to_string()])
@@ -546,8 +523,6 @@ fn only_filter_matches_general_path_for_a_task_without_a_command() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(tempdir.path(), true, false);
 
-    // `another` has no `test` script, but `test` is defined in the root
-    // turbo.json, so the task exists as an orchestration-only node.
     let records = assert_fast_path_matches_general_path(
         tempdir.path(),
         &["test", "--filter=another", "--only"],
@@ -574,8 +549,6 @@ fn without_only_both_paths_stay_on_the_general_filter() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(tempdir.path(), true, false);
 
-    // Without `--only` the run must keep using the task-level filter, and
-    // toggling the inert `with` declaration must not change the result.
     let records =
         assert_fast_path_matches_general_path(tempdir.path(), &["build", "--filter=my-app"]);
     let task_ids: HashSet<_> = records.into_iter().map(|(task_id, _)| task_id).collect();
@@ -589,12 +562,8 @@ fn without_only_both_paths_stay_on_the_general_filter() {
 fn only_filter_matches_package_level_default_path() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(tempdir.path(), true, false);
-    // `test` has no `^task` dependencies, so the task-level and package-level
-    // filter semantics coincide for it.
     let scoped = dry_task_ids(tempdir.path(), &["test", "--filter=my-app", "--only"]);
 
-    // The package-scoped path produces the same tasks as the package-level
-    // filter used without the future flag.
     let default_tempdir = tempfile::tempdir().unwrap();
     setup_fixture(default_tempdir.path(), false, false);
     let default = dry_task_ids(
@@ -610,8 +579,6 @@ fn only_filter_surfaces_missing_tasks_identically() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(tempdir.path(), true, false);
 
-    // No package defines `does-not-exist`, so both paths must report the
-    // same missing-task error.
     let fast = run_turbo(
         tempdir.path(),
         &[
