@@ -118,6 +118,7 @@ pub(crate) fn resolution_domain(
     members.sort_unstable_by_key(|(identity, _)| *identity);
     let Some(lockfile) = lockfile else {
         return Ok(unavailable_resolution_domain(
+            repo_root,
             &members,
             definition_source,
             None,
@@ -145,6 +146,7 @@ pub(crate) fn resolution_domain(
             let message = error.to_string();
             tracing::warn!("Unable to calculate transitive closures: {message}");
             return Ok(unavailable_resolution_domain(
+                repo_root,
                 &members,
                 definition_source,
                 Some(lockfile),
@@ -178,6 +180,7 @@ pub(crate) fn resolution_domain(
     reason = "package.json is a validated static path"
 )]
 fn unavailable_resolution_domain(
+    repo_root: &AbsoluteSystemPath,
     members: &[(&str, &AnchoredSystemPath)],
     definition_source: AnchoredSystemPathBuf,
     lockfile: Option<&dyn Lockfile>,
@@ -192,7 +195,12 @@ fn unavailable_resolution_domain(
         && let Ok(patches) = lockfile.patches()
     {
         for patch in patches {
-            fallback_inputs.push(patch.to_anchored_system_path_buf());
+            let anchored = patch.to_anchored_system_path_buf();
+            if validate_file_input(repo_root, &patch).is_ok()
+                && repo_root.resolve(&anchored).exists()
+            {
+                fallback_inputs.push(anchored);
+            }
         }
     }
     ExternalResolutionDomain::new(
@@ -1408,6 +1416,65 @@ snapshots:
             fallback.data(),
             ExternalResolutionData::Unavailable(reason) if reason.code() == "closure-unavailable"
         ));
+    }
+
+    #[test]
+    fn unavailable_pnpm_resolution_excludes_missing_patch_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        std::fs::create_dir(root.join_component("patches").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["patches", "present.patch"]),
+            b"patch",
+        )
+        .unwrap();
+        let lockfile = PnpmLockfile::from_bytes(
+            br#"lockfileVersion: '9.0'
+patchedDependencies:
+  foo@1.0.0:
+    hash: abc
+    path: patches/missing.patch
+  parent@1.0.0:
+    hash: def
+    path: patches/present.patch
+importers:
+  .: {}
+"#,
+        )
+        .unwrap();
+        let knowledge = test_repository(root);
+        let domain = resolution_domain(
+            root,
+            &test_members(&knowledge),
+            HashMap::from([(
+                "absent-workspace".to_string(),
+                BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
+            )]),
+            Some(&lockfile),
+            AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                domain.data(),
+                ExternalResolutionData::Unavailable(reason) if reason.code() == "closure-unavailable"
+            ),
+            "{:?}",
+            domain.data()
+        );
+        let fallback = domain.fallback_inputs();
+        assert!(
+            fallback
+                .iter()
+                .any(|path| path.as_str() == "patches/present.patch"),
+            "{fallback:?}"
+        );
+        assert!(
+            !fallback
+                .iter()
+                .any(|path| path.as_str() == "patches/missing.patch"),
+            "{fallback:?}"
+        );
     }
 
     #[test]
