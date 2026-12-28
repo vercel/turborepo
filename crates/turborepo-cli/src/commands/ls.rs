@@ -408,7 +408,12 @@ fn print_repo_details(
                     out,
                     "  {} {}",
                     escape_terminal_controls(&pkg.name),
-                    GREY.apply_to(escape_terminal_controls(&pkg.path))
+                    color!(
+                        color_config,
+                        GREY,
+                        "{}",
+                        escape_terminal_controls(&pkg.path)
+                    )
                 )
                 .map_err(|source| crate::cli::Error::QueryOutput {
                     operation: "print_repo_details",
