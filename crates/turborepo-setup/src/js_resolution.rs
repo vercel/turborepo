@@ -324,16 +324,14 @@ pub(crate) async fn resolve_tools_with_bun(
     if tools
         .get(AdapterId::Npm.as_str())
         .is_some_and(|tool| matches!(tool.installation, Installation::Managed { .. }))
+        && (request.version_ids().contains(AdapterId::Node.as_str())
+            || request.ownership_ids().contains(AdapterId::Node.as_str()))
     {
-        if request.version_ids().contains(AdapterId::Node.as_str())
-            || request.ownership_ids().contains(AdapterId::Node.as_str())
-        {
-            remove_node_npm_exports(
-                tools
-                    .get_mut(AdapterId::Node.as_str())
-                    .ok_or(Error::Unsupported("missing Node selection"))?,
-            );
-        }
+        remove_node_npm_exports(
+            tools
+                .get_mut(AdapterId::Node.as_str())
+                .ok_or(Error::Unsupported("missing Node selection"))?,
+        );
     }
     snapshot.ensure_current()?;
     Ok(tools)
