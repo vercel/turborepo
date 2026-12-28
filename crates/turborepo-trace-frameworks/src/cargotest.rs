@@ -46,8 +46,6 @@ use crate::{
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CargoTest;
 
-/// Files in the workspace root that configure how every test of the workspace
-/// runs: `cargo nextest` and `insta`.
 const RUN_CONFIG_FILES: &[&str] = &[".config/nextest.toml", ".config/insta.yaml"];
 
 /// Everything the adapter knows about one package's tests.
@@ -85,8 +83,6 @@ pub struct CrateInputs {
     pub uncertainties: Vec<FrameworkUncertainty>,
 }
 
-/// The cargo project model over the cache of an `fsx::direct` section:
-/// the model asks the cache itself.
 fn project_model(fs: &std::sync::Arc<turborepo_trace_core::DirCache>) -> CargoProject {
     CargoProject::new(
         std::sync::Arc::clone(fs),
@@ -102,7 +98,6 @@ fn is_package_manifest(fs: &Fsx, path: &Path) -> bool {
         .is_some_and(|t| t.has_package)
 }
 
-/// Minimal check for `[package]` without pulling a TOML parser into this crate.
 mod toml_lite {
     pub(crate) struct Table {
         pub has_package: bool,
@@ -179,7 +174,6 @@ impl CargoTest {
             if d.kind != turborepo_trace_lang_rust::manifest::DepKind::Dev {
                 continue;
             }
-            // A locked dependency has an identity even if Cargo has not downloaded it.
             if let Some(identity) = d.identity {
                 out.dev_dependencies.push(identity);
             } else if let Err(why) = d.target {
@@ -231,7 +225,6 @@ impl CargoTest {
                     }
                 }
                 Specifier::Pattern(parts) => {
-                    // Static prefix directory plus a glob for the rest.
                     let shown = r.spec.to_string();
                     let prefix = match parts.first() {
                         Some(turborepo_trace_core::Part::Lit(l)) => {
@@ -362,7 +355,6 @@ impl Framework for CargoTest {
                 target: Target::Path(b.clone()),
             });
         }
-        // A library appearing later is linked into every integration test.
         if ci.lib.is_none() {
             global.probes.push(dir.join("src/lib.rs"));
         }
@@ -421,8 +413,6 @@ impl Framework for CargoTest {
             package: project.global.package.clone(),
             ..Default::default()
         };
-        // The package, its targets and (for a unit test) its dev-dependencies, from the
-        // project model.
         let Some((pkg, dev)) = fs.direct(|cache| {
             let model = project_model(cache);
             let pkg = model.package_at(&project.root_dir)?;
@@ -440,7 +430,6 @@ impl Framework for CargoTest {
             return out;
         };
         match pkg.target_of(test).map(|t| t.kind) {
-            // Unit tests: the crate root is traced; dev-dependencies are linked too.
             Some(TargetKind::Lib | TargetKind::Bin) => {
                 for d in dev {
                     if d.kind == turborepo_trace_lang_rust::manifest::DepKind::Dev
@@ -454,9 +443,6 @@ impl Framework for CargoTest {
                     }
                 }
             }
-            // Integration tests: the library is linked (the Rust resolver attaches it, its
-            // build script and dependencies to test crate roots); listed here too so the
-            // adapter output is complete on its own.
             Some(_) => {
                 if let Some(l) = pkg.lib() {
                     out.entries.push(InputRef {
@@ -466,7 +452,6 @@ impl Framework for CargoTest {
                 }
             }
             None => {
-                // `tests/foo.rs` not (yet) a target, e.g. with `autotests = false`.
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::UnsupportedSyntax,
                     file: test.to_path_buf(),

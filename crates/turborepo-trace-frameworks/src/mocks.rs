@@ -62,20 +62,11 @@ use crate::{
     inputs::{LazyMock, MockHazard, Project, Replaced, TestInputs},
 };
 
-/// What a request stands for.
 #[derive(Clone)]
 enum Module {
-    /// A first-party file.
     File(PathBuf),
-    /// One of several first-party files (a request with alternatives).
     Many(Vec<PathBuf>),
-    /// An installed package, a package that is not installed (the tracer
-    /// answers with the manifest that declares it: a manifest is not a
-    /// module, and a mock of the package does not make the test independent
-    /// of the declared version), or a bare request that does not resolve
-    /// (no importer has an edge through it either).
     Package,
-    /// A path request that does not resolve.
     Unknown,
 }
 
@@ -84,14 +75,10 @@ struct Cx<'a> {
     resolver: &'a dyn ModuleResolver,
     fs: &'a Fsx,
     dir: &'a Path,
-    /// What the requests of this file stand for (a file names the same module
-    /// in several calls: a mock, `requireActual` in its factory, an
-    /// unmock).
     modules: std::cell::RefCell<Vec<(String, Module)>>,
 }
 
 impl Cx<'_> {
-    /// Whether `request` names its file by path ([`Replaced::by_path`]).
     fn by_path(&self, request: &str) -> bool {
         is_path_request(request)
             || self
@@ -111,8 +98,6 @@ impl Cx<'_> {
     }
 
     fn resolve(&self, request: &str) -> Module {
-        // The first matching alias decides, as in the runner; its replacements are
-        // tried in order.
         let hit = self.project.and_then(|p| p.resolution.apply(request));
         let requests: Vec<&str> = match &hit {
             Some(h) => h.requests.iter().map(String::as_str).collect(),
@@ -147,16 +132,11 @@ impl Cx<'_> {
     }
 }
 
-/// The manual mock next to `module` (`<dir>/__mocks__/<file name>`), if it
-/// exists.
 fn manual_mock(fs: &Fsx, module: &Path) -> Option<PathBuf> {
     let p = module.parent()?.join("__mocks__").join(module.file_name()?);
     fs.is_file(&p).then(|| fsx::normalize(&p))
 }
 
-/// Whether jest loads `file` as an ES module: `.mjs` / `.mts`, or `.js` in a
-/// package with `"type": "module"`. `jest.mock` does not replace what such a
-/// file imports statically.
 fn jest_esm(fs: &Fsx, file: &Path, root: &Path) -> bool {
     match file.extension().and_then(|e| e.to_str()) {
         Some("mjs" | "mts") => true,
@@ -184,21 +164,10 @@ fn jest_esm(fs: &Fsx, file: &Path, root: &Path) -> bool {
     }
 }
 
-/// Transformer packages whose output has `jest.mock` calls hoisted above the
-/// imports: `babel-jest` (always adds `babel-preset-jest`), `ts-jest` (its
-/// hoisting transformer), `@swc/jest` (always sets the SWC option). A
-/// transformer that only wraps a compiler (esbuild, a bare `@swc/core` call)
-/// does not hoist: the imports then load the real module before the mock is
-/// registered.
 const HOISTING_TRANSFORMERS: &[&str] = &["babel-jest", "ts-jest", "@swc/jest"];
 
-/// The transformer `next/jest` configures (SWC with the jest option).
 const NEXT_JEST_TRANSFORMER: &str = "next/dist/build/swc/jest-transformer";
 
-/// Extensions Jest treats as code. A transform pattern is irrelevant to code
-/// only when its shape forces every match to end in some other extension. A
-/// finite sample of paths is not that proof: a filename or directory pattern
-/// misses every sample and still transforms a test.
 const CODE_EXTS: &[&str] = &[
     "cjs", "cjsx", "cts", "ctsx", "js", "jsx", "mjs", "mjsx", "mts", "mtsx", "ts", "tsx",
 ];
@@ -218,20 +187,10 @@ fn hoists(request: &str) -> bool {
     })
 }
 
-/// Node builtins a transformer file uses for cache keys and paths.
 const WRAPPER_BUILTINS: &[&str] = &[
     "assert", "buffer", "crypto", "fs", "module", "os", "path", "process", "url", "util",
 ];
 
-/// Whether the first-party transformer `file` hands code to a transformer that
-/// hoists mock calls: it loads one ([`hoists`]) and besides it only Babel
-/// (`@babel/core`, plugins and presets), `package.json` files (versions for its
-/// cache key) and a few Node builtins. A pass of Babel plugins before or after
-/// the hoisting transformer does not move a hoisted call back below the imports
-/// (the runtime mock oracle, runner `jw`). Any other load (another compiler:
-/// `@swc/core`, esbuild, sucrase, TypeScript; a relative or computed
-/// one) may be what produces the code instead: not known to hoist (runner
-/// `jx`).
 fn wrapper_hoists(fs: &Fsx, file: &Path) -> bool {
     use turborepo_trace_core::RefKind;
     let Ok(src) = fs.read(file) else {
@@ -274,8 +233,6 @@ fn wrapper_hoists(fs: &Fsx, file: &Path) -> bool {
     found && exports_delegate(&src, file)
 }
 
-/// Extensions a pattern requires at the end of every match, when that is the
-/// only way it can match. `None` when the shape is not a proof.
 fn terminal_extensions(pattern: &str) -> Option<Vec<String>> {
     let p = pattern.trim().strip_suffix('$')?;
     let p = p.strip_prefix('^').unwrap_or(p);
@@ -306,8 +263,6 @@ fn terminal_extensions(pattern: &str) -> Option<Vec<String>> {
     Some(exts)
 }
 
-/// Whether `pattern` cannot match a code file. Unsupported regexes and every
-/// shape that is not an end-anchored non-code extension are not a proof.
 fn proven_irrelevant_to_code(pattern: &str) -> bool {
     let re = crate::JsRegex::new(pattern.to_string(), "");
     if !re.is_supported() {
@@ -319,16 +274,8 @@ fn proven_irrelevant_to_code(pattern: &str) -> bool {
     !exts.is_empty() && exts.iter().all(|e| !CODE_EXTS.contains(&e.as_str()))
 }
 
-/// Names a hoisting transformer exports as the processor Jest calls.
 const PROCESSOR_EXPORTS: &[&str] = &["createTransformer", "process", "processAsync"];
 
-/// Whether `src` exports a processor that is a direct use of a hoisting
-/// transformer, not a function that may return the source unchanged.
-///
-/// A binding or `require` of the transformer, re-exported as the module or as
-/// `createTransformer` / `process` / `processAsync`, is direct. A function or
-/// method body is not: a conditional `return src` is not visible as
-/// delegation. Anything else keeps the unreliable-mocks hazard.
 fn exports_delegate(src: &[u8], file: &Path) -> bool {
     use turborepo_trace_lang_js::lexer::{Dialect, Lexer, TokKind, Token};
 
@@ -351,8 +298,6 @@ fn exports_delegate(src: &[u8], file: &Path) -> bool {
     };
     let is_hoist_lit = |t: &Token| lit(t).is_some_and(|s| hoists(&s));
 
-    /// A local name bound to a hoisting transformer, or to one of its processor
-    /// exports.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Bind {
         Module,
@@ -369,8 +314,6 @@ fn exports_delegate(src: &[u8], file: &Path) -> bool {
             i += 1;
             continue;
         }
-        // `const { createTransformer } = require('babel-jest')` and
-        // `const babel = require('babel-jest')`.
         if text(&toks[i]) == "const" || text(&toks[i]) == "let" || text(&toks[i]) == "var" {
             if toks.get(i + 1).is_some_and(|t| t.kind == TokKind::LBrace) {
                 let mut k = i + 2;
@@ -430,8 +373,6 @@ fn exports_delegate(src: &[u8], file: &Path) -> bool {
         i += 1;
     }
 
-    /// A direct processor value starting at `j`: a hoisting `require`, a member
-    /// of one, or a binding of one. Not a function body.
     fn direct(
         toks: &[Token],
         j: usize,
@@ -642,10 +583,6 @@ pub fn mock_inputs(
             out.mock_hazards.push(h);
         }
     };
-    // The module of `request` is loaded for real (or may be). `eager`: when the
-    // file's code runs (`requireActual`); else when something requests the
-    // module (the source of an automock, a factory that takes the original, a
-    // module that was unmocked).
     let real = |out: &mut TestInputs, what: &str, request: &str, line: u32, eager: bool| {
         let add = |out: &mut TestInputs, p: PathBuf| {
             if eager && !out.loaded_eager.contains(&p) {
@@ -677,14 +614,6 @@ pub fn mock_inputs(
     let mut replaced: Vec<Replaced> = Vec::new();
     for c in scan.calls.iter().filter(|c| mine(c)) {
         let name = c.name();
-        // A helper's mock without a factory (a test's own are part of its framework
-        // inputs). The call loads nothing: the runner loads the manual mock, or the
-        // real module for an automock, when the module is first requested
-        // afterwards. For a first-party module that is a manual mock the tests
-        // load that request the module (`lazy_mocks`, below), or the module
-        // itself, which a test that requests it depends on anyway.
-        // `requireMock` loads at once, and a mock found by name or of a package
-        // is not tied to one module file: a dependency of the helper.
         if !replaces
             && c.arg == MockArg::Bare
             && matches!(
@@ -756,27 +685,22 @@ pub fn mock_inputs(
                             }
                             None
                         }
-                        // An automock is built from the real module, when it is requested.
                         None => real(out, &name, r, c.line, false),
                     },
                     Module::Many(_) => real(out, &name, r, c.line, true),
                     Module::Package => None,
                     Module::Unknown => Some((format!("{name}('{r}') does not resolve"), c.line)),
                 },
-                // The factory runs when the module is requested.
                 MockArg::FactoryWithParam | MockArg::Options | MockArg::Other => {
                     real(out, &name, r, c.line, false)
                 }
             },
             (None, MockRole::Replace | MockRole::ReplaceLate) => (c.arg != MockArg::Factory)
                 .then(|| (format!("{name}(...) of a computed module"), c.line)),
-            // `deepUnmock` also unmocks what the module loads.
             (Some(r), MockRole::Unmock) if c.api.method != "deepUnmock" => {
                 real(out, &name, r, c.line, false)
             }
             (Some(r), MockRole::Actual | MockRole::MockOf) => {
-                // In the factory of a mock of the same module (a partial mock): the
-                // factory runs when the module is requested.
                 let in_own_factory = c.api.role == MockRole::Actual
                     && c.within.as_deref().is_some_and(|w| {
                         w == r
@@ -799,8 +723,6 @@ pub fn mock_inputs(
     for l in &scan.loose {
         let open = match &l.request {
             Some(r) if l.name != "deepUnmock" => {
-                // `x.mock('./m')` on a receiver that may be the runner's object: the manual
-                // mock next to the module, as for a call that is read.
                 if !replaces
                     && matches!(l.name.as_str(), "mock" | "doMock")
                     && !haste(r)
@@ -834,7 +756,6 @@ pub fn mock_inputs(
         );
     }
     for r in replaced {
-        // The same file loads the module for real: not replaced.
         if !out.loaded_real.contains(&r.module) && !out.replaced.contains(&r) {
             out.replaced.push(r);
         }
@@ -906,7 +827,6 @@ mod tests {
             .map(|r| (r.request.clone(), r.line, r.manual.is_some()))
             .collect();
         assert_eq!(got, [("./m".into(), 1, false), ("./n".into(), 2, true)]);
-        // `./o` has no manual mock: the automock loads it.
         assert_eq!(names(d.path(), t.loaded_real.clone()), ["o.ts"]);
         assert!(t.mock_hazards.is_empty(), "{:?}", t.mock_hazards);
     }
@@ -924,7 +844,6 @@ mod tests {
         };
         let s = |v: &str| ConfigVal::Str(Value::Str(v.into()));
         let code = r"^.+\.(t|j)sx?$";
-        // No table: jest's default, babel-jest.
         assert_eq!(transform_keeps_mocks(&fs(), None, Path::new("/repo")), None);
         for known in [
             "@swc/jest",
@@ -940,7 +859,6 @@ mod tests {
                 "{known}"
             );
         }
-        // With options; a stub for files that are not code next to it.
         let t = table(&[
             (code, ConfigVal::Arr(vec![s("@swc/jest"), table(&[])])),
             (r"\.(css|svg)$", s("/repo/stub.js")),
@@ -960,8 +878,6 @@ mod tests {
                 "{unknown}"
             );
         }
-        // A file of the repository that only wraps a hoisting transformer; one that
-        // compiles by itself; one that loads another file.
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
             d.path().join("wrap.cjs"),
@@ -1009,7 +925,6 @@ mod tests {
                 "{file}"
             );
         }
-        // An entry that is not a string, a table with unknown keys.
         assert!(
             transform_keeps_mocks(
                 &fs(),
@@ -1023,8 +938,6 @@ mod tests {
             o.open = Some("...spread".into());
         }
         assert!(transform_keeps_mocks(&fs(), Some(&open), Path::new("/repo")).is_some());
-        // A filename or directory pattern is not skipped because it misses a sample
-        // path. A non-hoisting transformer on it is a hazard. An extension stub is not.
         for (pattern, hazard) in [
             (r"special\.test\.js$", true),
             (r"/fixtures/.*\.js$", true),
@@ -1077,8 +990,6 @@ mod tests {
         );
         assert!(out.replaced.is_empty(), "{:?}", out.replaced);
         assert_eq!(names(d.path(), out.loaded_real.clone()), ["m.ts"]);
-        // A computed key that is not a mock API is a hazard. The replacement does not
-        // hold.
         let t = inputs(
             d.path(),
             "jest.mock('./m', () => ({}));\njest[name]('./m');\n",
@@ -1111,7 +1022,6 @@ mod tests {
             assert!(t.replaced.is_empty(), "{undo}: {:?}", t.replaced);
             assert_eq!(names(d.path(), t.loaded_real.clone()), ["m.ts"], "{undo}");
         }
-        // Not undone: the registry is cleared, the mock stays; a late factory.
         for keep in [
             "jest.resetModules();",
             "jest.isolateModules(() => require('./m'));",
@@ -1145,7 +1055,6 @@ mod tests {
             let t = inputs(d.path(), src, true);
             assert!(t.replaced.is_empty(), "{src}: {:?}", t.replaced);
         }
-        // A helper replaces nothing, whatever it calls.
         let t = inputs(d.path(), "jest.mock('./m', () => ({}));", false);
         assert!(t.replaced.is_empty() && t.loaded_real.is_empty() && t.mock_hazards.is_empty());
     }
@@ -1153,7 +1062,6 @@ mod tests {
     #[test]
     fn a_helpers_mock_without_a_factory_loads_when_the_module_is_requested() {
         let d = project();
-        // `./n` has a manual mock, `./o` has none (an automock of the real module).
         let t = inputs(
             d.path(),
             "jest.mock('./n');\njest.doMock('./n');\njest.mock('./o');\nx.mock('./n');\n",
@@ -1171,12 +1079,8 @@ mod tests {
             .collect();
         assert_eq!(lazy, [("__mocks__/n.ts".to_owned(), "n.ts".to_owned())]);
         assert!(t.replaced.is_empty() && t.edges.is_empty() && t.entries.is_empty());
-        // The automock's source is loaded for real (no test's replacement of it holds),
-        // but not by the helper's own code; the call on an unknown receiver may be
-        // anything.
         assert_eq!(names(d.path(), t.loaded_real.clone()), ["o.ts", "n.ts"]);
         assert_eq!(names(d.path(), t.loaded_eager.clone()), ["n.ts"]);
-        // What runs with the helper: `requireActual`, `requireMock`.
         let t = inputs(
             d.path(),
             "export const real = () => \
@@ -1189,9 +1093,6 @@ mod tests {
             ["m.ts", "o.ts", "n.ts"]
         );
         assert!(t.lazy_mocks.is_empty());
-        // A partial mock: the real module loads when the factory runs, at the first
-        // request for the module. In the factory of another module's mock: with the
-        // file.
         let t = inputs(
             d.path(),
             "jest.mock('./m', () => ({ ...jest.requireActual('./m'), w: jest.requireActual('./o') \
@@ -1200,7 +1101,6 @@ mod tests {
         );
         assert_eq!(names(d.path(), t.loaded_real.clone()), ["m.ts", "o.ts"]);
         assert_eq!(names(d.path(), t.loaded_eager.clone()), ["o.ts"]);
-        // A test's own mock is not lazy: its edges are its framework inputs.
         let t = inputs(d.path(), "jest.mock('./n');\n", true);
         assert!(t.lazy_mocks.is_empty() && t.replaced.len() == 1);
     }
@@ -1220,7 +1120,6 @@ mod tests {
             let t = inputs(d.path(), src, false);
             assert_eq!(t.mock_hazards.len(), 1, "{src}: {:?}", t.mock_hazards);
         }
-        // A computed module with a factory replaces more, never less.
         let t = inputs(d.path(), "jest.mock(name, () => ({}));", false);
         assert!(t.mock_hazards.is_empty());
     }

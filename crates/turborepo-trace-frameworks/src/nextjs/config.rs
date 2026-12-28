@@ -54,7 +54,6 @@ pub const CONFIG_NAMES: &[&str] = &[
     "next.config.cts",
 ];
 
-/// Keys that identify a Next config object.
 const NEXT_KEYS: &[&str] = &[
     "redirects",
     "rewrites",
@@ -239,9 +238,6 @@ fn eval_file(
     m
 }
 
-/// The source with its default export bound to `__dt_default` instead, and the
-/// names of top-level `const`/`let`/`var` bindings (candidates for the plain
-/// config object).
 fn rewrite_default(src: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<String>, bool) {
     let mut lx = Lexer::new(src, dialect);
     let mut toks = Vec::new();
@@ -363,7 +359,6 @@ impl NextConfig {
             );
             return out;
         }
-        // Pass 1: the exported value and the candidates.
         let mut probe = rewritten.clone();
         probe.extend_from_slice(b"\n;export const __dt_cfg = __dt_default;\n");
         for n in &names {
@@ -410,7 +405,6 @@ impl NextConfig {
                 }
             }
         }
-        // Pass 2: call the methods.
         let mut full = rewritten;
         full.extend_from_slice(
             format!(

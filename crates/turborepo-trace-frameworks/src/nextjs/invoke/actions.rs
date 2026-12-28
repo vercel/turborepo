@@ -1,25 +1,3 @@
-//! Server actions: which files invoke which action.
-//!
-//! An action is an export of a module with the `'use server'` directive, or a
-//! function whose body starts with it (an inline action). The import edge from
-//! a client or server component to the action module is already in the graph;
-//! what this adds is the relation "this file invokes this action" with the way
-//! it does:
-//!
-//! | Use | `via` |
-//! |---|---|
-//! | `await save(data)` | `call` |
-//! | `<form action={save}>`, `formAction={save}` | `form action` |
-//! | `save.bind(null, id)` | `bind` |
-//! | `useActionState(save, …)`, `useFormState`, `useAction(save)`, `startTransition(…)` | `hook:<name>` |
-//! | passed on as a prop or stored | `reference` |
-//! | imported and not used in the file (re-exported) | `import` |
-//!
-//! Every use counts: a reference to a server action in a component is a way to
-//! invoke it. Exports are taken by name, so `export const save =
-//! actionClient.schema(s).action(fn)` (safe-action style) is an action like any
-//! other export of the module.
-
 use std::{collections::HashSet, path::PathBuf, rc::Rc};
 
 use turborepo_trace_lang_js::lexer::{Kw, TokKind};
@@ -42,7 +20,6 @@ fn is_action_module(f: &JsFile) -> bool {
     f.directive.as_deref() == Some("use server")
 }
 
-/// How the reference at token `t` uses the action.
 fn how(f: &JsFile, t: usize) -> String {
     let next = f.kind(t + 1);
     if next == TokKind::LParen || next == TokKind::Lt && f.type_args_end(t + 1).is_some() {
@@ -51,7 +28,6 @@ fn how(f: &JsFile, t: usize) -> String {
     if matches!(next, TokKind::Dot | TokKind::OptChain) && f.text(t + 2) == "bind" {
         return "bind".into();
     }
-    // A JSX attribute: `action={save}` / `formAction={save}`.
     if let Some(tok) = f.toks.get(t) {
         let before = &f.src[..tok.start as usize];
         let trimmed = before
@@ -62,7 +38,6 @@ fn how(f: &JsFile, t: usize) -> String {
             return "form action".into();
         }
     }
-    // An argument of a hook.
     let mut o = f.open_of.get(t).copied().unwrap_or(u32::MAX);
     let mut hops = 0;
     while o != u32::MAX && hops < 4 {
@@ -70,7 +45,6 @@ fn how(f: &JsFile, t: usize) -> String {
         if f.kind(o_) == TokKind::LParen && o_ > 0 {
             let mut c = o_ - 1;
             if f.kind(c) == TokKind::Gt {
-                // Type arguments: find the callee before them.
                 let mut d = 0;
                 while c > 0 {
                     match f.kind(c) {
@@ -97,9 +71,6 @@ fn how(f: &JsFile, t: usize) -> String {
     "reference".into()
 }
 
-/// Whether token `t` (an identifier) is a specifier of an import or export
-/// statement, a declaration, a property key or a member name rather than a use
-/// of the binding.
 fn not_a_use(f: &JsFile, t: usize) -> bool {
     let prev = if t > 0 { f.kind(t - 1) } else { TokKind::Eof };
     if matches!(prev, TokKind::Dot | TokKind::OptChain) {
@@ -116,7 +87,6 @@ fn not_a_use(f: &JsFile, t: usize) -> bool {
     {
         return true;
     }
-    // Inside `import { … }` / `export { … }` / `import x, { … }`.
     let o = f.open_of.get(t).copied().unwrap_or(u32::MAX);
     if o != u32::MAX && f.kind(o as usize) == TokKind::LBrace && f.toks[o as usize].depth == 0 {
         let o = o as usize;
@@ -134,11 +104,9 @@ fn not_a_use(f: &JsFile, t: usize) -> bool {
             }
         }
     }
-    // `import x from`.
     f.toks.get(t + 1).is_some_and(|n| n.kw == Kw::From)
 }
 
-/// Scans `paths` for server action uses and inline actions.
 pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
     let mut out = Vec::new();
     let mut seen: HashSet<(PathBuf, u32, PathBuf, String)> = HashSet::new();
@@ -160,8 +128,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
                 via: vec![via],
             });
         };
-    // The names an action can be imported under: an import of another name is not
-    // one.
     let mut action_names: HashSet<String> = HashSet::new();
     let mut any_module = false;
     for p in paths {
@@ -175,7 +141,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
     let action_names = files.export_aliases(paths, action_names);
     for p in paths {
         let Some(f) = files.get(p) else { continue };
-        // Inline actions: `async function save() { 'use server'; … }`.
         if !is_action_module(&f) && memmem(&f.src, b"use server") {
             for fd in &f.funcs {
                 if fd.block
@@ -196,7 +161,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
                 }
             }
         }
-        // Imported actions.
         let mut names: Vec<(String, Rc<JsFile>, Option<String>)> = Vec::new();
         for imp in &f.imports {
             if !any_module {
@@ -225,8 +189,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
                 Imported::Named(n) => n.clone(),
                 _ => "default".to_string(),
             };
-            // The module the import names, or the module that declares the export behind a
-            // barrel.
             if is_action_module(&first) {
                 let (g, n) = files
                     .resolve_export(&first, &export)
@@ -237,7 +199,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
             } else if let Some((g, local)) = files.resolve_export(&first, &export)
                 && is_action_module(&g)
             {
-                // The export name in the declaring module.
                 let n = g
                     .exports
                     .iter()
@@ -262,7 +223,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
             if not_a_use(&f, t) {
                 continue;
             }
-            // A shadowing declaration is another binding.
             if !matches!(
                 f.lookup(text, t),
                 Some(crate::nextjs::jseval::Decl::Import(_))
@@ -282,7 +242,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
                     );
                 }
                 None => {
-                    // `actions.save(…)`.
                     if matches!(f.kind(t + 1), TokKind::Dot | TokKind::OptChain)
                         && f.kind(t + 2) == TokKind::Ident
                     {
@@ -293,7 +252,6 @@ pub(crate) fn scan_actions(files: &Files<'_>, paths: &[PathBuf]) -> Vec<Site> {
                 }
             }
         }
-        // Imported without a use in the file (handed on by a re-export).
         for (i, (local, g, export)) in names.iter().enumerate() {
             if used.contains(&i) {
                 continue;
