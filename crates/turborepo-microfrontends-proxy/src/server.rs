@@ -526,16 +526,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_connection_limit_rejects_excess_and_recovers() {
-        let closed_port = (3000..=9999)
-            .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-            .unwrap();
+        let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for mut stream in upstream.incoming().flatten() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
         let config_json = format!(
             r#"{{
             "options": {{ "localProxyPort": {DEFAULT_PROXY_PORT} }},
             "applications": {{
                 "web": {{
                     "development": {{
-                        "local": {{ "port": {closed_port} }}
+                        "local": {{ "port": {upstream_port} }}
                     }}
                 }}
             }}
