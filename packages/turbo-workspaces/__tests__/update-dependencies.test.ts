@@ -26,6 +26,8 @@ const VERSIONS = {
   bun: "1.2.0"
 } as const;
 
+const YARN_1 = "1.22.22";
+
 type TestManager = keyof typeof VERSIONS;
 
 function makeProject({ from, range }: { from: TestManager; range: string }) {
@@ -59,11 +61,16 @@ function makeProject({ from, range }: { from: TestManager; range: string }) {
   return { root, ui, web };
 }
 
-async function convert(root: string, from: PackageManager, to: TestManager) {
+async function convert(
+  root: string,
+  from: PackageManager,
+  to: TestManager,
+  version: string = VERSIONS[to]
+) {
   const project = await MANAGERS[from].read({ workspaceRoot: root });
   await MANAGERS[to].create({
     project,
-    to: { name: to, version: VERSIONS[to] },
+    to: { name: to, version },
     logger: new Logger({ interactive: false }),
     options: { interactive: false }
   });
@@ -71,17 +78,17 @@ async function convert(root: string, from: PackageManager, to: TestManager) {
 
 describe("updateDependencies", () => {
   it.each([
-    { from: "yarn", to: "npm" },
-    { from: "bun", to: "npm" },
-    { from: "bun", to: "yarn" },
-    { from: "pnpm", to: "npm" },
-    { from: "pnpm", to: "yarn" }
+    { from: "yarn", to: "npm", version: VERSIONS.npm },
+    { from: "bun", to: "npm", version: VERSIONS.npm },
+    { from: "bun", to: "yarn", version: YARN_1 },
+    { from: "pnpm", to: "npm", version: VERSIONS.npm },
+    { from: "pnpm", to: "yarn", version: YARN_1 }
   ] as const)(
-    "removes the workspace protocol when converting $from to $to",
-    async ({ from, to }) => {
+    "removes the workspace protocol when converting $from to $to $version",
+    async ({ from, to, version }) => {
       const { root, web } = makeProject({ from, range: "workspace:*" });
 
-      await convert(root, from, to);
+      await convert(root, from, to, version);
 
       expect((fs.readJsonSync(web) as PackageJson).dependencies).toEqual({
         ui: "*",
@@ -116,6 +123,39 @@ describe("updateDependencies", () => {
       const converted = (fs.readJsonSync(web) as PackageJson).dependencies?.ui;
       expect(converted).toEqual(expected);
       expect(semver.validRange(converted)).not.toBeNull();
+    }
+  );
+
+  it.each([
+    { from: "bun", range: "workspace:*", version: "4.5.0" },
+    { from: "bun", range: "workspace:^", version: "4.5.0" },
+    { from: "bun", range: "workspace:^1.0.0", version: "4.5.0" },
+    { from: "bun", range: "workspace:*", version: "2.0.0" },
+    { from: "bun", range: "workspace:*", version: "4.0.0-rc.1" },
+    { from: "pnpm", range: "workspace:*", version: "4.5.0" },
+    { from: "pnpm", range: "workspace:~", version: "4.5.0" }
+  ] as const)(
+    "keeps $range when converting $from to yarn $version",
+    async ({ from, range, version }) => {
+      const { root, ui, web } = makeProject({ from, range });
+      // without the protocol, `*` does not match a prerelease and yarn looks
+      // for the package in the registry instead
+      fs.writeJsonSync(ui, {
+        name: "ui",
+        version: "1.0.0-beta.1",
+        private: true
+      });
+
+      await convert(root, from, "yarn", version);
+
+      expect((fs.readJsonSync(web) as PackageJson).dependencies).toEqual({
+        ui: range,
+        "is-number": "^7.0.0"
+      });
+      expect(
+        (fs.readJsonSync(path.join(root, "package.json")) as PackageJson)
+          .devDependencies
+      ).toEqual({ ui: range });
     }
   );
 

@@ -28,6 +28,16 @@ const WORKSPACE_PROTOCOL = "workspace:";
 const INTERCHANGEABLE_MANAGERS: Array<PackageManager> = ["yarn", "npm", "bun"];
 
 /**
+ * Yarn 2+ reads `workspace:`, unlike yarn 1, so it stays in place there. Removing
+ * it would let yarn look in the registry when the local workspace doesn't match
+ * the range, e.g. `*` does not match a prerelease.
+ */
+function isYarn2OrLater(to: AvailablePackageManagerDetails): boolean {
+  const version = semver.coerce(to.version);
+  return to.name === "yarn" && version !== null && version.major >= 2;
+}
+
+/**
  * Convert a `workspace:` range to one that every package manager can read.
  *
  * `workspace:^` and `workspace:~` take their version from the workspace they
@@ -75,6 +85,8 @@ function updateDependencyList({
         updatedRange = range.startsWith(WORKSPACE_PROTOCOL)
           ? range
           : `${WORKSPACE_PROTOCOL}${range}`;
+      } else if (isYarn2OrLater(to)) {
+        updatedRange = range;
       } else {
         updatedRange = removeWorkspaceProtocol({ range, workspace });
       }
@@ -92,7 +104,7 @@ function updateDependencyList({
 /**
  * Convert workspace dependencies to the format that `to` requires.
  * pnpm requires `workspace:*`, vlt rewrites `*` to `workspace:*` on install, and all the rest support `*`.
- * npm and yarn 1 can't read `workspace:`, which yarn 2+ and bun projects can also use.
+ * npm and yarn 1 can't read `workspace:`, so it is removed for them and kept for yarn 2+.
  */
 export function updateDependencies({
   project,
@@ -107,12 +119,14 @@ export function updateDependencies({
   logger: Logger;
   options?: Options;
 }): void {
-  // moving between yarn / npm / bun only requires removing `workspace:`, and
-  // bun can read it
+  // moving between yarn / npm / bun only requires removing `workspace:` for the
+  // ones that can't read it
   if (
     INTERCHANGEABLE_MANAGERS.includes(to.name) &&
     INTERCHANGEABLE_MANAGERS.includes(project.packageManager) &&
-    (to.name === "bun" || to.name === project.packageManager)
+    (to.name === "bun" ||
+      isYarn2OrLater(to) ||
+      to.name === project.packageManager)
   ) {
     return;
   }
