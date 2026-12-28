@@ -316,6 +316,7 @@ pub(crate) fn effects(
         }
     }
     let all_first: Vec<PackageId> = first.iter().map(|(_, p)| *p).collect();
+    let first_by_root: HashMap<String, PackageId> = first.iter().cloned().collect();
     let governed = |eco: &str, dir: &str| -> Vec<PackageId> {
         let deeper: Vec<&String> = lock_dirs
             .get(eco)
@@ -531,6 +532,7 @@ pub(crate) fn effects(
                     fx.unscoped_packages.extend_from_slice(&all_first);
                 } else if let Some(LockSide::Js(view)) = &new {
                     let mut linked = std::collections::BTreeSet::new();
+                    let mut root_linked = false;
                     for importer in view.importers() {
                         if !importer
                             .dependencies
@@ -544,12 +546,20 @@ pub(crate) fn effects(
                             ("", p) => p.to_owned(),
                             (d, p) => format!("{d}/{p}"),
                         };
-                        if let Some((_, id)) = first.iter().find(|(r, _)| *r == root) {
+                        if importer.path == "." {
+                            root_linked = true;
+                        }
+                        if let Some(id) = first_by_root.get(&root) {
                             linked.insert(*id);
                         }
                     }
-                    n += linked.len();
-                    fx.unscoped_packages.extend(linked);
+                    if root_linked {
+                        n += all_first.len();
+                        fx.unscoped_packages.extend_from_slice(&all_first);
+                    } else {
+                        n += linked.len();
+                        fx.unscoped_packages.extend(linked);
+                    }
                 }
             }
             fx.notes.push(format!(
