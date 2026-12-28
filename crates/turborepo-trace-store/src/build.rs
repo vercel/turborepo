@@ -66,7 +66,7 @@ use crate::{
     CacheWrites, Error, GraphOptions,
     convert::{cached_extraction, edge_attr, edge_mark_index, extraction_rec_in, unc_rec},
     hash::{HashCache, join, split},
-    identity::{Identities, load_lockfiles_deferred},
+    identity::{Identities, load_lockfiles},
     manifest::{Manifest, ShardEntry},
     normalize::{NormCx, Tables},
     paths::{abs, rel_to},
@@ -1925,7 +1925,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     report.files = files.len();
     let make_tracer = || tracer_for(&repo, opts, langs, graph_in_tree.as_deref());
     let manifests = crate::smallfiles::SmallFiles::for_cache_dir(&cache);
-    let (((ws, task_graph), (lock_loader, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
+    let (((ws, task_graph), (lockfile, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
         || {
             rayon::join(
                 || {
@@ -1947,7 +1947,9 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 || {
                     static LOCK: Span = Span::new("setup: lockfiles");
                     let _t = LOCK.enter();
-                    load_lockfiles_deferred(&repo, &files)
+                    // The pnpm parser uses Rayon too. Running it inside a shared
+                    // OnceLock initializer can steal a job that waits on that lock.
+                    load_lockfiles(&repo, &files)
                 },
             )
         },
@@ -2022,7 +2024,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let cx = Cx {
         task_graph,
         opts_digest: options_digest(opts, &tracer),
-        ids: Identities::with_lazy_lock(vec![PackageBoundary::NODE_MODULES], lock_loader)
+        ids: Identities::new(vec![PackageBoundary::NODE_MODULES], lockfile)
             .with_repo(&repo)
             .with_locks(locks)
             .with_provider(Arc::clone(&tracer) as Arc<dyn crate::identity::IdentityProvider>),
