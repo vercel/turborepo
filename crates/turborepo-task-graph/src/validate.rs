@@ -1,11 +1,8 @@
-//! Validation utilities for task names and definitions.
-
 use thiserror::Error;
 use turborepo_spanned::Spanned;
 
 use crate::InvalidTaskNameError;
 
-/// Invalid tokens that are not allowed in task names.
 const INVALID_TOKENS: &[&str] = &["$colon$"];
 
 /// Error type for validation operations.

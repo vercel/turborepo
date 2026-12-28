@@ -200,15 +200,7 @@ impl PackageInputsHashes {
         );
         drop(collect_span);
 
-        // Phase 2: Compute file hashes in parallel across unique keys. The
-        // summary hash of each `FileHashes` is computed here too, once per
-        // unique key, so distribution below never re-hashes for the many
-        // tasks that share a key.
-        // EMFILE (too many open files) errors are handled via retry-with-backoff
-        // in the globwalk and hash_objects layers, so we can safely parallelize
-        // all keys on rayon without worrying about fd exhaustion.
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
-        // A task's file hashes paired with the key they hash to.
         type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
         let file_hash_results: Vec<Result<FileHashesAndKey, Error>> = unique_keys
             .into_par_iter()
@@ -258,7 +250,6 @@ impl PackageInputsHashes {
             .collect::<Result<Vec<_>, _>>()?;
         drop(hash_span);
 
-        // Phase 3: Distribute shared results to individual tasks.
         let _span = tracing::info_span!("distribute_task_file_hashes").entered();
         let mut hashes = HashMap::with_capacity(task_infos.len());
         let mut expanded_hashes = if needs_expanded_hashes {
@@ -370,18 +361,9 @@ pub struct TaskHasher<'a> {
     global_hashes: &'a GlobalHashes,
     repository_root: &'a AbsoluteSystemPath,
     task_hash_tracker: TaskHashTracker,
-    /// Builtin pass-through env vars matched against the environment once at
-    /// construction; the set is invariant for the lifetime of the hasher.
     builtin_pass_through_env: EnvironmentVariableMap,
-    /// Memoized wildcard matches so tasks sharing the same `env` or
-    /// `passThroughEnv` patterns don't recompile regexes and rescan the
-    /// environment.
     wildcard_cache: WildcardMapCache,
     external_deps_hash_cache: HashMap<String, String>,
-    /// Memoized framework inference keyed by package name. Inference scans
-    /// every known framework's dependency matchers against the package's
-    /// external declarations, and the result is identical for every task in
-    /// the package, so compute it once per package instead of once per task.
     framework_cache: DashMap<String, Option<&'static Framework>>,
 }
 
@@ -574,9 +556,6 @@ impl<'a> TaskHasher<'a> {
         package_context: &PackageTaskContext<'_>,
     ) -> Result<(), Error> {
         self.validate_package_context(task_id, package_context)?;
-        // Report the same framework and inferred env vars that the hash will
-        // include once it is computed at execution time, so a dry run doesn't
-        // hide them.
         let framework = self.infer_framework(task_id, package_context);
         let env_vars = self.calculate_env_vars(task_id, task_definition, framework)?;
         self.task_hash_tracker.insert_hash(
@@ -588,11 +567,6 @@ impl<'a> TaskHasher<'a> {
         Ok(())
     }
 
-    /// Infers the framework of a task's package, if framework inference is
-    /// enabled. The result only depends on the package's external
-    /// declarations, so it's memoized per package and shared by all of the
-    /// package's tasks. A racing recompute between `get` and `insert`
-    /// produces the same value, so it's harmless.
     fn infer_framework(
         &self,
         task_id: &TaskId<'static>,
@@ -668,10 +642,6 @@ impl<'a> TaskHasher<'a> {
         let hashable_env_pairs = env_vars.all.to_hashable();
 
         let package_dir = package_context.directory().to_unix();
-        // We wrap in an Option to mimic Go's serialization of nullable values
-        // and retain the existing bytes for every context located at the
-        // repository directory, including aggregate Cargo task namespaces.
-        // Task identity was independently validated against the context.
         let optional_package_dir = (!package_dir.is_empty()).then_some(package_dir);
 
         let task_hashable = TaskHashable {
@@ -741,10 +711,6 @@ impl<'a> TaskHasher<'a> {
                 }
             }
 
-            // `globalEnv` exclusions opt every package out of the inferred
-            // variables they match. They only filter inference: a variable the
-            // task lists in its own `env` stays in its hash, as it does in a
-            // package without a detected framework.
             computed_wildcards.extend(
                 self.global_env_patterns
                     .iter()
@@ -786,15 +752,6 @@ impl<'a> TaskHasher<'a> {
         }
     }
 
-    /// Gets the hashes of a task's dependencies. Because the visitor
-    /// receives the nodes in topological order, we know that all of
-    /// the dependencies have been processed before the current task.
-    ///
-    /// # Arguments
-    ///
-    /// * `dependency_set`: The dependencies of the current task
-    ///
-    /// returns: Result<Vec<String, Global>, Error>
     fn calculate_dependency_hashes(
         &self,
         dependency_set: &[&TaskNode],
@@ -894,10 +851,6 @@ pub fn get_internal_deps_hash(
             let hashes =
                 scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None)?;
             let package_prefix = package_dir.to_unix();
-            // Package-relative paths repeat across root dependencies, so the key
-            // carries the package directory. Colliding keys would drop one
-            // dependency's files from the aggregate. The repository root has no
-            // directory, so its keys stay as they are.
             hashes
                 .into_iter()
                 .map(|(path, hash)| {
@@ -1019,7 +972,6 @@ impl TaskHashTracker {
                 .package_task_env_vars
                 .insert(task_id.clone(), env_vars);
             if let Some(framework) = framework_slug {
-                // Only pay for one extra clone when framework inference is active.
                 state
                     .package_task_framework
                     .insert(task_id.clone(), framework);
@@ -1098,9 +1050,6 @@ impl TaskHashTracker {
     }
 }
 
-// Implement HashTrackerInfo for TaskHashTracker to allow use with
-// turborepo-run-summary. The trait is defined in turborepo-types to enable
-// proper dependency direction (task-hash doesn't depend on run-summary).
 impl HashTrackerInfo for TaskHashTracker {
     fn hash(&self, task_id: &TaskId) -> Option<Arc<str>> {
         TaskHashTracker::hash(self, task_id)
@@ -1225,7 +1174,6 @@ mod test {
             .unwrap()
     }
 
-    /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
             package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
@@ -1292,7 +1240,6 @@ mod test {
                 &[],
             );
             let mut facts = HashMap::new();
-            // The graph's own external fingerprints are used by final monorepo hashes.
             hasher.set_external_deps_hash_cache(external_hashes.clone());
             for (package, id) in [("web", &task_id), ("other", &other_task_id)] {
                 let task_facts = hasher
@@ -1367,8 +1314,6 @@ mod test {
         );
         assert!(strict_env.get("UNRELATED_VALUE").is_none());
         assert!(disabled_projection.all.is_empty());
-        // NEXT_* is built-in pass-through even without framework inference;
-        // unlike the tracked projection, pass-through does not enter the hash.
         assert_eq!(
             disabled_env.get("NEXT_PUBLIC_MESSAGE").map(String::as_str),
             Some("first")
@@ -1393,8 +1338,6 @@ mod test {
 
         let task_id = TaskId::new("web", "codegen").into_owned();
         let other_task_id = TaskId::new("other", "codegen").into_owned();
-        // Opting out of NEXT_PUBLIC_* does not opt out of the skew protection
-        // conditional, so VERCEL_DEPLOYMENT_ID stays in the hash.
         let definition = TaskDefinition {
             env: vec!["!NEXT_PUBLIC_*".to_string()],
             ..Default::default()
@@ -1494,8 +1437,6 @@ mod test {
 
         let task_id = TaskId::new("web", "build").into_owned();
         let other_task_id = TaskId::new("other", "build").into_owned();
-        // Opt out of inferred NEXT_PUBLIC_* globally, but declare one of them
-        // explicitly on the task.
         let global_env_patterns = vec!["!NEXT_PUBLIC_*".to_string()];
         let definition = TaskDefinition {
             env: vec!["NEXT_PUBLIC_API_URL".to_string()],
@@ -1568,10 +1509,7 @@ mod test {
         let (_, _, deferred_env_vars, _) = calculate("preview", true);
 
         assert_eq!(framework.unwrap().as_str(), "nextjs");
-        // The global exclusion still opts the package out of inference...
         assert!(env_vars.by_source.matching.is_empty());
-        // ...but the variable the task declares stays in its hash, exactly as
-        // it does in a package without a detected framework.
         for projection in [&env_vars, &other_env_vars, &deferred_env_vars] {
             assert_eq!(
                 projection.all.to_hashable(),
@@ -1970,9 +1908,6 @@ mod test {
         let unshared = javascript_graph(&root).await;
         let legacy_hash = context_hash(&unshared, PackageName::Root, true);
         let shared = cargo_graph(&root).await;
-        // Both contexts use the same directory, task name, empty file hash,
-        // definition, and global hash. Ignore external resolution here to prove
-        // that log identity alone distinguishes them.
         let root_hash = context_hash(&shared, PackageName::Root, true);
         let aggregate_hash = context_hash(&shared, PackageName::from("cargo-workspace"), true);
         assert_ne!(root_hash, aggregate_hash);
@@ -2345,8 +2280,6 @@ mod test {
         let cargo_cache = compute_external_deps_hashes(&cargo_graph).unwrap();
         let external_hash = "bef1fc07e0fccabe";
         let app_task_hash = "24cf5aae0bca8de3";
-        // The root and aggregate share a directory, so their log inclusions
-        // intentionally invalidate the old shared-path task hashes.
         let workspace_task_hash = "97ed96a33f7e0058";
         assert_eq!(
             cargo_cache,
@@ -2378,8 +2311,6 @@ mod test {
 
     #[test]
     fn test_hash_tracker_is_send_and_sync() {
-        // We need the tracker to implement these traits as multiple tasks will query
-        // and write to it
         fn assert_send<T: Send>() {}
         fn assert_sync<T: Sync>() {}
         assert_send::<TaskHashTracker>();
@@ -2416,7 +2347,6 @@ mod test {
             None,
         );
 
-        // Multiple concurrent reads should not deadlock or panic with RwLock
         std::thread::scope(|s| {
             for _ in 0..8 {
                 let tracker = &tracker;
@@ -2491,13 +2421,10 @@ mod test {
     fn test_hash_tracker_concurrent_read_write() {
         let tracker = TaskHashTracker::new(HashMap::new());
 
-        // Pre-create owned task IDs to avoid lifetime issues with TaskId borrows
         let task_ids: Vec<TaskId<'static>> = (0..50)
             .map(|i| TaskId::new("pkg", &format!("task-{i}")).into_owned())
             .collect();
 
-        // One writer, many readers — verifies RwLock allows concurrent reads
-        // while writes are exclusive, without deadlock.
         std::thread::scope(|s| {
             let tracker = &tracker;
             let task_ids = &task_ids;
@@ -2516,8 +2443,6 @@ mod test {
             for _ in 0..4 {
                 s.spawn(move || {
                     for task_id in task_ids {
-                        // May or may not find the hash depending on timing — that's fine,
-                        // we're testing for absence of panics/deadlocks.
                         let _ = tracker.hash(task_id);
                         let _ = tracker.env_vars(task_id);
                         let _ = tracker.cache_status(task_id);
@@ -2532,7 +2457,6 @@ mod test {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        // Sorted by key (the invariant FileHashes requires)
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("package.json").unwrap(),
@@ -2552,7 +2476,6 @@ mod test {
         input_hashes.insert(task_id.clone(), Arc::new(file_hashes));
         let tracker = TaskHashTracker::new(input_hashes);
 
-        // Via concrete method
         let arc_result = tracker.get_expanded_inputs(&task_id);
         assert!(arc_result.is_some());
         let arc_hashes = arc_result.unwrap();
@@ -2563,7 +2486,6 @@ mod test {
             "abc123abc123abc123abc123abc123abc123abc1"
         );
 
-        // Via trait method — returns sorted Vec of (path, String)
         let trait_result: Option<Vec<(RelativeUnixPathBuf, String)>> =
             HashTrackerInfo::expanded_inputs(&tracker, &task_id);
         assert!(trait_result.is_some());
@@ -2574,27 +2496,21 @@ mod test {
             trait_hashes[0].1,
             "def456def456def456def456def456def456def4"
         );
-        // Must be sorted by key
         assert!(
             trait_hashes.windows(2).all(|w| w[0].0 < w[1].0),
             "expanded_inputs should return sorted keys"
         );
 
-        // Missing task returns None
         let missing = TaskId::new("other", "test");
         assert!(tracker.get_expanded_inputs(&missing).is_none());
         assert!(HashTrackerInfo::expanded_inputs(&tracker, &missing).is_none());
     }
 
-    // Regression: expanded_inputs data must contain all entries and be sorted
-    // by key. This captures the invariant that must hold when switching the
-    // return type from BTreeMap to sorted Vec.
     #[test]
     fn test_expanded_inputs_sorted_and_complete() {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        // Sorted by key (FileHashes invariant)
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("a/first.ts").unwrap(),
@@ -2621,22 +2537,16 @@ mod test {
         let result = HashTrackerInfo::expanded_inputs(&tracker, &task_id).unwrap();
         assert_eq!(result.len(), 4, "all entries must be present");
 
-        // Entries must be sorted by key
         assert!(
             result.windows(2).all(|w| w[0].0 < w[1].0),
             "expanded_inputs must return keys in sorted order"
         );
 
-        // Verify specific values
         assert_eq!(result[0].0.as_str(), "a/first.ts");
         assert_eq!(result[0].1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(result[3].0.as_str(), "z/last.ts");
         assert_eq!(result[3].1, "dddddddddddddddddddddddddddddddddddddddd");
     }
-
-    /// The linear hash of a pre-sorted closure must be byte-identical to the
-    /// legacy path, which collected a `HashSet` and sorted by
-    /// `(key, version)` before hashing.
 
     #[test]
     fn test_tracker_pre_sized_hashmaps() {
@@ -2647,7 +2557,6 @@ mod test {
         }
         let tracker = TaskHashTracker::new(input_hashes);
 
-        // Insert hashes and verify pre-sizing didn't break anything
         for i in 0..100 {
             let task_id = TaskId::new("pkg", &format!("task-{i}")).into_owned();
             tracker.insert_hash(
@@ -2663,8 +2572,6 @@ mod test {
         }
     }
 
-    // Validates that sort+dedup produces the same result as the previous
-    // HashSet→Vec→sort approach for dependency hash deduplication.
     #[test]
     fn test_sort_dedup_matches_hashset_behavior() {
         let inputs: Vec<Vec<&str>> = vec![
@@ -2676,12 +2583,10 @@ mod test {
         ];
 
         for input in inputs {
-            // New approach: sort + dedup
             let mut sort_dedup: Vec<String> = input.iter().map(|s| s.to_string()).collect();
             sort_dedup.sort_unstable();
             sort_dedup.dedup();
 
-            // Old approach: HashSet → Vec → sort
             let hash_set: HashSet<String> = input.iter().map(|s| s.to_string()).collect();
             let mut hashset_sorted: Vec<String> = hash_set.into_iter().collect();
             hashset_sorted.sort();
@@ -2693,17 +2598,12 @@ mod test {
         }
     }
 
-    /// When `needs_expanded_hashes` is false, `calculate_file_hashes` returns
-    /// an empty `expanded_hashes` map. The tracker must gracefully return
-    /// `None` for any task — not panic — even though the task's collapsed
-    /// hash was computed.
     #[test]
     fn test_expanded_inputs_none_when_not_collected() {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
 
-        // Simulate needs_expanded_hashes=false: tracker has no expanded hashes
         let tracker = TaskHashTracker::new(HashMap::new());
         tracker.insert_hash(
             task_id.clone(),
@@ -2712,9 +2612,7 @@ mod test {
             None,
         );
 
-        // The collapsed hash exists
         assert!(tracker.hash(&task_id).is_some());
-        // But expanded inputs must return None, not panic
         assert!(tracker.get_expanded_inputs(&task_id).is_none());
         assert!(HashTrackerInfo::expanded_inputs(&tracker, &task_id).is_none());
     }
