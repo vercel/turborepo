@@ -108,6 +108,8 @@ pub(crate) struct Effects {
     /// First-party packages changed for every importer without materializing
     /// an importers vector per package.
     pub unscoped_packages: Vec<PackageId>,
+    /// Source path for unscoped package changes.
+    pub unscoped_source: String,
     /// File changes to drop (lockfiles diffed precisely).
     pub drop: BTreeSet<String>,
     /// Readable notes for `--format json` and `--stats`.
@@ -338,6 +340,7 @@ pub(crate) fn effects(
     for c in changes {
         let (dir, name) = split(&c.path);
         let Some(eco) = ecosystem(name) else { continue };
+        fx.unscoped_source = c.path.clone();
         if !governing_boundary(&c.path) {
             // Not a lockfile the package manager resolves. Do not narrow the
             // root scope (already excluded from `lock_dirs`). Governance is
