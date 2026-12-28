@@ -353,7 +353,16 @@ pub(crate) fn effects(
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.unscoped_packages.push(*p);
+                    if eco == "npm" {
+                        fx.unscoped_packages.push(*p);
+                    } else {
+                        fx.packages.push(PackageChange {
+                            package: *p,
+                            importers: all_first.clone(),
+                            source: c.path.clone(),
+                            reason: "lockfile changed, governance uncertain",
+                        });
+                    }
                 }
             }
             fx.notes.push(format!(
@@ -479,7 +488,16 @@ pub(crate) fn effects(
                     if *v == version || v.trim_start_matches('v') == version.trim_start_matches('v')
                     {
                         n += 1;
-                        fx.unscoped_packages.push(*p);
+                        if eco == "npm" {
+                            fx.unscoped_packages.push(*p);
+                        } else {
+                            fx.packages.push(PackageChange {
+                                package: *p,
+                                importers: importers.clone(),
+                                source: c.path.clone(),
+                                reason: "lockfile diff",
+                            });
+                        }
                     }
                 }
             }
@@ -504,7 +522,16 @@ pub(crate) fn effects(
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.unscoped_packages.push(*p);
+                    if eco == "npm" {
+                        fx.unscoped_packages.push(*p);
+                    } else {
+                        fx.packages.push(PackageChange {
+                            package: *p,
+                            importers: importers.clone(),
+                            source: c.path.clone(),
+                            reason: "lockfile changed, no base",
+                        });
+                    }
                 }
             }
             // With a base revision, the cause is a side that is missing or does not parse.
