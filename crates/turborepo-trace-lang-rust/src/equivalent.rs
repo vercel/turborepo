@@ -133,6 +133,7 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
 fn sensitive(src: &[u8], t: &[Tok]) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
     let mut aliases: HashSet<&[u8]> = HashSet::new();
+    let mut location_aliases: HashSet<&[u8]> = HashSet::new();
     let mut in_use = false;
     for (i, token) in t.iter().enumerate() {
         if token.is_punct(b';') || token.is_punct(b'}') {
@@ -144,25 +145,34 @@ fn sensitive(src: &[u8], t: &[Tok]) -> bool {
             continue;
         }
         if in_use
-            && matches!(word(i), Some(b"line") | Some(b"column"))
             && word(i + 1).is_some_and(|w| w == b"as")
             && let Some(alias) = word(i + 2)
             && alias != b"_"
         {
-            aliases.insert(alias);
+            match word(i) {
+                Some(b"line" | b"column") => {
+                    aliases.insert(alias);
+                }
+                Some(b"Location") => {
+                    location_aliases.insert(alias);
+                }
+                _ => {}
+            }
         }
     }
     t.iter().enumerate().any(|(i, _)| {
         let name = word(i);
         let positional = matches!(name, Some(b"line") | Some(b"column"))
             || name.is_some_and(|name| aliases.contains(name));
+        let location =
+            name == Some(b"Location") || name.is_some_and(|name| location_aliases.contains(name));
         name == Some(b"track_caller")
             || (positional
                 && t.get(i + 1).is_some_and(|y| y.is_punct(b'!'))
                 && !t
                     .get(i + 2)
                     .is_some_and(|y| y.is_punct(b'=') && t[i + 1].end == y.start))
-            || (name == Some(b"Location")
+            || (location
                 && t.get(i + 1).is_some_and(|y| y.is_punct(b':'))
                 && t.get(i + 2).is_some_and(|y| y.is_punct(b':'))
                 && word(i + 3) == Some(b"caller"))
@@ -421,6 +431,10 @@ mod tests {
         assert!(!runtime_equivalent(
             "const X: f64 = 1E-_2;",
             "const X: f64 = 1E- _2;"
+        ));
+        assert!(!runtime_equivalent(
+            "use std::panic::Location as Here; pub fn at() -> u32 { Here::caller().line() }",
+            "use std::panic::Location as Here;\npub fn at() -> u32 { Here::caller().line() }"
         ));
         assert!(runtime_equivalent(
             "const X: f64 = 1e+2;",
