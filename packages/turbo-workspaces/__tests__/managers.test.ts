@@ -311,6 +311,7 @@ describe("managers", () => {
         );
         expect(project.packageManager).toEqual(fixtureManager);
 
+        // paths
         expect(project.paths.root).toMatch(new RegExp(`^.*/${directoryName}$`));
         expect(project.paths.packageJson).toMatch(
           new RegExp(`^.*/${directoryName}/package.json$`)
@@ -347,6 +348,7 @@ describe("managers", () => {
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
+        // alter the fixtures package.json to use the alternate workspace format
         const packageJsonPath = path.join(root, "package.json");
         const packageJson = readJson<PackageJson>(packageJsonPath);
         if (packageJson?.workspaces) {
@@ -365,6 +367,7 @@ describe("managers", () => {
         );
         expect(project.packageManager).toEqual(fixtureManager);
 
+        // paths
         expect(project.paths.root).toMatch(new RegExp(`^.*/${directoryName}$`));
         expect(project.paths.packageJson).toMatch(
           new RegExp(`^.*/${directoryName}/package.json$`)

@@ -82,6 +82,7 @@ async function fixture(t: TestContext, mixed = true) {
       "Cargo.toml",
       '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n[workspace.metadata]\nname = "rust-aggregate"\n'
     );
+    // Intentionally no src/lib.rs, src/main.rs, or explicit Cargo targets.
     await write(
       root,
       "crates/core/Cargo.toml",
@@ -130,6 +131,8 @@ async function runIsolated(
   await writeFile(log, "");
   if (mode !== "absent") env.PATH = bin;
   if (mode === "trap") {
+    // An absolute shebang also works with an otherwise empty PATH. Logging
+    // before failure catches discovery that swallows a failed tool invocation.
     for (const tool of [
       "cargo",
       "rustc",

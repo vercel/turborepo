@@ -21,6 +21,10 @@ function read(text: string) {
   return readTurboJson<Record<string, unknown>>(write(text));
 }
 
+// Every verdict below was recorded from `turbo 2.8.17` by putting the text in a
+// `turbo.json` at the root of a package and running
+// `turbo run build --dry=json`: the accepted ones parsed the config, and the
+// rejected ones reported a `turbo_json_parse_error`.
 describe("readTurboJson accepts what the CLI accepts", () => {
   it.each([
     ["a plain object", `{"tasks":{"build":{}}}`],

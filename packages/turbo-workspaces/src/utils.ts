@@ -24,6 +24,7 @@ interface PackageJson {
 }
 
 interface VltJson {
+  // a glob, a list of globs, or named groups of globs
   workspaces?: string | Array<string> | Record<string, string | Array<string>>;
   [key: string]: unknown;
 }
@@ -164,6 +165,7 @@ function getVltJson({ workspaceRoot }: { workspaceRoot: string }): VltJson {
     if (vltJson === undefined) {
       return {};
     }
+    // validate it's the type we expect
     if (vltJson instanceof Object && !Array.isArray(vltJson)) {
       return vltJson as VltJson;
     }
@@ -275,6 +277,7 @@ function writeVltJsonSafe({
       nodeFs.constants.O_EXCL |
       noFollow;
     /* eslint-enable no-bitwise */
+    // Always stage with owner-only permissions before writing any bytes.
     fd = nodeFs.openSync(tmpPath, openFlags, 0o600);
     nodeFs.writeFileSync(fd, serialized, "utf8");
     if (process.platform !== "win32") {
@@ -343,15 +346,18 @@ function isCompatibleWithBunWorkspaces({
 }): boolean {
   const validator = (glob: string) => {
     if (glob.includes("*")) {
+      // no multi level globs
       if (glob.includes("**")) {
         return false;
       }
 
+      // no * in the middle of a path
       const withoutLastPathSegment = glob.split("/").slice(0, -1).join("/");
       if (withoutLastPathSegment.includes("*")) {
         return false;
       }
     }
+    // no fancy glob patterns
     if (["!", "[", "]", "{", "}"].some((char) => glob.includes(char))) {
       return false;
     }
@@ -370,6 +376,7 @@ function removeLockFile({
   options?: Options;
 }) {
   if (!options?.dry) {
+    // remove the lockfile
     rmSync(project.paths.lockfile, { force: true });
   }
 }
@@ -394,11 +401,13 @@ async function bunLockToYarnLock({
           preferLocal: true,
           shell: process.platform === "win32"
         });
+        // write the yarn lockfile
         await writeFile(path.join(project.paths.root, "yarn.lock"), stdout);
       }
     } catch (err) {
       // do nothing
     } finally {
+      // remove the old lockfile
       rmSync(project.paths.lockfile, { force: true });
     }
   }

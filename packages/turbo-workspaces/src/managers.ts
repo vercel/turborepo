@@ -49,6 +49,7 @@ type ConvertLockAction = (
 ) => Promise<void>;
 
 interface ConvertLockSpec {
+  // Managers whose lockfile is already in the format this manager reads.
   keepFrom: ReadonlyArray<PackageManager>;
   convertFrom?: Partial<Record<PackageManager, ConvertLockAction>>;
 }

@@ -11,6 +11,13 @@ function getErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Read and parse a `vlt.json` configuration file without following symlinks,
+ * verifying the opened descriptor is a regular file, and enforcing an upper
+ * byte limit before decoding JSON.
+ *
+ * Returns `undefined` when the file does not exist.
+ */
 export function readVltConfigFile(
   filePath: string,
   options?: { maxBytes?: number }

@@ -832,6 +832,7 @@ describe("vlt", () => {
         });
         const project = await getWorkspaceDetails({ root: workspaceRoot });
 
+        // Replace vlt.json with a symlink before remove runs
         fs.rmSync(path.join(workspaceRoot, "vlt.json"));
         fs.symlinkSync(externalFile, path.join(workspaceRoot, "vlt.json"));
 

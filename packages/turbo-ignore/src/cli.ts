@@ -9,6 +9,7 @@ import {
 import cliPkg from "../package.json";
 import { turboIgnore } from "./ignore";
 
+// Global telemetry client
 let telemetryClient: TurboIgnoreTelemetry | undefined;
 
 const turboIgnoreCli = new Command();
@@ -25,6 +26,7 @@ turboIgnoreCli
         version: cliPkg.version
       }
     });
+    // inject telemetry into the action as an option
     thisAction.addOption(
       new Option("--telemetry").default(telemetry).hideHelp()
     );
@@ -69,6 +71,7 @@ turboIgnoreCli
   .showHelpAfterError(false)
   .action(turboIgnore);
 
+// Add telemetry command to the CLI
 withTelemetryCommand(turboIgnoreCli);
 
 turboIgnoreCli.parse();

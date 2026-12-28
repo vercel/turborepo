@@ -20,6 +20,7 @@ export async function initTelemetry<T extends keyof TelemetryClientClasses>({
 }): Promise<{
   telemetry: InstanceType<TelemetryClientClasses[T]> | undefined;
 }> {
+  // lookup the correct client
   const Client = telemetryClients[packageInfo.name];
 
   const config = await TelemetryConfig.fromDefaultConfig();

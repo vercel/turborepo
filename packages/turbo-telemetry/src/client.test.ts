@@ -35,6 +35,7 @@ describe("TelemetryClient", () => {
       }
     });
 
+    // add two events to trigger the batch flush
     client.trackCommandStatus({
       command: "test-command",
       status: "start"
@@ -207,6 +208,7 @@ describe("TelemetryClient", () => {
       }
     });
 
+    // add one event
     client.trackCommandStatus({
       command: "test-command",
       status: "start"

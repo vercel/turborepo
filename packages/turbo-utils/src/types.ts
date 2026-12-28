@@ -41,6 +41,7 @@ export interface PNPMWorkspaceConfig {
 }
 
 export interface VltConfig {
+  // a glob, a list of globs, or named groups of globs
   workspaces?: string | Array<string> | Record<string, string | Array<string>>;
 }
 

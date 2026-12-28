@@ -49,6 +49,8 @@ function writeFile(filePath: string, contents = "") {
   return filePath;
 }
 
+/// Lays out `node_modules/turbo` plus native binary packages the way npm
+/// installs them on Windows, and returns the `.bin/turbo.cmd` shim.
 function makeWindowsTurboInstall(
   nodeModules: string,
   binaryPackages: Array<string>
@@ -70,6 +72,7 @@ test("findExecutableInDirectory finds plain executables only", () => {
   const turboPath = path.join(dir, "turbo");
   fs.writeFileSync(turboPath, "#!/bin/sh\n");
   assert.equal(findExecutableInDirectory(dir, "turbo"), turboPath);
+  // A directory named turbo is not an executable candidate.
   const dirOnly = tmpdir();
   fs.mkdirSync(path.join(dirOnly, "turbo"));
   assert.equal(findExecutableInDirectory(dirOnly, "turbo"), undefined);
@@ -80,8 +83,11 @@ test("resolveTurboPath resolves files, directories, and missing paths", () => {
   const turboPath = path.join(dir, "turbo");
   fs.writeFileSync(turboPath, "#!/bin/sh\n");
 
+  // Direct file path.
   assert.equal(resolveTurboPath(turboPath, undefined, noopLog), turboPath);
+  // Directory containing a turbo executable.
   assert.equal(resolveTurboPath(dir, undefined, noopLog), turboPath);
+  // Missing path is rejected.
   assert.equal(
     resolveTurboPath(path.join(dir, "nope"), undefined, noopLog),
     undefined
@@ -106,6 +112,7 @@ test("resolveWindowsTurboShim maps node_modules/.bin shims to the native binary"
     resolveWindowsTurboShim(shim, win32x64),
     binary("@turbo/windows-64")
   );
+  // PowerShell and extensionless shims sit next to the .cmd one.
   for (const sibling of ["turbo.ps1", "turbo"]) {
     const other = writeFile(path.join(nodeModules, ".bin", sibling));
     assert.equal(
@@ -116,6 +123,8 @@ test("resolveWindowsTurboShim maps node_modules/.bin shims to the native binary"
 });
 
 test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legacy names", () => {
+  // pnpm: node_modules/turbo links into the virtual store, where the binary
+  // package is a sibling of the real turbo package.
   const workspace = tmpdir();
   const store = path.join(workspace, "node_modules", ".pnpm", "turbo@2.0.0");
   makeWindowsTurboInstall(path.join(store, "node_modules"), [
@@ -143,6 +152,7 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
     )
   );
 
+  // npm --global: <prefix>/turbo.cmd, with the binary nested under turbo.
   const prefix = tmpdir();
   const globalTurbo = path.join(prefix, "node_modules", "turbo");
   writeFile(path.join(globalTurbo, "package.json"), "{}");
@@ -162,6 +172,7 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
     fs.realpathSync(nestedBinary)
   );
 
+  // Legacy unscoped package name, reached under x64 emulation on arm64.
   const legacy = path.join(tmpdir(), "node_modules");
   const legacyShim = makeWindowsTurboInstall(legacy, ["turbo-windows-64"]);
   assert.equal(
@@ -173,10 +184,12 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
 test("resolveWindowsTurboShim leaves other paths unchanged", () => {
   const nodeModules = path.join(tmpdir(), "node_modules");
   const shim = makeWindowsTurboInstall(nodeModules, ["@turbo/windows-64"]);
+  // Not Windows.
   assert.equal(
     resolveWindowsTurboShim(shim, { platform: "linux", arch: "x64" }),
     shim
   );
+  // Already a native binary.
   const exe = path.join(
     nodeModules,
     "@turbo",
@@ -185,10 +198,12 @@ test("resolveWindowsTurboShim leaves other paths unchanged", () => {
     "turbo.exe"
   );
   assert.equal(resolveWindowsTurboShim(exe, win32x64), exe);
+  // No binary for this architecture.
   assert.equal(
     resolveWindowsTurboShim(shim, { platform: "win32", arch: "ia32" }),
     shim
   );
+  // A shim that is not next to a turbo package.
   const stray = writeFile(path.join(tmpdir(), "bin", "turbo.cmd"));
   assert.equal(resolveWindowsTurboShim(stray, win32x64), stray);
 });
@@ -278,6 +293,8 @@ test(
     fs.mkdirSync(path.join(workspace, "node_modules", ".bin"), {
       recursive: true
     });
+    // Same binary reachable through a symlinked .bin entry: must not be
+    // probed again after the configured candidate already matched.
     fs.symlinkSync(
       supported,
       path.join(workspace, "node_modules", ".bin", "turbo")
@@ -303,6 +320,7 @@ test(
   async () => {
     const dir = tmpdir();
     const logFile = path.join(dir, "probes.log");
+    // Configured candidate hangs and is killed by the probe timeout.
     const hanging = makeFakeTurbo(path.join(dir, "hang"), {
       sleepSeconds: 30,
       logFile
@@ -324,9 +342,13 @@ test(
     });
     const elapsed = Date.now() - start;
 
+    // The workspace .bin candidate path wins (it points at the supported binary).
     assert.equal(found, path.join(binDir, "turbo"));
+    // Hanging probe killed at ~LSP_PROBE_TIMEOUT_MS, then the workspace
+    // candidate succeeds. Total must stay well below the hang duration.
     assert.ok(elapsed < 10_000, `took ${elapsed}ms`);
     const probes = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    // Hanging binary probed once; supported binary probed once via .bin.
     assert.equal(probes, 2);
     assert.ok(LSP_PROBE_TIMEOUT_MS <= 1000);
   }

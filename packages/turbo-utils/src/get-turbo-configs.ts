@@ -60,6 +60,11 @@ function filterPathsInsideRoot(
   });
 }
 
+/**
+ * Given a directory path, determines which turbo config file to use.
+ * Returns error information if both turbo.json and turbo.jsonc exist in the same directory.
+ * Returns the path to the config file to use, or null if neither exists.
+ */
 export function resolveTurboConfigPath(dirPath: string): {
   configPath: string | null;
   configExists: boolean;
@@ -107,18 +112,15 @@ interface Options {
   cache?: boolean;
 }
 
-const turboConfigsCache = new Map<string, TurboConfigs>();
-const workspaceConfigCache = new Map<string, Array<WorkspaceConfig>>();
+const turboConfigsCache: Record<string, TurboConfigs> = {};
+const workspaceConfigCache: Record<string, Array<WorkspaceConfig>> = {};
 
 export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
   const configs: TurboConfigs = [];
 
   const cacheEnabled = opts?.cache ?? true;
-  if (cacheEnabled && cwd) {
-    const cached = turboConfigsCache.get(cwd);
-    if (cached) {
-      return cached;
-    }
+  if (cacheEnabled && cwd && cwd in turboConfigsCache) {
+    return turboConfigsCache[cwd];
   }
 
   let turboRoot: string | undefined;
@@ -134,6 +136,7 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
     turboRoot = undefined;
   }
 
+  // parse workspaces
   if (turboRoot) {
     const workspaceConfigGlobs = workspaceGlobs.map(
       (glob) => `${glob}/${ROOT_GLOB}`
@@ -145,23 +148,27 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
         cwd: turboRoot,
         onlyFiles: true,
         followSymbolicLinks: false,
+        // avoid throwing when encountering permission errors or unreadable paths
         suppressErrors: true
       }).map((configPath) => path.resolve(turboRoot, configPath))
     );
 
-    const configPathsByDir = new Map<string, Array<string>>();
+    // Check for both turbo.json and turbo.jsonc in the same directory
+    const configPathsByDir: Record<string, Array<string>> = {};
 
+    // Group config paths by directory
     for (const configPath of configPaths) {
       const dir = path.dirname(configPath);
-      const existing = configPathsByDir.get(dir);
-      if (existing) {
-        existing.push(configPath);
-      } else {
-        configPathsByDir.set(dir, [configPath]);
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- configPathsByDir[dir] can be undefined
+      if (!configPathsByDir[dir]) {
+        configPathsByDir[dir] = [];
       }
+      configPathsByDir[dir].push(configPath);
     }
 
-    for (const [dir, dirConfigPaths] of configPathsByDir.entries()) {
+    // Process each directory
+    for (const [dir, dirConfigPaths] of Object.entries(configPathsByDir)) {
+      // If both turbo.json and turbo.jsonc exist in the same directory, throw an error
       if (dirConfigPaths.length > 1) {
         const errorMessage = `Found both turbo.json and turbo.jsonc in the same directory: ${dir}\nPlease use either turbo.json or turbo.jsonc, but not both.`;
         logger.error(errorMessage);
@@ -171,12 +178,15 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
       const configPath = dirConfigPaths[0];
       try {
         const turboJsonContent = readTurboJson<SchemaV1>(configPath).value;
+        // basic config validation
         const isRootConfig = path.dirname(configPath) === turboRoot;
         if (isRootConfig) {
+          // invalid - root config with extends
           if ("extends" in turboJsonContent) {
             continue;
           }
         } else if (!("extends" in turboJsonContent)) {
+          // invalid - workspace config with no extends
           continue;
         }
         configs.push({
@@ -186,13 +196,14 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
           isRootConfig
         });
       } catch (e) {
+        // if we can't read or parse the config, just ignore it with a warning
         logger.warn(e);
       }
     }
   }
 
   if (cacheEnabled && cwd) {
-    turboConfigsCache.set(cwd, configs);
+    turboConfigsCache[cwd] = configs;
   }
 
   return configs;
@@ -205,11 +216,8 @@ export function getWorkspaceConfigs(
   const configs: Array<WorkspaceConfig> = [];
 
   const cacheEnabled = opts?.cache ?? true;
-  if (cacheEnabled && cwd) {
-    const cached = workspaceConfigCache.get(cwd);
-    if (cached) {
-      return cached;
-    }
+  if (cacheEnabled && cwd && cwd in workspaceConfigCache) {
+    return workspaceConfigCache[cwd];
   }
 
   let turboRoot: string | undefined;
@@ -225,6 +233,7 @@ export function getWorkspaceConfigs(
     turboRoot = undefined;
   }
 
+  // parse workspaces
   if (turboRoot) {
     const workspaceConfigGlobs = workspaceGlobs.map(
       (glob) => `${glob}/package.json`
@@ -236,6 +245,7 @@ export function getWorkspaceConfigs(
         cwd: turboRoot,
         onlyFiles: true,
         followSymbolicLinks: false,
+        // avoid throwing when encountering permission errors or unreadable paths
         suppressErrors: true
       }).map((configPath) => path.resolve(turboRoot, configPath))
     );
@@ -249,6 +259,7 @@ export function getWorkspaceConfigs(
         const workspacePath = path.dirname(configPath);
         const isWorkspaceRoot = workspacePath === turboRoot;
 
+        // Try and get turbo.json or turbo.jsonc
         const {
           configPath: turboConfigPath,
           configExists,
@@ -268,11 +279,14 @@ export function getWorkspaceConfigs(
           }
 
           if (turboConfig) {
+            // basic config validation
             if (isWorkspaceRoot) {
+              // invalid - root config with extends
               if ("extends" in turboConfig) {
                 continue;
               }
             } else if (!("extends" in turboConfig)) {
+              // invalid - workspace config with no extends
               continue;
             }
           }
@@ -287,13 +301,14 @@ export function getWorkspaceConfigs(
           turboConfig
         });
       } catch (e) {
+        // if we can't read or parse the config, just ignore it with a warning
         logger.warn(e);
       }
     }
   }
 
   if (cacheEnabled && cwd) {
-    workspaceConfigCache.set(cwd, configs);
+    workspaceConfigCache[cwd] = configs;
   }
 
   return configs;
@@ -329,6 +344,12 @@ export function forEachTaskDef(
 }
 
 export function clearConfigCaches(): void {
-  turboConfigsCache.clear();
-  workspaceConfigCache.clear();
+  for (const key of Object.keys(turboConfigsCache)) {
+    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- This is safe.
+    delete turboConfigsCache[key];
+  }
+  for (const key of Object.keys(workspaceConfigCache)) {
+    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- This is safe.
+    delete workspaceConfigCache[key];
+  }
 }

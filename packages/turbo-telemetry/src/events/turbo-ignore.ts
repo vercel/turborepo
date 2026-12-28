@@ -13,6 +13,10 @@ const TASK_ALLOWLIST: Readonly<Array<string>> = [
 ] as const;
 
 export class TurboIgnoreTelemetry extends TelemetryClient {
+  /**
+   * Track the workspace argument if it's provided.
+   * We only track if it's provided, not what it was
+   */
   trackArgumentWorkspace(provided: boolean): Event | undefined {
     if (provided) {
       return this.trackCliArgument({
@@ -22,6 +26,11 @@ export class TurboIgnoreTelemetry extends TelemetryClient {
     }
   }
 
+  /**
+   * Track the task option if it's provided.
+   * We only track the exact task name if it's in the allowlist
+   * Otherwise, we track it as "other"
+   */
   trackOptionTask(value: string | undefined): Event | undefined {
     if (value) {
       return this.trackCliOption({
@@ -40,6 +49,10 @@ export class TurboIgnoreTelemetry extends TelemetryClient {
     }
   }
 
+  /**
+   * Track the directory argument if it's provided.
+   * We only track if it's provided, not what it was
+   */
   trackOptionDirectory(value: string | undefined): Event | undefined {
     if (value) {
       return this.trackCliOption({

@@ -14,6 +14,9 @@ import operations, { validateNpmTag } from "./operations";
 
 const MANIFEST_FILE = "manifest.json";
 
+// Describes the tarballs of one release, in publish order. Packing writes it
+// and publishing reads it, so a publish that is run again sends the same
+// bytes as the first attempt.
 interface ReleaseManifest {
   version: string;
   npmTag: string;
@@ -22,6 +25,7 @@ interface ReleaseManifest {
 
 interface ManifestPackage {
   packageName: string;
+  // File name inside the tarballs directory.
   tarball: string;
   integrity: string;
   accessPublic: boolean;
@@ -154,6 +158,8 @@ export async function publishRelease({
     await readFile(path.join(directory, MANIFEST_FILE), "utf8")
   );
 
+  // Check every tarball before publishing any, so a damaged download stops
+  // the release while npm is still untouched.
   for (const { packageName, tarball, integrity } of packages) {
     const contents = new Uint8Array(
       await readFile(path.join(directory, tarball))

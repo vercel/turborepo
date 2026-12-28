@@ -9,10 +9,16 @@ interface PackageInfo {
 }
 
 interface NotifyUpdateOptions {
+  /** The package to check for updates */
   packageInfo: PackageInfo;
+  /** Optional upgrade command to display (string or async function that returns a string) */
   upgradeCommand?: string | (() => Promise<string | undefined>);
 }
 
+/**
+ * Creates a notifyUpdate function for a CLI package.
+ * This should be called at module load time to start the update check early.
+ */
 export function createNotifyUpdate(options: NotifyUpdateOptions) {
   const { packageInfo, upgradeCommand } = options;
   const update = checkForUpdate(packageInfo).catch(() => null);

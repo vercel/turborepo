@@ -16,6 +16,8 @@ const LOCKFILE_FIXTURES_PATH = path.resolve(
   "../../../lockfile-tests/fixtures"
 );
 
+// The set of typed error categories `lockfilePackages` may report. Keep in
+// sync with the `LockfileErrorKind` enum in the native module.
 const LOCKFILE_ERROR_KINDS = [
   "NoLockfile",
   "LockfileUnreadable",
@@ -150,6 +152,7 @@ describe("lockfilePackages", () => {
         pkg.version.length > 0,
         `Expected a version, got: ${JSON.stringify(pkg)}`
       );
+      // No pnpm peer-dependency closures should leak into the version.
       assert.ok(
         !pkg.version.includes("(") && !pkg.version.includes(")"),
         `Expected no closure in version, got: ${pkg.version}`
@@ -231,6 +234,8 @@ describe("lockfilePackages", () => {
     assert.equal(errors[0].kind, "NoLockfile");
     assert.ok(errors[0].message.length > 0, "Expected an error message");
 
+    // Every reported error carries a known, typed category so callers can
+    // group failures in metrics.
     for (const error of errors) {
       assert.ok(
         LOCKFILE_ERROR_KINDS.includes(error.kind),

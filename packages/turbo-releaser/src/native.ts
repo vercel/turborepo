@@ -117,4 +117,6 @@ function resolveOutputDir(outputDir: string, outputBaseDir: string) {
   return resolvedOutputDir;
 }
 
+// Exported asn an object instead of export keyword, so that these functions
+// can be mocked in tests.
 export default { generateNativePackage, getNativePackageName, archToHuman };

@@ -9,6 +9,8 @@ export function validateDirectory(directory: string): {
   projectName: string;
   error?: string;
 } {
+  // Basic sanity checks on the provided directory string to prevent
+  // unsafe paths from flowing into tooling that invokes git or other CLIs.
   if (
     !directory ||
     typeof directory !== "string" ||
@@ -29,6 +31,8 @@ export function validateDirectory(directory: string): {
   const root = path.resolve(directory);
   const projectName = path.basename(root);
 
+  // Prevent resolved paths that could be misinterpreted as command-line options
+  // when passed to tools like git, and ensure the project name is well-formed.
   const unsafeRoot = !root || root.startsWith("-") || root.includes("\0");
   const invalidProjectName =
     !projectName || !/^[a-zA-Z0-9._-]+$/.test(projectName);

@@ -15,6 +15,7 @@ describe("getTurboConfigs", () => {
 
   it("supports single-package repos", () => {
     const { root } = useFixture({ fixture: `single-package` });
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- We know it's in the fixture.
     const configs = getTurboConfigs(root)!;
     expect(configs).toHaveLength(1);
     expect(configs[0].isRootConfig).toBe(true);
@@ -61,6 +62,7 @@ describe("getTurboConfigs", () => {
 
   it("supports repos using workspace configs", () => {
     const { root } = useFixture({ fixture: `workspace-configs` });
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- We know it's in the fixture.
     const configs = getTurboConfigs(root)!;
 
     expect(configs).toHaveLength(3);
@@ -117,6 +119,7 @@ describe("getTurboConfigs", () => {
 
   it("supports repos with old workspace configuration format", () => {
     const { root } = useFixture({ fixture: `old-workspace-config` });
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- We know it's in the fixture.
     const configs = getTurboConfigs(root)!;
 
     expect(configs).toHaveLength(1);

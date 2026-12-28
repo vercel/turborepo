@@ -14,6 +14,8 @@ import { error, warn } from "./logger";
 const REQUEST_TIMEOUT = 10000;
 const DOWNLOAD_TIMEOUT = 120000;
 
+// Hosts that receive Authorization headers when GITHUB_TOKEN / GH_TOKEN is set.
+// Limited to GitHub.com API hosts. GitHub Enterprise Server is not yet supported.
 const GITHUB_API_HOSTS = new Set(["api.github.com", "codeload.github.com"]);
 
 /**
@@ -32,6 +34,11 @@ function getGitHubToken(): string | undefined {
   return token;
 }
 
+/**
+ * Returns an Authorization header for GitHub API requests when a token
+ * is available. Only sends tokens to hosts in GITHUB_API_HOSTS to
+ * prevent credential leakage to third-party domains.
+ */
 function getGitHubAuthHeaders(url: string): Record<string, string> {
   try {
     const { hostname } = new URL(url);
@@ -75,6 +82,8 @@ function shouldBypassProxy(parsedUrl: URL): boolean {
       return true;
     }
 
+    // Only a hostname or a bracketed IPv6 literal can carry a `:port`, so a
+    // bare IPv6 entry such as `::1` is not split at its last colon.
     const portMatch = /^(?<host>[^:]+|\[[^\]]+\]):(?<port>\d+)$/.exec(entry);
     if (portMatch?.groups && portMatch.groups.port !== port) {
       return false;
@@ -90,6 +99,11 @@ function shouldBypassProxy(parsedUrl: URL): boolean {
   });
 }
 
+/**
+ * Gets proxy URL from environment variables.
+ * Checks both lowercase and uppercase variants, and returns undefined for
+ * hosts excluded by NO_PROXY / no_proxy.
+ */
 function getProxyForUrl(url: string): string | undefined {
   const parsedUrl = new URL(url);
   if (shouldBypassProxy(parsedUrl)) {
@@ -111,6 +125,10 @@ function getProxyForUrl(url: string): string | undefined {
 let cachedProxyAgent: ProxyAgent | undefined;
 let cachedProxyUrl: string | undefined;
 
+/**
+ * Gets or creates a ProxyAgent for the given proxy URL.
+ * Caches the agent to avoid creating multiple instances.
+ */
 function getProxyAgent(proxyUrl: string): ProxyAgent {
   if (cachedProxyAgent && cachedProxyUrl === proxyUrl) {
     return cachedProxyAgent;
@@ -120,14 +138,12 @@ function getProxyAgent(proxyUrl: string): ProxyAgent {
   return cachedProxyAgent;
 }
 
-interface FetchInitWithDispatcher extends RequestInit {
-  dispatcher?: Dispatcher;
-}
-
-function buildFetchInit(
-  url: string,
-  options: RequestInit = {}
-): FetchInitWithDispatcher {
+/**
+ * Builds common fetch options: proxy agent, GitHub auth headers, and
+ * undici dispatcher. Used by both fetchWithTimeout and streamingExtract
+ * to centralize proxy + auth logic.
+ */
+function buildFetchInit(url: string, options: RequestInit = {}): RequestInit {
   const proxyUrl = getProxyForUrl(url);
   const dispatcher: Dispatcher | undefined = proxyUrl
     ? getProxyAgent(proxyUrl)
@@ -158,10 +174,18 @@ function buildFetchInit(
   return {
     ...options,
     headers,
+    // @ts-expect-error - dispatcher is a valid option for undici's fetch
     dispatcher
   };
 }
 
+/**
+ * Performs a fetch request with an automatic timeout, proxy support,
+ * and GitHub authentication.
+ * Centralizes the AbortController + setTimeout pattern to avoid repetition.
+ * Automatically respects HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
+ * Attaches a Bearer token from GITHUB_TOKEN/GH_TOKEN for known GitHub hosts.
+ */
 async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
@@ -218,7 +242,15 @@ export async function getRepoInfo(
     ? examplePath.replace(/^\//, "")
     : file.join("/");
 
-  if (tree === undefined || (tree === "" && sourceBranch === undefined)) {
+  if (
+    // Support repos whose entire purpose is to be a Turborepo example, e.g.
+    // https://github.com/:username/:my-cool-turborepo-example-repo-name.
+    tree === undefined ||
+    // Support GitHub URL that ends with a trailing slash, e.g.
+    // https://github.com/:username/:my-cool-turborepo-example-repo-name/
+    // In this case "t" will be an empty string while the turbo part "_branch" will be undefined
+    (tree === "" && sourceBranch === undefined)
+  ) {
     try {
       const infoResponse = await fetchWithTimeout(
         `https://api.github.com/repos/${username}/${name}`
@@ -238,6 +270,7 @@ export async function getRepoInfo(
     }
   }
 
+  // If examplePath is available, the branch name takes the entire path
   const branch = examplePath
     ? `${sourceBranch}/${file.join("/")}`.replace(
         new RegExp(`/${filePath}|/$`),
@@ -275,29 +308,50 @@ export function existsInRepo(nameOrUrl: string): Promise<boolean> {
   }
 }
 
+/**
+ * Validates that a destination path stays within the target root directory.
+ * Prevents path traversal attacks (Zip Slip).
+ * @param root - The root directory (will be resolved if not already absolute)
+ * @param strippedPath - The path to validate
+ * @param resolvedRoot - Optional pre-resolved root for performance optimization
+ * @returns true if the path is safe, false if it would escape the root
+ */
 export function isPathSafe(
   root: string,
   strippedPath: string,
   resolvedRoot?: string
 ): boolean {
+  // Check for null bytes which can bypass security checks
   if (strippedPath.includes("\0")) {
     return false;
   }
 
+  // Normalize Windows backslashes to forward slashes before processing
+  // This prevents bypasses using mixed path separators
   const normalizedPath = strippedPath.replace(/\\/g, "/");
 
+  // Normalize Unicode to NFC form to prevent normalization bypasses
+  // (e.g., combining characters that resolve to "..")
   const unicodeNormalizedPath = normalizedPath.normalize("NFC");
 
+  // Use pre-resolved root if provided, otherwise resolve it
   const rootPath = resolvedRoot ?? resolve(root);
   const destPath = resolve(rootPath, unicodeNormalizedPath);
   const relativePath = relative(rootPath, destPath);
   return !relativePath.startsWith("..") && resolve(destPath) === destPath;
 }
 
+/**
+ * Checks if a tar entry type is a symlink or hard link.
+ * These are blocked to prevent symlink attacks.
+ */
 export function isLinkEntry(entryType: string): boolean {
   return entryType === "SymbolicLink" || entryType === "Link";
 }
 
+/**
+ * Options for streaming extraction from a tarball URL.
+ */
 export interface StreamingExtractOptions {
   url: string;
   root: string;
@@ -305,6 +359,10 @@ export interface StreamingExtractOptions {
   filter: (path: string, rootPath: string | null) => boolean;
 }
 
+/**
+ * Streaming extraction from a tarball URL.
+ * Exported for testing purposes.
+ */
 export async function streamingExtract({
   url,
   root,
@@ -316,10 +374,13 @@ export async function streamingExtract({
     controller.abort();
   }, DOWNLOAD_TIMEOUT);
 
+  // Track all write streams so we can clean them up on abort/error
   const writeStreams: Array<Writable> = [];
 
+  // Pre-resolve root once for performance (avoids calling resolve() per entry)
   const resolvedRoot = resolve(root);
 
+  // Cache created directories to avoid redundant mkdirSync calls
   const createdDirs = new Set<string>();
 
   try {
@@ -334,10 +395,13 @@ export async function streamingExtract({
     const body = Readable.fromWeb(response.body as ReadableStream);
     let rootPath: string | null = null;
 
+    // Track all file write operations so we can wait for them to complete
     const fileWritePromises: Array<Promise<void>> = [];
 
     const parser = new Parser({
       filter: (p: string) => {
+        // Determine the unpacked root path dynamically instead of hardcoding.
+        // This avoids issues when the repository has been renamed.
         if (rootPath === null) {
           const pathSegments = p.split("/");
           rootPath = pathSegments.length ? pathSegments[0] : null;
@@ -345,6 +409,7 @@ export async function streamingExtract({
         return filter(p, rootPath);
       },
       onReadEntry: (entry: ReadEntry) => {
+        // Calculate the stripped path
         const pathParts = entry.path.split("/");
         const strippedPath = pathParts.slice(strip).join("/");
 
@@ -353,12 +418,15 @@ export async function streamingExtract({
           return;
         }
 
+        // Validate the path stays within the target directory (Zip Slip protection)
+        // Pass pre-resolved root for performance
         if (!isPathSafe(root, strippedPath, resolvedRoot)) {
           error(`Blocked path traversal attempt: ${entry.path}`);
           entry.resume();
           return;
         }
 
+        // Block symlinks and hard links to prevent symlink attacks
         if (entry.type && isLinkEntry(entry.type)) {
           warn(`Blocked symlink: ${entry.path}`);
           entry.resume();
@@ -382,6 +450,7 @@ export async function streamingExtract({
           const writeStream = createWriteStream(destPath);
           writeStreams.push(writeStream);
 
+          // Track when this file write completes
           fileWritePromises.push(
             new Promise<void>((resolvePromise, rejectPromise) => {
               writeStream.on("finish", resolvePromise);
@@ -402,9 +471,11 @@ export async function streamingExtract({
       parser as unknown as NodeJS.ReadWriteStream
     );
 
+    // Wait for all file writes to complete
     await Promise.all(fileWritePromises);
   } finally {
     clearTimeout(timeoutId);
+    // Clean up all write streams to prevent memory leaks on abort/error
     for (const stream of writeStreams) {
       stream.destroy();
     }
@@ -417,6 +488,9 @@ export async function downloadAndExtractRepo(
 ) {
   const url = `https://codeload.github.com/${username}/${name}/tar.gz/${branch}`;
 
+  // The timeout has to stay armed until the entire response body has been
+  // written to disk. Clearing it once the headers arrive (like
+  // fetchWithTimeout does) would leave the body transfer unbounded.
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
     controller.abort();
@@ -435,11 +509,14 @@ export async function downloadAndExtractRepo(
     const tempFile = join(tempDir, "archive.tar.gz");
 
     try {
+      // Stream the archive to disk with backpressure instead of buffering
+      // the full response body in memory and copying it again on write.
       await pipeline(
         Readable.fromWeb(response.body as ReadableStream),
         createWriteStream(tempFile, { flags: "wx" })
       );
 
+      // Extract from file (sync but fast)
       let rootPath: string | null = null;
       await extract({
         file: tempFile,
@@ -523,10 +600,13 @@ function cleanupCloneDirectory(tempDir: string): void {
 }
 
 export async function downloadAndExtractExample(root: string, name: string) {
+  // Validate example name to prevent path traversal and argument injection
+  // Only allow alphanumeric characters, hyphens, and underscores
   if (!name || !/^[a-zA-Z0-9_-]+$/.test(name)) {
     throw new Error(`Invalid example name: ${name}`);
   }
 
+  // Normalize and validate the root directory to prevent unsafe git arguments
   const normalizedRoot = resolve(root);
   assertSafeGitArgument(normalizedRoot, "project root");
 
@@ -534,6 +614,7 @@ export async function downloadAndExtractExample(root: string, name: string) {
   assertSafeGitArgument(tempDir, "temporary directory");
 
   try {
+    // Clone with partial clone (no blobs) and no checkout
     runGit([
       "clone",
       "--filter=blob:none",
@@ -545,10 +626,13 @@ export async function downloadAndExtractExample(root: string, name: string) {
       tempDir
     ]);
 
+    // Set up sparse checkout for just the example we want
     runGit(["sparse-checkout", "set", `examples/${name}`], tempDir);
 
+    // Checkout the files
     runGit(["checkout"], tempDir);
 
+    // Copy the example files to the root
     const examplePath = join(tempDir, "examples", name);
     cpSync(examplePath, normalizedRoot, { recursive: true });
   } catch (gitError) {
@@ -570,5 +654,6 @@ export async function downloadAndExtractExample(root: string, name: string) {
     return;
   }
 
+  // Clean up the temp directory on success
   cleanupCloneDirectory(tempDir);
 }

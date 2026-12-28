@@ -22,6 +22,7 @@ export interface Project {
     packageJson: string;
     lockfile: string;
     nodeModules: string;
+    // workspace config file (pnpm-workspace.yaml, aube-workspace.yaml, vlt.json)
     workspaceConfig?: string;
   };
   workspaceData: {

@@ -1,3 +1,4 @@
+// the "≫" symbol
 const TURBO_IGNORE_PREFIX = "\u226B  ";
 
 function info(...args: Array<unknown>) {

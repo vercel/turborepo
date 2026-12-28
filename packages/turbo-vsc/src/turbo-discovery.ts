@@ -5,8 +5,12 @@ import { createRequire } from "node:module";
 
 export type Logger = (message: string) => void;
 
+/// Bounded probe time for one `turbo __internal_lsp --probe` invocation.
 export const LSP_PROBE_TIMEOUT_MS = 1000;
 
+/// Bounded time for one package-manager discovery command. Package managers
+/// can shell out to slow shims, but five seconds is generous for a bin-dir
+/// lookup and keeps discovery bounded when they hang.
 export const PACKAGE_MANAGER_TIMEOUT_MS = 5000;
 
 export type InternalLspProbeResult =
@@ -24,6 +28,11 @@ interface ExecCapture {
   stderr: string;
 }
 
+/**
+ * execFile with a bounded timeout and optional abort signal, capturing
+ * stdout/stderr. Never blocks the event loop; on timeout the child is killed
+ * and the resulting error carries whatever output was captured.
+ */
 function execFileCapture(
   command: string,
   args: string[],
@@ -38,6 +47,8 @@ function execFileCapture(
         timeout: options.timeout,
         signal: options.signal,
         encoding: "utf8",
+        // A pathological binary could spew unbounded output before the
+        // timeout kills it; cap what we retain.
         maxBuffer: 1024 * 1024
       },
       (error: Error | null, stdout: string, stderr: string) => {
@@ -105,6 +116,8 @@ export function resolveWindowsTurboShim(
     return turboPath;
   }
 
+  // Mirror the launcher: the native arch first, then x64 under emulation on
+  // arm64; the scoped package name first, then the legacy unscoped one.
   const archs =
     arch === "arm64" ? ["arm64", "64"] : arch === "x64" ? ["64"] : [];
   const binaries = archs.flatMap((a) => [
@@ -114,7 +127,9 @@ export function resolveWindowsTurboShim(
 
   const shimDir = path.dirname(turboPath);
   const packageJsonCandidates = [
+    // node_modules/.bin/turbo.cmd -> node_modules/turbo
     path.join(shimDir, "..", "turbo", "package.json"),
+    // <npm global prefix>/turbo.cmd -> <prefix>/node_modules/turbo
     path.join(shimDir, "node_modules", "turbo", "package.json")
   ];
 
@@ -164,6 +179,10 @@ export function resolveTurboPath(
   return resolvedPath;
 }
 
+/**
+ * Probes a turbo binary for internal LSP support. Async with a bounded
+ * timeout, so a slow binary or shim cannot stall the extension host.
+ */
 export async function probeInternalLsp(
   turboPath: string,
   options: { cwd?: string; signal?: AbortSignal }
@@ -194,6 +213,14 @@ interface LspCandidate {
   path?: string;
 }
 
+/**
+ * Finds an installed turbo binary that supports the internal LSP, probing
+ * candidates in preference order (configured path, workspace
+ * node_modules/.bin, PATH). Candidate paths are deduplicated (resolving
+ * symlinks) so the same unsupported binary is not probed twice. Returns
+ * undefined when no candidate supports the LSP, in which case the caller
+ * falls back to the packaged LSP binary.
+ */
 export async function findInstalledTurboLsp(options: {
   workspaceRoot?: string;
   configuredTurboPath?: string;
@@ -231,6 +258,8 @@ export async function findInstalledTurboLsp(options: {
       log(`turbo LSP: resolved ${candidate.path} to ${turboPath}`);
     }
 
+    // node_modules/.bin entries are usually symlinks; compare real paths so
+    // the same binary is never probed twice.
     let dedupeKey = turboPath;
     try {
       dedupeKey = fs.realpathSync(turboPath);
@@ -276,6 +305,11 @@ interface PackageManagerCheck {
   interpret: (stdout: string) => string | undefined;
 }
 
+/**
+ * Finds a workspace-local turbo installation via the available package
+ * managers. Each check is async with a bounded timeout, so a slow or hanging
+ * package-manager shim cannot stall the extension host.
+ */
 export async function findLocalTurbo(options: {
   workspaceRoot?: string;
   signal?: AbortSignal;
@@ -302,6 +336,7 @@ export async function findLocalTurbo(options: {
       args: ["ls", "turbo", "--json"],
       interpret: (stdout) => {
         const npmData = JSON.parse(stdout);
+        // this is relative to node_modules
         const packagePath = npmData?.dependencies?.turbo?.resolved;
         const PREFIX = "file:"; // npm ls returns a file: prefix
         if (typeof packagePath === "string" && packagePath.startsWith(PREFIX)) {
@@ -357,12 +392,18 @@ export async function findLocalTurbo(options: {
       if (isAbortError(error)) {
         throw error;
       }
+      // This package manager is not installed or did not find turbo; try
+      // the next one.
     }
   }
 
   return undefined;
 }
 
+/**
+ * Finds turbo on PATH, falling back to package-manager discovery. Async so
+ * slow package-manager shims never stall the extension host.
+ */
 export async function findTurbo(options: {
   workspaceRoot?: string;
   signal?: AbortSignal;
