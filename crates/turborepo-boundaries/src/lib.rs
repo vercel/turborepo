@@ -16,7 +16,6 @@ use std::{
 };
 
 use globwalk::{Settings, ValidatedGlob};
-use indicatif::ProgressBar;
 use miette::{Diagnostic, NamedSource, Report, SourceSpan};
 use oxc_ast::ast::{Argument, Expression, Statement};
 use rayon::prelude::*;
@@ -32,7 +31,7 @@ use turborepo_repository::{
 };
 use turborepo_scm::{GitCli, IgnoreSnapshot};
 use turborepo_spanned::Spanned;
-use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
+use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, ProgressBar, color};
 use turborepo_trace_core::{Language, RefKind, Span};
 use turborepo_trace_lang_js::{Comment, Imports, JsLanguage};
 pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
