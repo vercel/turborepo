@@ -275,9 +275,7 @@ fn writer_lock_uses_a_private_anchor_outside_the_repository() {
         .expect("repository directory must not be locked");
     probe.unlock().unwrap();
     let canonical = root.path().canonicalize().unwrap();
-    let anchor = turborepo_tool_install::UserStore::locate(&canonical)
-        .unwrap()
-        .repo(&canonical);
+    let anchor = crate::writer_storage::test_anchor(root.path());
     assert!(!anchor.starts_with(&canonical));
     let metadata = std::fs::symlink_metadata(&anchor).unwrap();
     assert_eq!(metadata.uid(), unsafe { libc::geteuid() });

@@ -8,10 +8,7 @@ use std::{
 use super::{inherited_child::InheritedChild, *};
 
 fn anchor(root: &Path) -> std::path::PathBuf {
-    let root = root.canonicalize().unwrap();
-    turborepo_tool_install::UserStore::locate(&root)
-        .unwrap()
-        .repo(&root)
+    crate::writer_storage::test_anchor(root)
 }
 
 fn probes(root: &Path) -> (File, File) {

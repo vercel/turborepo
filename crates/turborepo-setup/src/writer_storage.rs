@@ -34,10 +34,38 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn test_store_root() -> io::Result<&'static Path> {
+    static STORE: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> =
+        std::sync::OnceLock::new();
+    let (_, root) = STORE.get_or_init(|| {
+        let temp = tempfile::tempdir().expect("create test store tempdir");
+        let root = temp.path().join("store");
+        (temp, root)
+    });
+    Ok(root)
+}
+
+#[cfg(test)]
+pub(crate) fn test_anchor(root: &Path) -> std::path::PathBuf {
+    let canonical = root.canonicalize().expect("canonicalize test root");
+    let store = turborepo_tool_install::UserStore::at(
+        test_store_root().expect("locate test store"),
+        &canonical,
+    )
+    .expect("open test store");
+    store.repo(&canonical)
+}
+
 #[cfg(unix)]
 fn lock_anchor(root: &Path) -> io::Result<Directory> {
     use std::os::unix::fs::MetadataExt;
 
+    #[cfg(test)]
+    let store =
+        turborepo_tool_install::UserStore::at(test_store_root().map_err(io::Error::other)?, root)
+            .map_err(io::Error::other)?;
+    #[cfg(not(test))]
     let store = turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other)?;
     let store_root = Directory::root(store.root())?;
     let repos = store_root.child("repos")?;
