@@ -75,14 +75,6 @@ fn data_dir() -> Option<std::path::PathBuf> {
     )
 }
 
-#[cfg(all(unix, not(test)))]
-#[allow(clippy::disallowed_methods)]
-fn runtime_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
 #[cfg(unix)]
 fn lock_root_in(data: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
     data.map(|data| data.join("turborepo").join("locks"))
@@ -90,16 +82,10 @@ fn lock_root_in(data: Option<std::path::PathBuf>) -> io::Result<std::path::PathB
 }
 
 #[cfg(unix)]
-fn lock_root_candidates_from(
-    data: Option<std::path::PathBuf>,
-    runtime: Option<std::path::PathBuf>,
-) -> Vec<std::path::PathBuf> {
+fn lock_root_candidates_from(data: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(root) = lock_root_in(data) {
         candidates.push(root);
-    }
-    if let Some(runtime) = runtime {
-        candidates.push(runtime.join("turborepo").join("locks"));
     }
     candidates
         .push(Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })));
@@ -108,7 +94,7 @@ fn lock_root_candidates_from(
 
 #[cfg(all(unix, not(test)))]
 fn lock_root_candidates() -> Vec<std::path::PathBuf> {
-    lock_root_candidates_from(data_dir(), runtime_dir())
+    lock_root_candidates_from(data_dir())
 }
 
 #[cfg(unix)]
@@ -135,8 +121,19 @@ fn lock_store(root: &Path) -> io::Result<turborepo_tool_install::UserStore> {
     }
     #[cfg(not(test))]
     {
-        lock_store_from_candidates(root, &lock_root_candidates())
-            .or_else(|_| turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other))
+        let candidates = lock_root_candidates();
+        if let Ok(store) = lock_store_from_candidates(root, &candidates) {
+            return Ok(store);
+        }
+        let tmp_candidate =
+            Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() }));
+        if std::fs::symlink_metadata(&tmp_candidate).is_ok() {
+            turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other)
+        } else {
+            Err(io::Error::other(
+                "cannot locate a private setup lock directory",
+            ))
+        }
     }
 }
 

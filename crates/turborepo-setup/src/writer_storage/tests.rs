@@ -321,13 +321,11 @@ fn lock_candidates_skip_repository_contained_roots() {
     let root = repository();
     let canonical = root.path().canonicalize().unwrap();
     let data = root.path().join("home/.local/share");
-    let runtime = root.path().join("runtime");
-    let candidates = lock_root_candidates_from(Some(data.clone()), Some(runtime.clone()));
+    let candidates = lock_root_candidates_from(Some(data.clone()));
     assert_eq!(
         candidates,
         [
             data.join("turborepo").join("locks"),
-            runtime.join("turborepo").join("locks"),
             Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
         ]
     );
