@@ -11,9 +11,10 @@ concept = "Exports run metrics to the user's OpenTelemetry backend."
 workspace = true
 
 [dependencies]
-async-trait = "0.1.91"
-opentelemetry-http = { version = "0.31", default-features = false }
-reqwest = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+reqwest = { workspace = true, features = ["http2"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 turborepo-api-client = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-secret = { workspace = true }
@@ -21,33 +22,12 @@ turborepo-secret = { workspace = true }
 # crate's, the trust configuration is not.
 turborepo-http = { workspace = true, features = ["rustls-tls"] }
 
-opentelemetry = { version = "0.31", default-features = false, features = [
-  "metrics",
-] }
-opentelemetry-otlp = { version = "0.31", default-features = false, features = [
-  "grpc-tonic",
-  "http-proto",
-  "metrics",
-  "reqwest-client",
-] }
-opentelemetry-semantic-conventions = "0.31"
-opentelemetry_sdk = { version = "0.31", default-features = false, features = [
-  "metrics",
-  "rt-tokio",
-  "experimental_async_runtime",
-  "experimental_metrics_periodicreader_with_async_runtime",
-] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 httpmock = { workspace = true }
-opentelemetry_sdk = { version = "0.31", default-features = false, features = [
-  "metrics",
-  "testing",
-] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # The client test exercises the certificate policy, so the test build asks for
 # the loopback chain that proves it.

@@ -1,8 +1,11 @@
 use std::time::Duration;
 
-use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
+use bytes::Bytes;
+use http::{Request, Response};
 use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_secret::Credential;
+
+pub(crate) type HttpError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 #[derive(Debug)]
 pub(crate) struct CredentialHttpClient {
@@ -42,11 +45,11 @@ impl CredentialHttpClient {
             timeout,
         })
     }
-}
 
-#[async_trait::async_trait]
-impl HttpClient for CredentialHttpClient {
-    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+    pub(crate) async fn send_bytes(
+        &self,
+        request: Request<Bytes>,
+    ) -> Result<Response<Bytes>, HttpError> {
         let mut request: reqwest::Request = request.try_into()?;
         *request.timeout_mut() = Some(self.timeout);
         if let Some(credential) = &self.credential {
