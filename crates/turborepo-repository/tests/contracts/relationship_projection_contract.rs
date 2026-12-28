@@ -336,9 +336,6 @@ fn query_exposes_shared_package_dependencies_and_dependents() {
     edges.sort();
     reverse_edges.sort();
 
-    // Dependency and dependent views share the same manifest relationship
-    // policy: the structural root sentinel is never a package relationship,
-    // while the root workspace's own dependency remains visible.
     assert_eq!(
         edges,
         [

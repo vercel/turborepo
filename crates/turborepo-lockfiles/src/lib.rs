@@ -59,21 +59,9 @@ pub use uv::{
 pub use vlt::VltLockfile;
 pub use yarn1::Yarn1Lockfile;
 
-// Resolutions cache interned package ids (plus a shared `Arc` of the package)
-// so a cache hit is a refcount bump instead of cloning the package's strings.
-// Keys come from lockfile contents, so this uses the randomly seeded default
-// hasher to prevent collision flooding.
 type ResolveCache = DashMap<String, Option<(u32, Arc<Package>)>>;
-// Dependency maps are shared behind an `Arc` so cache hits are a refcount bump
-// instead of a deep clone of the map. The cache is shared across all
-// workspaces, so each package's dependency map would otherwise be cloned once
-// per workspace whose closure contains it. Keyed by interned package id to
-// avoid re-hashing package key strings on every node visit.
 type DepsCache = DashMap<u32, Option<Arc<BTreeMap<String, String>>>, FxBuildHasher>;
 
-/// Assigns dense integer ids to resolved packages. Distinct cache keys (e.g.
-/// the same package reached from different workspaces) intern to the same id,
-/// letting visited-set checks hash a `u32` instead of two heap strings.
 #[derive(Default)]
 struct PackageInterner {
     ids: DashMap<Package, (u32, Arc<Package>)>,
@@ -349,8 +337,6 @@ pub trait TransitiveEdgeResolver: Sync {
     }
 }
 
-/// Takes a lockfile, and a map of workspace directory paths -> (package name,
-/// version) and calculates the transitive closures for all of them
 pub(crate) fn all_transitive_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: HashMap<String, BTreeMap<String, String>>,
@@ -398,7 +384,6 @@ pub struct IndexedClosures {
 }
 
 impl IndexedClosures {
-    /// Materialize each closure as shared `Arc<Package>` members.
     pub(crate) fn into_sorted(self) -> SortedClosures {
         let Self { packages, closures } = self;
         closures
@@ -413,10 +398,6 @@ impl IndexedClosures {
             .collect()
     }
 
-    /// Convert the legacy walk's per-workspace closures. They allocate their
-    /// members per workspace, so dedupe by value with one hash lookup per
-    /// member and sort only the distinct table; ranks are monotone in value,
-    /// so each (sorted) closure maps to ascending indices.
     fn from_sorted(closures: SortedClosures) -> Self {
         let mut slot_of: HashMap<&Package, u32> = HashMap::new();
         let mut unique: Vec<&Arc<Package>> = Vec::new();
@@ -474,10 +455,6 @@ pub fn all_transitive_closures_indexed<L: Lockfile + ?Sized>(
     )?))
 }
 
-/// Shared DP fast path: computes each closure once over the global package
-/// graph instead of once per workspace. Only sound when the lockfile proves
-/// every transitive edge resolves identically across workspaces; any
-/// sensitive edge returns `None` so callers fall through to the legacy walk.
 fn shared_dp_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: &HashMap<String, BTreeMap<String, String>>,
@@ -608,13 +585,6 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
         let mut newly_resolved = Vec::new();
 
         for (name, specifier) in unresolved_deps {
-            // Always include workspace_path in the cache key because
-            // resolve_package() receives it and some lockfile implementations
-            // (e.g. Bun) use it for workspace-scoped resolution even for
-            // transitive dependencies. Without this, parallel workspace
-            // processing in all_transitive_closures() can produce
-            // non-deterministic results when one workspace's cached resolution
-            // is incorrectly reused by another workspace.
             self.make_cache_key(Some(self.workspace_path), name, specifier);
 
             let pkg = match self.resolve_cache.get(self.key_buf.as_str()) {
@@ -655,9 +625,6 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
         ignore_missing_packages: bool,
         is_workspace_root_deps: bool,
     ) -> Result<(), Error> {
-        // Explicit work stack: a deep dependency chain must not consume the
-        // native stack. Push in reverse order so traversal matches the
-        // recursive depth-first walk exactly.
         enum Step {
             Resolve(Arc<BTreeMap<String, String>>),
             Visit(u32, Arc<Package>),

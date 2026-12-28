@@ -1,7 +1,3 @@
-//! Parser-neutral native task and command knowledge.
-//!
-//! Ecosystems contribute observations once; core consumes an immutable catalog.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -115,19 +111,11 @@ pub struct NativeCommandTemplate {
     pub program: NativeCommandProgram,
     pub arguments: NativeCommandArguments,
     pub serial_group: Option<String>,
-    /// Same-scope prerequisites of this command. Unlike an expansion, these
-    /// do not replace the command when the graph follows the edges.
     prerequisites: Box<[String]>,
-    /// Same-scope commands that together implement this command when the
-    /// caller has not customized its execution.
     expansion: Box<[String]>,
-    /// Named variants whose commands are combined into this batch.
     batch_members: Box<[String]>,
-    /// The batch task whose configuration a named variant also inherits.
     batch_parent: Option<String>,
     pub expansion_parent: Option<String>,
-    // The tool arguments end before the separator. Both offsets are
-    // captured when the fixed harness arguments are attached.
     harness_start: Option<(usize, usize)>,
 }
 
@@ -165,13 +153,10 @@ pub enum NativeTaskExecution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTask {
     name: String,
-    /// Package-authored definition (e.g. package.json script).
     authored: bool,
-    /// Appears in toolchain registered-task tables without turbo.json.
     registered: bool,
     execution: NativeTaskExecution,
     display: Option<String>,
-    /// Source span for authored script text when available.
     script: Option<Spanned<String>>,
     cwd_policy: WorkingDirectoryPolicy,
     contract: NativeTaskContract,

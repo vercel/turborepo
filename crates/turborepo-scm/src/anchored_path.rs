@@ -1,10 +1,3 @@
-//! Relative `/` paths whose type records the directory they start from.
-//!
-//! A [`GitPath`] starts at the Git root, a [`RepoPath`] at the repository
-//! root, and a [`PackagePath`] at a package directory. Conversions between
-//! the three anchors go through [`GitRepo`] so the roots involved in the
-//! conversion are explicit.
-
 use std::fmt::{Display, Formatter};
 
 use turbopath::{AbsoluteSystemPath, PathError, RelativeUnixPath, RelativeUnixPathBuf};

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PathError, RelativeUnixPath};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
-// This is necessary to perform validation on the string during deserialization
 #[serde(try_from = "String", into = "String")]
 pub struct RelativeUnixPathBuf(pub(crate) String);
 
@@ -52,13 +51,10 @@ impl RelativeUnixPathBuf {
             ));
         }
 
-        // Handle the case where we are stripping the entire contents of this path
         if self.0.len() == prefix.0.len() {
             return Self::new("");
         }
 
-        // We now know that this path starts with the prefix, and that this path's
-        // length is greater than the prefix's length
         if self.0.as_bytes()[prefix_len] != b'/' {
             let prefix_str = prefix.0.clone();
             let this = self.0.clone();
@@ -75,9 +71,6 @@ pub trait RelativeUnixPathBufTestExt {
 }
 
 impl RelativeUnixPathBufTestExt for RelativeUnixPathBuf {
-    // Marked as test-only because it doesn't automatically clean the resulting
-    // path. *If* we end up needing or wanting this method outside of tests, we
-    // will need to implement .clean() for the result.
     fn join(&self, tail: &RelativeUnixPathBuf) -> Self {
         if self.0.is_empty() {
             return tail.clone();
@@ -118,8 +111,6 @@ impl TryFrom<String> for RelativeUnixPathBuf {
     }
 }
 
-// From<String> should not be implemented for RelativeUnixPathBuf as validation
-// may fail
 #[allow(clippy::from_over_into)]
 impl Into<String> for RelativeUnixPathBuf {
     fn into(self) -> String {
@@ -183,10 +174,6 @@ mod tests {
     #[test]
     fn test_relative_unix_path_buf_errors() {
         assert!(RelativeUnixPathBuf::new("/foo/bar").is_err());
-        // Note: this shouldn't be an error, this is a valid relative unix path
-        // #[cfg(windows)]
-        // assert!(RelativeUnixPathBuf::new(PathBuf::from("C:\\foo\\bar")).
-        // is_err());
     }
 
     #[derive(Debug, Serialize, Deserialize)]

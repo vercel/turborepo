@@ -1,9 +1,3 @@
-//! The repository description shared with TypeScript tools.
-//!
-//! One Rust value owns the repository facts that `@turbo/utils` exposes
-//! through `describeRepo`. Its TypeScript type is generated from these
-//! declarations into `@turbo/utils`.
-
 use serde::Serialize;
 use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, PathError};

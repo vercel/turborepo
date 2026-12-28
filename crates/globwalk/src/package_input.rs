@@ -1,13 +1,3 @@
-//! Resolution of package-relative input globs.
-//!
-//! Task `inputs` are written relative to the task's package directory, but
-//! may reach outside of it (e.g. `$TURBO_ROOT$/tsconfig.json`, which expands
-//! to `../../tsconfig.json`). Everything that consumes inputs — the git and
-//! manual file hashers, and `--affected` task matching — needs to agree on
-//! what a given input refers to. [`PackageInput::resolve`] is the single
-//! place that decides this: it joins the input onto the package directory,
-//! normalizes it with [`ValidatedGlob`] rules, and classifies the result.
-
 use std::{borrow::Cow, str::FromStr};
 
 use crate::{GlobError, ValidatedGlob, is_glob_pattern};
@@ -18,12 +8,9 @@ pub const PACKAGE_CONFIG_INPUTS: [&str; 3] = ["package.json", "turbo.json", "tur
 /// A task input glob resolved against its package directory.
 #[derive(Clone, Debug)]
 pub struct PackageInput {
-    /// The repo-root-relative glob, normalized with [`ValidatedGlob`] rules.
     glob: ValidatedGlob,
     is_exclusion: bool,
     is_literal: bool,
-    /// Byte offset into `glob` where the package-relative portion starts, or
-    /// `None` when the glob is not contained in the package directory.
     package_relative_start: Option<usize>,
 }
 
@@ -101,10 +88,6 @@ impl PackageInput {
     }
 }
 
-/// The root package joins as `/{input}`. `ValidatedGlob` strips that leading
-/// slash on Unix but not on Windows, so strip it here to keep resolved globs
-/// repo-root-relative on every platform. The walker trims leading slashes when
-/// joining globs onto its base path, so walked files are unchanged.
 fn strip_leading_slashes(glob: ValidatedGlob) -> ValidatedGlob {
     if !glob.inner.starts_with('/') {
         return glob;
@@ -114,8 +97,6 @@ fn strip_leading_slashes(glob: ValidatedGlob) -> ValidatedGlob {
     }
 }
 
-/// Returns where the package-relative portion of a resolved glob starts, if
-/// the glob is contained in the package directory.
 fn package_relative_start(glob: &str, package: &str) -> Option<usize> {
     if glob == ".." || glob.starts_with("../") {
         return None;
@@ -124,8 +105,6 @@ fn package_relative_start(glob: &str, package: &str) -> Option<usize> {
         return Some(0);
     }
 
-    // `ValidatedGlob` escapes `:` on Unix, so compare against the package path
-    // as it appears inside the resolved glob.
     let package_in_glob: Cow<'_, str> = if package.contains(':') {
         Cow::Owned(package.replace(':', "\\:"))
     } else {
@@ -153,7 +132,6 @@ pub fn resolve_package_path<'a>(
     let package = package_unix_path.trim_end_matches('/');
     let relative = relative.strip_prefix("./").unwrap_or(relative);
     if !has_dot_segments(relative) {
-        // Fast path for the common case of a plain in-package path.
         if package.is_empty() {
             return Some(Cow::Borrowed(relative));
         }
@@ -245,11 +223,6 @@ mod tests {
 
     #[test]
     fn matches_legacy_hasher_join() {
-        // The hashers previously built `{package}/{input}` and validated it.
-        // Resolution must produce the same globs so hashes are stable. On
-        // Windows the legacy root package globs kept a leading slash, which
-        // the walker trims when joining onto its base path, so compare
-        // without it.
         for (package, raw) in [
             ("packages/a", "src/**/*.ts"),
             ("packages/a", "../../tsconfig.json"),

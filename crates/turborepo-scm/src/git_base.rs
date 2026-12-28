@@ -1,13 +1,3 @@
-//! A resolved base revision to compare the working tree with.
-//!
-//! The base is the merge base of a revision and `HEAD` (or the revision
-//! itself in exact mode). Several merge bases (a criss-cross history) have no
-//! single old version of a file; old contents are absent then, and the changes
-//! against each count.
-//!
-//! Every git invocation goes through [`GitCli`], the shared gateway for
-//! subprocess policy.
-
 use std::{
     backtrace::Backtrace,
     collections::{BTreeSet, HashMap},
@@ -23,7 +13,6 @@ use crate::{
     git::{ChangedFile, ChangedFileStatus},
 };
 
-/// Files read at the base, by root-relative path (`None`: not there).
 type BaseFiles = Arc<Mutex<HashMap<String, Option<Arc<[u8]>>>>>;
 
 /// Access to the base of a change: the commit the working tree is compared
@@ -66,23 +55,18 @@ pub struct GitBase {
     pub exact: bool,
     repo: GitRepo,
     root: AbsoluteSystemPathBuf,
-    /// The files of the base that config rules read, by root-relative path:
-    /// each is read once, whichever rule asks first.
     configs: BaseFiles,
-    /// The changed paths that are symbolic links at the base.
     links: Mutex<BTreeSet<String>>,
 }
 
 impl GitBase {
     /// The base of `rev` in the repository containing `root`: the merge base of
     /// `rev` and `HEAD`, or `rev` itself when `exact`.
-    // Invariant: the merge base is asked for whenever `exact` is false, the branch this is on.
     #[allow(clippy::expect_used)]
     pub fn new(root: &Path, rev: &str, exact: bool) -> Result<GitBase, Error> {
         GitRepo::validate_git_ref(rev)
             .map_err(|e| Error::BaseUnknown(e.to_string(), Backtrace::capture()))?;
         let cli = GitCli::new(root)?;
-        // Every git call at once (process startup dominates).
         let commit = format!("{rev}^{{commit}}");
         let (top, valid, merge, is_shallow) = std::thread::scope(|s| {
             let valid = s.spawn(|| {
@@ -97,7 +81,6 @@ impl GitBase {
                     ],
                 )
             });
-            // Every merge base: one, or several in a criss-cross history.
             let merge = (!exact).then(|| {
                 s.spawn(|| {
                     cli.command_in(root)
@@ -134,7 +117,6 @@ impl GitBase {
                 if s.is_empty() { s } else { format!("{s}/") }
             })
             .unwrap_or_default();
-        // Validate the revision early, with a readable error.
         if valid.is_err() {
             if is_shallow {
                 return Err(Error::BaseUnknown(
@@ -215,12 +197,6 @@ impl GitBase {
                 Backtrace::capture(),
             ));
         }
-        // A shallow checkout cuts history off. A merge base found in what is left is
-        // only certain when no cut lies between the two tips and the bases:
-        // behind a cut there may be a later common ancestor. Not so when one
-        // tip is an ancestor of the other (a pull request's merge ref compared
-        // with its first parent): that tip is the merge base whatever the cut
-        // hides.
         let tip_is_base = || {
             let commit = |r: &str| {
                 cli.output_in(toplevel.as_path(), ["rev-parse", "--verify", "--quiet", r])
@@ -397,7 +373,6 @@ impl GitBase {
         else {
             return;
         };
-        // Written from another thread: git answers while it reads.
         let stdin = child.stdin.take();
         let writer = std::thread::spawn(move || {
             if let Some(mut stdin) = stdin {
@@ -433,7 +408,6 @@ impl GitBase {
             if rest.len() < size + 1 {
                 break;
             }
-            // A directory at the base is no file.
             read.push((p, (kind == "blob").then(|| Arc::from(&rest[..size]))));
             rest = &rest[size + 1..];
         }
@@ -444,14 +418,11 @@ impl GitBase {
         }
     }
 
-    /// Get object metadata without reading historical file contents.
     fn batch_check(&self, paths: &[&str]) -> Option<String> {
         use std::io::Write as _;
-        // (A name with a line break cannot be asked for this way: not known.)
         if paths.iter().any(|d| d.contains('\n')) {
             return None;
         }
-        // Base by base, the paths in order.
         let input: String = self
             .bases
             .iter()
@@ -520,7 +491,6 @@ impl GitBase {
         if dirs.is_empty() || answers.len() != dirs.len() * self.bases.len() {
             return (dirs.is_empty() && answers.is_empty()).then(Vec::new);
         }
-        // There at the base: at every base.
         Some(
             (0..dirs.len())
                 .map(|i| answers.chunks(dirs.len()).all(|of_base| of_base[i]))
@@ -674,10 +644,6 @@ mod tests {
 
     use super::GitBase;
 
-    /// Runs in a child process whose environment carries Git redirections and a
-    /// non-sanitized optional-locks value. Every git invocation must fail in
-    /// the wrapper unless `GitCli` removed the redirections and disabled
-    /// optional locks.
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn git_base_commands_use_shared_git_policy_child() {

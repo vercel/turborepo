@@ -138,8 +138,6 @@ fn spawn_websocket_proxy(
     ws_id_counter: Arc<AtomicUsize>,
     connection_count: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Atomically check and increment the connection count to prevent TOCTOU race
-    // condition
     let mut current_count = connection_count.load(Ordering::SeqCst);
     loop {
         if current_count >= MAX_WEBSOCKET_CONNECTIONS {
@@ -151,16 +149,14 @@ fn spawn_websocket_proxy(
             return Err("WebSocket connection limit reached".into());
         }
 
-        // Try to atomically increment from current_count to current_count + 1
         match connection_count.compare_exchange(
             current_count,
             current_count + 1,
             Ordering::SeqCst,
             Ordering::SeqCst,
         ) {
-            Ok(_) => break, // Successfully incremented
+            Ok(_) => break,
             Err(actual_count) => {
-                // Another thread changed the count, retry with the actual count
                 current_count = actual_count;
             }
         }

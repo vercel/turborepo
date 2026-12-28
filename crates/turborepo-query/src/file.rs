@@ -198,9 +198,6 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        // Only serialize every traced file's AST when the query actually
-        // selects it; path-only selections skip the most expensive part of
-        // tracing entirely.
         tracer.set_include_ast(
             ctx.look_ahead()
                 .field("files")
@@ -213,9 +210,6 @@ impl File {
             tracer.set_import_type(import_type.into());
         }
 
-        // A trace can report an error per unresolved import, and every error
-        // costs a diagnostic of its own; a selection that does not ask for
-        // them skips building them.
         let include_errors = ctx.look_ahead().field("errors").exists();
 
         let mut result = tracer.trace(depth).await;
@@ -238,8 +232,6 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        // Reverse tracing parses every candidate file; only pay for AST
-        // serialization when the selection asks for it.
         tracer.set_include_ast(
             ctx.look_ahead()
                 .field("files")

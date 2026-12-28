@@ -50,19 +50,30 @@ use crate::{
     plan::{self, PlannedTasks, RunEngine, SelectionStrategy, TaskPlanningInput},
 };
 
-/// Root lockfiles whose base-revision content change detection may read.
-/// Prefetching one that the package manager does not use only costs an
-/// unused `git show` when that file changed; a lockfile missing from this
-/// list is still read on demand, just not ahead of time.
-const CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
+/// Root JavaScript lockfiles whose base-revision content change detection may
+/// read. Native ecosystems supply their own resolution lockfiles through
+/// [`turborepo_ecosystems::ecosystem_descriptors`].
+const JS_CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
     "vlt-lock.json",
-    "uv.lock",
 ];
+
+fn change_prefetch_lockfiles(repo_root: &AbsoluteSystemPath) -> Vec<AbsoluteSystemPathBuf> {
+    let mut paths: Vec<AbsoluteSystemPathBuf> = JS_CHANGE_PREFETCH_LOCKFILES
+        .iter()
+        .map(|name| repo_root.join_component(name))
+        .collect();
+    for descriptor in turborepo_ecosystems::ecosystem_descriptors() {
+        if let Some(file) = descriptor.resolution_file() {
+            paths.push(AbsoluteSystemPathBuf::from_unknown(repo_root, &file));
+        }
+    }
+    paths
+}
 
 struct RepoDiscovery {
     run_telemetry: GenericEventBuilder,
@@ -628,10 +639,7 @@ impl RunBuilder {
         let skip_repo_index = self.skip_repo_index_and_scm_state;
         let task = tokio::task::spawn_blocking(move || {
             if !change_prefetch_requests.is_empty() {
-                let lockfile_candidates = CHANGE_PREFETCH_LOCKFILES
-                    .iter()
-                    .map(|name| repo_root.join_component(name))
-                    .collect();
+                let lockfile_candidates = change_prefetch_lockfiles(&repo_root);
                 scm.prefetch_changes(change_prefetch_requests, lockfile_candidates);
             }
             if skip_repo_index {
@@ -701,10 +709,7 @@ impl RunBuilder {
                 // its git subprocesses overlap graph construction. Scope
                 // resolution consumes the results through this SCM handle.
                 if !change_prefetch_requests.is_empty() {
-                    let lockfile_candidates = CHANGE_PREFETCH_LOCKFILES
-                        .iter()
-                        .map(|name| repo_root.join_component(name))
-                        .collect();
+                    let lockfile_candidates = change_prefetch_lockfiles(&repo_root);
                     scm.prefetch_changes(change_prefetch_requests, lockfile_candidates);
                 }
                 // A dry run executes no tasks, so nothing can move `HEAD`

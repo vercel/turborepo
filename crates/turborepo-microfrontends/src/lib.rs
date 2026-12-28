@@ -62,28 +62,24 @@ impl TurborepoMfeConfig {
     /// - Path starts with "/" (must be relative)
     /// - Path contains "/" or "\" (no subdirectories allowed)
     fn validate_custom_config_name(filename: &str) -> Result<(), Error> {
-        // Must end with .json or .jsonc
         if !filename.ends_with(".json") && !filename.ends_with(".jsonc") {
             return Err(Error::InvalidCustomConfigPath(format!(
                 "{filename}: must be a JSON file ending with .json or .jsonc"
             )));
         }
 
-        // Must not contain directory separators (no subdirectories)
         if filename.contains('/') || filename.contains('\\') {
             return Err(Error::InvalidCustomConfigPath(format!(
                 "{filename}: subdirectories not allowed, file must be in package root"
             )));
         }
 
-        // Must not contain path traversal
         if filename.contains("..") {
             return Err(Error::InvalidCustomConfigPath(format!(
                 "{filename}: path traversal not allowed"
             )));
         }
 
-        // Must be relative (not start with /)
         if filename.starts_with('/') {
             return Err(Error::InvalidCustomConfigPath(format!(
                 "{filename}: must be relative to package root"
@@ -102,7 +98,7 @@ impl TurborepoMfeConfig {
                 Self::validate_custom_config_name(&filename)?;
                 Ok(Some(filename))
             }
-            Ok(_) => Ok(None), // Empty string means not set
+            Ok(_) => Ok(None),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(Error::InvalidCustomConfigPath(
                 "environment variable contains invalid UTF-8".to_string(),
@@ -211,17 +207,14 @@ impl TurborepoMfeConfig {
                 Some((contents, path))
             };
 
-        // First check if custom config is specified via environment variable
         match Self::get_custom_config_name()? {
             Some(custom_name) => {
-                // If environment variable is set, only try that path
                 let Some((contents, path)) = load_config(&custom_name) else {
                     return Ok(None);
                 };
                 Ok(Some((contents?, path)))
             }
             None => {
-                // Otherwise use default config file names
                 let Some((contents, path)) = load_config(DEFAULT_MICROFRONTENDS_CONFIG_V1)
                     .or_else(|| load_config(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT))
                 else {
@@ -248,8 +241,6 @@ pub struct Config {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub struct DevelopmentTask<'a> {
-    // The key in the applications object in microfrontends.json
-    // This will match package unless packageName is provided
     pub application_name: &'a str,
     pub package: &'a str,
     pub task: Option<&'a str>,
@@ -257,9 +248,7 @@ pub struct DevelopmentTask<'a> {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub struct Application<'a> {
-    // The key in the applications object in microfrontends.json
     pub application_name: &'a str,
-    // The package name (either from packageName field or defaults to application_name)
     pub package: &'a str,
 }
 
@@ -343,8 +332,6 @@ mod test {
     #[test]
     fn test_unsupported_version() {
         let input = r#"{"version": "yolo"}"#;
-        // Unsupported versions are now accepted if the structure is compatible.
-        // This allows the Turborepo proxy to work with configs of any version.
         let config = Config::from_str(input, "something.json").expect("Config should parse");
         assert_eq!(config.filename(), "something.json");
     }
@@ -525,8 +512,6 @@ mod test {
         add_v2_config(&pkg_path).unwrap();
         let config = TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true);
 
-        // Version 2 configs are now accepted if the structure is compatible.
-        // This allows the Turborepo proxy to work with configs of any version.
         assert!(config.is_ok(), "Version 2 config should be accepted");
         let cfg = config.unwrap().expect("Config should be loaded");
         assert_eq!(cfg.version(), "1");

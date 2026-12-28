@@ -571,7 +571,6 @@ async fn test_websocket_routing() {
 
 #[tokio::test]
 async fn test_port_validation_blocks_invalid_ports() {
-    // Test blocked port (SSH)
     let config_json = r#"{
         "applications": {
             "web": {
@@ -589,7 +588,6 @@ async fn test_port_validation_blocks_invalid_ports() {
         assert!(err.contains("blocked for security reasons") || err.contains("Invalid port 22"));
     }
 
-    // Test port below range
     let config_json = r#"{
         "applications": {
             "web": {
@@ -607,7 +605,6 @@ async fn test_port_validation_blocks_invalid_ports() {
         assert!(err.contains("outside the allowed range") || err.contains("Invalid port 1000"));
     }
 
-    // Test port above range
     let config_json = r#"{
         "applications": {
             "web": {
@@ -625,7 +622,6 @@ async fn test_port_validation_blocks_invalid_ports() {
         assert!(err.contains("outside the allowed range") || err.contains("Invalid port 10000"));
     }
 
-    // Test MySQL port (blocked even though in range)
     let config_json = r#"{
         "applications": {
             "web": {
@@ -646,7 +642,6 @@ async fn test_port_validation_blocks_invalid_ports() {
 
 #[tokio::test]
 async fn test_invalid_path_patterns() {
-    // Test optional path syntax
     let config_json = r#"{
         "applications": {
             "web": {
@@ -672,7 +667,6 @@ async fn test_invalid_path_patterns() {
         assert!(err.contains("Optional paths are not supported"));
     }
 
-    // Test multiple wildcards per segment
     let config_json = r#"{
         "applications": {
             "web": {
@@ -701,7 +695,6 @@ async fn test_invalid_path_patterns() {
         assert!(err.contains("Only one wildcard is allowed per path segment"));
     }
 
-    // Test regex patterns
     let config_json = r#"{
         "applications": {
             "web": {
@@ -727,7 +720,6 @@ async fn test_invalid_path_patterns() {
         assert!(err.contains("regular expression"));
     }
 
-    // Test modifiers in non-terminal positions
     let config_json = r#"{
         "applications": {
             "web": {
@@ -780,7 +772,6 @@ async fn test_valid_path_patterns_with_plus_modifier() {
     let config = Config::from_str(config_json, "test.json").unwrap();
     let router = Router::new(&config).unwrap();
 
-    // + requires at least one segment
     assert_eq!(router.match_route("/api").app_name.as_ref(), "main");
     assert_eq!(router.match_route("/api/users").app_name.as_ref(), "api");
     assert_eq!(
@@ -812,7 +803,6 @@ async fn test_trailing_slash_normalization() {
     let config = Config::from_str(config_json, "test.json").unwrap();
     let router = Router::new(&config).unwrap();
 
-    // Both with and without trailing slash should match the same route
     assert_eq!(router.match_route("/blog/post").app_name.as_ref(), "blog");
     assert_eq!(router.match_route("/blog/post/").app_name.as_ref(), "blog");
 }

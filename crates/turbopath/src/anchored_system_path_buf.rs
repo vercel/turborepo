@@ -113,8 +113,6 @@ impl AnchoredSystemPathBuf {
     /// repository is expected to only reside on a single drive, this
     /// shouldn't be an issue.
     pub fn relative_path_between(start: &AbsoluteSystemPath, end: &AbsoluteSystemPath) -> Self {
-        // Filter the implicit "RootDir" component that exists for unix paths.
-        // For windows paths, we may want an assertion that we aren't crossing drives
         let these_components = start
             .components()
             .skip_while(|c| *c == Utf8Component::RootDir)
@@ -137,8 +135,6 @@ impl AnchoredSystemPathBuf {
         );
 
         let traverse_count = these_components.len() - prefix_len;
-        // For every remaining non-matching segment in self, add a directory traversal
-        // Then, add every non-matching segment from other
         let path = std::iter::repeat_n(Utf8Component::ParentDir, traverse_count)
             .chain(other_components.into_iter().skip(prefix_len))
             .collect::<Utf8PathBuf>();
@@ -186,7 +182,6 @@ impl AnchoredSystemPathBuf {
             return Err(PathError::NotRelative(path.to_string()));
         }
 
-        // Remove trailing slash
         let stripped_path = path.strip_suffix('/').unwrap_or(path);
 
         let path;
@@ -249,7 +244,6 @@ mod tests {
 
     #[test_case(&["a", "b", "c", "..", "c"], &["..", "c"] ; "re-entry self")]
     #[test_case(&["a", "b", "c", "d", "..", "d"], &["d"] ; "re-entry child")]
-    // TODO reorder
     #[test_case(&["a"], &["..", ".."] ; "parent")]
     #[test_case(&["a", "b", "c"], &["."] ; "empty self")]
     #[test_case(&["a", "b", "d"], &["..", "d"] ; "sibling")]

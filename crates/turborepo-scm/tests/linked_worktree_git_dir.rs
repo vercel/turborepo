@@ -1,11 +1,3 @@
-//! Git exports `GIT_DIR` to hooks run inside a linked worktree and leaves
-//! `GIT_WORK_TREE` unset. Turbo's per-package queries must still answer for the
-//! directory they run in, so that the repository's index and ignore rules keep
-//! applying to the package being hashed.
-//!
-//! The exported variable is process-wide, so this file holds a single test and
-//! cargo gives it a test binary of its own.
-
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -37,7 +29,6 @@ fn absolute(path: &Path) -> AbsoluteSystemPathBuf {
         .unwrap()
 }
 
-/// The git directory a hook in the worktree inherits from `GIT_DIR`.
 fn hook_git_dir(worktree: &Path) -> PathBuf {
     let dot_git = std::fs::read_to_string(worktree.join(".git")).unwrap();
     let gitdir = dot_git

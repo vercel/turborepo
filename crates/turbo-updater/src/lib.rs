@@ -17,9 +17,7 @@ use update_informer::{
 
 mod ui;
 
-// 800ms
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(800);
-// 1 day
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(60 * 60 * 24);
 const VERSION_API_ORIGIN: &str = "https://turborepo.dev";
 
@@ -117,7 +115,6 @@ fn fetch_latest_version<T: HttpClient>(
     origin: &str,
 ) -> UpdateResult<Option<String>> {
     let tag = get_tag_from_version(&pkg.version().semver().pre);
-    // since we're overloading tag within name, we need to split it back out
     let full_name = pkg.to_string();
     let split_name: Vec<&str> = full_name.split('/').collect();
     let name = split_name[1];
@@ -193,7 +190,6 @@ fn update_command(package_manager: &JsPackageManager) -> String {
 }
 
 pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
-    // bail early if the user has disabled update notifications
     if should_skip_notification(config.config_no_update) {
         return Ok(());
     }
@@ -398,10 +394,8 @@ mod tests {
         }
     }
 
-    // Mutex to ensure env var tests don't interfere with each other
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
-    // Helper to run tests with specific env vars set, then clean up
     #[allow(clippy::disallowed_methods)]
     fn with_env_vars<F, R>(vars: &[(&str, Option<&str>)], f: F) -> R
     where
@@ -409,7 +403,6 @@ mod tests {
     {
         let _guard = ENV_MUTEX.lock().unwrap();
 
-        // Store original values and set new ones
         let originals: Vec<_> = vars
             .iter()
             .map(|(key, value)| {
@@ -426,7 +419,6 @@ mod tests {
 
         let result = f();
 
-        // Restore original values
         for (key, original) in originals {
             unsafe {
                 match original {
@@ -461,7 +453,6 @@ mod tests {
 
     #[test]
     fn test_skip_notification_when_no_update_notifier_env_empty() {
-        // Even an empty string means the var is set
         with_env_vars(&[("NO_UPDATE_NOTIFIER", Some("")), ("CI", None)], || {
             assert!(
                 should_skip_notification(false),
@@ -508,9 +499,6 @@ mod tests {
 
     #[test]
     fn test_skip_notification_non_tty() {
-        // In test environment, stdout is typically not a TTY, so this tests the
-        // non-TTY path. When running in a non-TTY environment with no env vars,
-        // should still skip due to non-TTY.
         with_env_vars(&[("NO_UPDATE_NOTIFIER", None), ("CI", None)], || {
             let result = should_skip_notification(false);
             let _ = result;

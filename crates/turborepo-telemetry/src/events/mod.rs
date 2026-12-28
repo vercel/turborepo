@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-// all event builders and their event methods
 pub mod command;
 pub mod generic;
 pub mod repo;

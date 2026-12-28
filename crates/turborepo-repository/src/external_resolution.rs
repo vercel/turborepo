@@ -1,5 +1,3 @@
-//! Parser-neutral external dependency declarations and exact resolutions.
-
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -67,11 +65,7 @@ impl ExternalDeclaration {
 /// One dependency a package declares, as the repository classified it.
 #[derive(Debug, Clone, Copy)]
 pub struct DeclaredDependency<'a> {
-    /// The name the declaring file uses. [`external_declarations`] deduplicates
-    /// on it.
     declaration_name: &'a str,
-    /// The package name and specifier when the declaration resolves outside the
-    /// repository, and `None` when it resolves to a package inside it.
     external: Option<(&'a str, &'a str)>,
     kind: DependencyKind,
 }
@@ -242,11 +236,6 @@ impl<'a> PackageExternalDeclarations<'a> {
 /// consumers do not re-read native lockfiles; `artifact` is the bytes the
 /// entry installs, when the format records them, so a lockfile that keeps a
 /// name and version while swapping the artifact is a different identity.
-///
-/// The fields live behind one shared allocation: resolution assembly clones
-/// an identity into every closure that contains it (workspaces x closure
-/// size on large monorepos), so a clone or drop is one reference-count
-/// update instead of one per string.
 #[derive(Clone)]
 pub struct ExternalPackageIdentity {
     inner: Arc<IdentityFields>,
@@ -339,11 +328,6 @@ impl ExternalPackageIdentity {
         &self.inner.version
     }
 
-    /// The string the resolution fingerprint hashes in place of the version.
-    ///
-    /// A consumer's cached result belongs to the bytes it was computed against,
-    /// so the artifact joins the hashed resolution and a substitution re-runs
-    /// the consumer instead of restoring that result.
     fn hashed_resolution(&self) -> Cow<'_, str> {
         match &self.inner.artifact {
             Some(artifact) => Cow::Owned(format!("{}\u{1f}{artifact}", self.inner.version)),
@@ -425,12 +409,6 @@ impl ResolutionFingerprint {
 pub type ExternalFileHashes = BTreeMap<RelativeUnixPathBuf, [u8; 8]>;
 
 /// Exact external identities attributed to one authoritative package.
-///
-/// The identity list is immutable once constructed (`new` sorts and
-/// dedups) and stored behind an `Arc` so packages with identical
-/// resolutions — common when many workspaces share the same external
-/// closure — can share one materialized list via
-/// [`PackageResolution::from_shared`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageResolution {
     package: String,
@@ -614,13 +592,6 @@ impl PackageResolutionState {
     pub fn task_hash(&self) -> Option<&str> {
         match self {
             Self::Resolved { fingerprint, .. } => Some(fingerprint.as_str()),
-            // Contributor-supplied attempted failures contribute a
-            // consumer-scoped conservative fingerprint — hashed from the
-            // domain's declared fallback inputs — so consumers of the
-            // domain's members invalidate when the underlying files change.
-            // They never fail the external-deps map; a domain with no
-            // fallback inputs keeps the stable empty fingerprint. The core
-            // lockfile domain keeps its historical stable empty fingerprint.
             Self::Unavailable { fallback, .. } => Some(match fallback {
                 Some(fingerprint) => fingerprint.as_str(),
                 None => "",
@@ -670,18 +641,8 @@ pub struct ExternalResolutionDomain {
     root: AnchoredSystemPathBuf,
     members: Vec<String>,
     definition_sources: Vec<AnchoredSystemPathBuf>,
-    /// Conservative files to hash when exact resolution is unavailable.
-    /// Paths are relative to `root` and apply uniformly to every toolchain.
     fallback_inputs: Vec<AnchoredSystemPathBuf>,
     data: ExternalResolutionData,
-    /// Whether a repository contributor supplied this domain, as opposed to
-    /// the root JavaScript lockfile domain graph assembly appends. Provenance,
-    /// not identity — no toolchain is named — and it does not move with
-    /// selection the way preparation state does. Contributor-supplied
-    /// unavailable domains route their conservative fallback per-consumer
-    /// (member fallback fingerprints) so that co-selection cannot change
-    /// unrelated task hashes regardless of the domain's availability; the core
-    /// lockfile domain keeps its historical global fallback.
     contributor_supplied: bool,
 }
 
@@ -724,16 +685,10 @@ impl ExternalResolutionDomain {
         }
     }
 
-    /// Marks this domain as supplied by a repository contributor (as opposed
-    /// to the root JavaScript lockfile domain). Set by the package graph
-    /// builder when collecting contributor observations; not part of the
-    /// producer API.
     pub fn mark_contributor_supplied(&mut self) {
         self.contributor_supplied = true;
     }
 
-    /// Whether a repository contributor supplied this domain. See the field
-    /// documentation for the fallback routing this provenance drives.
     pub fn is_contributor_supplied(&self) -> bool {
         self.contributor_supplied
     }
@@ -989,10 +944,6 @@ pub enum ExternalResolutionChanges {
 }
 
 /// One package whose external resolution differs between two resolution files.
-///
-/// Shared by core's comparison and every ecosystem's
-/// [`crate::resolution_diff::ResolutionDiff`]: core resolves the package name
-/// to a directory, so a comparison needs no other graph knowledge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageResolutionChange {
     pub package: String,
@@ -1071,7 +1022,6 @@ pub fn compare_resolution_data(
     Ok(ExternalResolutionChanges::Packages(changes))
 }
 
-/// Returns `(current \ previous, previous \ current)` in ascending order.
 fn set_identity_difference(
     current: &[ExternalPackageIdentity],
     previous: &[ExternalPackageIdentity],
@@ -1090,12 +1040,6 @@ fn set_identity_difference(
     )
 }
 
-/// Same result as [`set_identity_difference`] with one merge pass, or `None`
-/// if either list is not strictly increasing.
-///
-/// Identity lists are sorted and deduplicated when they are built
-/// ([`PackageResolution::shared_identity_list`]), so the merge gives the same
-/// result as set difference without building two ordered sets per package.
 fn sorted_identity_difference(
     current: &[ExternalPackageIdentity],
     previous: &[ExternalPackageIdentity],
@@ -1515,14 +1459,8 @@ mod tests {
             fingerprint: ResolutionFingerprint::new("partial-hash"),
         };
 
-        // The core lockfile domain keeps its historical semantics: a stable
-        // empty fingerprint, with its fallback delivered globally instead.
         assert_eq!(core_unavailable.task_hash(), Some(""));
         assert!(core_unavailable.cache_eligible());
-        // Contributor-supplied attempted failures contribute a consumer-scoped
-        // conservative fingerprint instead, so consumers of the domain's
-        // members invalidate on the underlying files — the domain's
-        // availability can no longer move co-selected task hashes.
         assert_eq!(contributor_unavailable.task_hash(), Some("fallback-hash"));
         assert!(contributor_unavailable.cache_eligible());
         assert_eq!(PackageResolutionState::Missing.task_hash(), None);

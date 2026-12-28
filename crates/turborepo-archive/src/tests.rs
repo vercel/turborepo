@@ -64,7 +64,6 @@ fn tar_with_links(entries: &[TarEntry<'_>]) -> Vec<u8> {
         header.set_entry_type(*kind);
         header.set_mode(0o6755);
         header.set_size(data.len() as u64);
-        // Literal fixture paths ensure tar::Builder does not normalize spelling.
         header.as_mut_bytes()[..100].fill(0);
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
         if kind.is_symlink() || kind.is_hard_link() {
@@ -91,8 +90,6 @@ fn valid_tar() -> Vec<u8> {
     tar(&[("pkg/bin/tool", Regular, b"tool")])
 }
 
-// Also run with `umask 0700` in a separate process: creation modes alone can
-// lose owner access, so extraction must restore private, cleanup-safe modes.
 #[test]
 fn valid_formats_modes_and_owned_cleanup() {
     let tar = valid_tar();
@@ -267,7 +264,6 @@ fn bounded_gnu_long_names_and_trusted_digest() {
         ("pkg/bin/tool", Regular, b""),
     ]);
     rejected(escape, Tar, limits(), UnsafePath);
-    // Four raw records but only three nodes: GNU metadata counts too.
     let records = tar(&[
         ("././@LongLink", Kind::GNULongName, b"pkg/bin/tool\0"),
         ("pkg/bin/tool", Regular, b"tool"),
@@ -385,7 +381,6 @@ fn failure_cleanup_and_no_surrounding_writes() {
     assert!(!path.exists());
 }
 type PaxEntry<'a> = (&'a str, Kind, &'a [u8], &'a [(&'a str, &'a [u8])]);
-// Link entries carry their target in the data column.
 fn pax_tar(entries: &[PaxEntry<'_>]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for &(name, kind, data, pax) in entries {
@@ -421,7 +416,6 @@ fn unpack_excluding(
     extract_excluding(&verified(bytes), Tar, limits(), layout(required), excluded)
 }
 const TOOL: PaxEntry<'static> = ("pkg/bin/tool", Regular, b"tool", &[]);
-// Go distributions name compiler test fixtures with UTF-8 PAX paths.
 const UTF8: &[(&str, &[u8])] = &[("path", "pkg/test/\u{de}x.go".as_bytes())];
 
 #[test]
@@ -439,7 +433,6 @@ fn excluded_subtrees_skip_pax_named_entries_without_writing() {
     );
     assert!(!extracted.root_path().join("test").exists());
     assert!(extracted.root_path().join("testdata/kept").is_file());
-    // Without the exclusion PAX stays unsupported.
     assert!(matches!(
         unpack_excluding(archive, &["bin/tool"], &[]),
         Err(UnsupportedEntry)
@@ -500,7 +493,6 @@ fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
         #[cfg(unix)]
         assert_eq!(read("bin/alias"), b"tool");
     }
-    // Timestamps neither defeat an exclusion nor cause one.
     let excluded_path = [TIMES, UTF8].concat();
     let archive = pax_tar(&[
         ("pkg/bin/tool", Regular, b"tool", TIMES),
@@ -513,7 +505,6 @@ fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
 }
 #[test]
 fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
-    // Ignoring any of these would extract something else than described.
     for record in [
         ("path", b"pkg/bin/other".as_slice()),
         ("linkpath", b"other"),
@@ -562,7 +553,6 @@ fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
 }
 #[test]
 fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
-    // Exact, case-sensitive whole components: lookalikes are still validated.
     for name in [
         "pkg/Test/\u{de}x",
         "pkg/testdata/\u{de}x",
@@ -574,14 +564,12 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
             .unwrap();
         assert!(matches!(error, UnsafePath), "{name}: {error}");
     }
-    // A PAX path must name the excluded subtree below this archive's root.
     let other: &[(&str, &[u8])] = &[("path", b"other/test/x".as_slice())];
     let bytes = pax_tar(&[TOOL, ("pkg/test/x", Regular, b"x", other)]);
     let error = unpack_excluding(bytes, &["bin/tool"], &["test"])
         .err()
         .unwrap();
     assert!(matches!(error, UnsupportedEntry), "{error}");
-    // Global PAX headers and PAX-described hard links stay unsupported.
     let global = tar(&[
         ("pkg/bin/tool", Regular, b"tool"),
         ("pkg/test/g", Kind::XGlobalHeader, b""),
@@ -595,7 +583,6 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
         .err()
         .unwrap();
     assert!(matches!(error, UnsupportedLink), "{error}");
-    // Links outside the exclusion cannot resolve to a skipped entry.
     #[cfg(unix)]
     {
         let link = pax_tar(&[
@@ -608,7 +595,6 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
             .unwrap();
         assert!(matches!(error, UnsafeLink), "{error}");
     }
-    // The layout root itself can never be excluded.
     let error = unpack_excluding(valid_tar(), &["bin/tool"], &[""])
         .err()
         .unwrap();
@@ -619,11 +605,8 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
     let long: PaxEntry<'static> = ("././@LongLink", Kind::GNULongName, b"pkg/test/long\0", &[]);
     let pax: PaxEntry<'static> = ("", Regular, b"", UTF8);
     let x: PaxEntry<'static> = ("pkg/test/x", Regular, b"x", &[]);
-    // A GNU long name for an excluded path is skipped like any other name.
     let extracted = unpack_excluding(pax_tar(&[TOOL, long, x]), &["bin/tool"], &["test"]);
     assert!(!extracted.unwrap().root_path().join("test").exists());
-    // A PAX header must directly describe one entry: no GNU long name on either
-    // side and no second header.
     for entries in [
         [TOOL, pax, long, x],
         [TOOL, long, pax, x],
@@ -634,7 +617,6 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
             .unwrap();
         assert!(matches!(error, InvalidArchive), "{entries:?}: {error}");
     }
-    // Skipped raw entries still count toward the entry limit.
     let names: Vec<_> = (0..32).map(|i| format!("pkg/test/{i}")).collect();
     let mut entries = vec![TOOL];
     entries.extend(
@@ -668,7 +650,6 @@ fn tar_xz_extraction_enforces_integrity_and_limits() {
         0o755
     );
 
-    // Concatenated multi-stream XZ archives decode cleanly.
     let split = raw.len() / 2;
     let mut multi = xz(&raw[..split]);
     multi.extend_from_slice(&xz(&raw[split..]));
@@ -678,11 +659,9 @@ fn tar_xz_extraction_enforces_integrity_and_limits() {
         b"tool"
     );
 
-    // Decoded size limits apply to the decompressed TAR stream.
     let tight = Limits::new(raw.len() - 1, 32, 240, 8).unwrap();
     rejected(archive.clone(), TarXz, tight, LimitExceeded);
 
-    // Empty, truncated, corrupted, and trailing-garbage XZ inputs are rejected.
     rejected(Vec::new(), TarXz, limits(), InvalidArchive);
     rejected(
         b"not an xz stream".to_vec(),
@@ -704,7 +683,6 @@ fn tar_xz_extraction_enforces_integrity_and_limits() {
     trailing.extend_from_slice(b"junk");
     rejected(trailing, TarXz, limits(), InvalidArchive);
 
-    // TAR path validation still runs on decompressed entries.
     let traversal = xz(&tar(&[("pkg/../escape", Regular, b"x")]));
     rejected(traversal, TarXz, limits(), UnsafePath);
 }

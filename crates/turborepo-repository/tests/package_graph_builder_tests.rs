@@ -1,5 +1,3 @@
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-// do.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -169,9 +167,6 @@ mod test {
         );
     }
 
-    // npm lets an `optionalDependencies` entry override a same-named
-    // `dependencies` entry, so the workspace declaration it shadows must not
-    // keep the installed registry package out of the external resolution.
     #[tokio::test]
     async fn optional_override_resolves_the_installed_external_package() {
         let root =
@@ -193,8 +188,6 @@ mod test {
                 manifest(serde_json::json!({ "name": "lib", "version": "1.0.0" })),
             ),
         ]);
-        // npm installs the optional override, so `lib` under `node_modules` is
-        // the registry package the lockfile pins, not the workspace link.
         let lockfile = turborepo_lockfiles::NpmLockfile::load(
             br#"{
                 "name": "root",
@@ -368,9 +361,6 @@ mod test {
         )
     }
 
-    /// Generic lazy-loading fake: counts scope-inventory and full-discovery
-    /// observations separately so substitution is observable. It uses only
-    /// the open `ToolchainId` — no language-specific branches.
     struct LazyContributor {
         id: ToolchainId,
         root: AbsoluteSystemPathBuf,
@@ -544,7 +534,6 @@ mod test {
             }));
             let lazy = turborepo_javascript::graph_builder_optional(root, None)
                 .with_bootstrap_registry(&registry)
-                // This must work even when set after registry registration.
                 .without_external_dependencies()
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .build_lazy()
@@ -709,9 +698,6 @@ mod test {
             "an inventory-only graph never invokes full native discovery"
         );
         assert_eq!(inventory_calls.load(Ordering::SeqCst), 1);
-        // The inventory scope is an exact graph node: identity, directory,
-        // and provenance are addressable, and it is marked as belonging to a
-        // not-yet-loaded owner.
         let native = PackageName::from("native-pkg");
         assert_eq!(
             graph.unloaded_scope_owner(&native),
@@ -770,13 +756,10 @@ mod test {
     async fn lazy_prefetch_waits_for_a_successful_non_empty_inventory() {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        // (scope names, inventory fails, prefetch requested, expected prefetches)
         let cases: [(&[&str], bool, bool, usize); 4] = [
             (&["native-pkg"], false, true, 1),
             (&["native-pkg"], false, false, 0),
-            // Static analysis found nothing to own: no toolchain subprocess.
             (&[], false, true, 0),
-            // Static analysis rejected the workspace: no toolchain subprocess.
             (&["native-pkg"], true, true, 0),
         ];
         for (scope_names, inventory_fails, prefetch, expected) in cases {
@@ -824,8 +807,6 @@ mod test {
             .await
             .unwrap()
             .into_parts();
-        // The inventory graph marks the scope as belonging to a
-        // not-yet-loaded owner; loading replaces that marking below.
         assert_eq!(
             graph.unloaded_scope_owner(&PackageName::from("native-pkg")),
             Some(&ToolchainId::new("lazy-native"))
@@ -844,8 +825,6 @@ mod test {
                 .contains(&ToolchainId::new("lazy-native"))
         );
 
-        // The loaded scope is authoritative: no longer inventory-only, with
-        // its native task catalogue present.
         let native = PackageName::from("native-pkg");
         assert_eq!(graph.unloaded_scope_owner(&native), None);
         assert!(!graph.has_unloaded_scopes());
@@ -1474,17 +1453,12 @@ mod test {
         );
     }
 
-    // Regression test: relationship projection must produce correct graph
-    // edges and external declaration views regardless of iteration order or
-    // parallelism. This captures edges and declaration projections so any
-    // refactor of the collection phase (e.g. rayon parallelization) is safe.
     #[tokio::test]
     async fn test_connect_internal_dependencies_produces_correct_edges() {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
 
         let mut package_jsons = HashMap::new();
-        // "web" depends on "ui" (workspace:*) and "react" (external)
         package_jsons.insert(
             root.join_components(&["apps", "web", "package.json"]),
             PackageJson {
@@ -1501,7 +1475,6 @@ mod test {
                 ..Default::default()
             },
         );
-        // "api" depends on "utils" (workspace:*) and "express" (external)
         package_jsons.insert(
             root.join_components(&["apps", "api", "package.json"]),
             PackageJson {
@@ -1518,7 +1491,6 @@ mod test {
                 ..Default::default()
             },
         );
-        // "ui" has no workspace deps, only "csstype" (external)
         package_jsons.insert(
             root.join_components(&["packages", "ui", "package.json"]),
             PackageJson {
@@ -1532,7 +1504,6 @@ mod test {
                 ..Default::default()
             },
         );
-        // "utils" has no deps at all
         package_jsons.insert(
             root.join_components(&["packages", "utils", "package.json"]),
             PackageJson {
@@ -1575,13 +1546,11 @@ mod test {
                 }
         }));
 
-        // Verify internal dependency edges via the package graph API
         let web_name = PackageName::from("web");
         let api_name = PackageName::from("api");
         let ui_name = PackageName::from("ui");
         let utils_name = PackageName::from("utils");
 
-        // web -> ui (internal)
         let web_deps = graph
             .immediate_dependencies(&PackageNode::Workspace(web_name.clone()))
             .unwrap();
@@ -1650,7 +1619,6 @@ mod test {
             Ok(graph_dependents)
         );
 
-        // api -> utils (internal)
         let api_deps = graph
             .immediate_dependencies(&PackageNode::Workspace(api_name.clone()))
             .unwrap();
@@ -1660,7 +1628,6 @@ mod test {
             api_deps
         );
 
-        // ui has no internal deps -> should connect to root
         let ui_deps = graph
             .immediate_dependencies(&PackageNode::Workspace(ui_name.clone()))
             .unwrap();
@@ -1670,7 +1637,6 @@ mod test {
             ui_deps
         );
 
-        // utils has no internal deps -> should connect to root
         let utils_deps = graph
             .immediate_dependencies(&PackageNode::Workspace(utils_name.clone()))
             .unwrap();
@@ -1680,7 +1646,6 @@ mod test {
             utils_deps
         );
 
-        // Verify external deps are recorded correctly
         let web_ext: std::collections::BTreeMap<_, _> = graph
             .external_declarations(&web_name)
             .iter()
@@ -2541,9 +2506,6 @@ mod test {
                 if toolchain == &ToolchainId::new("missing-root")
         ));
 
-        // A root returned by another registry entry cannot claim ownership for
-        // the package producer, even when its kind and path would otherwise be
-        // accepted.
         let cross_producer = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))

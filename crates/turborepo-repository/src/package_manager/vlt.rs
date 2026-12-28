@@ -17,7 +17,6 @@ pub const LOCKFILE: &str = "vlt-lock.json";
 /// vlt's project configuration. Besides `workspaces` it holds settings an
 /// install depends on, such as registries, catalogs and graph modifiers.
 pub const WORKSPACE_CONFIGURATION_PATH: &str = "vlt.json";
-/// Upper bound for reading `vlt.json` / `package.json` during discovery.
 const MAX_CONFIG_BYTES: usize = 10 * 1024 * 1024;
 
 pub struct VltDetector<'a> {
@@ -50,15 +49,11 @@ impl Iterator for VltDetector<'_> {
     }
 }
 
-/// The one field read from `vlt.json` and from the root `package.json`. Its
-/// shape is checked separately, so a wrong one is reported as such.
 #[derive(Debug, Deserialize)]
 struct Config {
     workspaces: Option<serde_json::Value>,
 }
 
-/// The `workspaces` field of `vlt.json`: a glob, a list of globs, or globs
-/// under named groups.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Workspaces {
@@ -82,8 +77,6 @@ impl From<Globs> for Vec<String> {
     }
 }
 
-/// The `workspaces` field of a root `package.json`, in the shapes vlt takes
-/// from it: a glob, a list of globs, or yarn's `{ packages, nohoist }`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum ManifestWorkspaces {
@@ -211,8 +204,6 @@ pub fn get_configured_workspaces(
     get_configured_workspaces_with_pnpm(repo_root, repo_files).map(|(workspaces, _)| workspaces)
 }
 
-/// Reads vlt's workspace declaration, retaining the parsed pnpm workspace file
-/// when vlt falls back to `pnpm-workspace.yaml`.
 pub(crate) fn get_configured_workspaces_with_pnpm(
     repo_root: &AbsoluteSystemPath,
     _repo_files: &RepoFiles,
@@ -286,8 +277,6 @@ pub(crate) fn get_configured_workspaces_with_pnpm(
     Ok((workspaces, pnpm_file))
 }
 
-/// The catalogs of `vlt.json`: `catalog` is what a bare `catalog:` reads,
-/// `catalogs` holds the named ones.
 #[derive(Debug, Deserialize)]
 struct Catalogs {
     #[serde(default)]
@@ -369,7 +358,6 @@ mod tests {
     #[test_case(json!({"apps": "apps/*", "libs": ["libs/*", "tools/*"]}), &["apps/*", "libs/*", "tools/*"]; "groups")]
     #[test_case(json!([]), &[]; "empty")]
     fn test_vlt_json_workspaces(declared: serde_json::Value, expected: &[&str]) {
-        // set in vlt.json, so nothing else is read
         let configured = configured(
             Some(&json!({"workspaces": declared}).to_string()),
             &json!({"workspaces": ["npm/*"]}).to_string(),
@@ -383,7 +371,6 @@ mod tests {
     #[test_case(json!("npm/*"), &["npm/*"]; "glob")]
     #[test_case(json!({"packages": ["yarn/*"], "nohoist": ["**/react"]}), &["yarn/*"]; "yarn")]
     #[test_case(json!({"nohoist": ["**/react"]}), &[]; "yarn without packages")]
-    // declared, so `pnpm-workspace.yaml` is not read
     #[test_case(json!([]), &[]; "empty")]
     fn test_package_json_workspaces(declared: serde_json::Value, expected: &[&str]) {
         for vlt_json in [None, Some(r#"{"config": {}}"#)] {
@@ -408,7 +395,6 @@ mod tests {
         }
     }
 
-    // vlt refuses each of these, a project without packages would hide it
     #[test_case(Some(r#"{"workspaces": ["#), "{}", "vlt.json: EOF while parsing a list at line 1 column 16"; "truncated vlt.json")]
     #[test_case(Some(r#"{"workspaces": ["a"],}"#), "{}", "vlt.json: trailing comma at line 1 column 22"; "trailing comma")]
     #[test_case(Some(r#"{"workspaces": 1}"#), "{}", "vlt.json: `workspaces` must be a glob, a list of globs, or named groups of them"; "vlt.json type")]

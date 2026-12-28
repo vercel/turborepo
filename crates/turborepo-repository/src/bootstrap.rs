@@ -1,15 +1,3 @@
-//! Shared, construction-scoped repository observation and contributor planning.
-//!
-//! Built-in ecosystems are declared once by the registration layer, and a
-//! [`Registry`] is that list filtered down to the ones this invocation enables.
-//! Root recognition reads each enabled native adapter once; membership uses its
-//! lazy scope inventory, never full discovery. Optional JavaScript metadata is
-//! owned once by the root observation, not cloned into native contributor
-//! plans. Plans are immutable snapshots, not filesystem caches.
-//! Rebuild explicitly at process/config boundaries (notably shim -> CLI), and
-//! after graph-defining changes in watch mode; do not re-probe between root
-//! loading and graph building.
-
 pub mod javascript;
 
 use std::sync::{Arc, OnceLock};
@@ -330,10 +318,6 @@ impl RootObservation {
         {
             return Err(error);
         }
-        // A native workspace may contain package.json solely for repository
-        // metadata. Keep JS-only validation unchanged, but do not manufacture a
-        // JavaScript graph participant (and require a JS package manager) for an
-        // otherwise native-only root.
         let has_native_workspace = !self.plan.native_workspaces.is_empty();
         let workspace = self
             .javascript
@@ -595,6 +579,24 @@ impl EcosystemDescriptor {
             .is_some_and(|built_in| dir.join_component(built_in.root_manifest).exists())
     }
 
+    /// Whether `dir` holds either this ecosystem's root manifest or any of its
+    /// declared package manifests.
+    pub fn has_any_manifest(&self, dir: &AbsoluteSystemPath) -> bool {
+        self.defines_root(dir)
+            || self
+                .package_manifests
+                .iter()
+                .any(|manifest| dir.join_component(manifest.file_name()).exists())
+    }
+
+    /// The repository-root-relative resolution lockfile owned by this
+    /// ecosystem's [`ResolutionDiff`], when it provides one.
+    pub fn resolution_file(&self) -> Option<String> {
+        self.adapter
+            .resolution_diff()
+            .map(|diff| diff.resolution_file().to_owned())
+    }
+
     /// The diagnostic for a filter that names a package this ecosystem would
     /// provide, when the repository defines its root but has not enabled it.
     /// `None` for an adapter registered without declarations.
@@ -825,7 +827,6 @@ mod tests {
         assert_eq!(full_calls.load(Ordering::SeqCst), 0);
         assert!(factory_options.lock().unwrap().is_empty());
 
-        // A plan must not recognize again, even if the root definition changes.
         std::fs::remove_file(root.join_component("fourth.workspace")).unwrap();
         let graph = PackageGraphBuilder::new_optional(&root, None)
             .without_external_dependencies()
@@ -865,7 +866,6 @@ mod tests {
         );
         assert!(!loaded.has_unloaded_scopes());
         assert_eq!(full_calls.load(Ordering::SeqCst), 2);
-        // Reusing the snapshot must not retain a previous builder's options.
         PackageGraphBuilder::new_optional(&root, None)
             .with_bootstrap_plan(&contributor_plan)
             .build_lazy()
