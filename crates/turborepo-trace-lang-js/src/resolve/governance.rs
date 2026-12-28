@@ -84,7 +84,6 @@ pub struct Moved {
 /// cannot define first-party path mappings); what else the base holds is not
 /// known.
 pub fn extends_uninstalled(path: &Path, text: &str) -> bool {
-    // A rewrite that stops is not a config whose bases are known.
     matches!(
         super::fs::redirect_missing_bases(&DirCache::new(), path, text),
         Ok(Some(_)) | Err(_)
@@ -132,7 +131,6 @@ impl Projects {
     /// `base`: the files of the base revision that differ from the working
     /// tree, when there is one to read.
     pub fn new(base: Option<Overlay>) -> Projects {
-        // (Recording: what a load read is asked for.)
         let fs = Arc::new(DirCache::with_recording());
         Projects {
             head: Side::new(&fs, None).tsconfigs,
@@ -181,7 +179,6 @@ impl Projects {
     }
 }
 
-/// One revision's discovery.
 struct Side {
     tsconfigs: Tsconfigs,
 }
@@ -199,14 +196,12 @@ impl Side {
     }
 }
 
-/// The config of one directory at both revisions.
 struct Level {
     base: Option<Arc<DirConfig>>,
     head: Option<Arc<DirConfig>>,
     diff: LevelDiff,
 }
 
-/// What discovery chose for a file, and the load failures it reports on it.
 #[derive(PartialEq, Eq)]
 struct Outcome {
     governing: Option<PathBuf>,
@@ -218,11 +213,9 @@ impl Outcome {
         let level = |l: usize| w.levels.get(l).and_then(|(_, dc)| dc.as_ref());
         let governing = match w.governing {
             Governing::None => None,
-            // The same config resolves the file's imports either way.
             Governing::Level(l) | Governing::Fallback(l) => level(l).map(|dc| dc.path.clone()),
             Governing::Reference(l, r) => level(l).and_then(|dc| dc.ref_paths.get(r).cloned()),
         };
-        // As `JsResolver::config_errors`: every level the walk consulted.
         let errors = w
             .levels
             .iter()
@@ -240,15 +233,9 @@ pub struct Compare {
     fs: Arc<DirCache>,
     head: Side,
     base: Side,
-    /// The base revision's files where they differ from the working tree.
     overlay: Arc<Overlay>,
     levels: DashMap<PathBuf, Arc<Level>>,
-    /// Per directory: its config and every config above it are the same at both
-    /// revisions.
     clean: DashMap<PathBuf, bool>,
-    /// Per directory: the directory of the nearest `package.json` (it bounds
-    /// the fallback). The working tree's: a file below a manifest that came
-    /// or went has the manifest's probe or read in its own record.
     packages: DashMap<PathBuf, Option<PathBuf>>,
 }
 
@@ -275,11 +262,6 @@ impl Compare {
         }
     }
 
-    /// Whether the directory `d` has a config file at one of the two revisions.
-    /// Asked of the disk with one `stat` per name, not of the directory
-    /// cache: most directories above the files of a repository hold no
-    /// config, and a listing of each would cost more than everything else
-    /// here.
     fn has_config(&self, d: &Path) -> bool {
         super::tsconfig::CONFIG_NAMES.iter().any(|name| {
             let p = d.join(name);
@@ -338,8 +320,6 @@ impl Compare {
         if self.clean(dir) {
             return None;
         }
-        // A level whose references differ changes nothing for a file that none of them
-        // covers at either revision.
         let file_str = file.to_string_lossy();
         let mut cur = Some(dir);
         let mut look = false;
@@ -398,8 +378,6 @@ mod tests {
         std::fs::write(p, content).unwrap();
     }
 
-    /// The base revision: `files` as `(path, contents at the base)`, `None` for
-    /// a file the diff added.
     fn compare(root: &Path, files: &[(&str, Option<&str>)]) -> Compare {
         let contents: std::collections::HashMap<PathBuf, String> = files
             .iter()
@@ -475,7 +453,6 @@ mod tests {
     fn a_project_that_did_not_load_at_the_base() {
         let d = tree();
         let r = &root(&d);
-        // It did not parse; it was not there; the config it extends was not there.
         for base in [
             vec![("app/tsconfig.lib.json", Some("{ \"include\": ["))],
             vec![("app/tsconfig.lib.json", None)],
@@ -493,7 +470,6 @@ mod tests {
         write(r, "app/base.json", "{}");
         let c = compare(r, &[("app/base.json", None)]);
         assert!(c.moved(&r.join("app/other/o.ts")).is_some());
-        // The extended config had other options: nothing differs.
         let c = compare(
             r,
             &[(
@@ -503,7 +479,6 @@ mod tests {
         );
         assert_eq!(c.moved(&r.join("app/other/o.ts")), None);
         assert_eq!(c.moved(&r.join("app/src/helper.ts")), None);
-        // It had the `include` the project inherits.
         write(
             r,
             "app/tsconfig.lib.json",

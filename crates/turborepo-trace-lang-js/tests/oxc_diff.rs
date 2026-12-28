@@ -1,42 +1,3 @@
-//! Differential test: our extractor vs `oxc_parser`'s AST.
-//!
-//! For every `.js/.mjs/.cjs/.jsx/.ts/.mts/.cts/.tsx` file under the fixture
-//! tree (and, if set, under `TURBO_TRACE_DEBUG_DIFF_DIR`, for example a
-//! `node_modules` directory), compares the multiset of literal specifiers per
-//! category:
-//!
-//! | category | ours | oxc |
-//! |---|---|---|
-//! | `static` | `Import` (except `/// <reference>`), `ReExport` | `ImportDeclaration`, `ExportNamedDeclaration` with source, `ExportAllDeclaration` |
-//! | `require` | `Require` | `require('x')`, `require.resolve('x')`, `module.require('x')` calls, TS `import x = require('x')` |
-//! | `dynamic` | `DynamicImport` | `import('x')`, TS `import('x')` types |
-//!
-//! Files oxc cannot parse without errors (tried as module, then as script with
-//! top-level `return` allowed) or that oxc detects as Flow are ignored.
-//!
-//! The `require` category is not compared for a file in which a `require`
-//! function may search from another place ([`resolves_elsewhere`]:
-//! `createRequire(x)` with `x` not literally the file, a `resolve` call with
-//! options): our reference then names what the call resolves from there
-//! (`./sub/lib.node` for `require('./lib.node')` under `createRequire(new
-//! URL('./sub/', import.meta.url))`), not the literal oxc sees.
-//!
-//! ```sh
-//! cargo test -p turborepo-trace-lang-js --test oxc_diff                       # fixtures only
-//! TURBO_TRACE_DEBUG_DIFF_DIR=/tmp/x/node_modules \
-//!   cargo test --release -p turborepo-trace-lang-js --test oxc_diff -- --nocapture
-//! ```
-//!
-//! It also counts lexer recoveries: files that oxc parses without errors and on
-//! which our lexer reports `parse_incomplete` (`...; lexer recovered`). Each
-//! one is a lexer bug, and keeps every test that reaches the file selected.
-//!
-//! `TURBO_TRACE_DEBUG_DIFF_ALLOW=N` tolerates up to `N` mismatching files
-//! (default 0), `TURBO_TRACE_DEBUG_DIFF_ALLOW_RECOVERIES=N` up to `N` files
-//! with a lexer recovery (default 0); `TURBO_TRACE_DEBUG_DIFF_REPORT=path`
-//! writes every mismatch and recovery to a file.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -63,8 +24,6 @@ const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "ts
 
 type Refs = Vec<(&'static str, String)>;
 
-/// Our references, and the lexer's `parse_incomplete` diagnostic if it
-/// recovered.
 fn ours(path: &Path, src: &[u8]) -> (Refs, Option<String>) {
     let ex = scan(src, Dialect::from_path(path), ScanOptions::default());
     let recovered = ex
@@ -81,15 +40,12 @@ fn ours(path: &Path, src: &[u8]) -> (Refs, Option<String>) {
             };
             let cat = match r.kind {
                 RefKind::Import => {
-                    // `/// <reference>` spans start at the quoted value.
                     if !r.span.slice(src)?.starts_with(b"import") {
                         return None;
                     }
                     "static"
                 }
                 RefKind::ReExport => "static",
-                // oxc only sees direct literal arguments of the real loaders; evaluated
-                // specifiers (`require('u' + 'rl')`) and aliases (`r('x')`) are M2 extras.
                 RefKind::Require if direct_literal_call(r.span.slice(src)?) => "require",
                 RefKind::DynamicImport if direct_literal_call(r.span.slice(src)?) => "dynamic",
                 _ => return None,
@@ -101,8 +57,6 @@ fn ours(path: &Path, src: &[u8]) -> (Refs, Option<String>) {
     (out, recovered)
 }
 
-/// Whether a call span is `require|require.resolve|module.require|import (
-/// <literal> ...` (optionally parenthesized), the shape oxc's collector counts.
 fn direct_literal_call(text: &[u8]) -> bool {
     let Some(lp) = text.iter().position(|&b| b == b'(') else {
         return false;
@@ -112,7 +66,6 @@ fn direct_literal_call(text: &[u8]) -> bool {
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    // TS `import x = require('y')` spans start at `import`.
     let import_equals = callee.starts_with(b"import") && callee.ends_with(b"=require");
     if !import_equals
         && !matches!(
@@ -164,7 +117,6 @@ fn direct_literal_call(text: &[u8]) -> bool {
     matches!(text.get(i), None | Some(b','))
 }
 
-/// An oxc `JSStr` (lone surrogates displayed as U+FFFD) as a `String`.
 macro_rules! js_str {
     ($e:expr) => {
         $e.display().to_string()
@@ -252,7 +204,6 @@ impl<'a> Visit<'a> for Collector {
     }
 }
 
-/// `None` if oxc cannot parse the file cleanly.
 fn oxc(path: &Path, src: &str) -> Option<Refs> {
     let base = SourceType::from_path(path).ok()?;
     let mut attempts = vec![base];
@@ -282,13 +233,7 @@ fn oxc(path: &Path, src: &str) -> Option<Refs> {
     None
 }
 
-/// Whether `src` has a call whose callee decides where a request is resolved
-/// from: `createRequire(x)` with `x` other than the file itself, or
-/// `….resolve(request, options)`. A text scan (comments and strings count: it
-/// only makes the comparison skip more).
 fn resolves_elsewhere(src: &str) -> bool {
-    // The text of the call arguments starting right after a `(`, and whether a `,`
-    // separates two of them.
     fn args(rest: &str) -> (&str, bool) {
         let (mut depth, mut comma) = (0usize, false);
         for (i, c) in rest.char_indices() {
@@ -337,12 +282,9 @@ struct Stats {
     oxc_failed: usize,
     refs: usize,
     mismatches: BTreeMap<PathBuf, (Refs, Refs)>,
-    /// Files oxc parses cleanly on which our lexer recovered, with the
-    /// diagnostic.
     recoveries: BTreeMap<PathBuf, String>,
 }
 
-/// Multiset difference `a - b`.
 fn minus(a: &Refs, b: &Refs) -> Refs {
     let mut b = b.clone();
     let mut out = Vec::new();

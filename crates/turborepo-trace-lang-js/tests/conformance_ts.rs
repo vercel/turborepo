@@ -1,7 +1,3 @@
-//! The plugin-testkit conformance suite for TypeScript (`.ts`: no JSX, TS-only
-//! forms).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

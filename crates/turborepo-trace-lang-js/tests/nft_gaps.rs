@@ -1,10 +1,3 @@
-//! End-to-end checks for the nft parity rules beyond plain `require`/`import`
-//! (one fixture per root cause in `fixtures/js/resolve/nft-*`, traced with the
-//! real [`JsLanguage`]): path values emitted as assets, require wrappers and
-//! other loaders, and resolver conditions. See `fixtures/js/nft/README.md` for
-//! the matching nft cases.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -55,7 +48,6 @@ impl Run {
             .collect()
     }
 
-    /// `(kind, spec)` of every uncertainty.
     fn uncertainties(&self) -> Vec<(UncertaintyKind, String, String)> {
         self.trace
             .uncertainties()
@@ -108,8 +100,6 @@ fn path_values_are_assets() {
             "views/page.html",
         ])
     );
-    // Guesses carry records: the bundler namespace taken as `path` (and the cwd),
-    // the directory expanded as a whole.
     let (k, d) = run
         .uncertainty("assets/dict.json")
         .expect("dict.json record");
@@ -118,8 +108,6 @@ fn path_values_are_assets() {
     let (k, d) = run.uncertainty("schemas").expect("schemas record");
     assert_eq!(k, UncertaintyKind::PartialSpecifier);
     assert!(d.contains("every file below it"), "{d}");
-    // The missing path is a quiet probe; the anchors and the ancestor are never
-    // emitted.
     assert!(run.uncertainty("missing.txt").is_none());
     assert!(
         run.uncertainties()
@@ -159,13 +147,10 @@ fn loaders_beyond_require() {
         ])
     );
     let kind = |spec: &str| run.uncertainty(spec).map(|(k, _)| k);
-    // The wrapper is only called in the file and `target` is never reassigned: the
-    // value-flow pass resolves both loads exactly.
     assert_eq!(kind("./plugins/a"), None);
     assert_eq!(kind("my-transport"), Some(UncertaintyKind::AliasedLoader));
     assert_eq!(kind("ext-dep"), Some(UncertaintyKind::AliasedLoader));
     assert_eq!(kind("./plugins/b.js"), None);
-    // The bundled module is not required.
     assert!(run.uncertainty("./internal").is_none());
 }
 
@@ -189,8 +174,6 @@ fn module_sync_and_imports() {
     ] {
         assert!(files.contains(f), "{f} missing: {files:?}");
     }
-    // Not the `default` branch shadowed by `require`, not the browser file without
-    // the `browser` condition, not the musl prebuild on glibc.
     for f in [
         "node_modules/sync-pkg/default.js",
         "node_modules/browser-pkg/browser.js",
