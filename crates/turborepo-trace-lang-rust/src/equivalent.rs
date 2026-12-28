@@ -169,7 +169,11 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
                 _ => {}
             }
         }
-        if name == Some(b"track_caller") {
+        // Resuming a completed state machine can panic at its definition,
+        // even when the body contains no explicit operation at all.
+        if name == Some(b"track_caller")
+            || (token.kind == TokKind::Ident && matches!(name, Some(b"async" | b"gen" | b"yield")))
+        {
             return true;
         }
         if token.is_punct(b'!')
@@ -510,6 +514,22 @@ mod tests {
             "#[allow(unused)]\n/// old\nfn f() {}",
             "#[allow(unused)]\n/// new\nfn f() {}"
         ));
+    }
+
+    #[test]
+    fn moving_resumable_code_changes_generated_panic_locations() {
+        for source in [
+            "pub async fn f() {}",
+            "fn f() { let _ = async move {}; }",
+            "fn f() { let _ = async || {}; }",
+            "fn f() { let _ = gen { yield 1; }; }",
+        ] {
+            assert!(
+                !runtime_equivalent(source, &format!("\n{source}")),
+                "{source}"
+            );
+        }
+        assert!(runtime_equivalent("fn r#async() {}", "\nfn r#async() {}"));
     }
 
     #[test]
