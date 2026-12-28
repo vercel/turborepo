@@ -15,7 +15,6 @@ use std::{
 use turborepo_cli::test_support::RecordedInstallation;
 use turborepo_tool_install::{Tool, UserStore};
 
-// A duplicate entry proves the hook removes only what it added.
 const BASE_PATH: &str = "/usr/bin:/bin:/usr/bin";
 
 fn user_state(home: &Path) -> PathBuf {
@@ -268,11 +267,9 @@ fn journey(shell: &str) {
     let node = &["node"];
     let a = repo(&temp.path().join("a"), true, Some(&home), node).unwrap();
     let b = repo(&temp.path().join("b"), true, Some(&home), node).unwrap();
-    // The same selection shares one environment.
     assert_eq!(a.bin, b.bin);
     let remove = env_dir(&b);
     let (a, b) = (bin(&a), bin(&b));
-    // Nested, flagged, never set up: untrusted. Flag off: ignored even if set up.
     repo(&temp.path().join("a/vendor/c"), true, None, node);
     repo(&temp.path().join("off"), false, Some(&home), node);
     fs::create_dir(temp.path().join("plain")).unwrap();
@@ -298,7 +295,6 @@ fn journey(shell: &str) {
     assert_eq!(value("removed"), start);
     assert_eq!(value("off"), start);
     assert_eq!(value("end"), start);
-    // Notices appear once on entering or changing state, never every prompt.
     assert_eq!(stderr.matches("turbo:").count(), 3, "{stderr}");
     assert_eq!(stderr.matches("not installed").count(), 2, "{stderr}");
     assert_eq!(stderr.matches("turbo.lock changed").count(), 1, "{stderr}");
@@ -324,7 +320,6 @@ fn powershell_hook_activates_only_trusted_set_up_repositories() {
     journey("pwsh");
 }
 
-// The user's own values; the rest start unset.
 const USER_VARS: &[(&str, &str)] = &[
     ("GOROOT", "/mine/go"),
     ("RUSTUP_TOOLCHAIN", "stable"),
@@ -336,7 +331,6 @@ const RUNTIME_STEPS: &[Step] = &[
     Step::Cd("../r"),
     Step::Vars("r"),
     Step::Set("GOTOOLCHAIN", "go1.99"),
-    // Each lock change re-evaluates the repository.
     Step::TouchLock,
     Step::Vars("stale"),
     Step::TouchLock,
@@ -364,7 +358,6 @@ fn printed(stdout: &str, key: &str) -> (BTreeMap<String, String>, bool) {
         })
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
-    // The state's fourth field records the runtime variables the hook manages.
     let saved = vars
         .remove("__TURBO_HOOK_STATE")
         .is_some_and(|state| state.split(';').nth(3).is_some_and(|f| !f.is_empty()));
@@ -398,7 +391,6 @@ fn runtime_journey(shell: &str) {
     user.insert("PATH".into(), path.clone());
     assert_eq!(start, user, "{stderr}");
 
-    // Exactly what managed run sets for these tools, over the user's values.
     let tree = |installed: &RecordedInstallation, id: &str| {
         installed.tree(id).to_str().unwrap().to_owned()
     };
@@ -418,21 +410,16 @@ fn runtime_journey(shell: &str) {
         ("UV_PYTHON_PREFERENCE", "only-managed"),
     ]);
     assert_eq!(printed(&stdout, "r"), (managed.clone(), true), "{stderr}");
-    // Stale tools keep their variables. The user's own GOTOOLCHAIN, set
-    // inside, survives every later evaluation of this repository.
     let mut edited = managed;
     edited.insert("GOTOOLCHAIN".into(), "go1.99".into());
     assert_eq!(printed(&stdout, "stale"), (edited.clone(), true));
     assert_eq!(printed(&stdout, "again"), (edited, true));
 
-    // Straight to another repository: r's variables are restored first.
     let mut only_go = user.clone();
     only_go.insert("PATH".into(), format!("{s}:{path}"));
     only_go.insert("GOROOT".into(), tree(&s_installed, "go"));
     only_go.insert("GOTOOLCHAIN".into(), "local".into());
     assert_eq!(printed(&stdout, "s"), (only_go, true), "{stderr}");
-    // Leaving every managed variable restores the shell exactly, keeping the
-    // value the user set inside.
     user.insert("GOTOOLCHAIN".into(), "go1.99".into());
     assert_eq!(printed(&stdout, "removed"), (user.clone(), false));
     assert_eq!(printed(&stdout, "end"), (user, false));

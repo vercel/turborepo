@@ -56,14 +56,10 @@ impl<'a> TryFrom<&'a HashMap<OsString, OsString>> for Input {
     }
 }
 
-// this is an internal structure (that's a partial of ConfigLayer) that
-// we use to store
 struct Output {
     /// maps to ConfigLayer.team_id
     team_id: Option<String>,
-    // maps to ConfigLayer.team_slug
     team_slug: Option<String>,
-    // maps to ConfigLayer.token
     token: Option<String>,
     token_origin: Option<CredentialOrigin>,
 }
@@ -82,7 +78,6 @@ impl Output {
 
 impl From<Input> for Output {
     fn from(input: Input) -> Self {
-        // TURBO_TEAMID+TURBO_TOKEN or TURBO_TEAM+TURBO_TOKEN
         if input.TURBO_TOKEN.is_some()
             && (input.TURBO_TEAMID.is_some() || input.TURBO_TEAM.is_some())
         {
@@ -92,9 +87,7 @@ impl From<Input> for Output {
                 token: input.TURBO_TOKEN,
                 token_origin: Some(CredentialOrigin::EnvironmentVariable("TURBO_TOKEN")),
             }
-        }
-        // if there's both Vercel items, we use those next
-        else if input.VERCEL_ARTIFACTS_TOKEN.is_some() && input.VERCEL_ARTIFACTS_OWNER.is_some() {
+        } else if input.VERCEL_ARTIFACTS_TOKEN.is_some() && input.VERCEL_ARTIFACTS_OWNER.is_some() {
             Output {
                 team_id: input.VERCEL_ARTIFACTS_OWNER,
                 team_slug: input.TURBO_TEAM, /* this may or may not be Some, but if it is we can
@@ -104,14 +97,9 @@ impl From<Input> for Output {
                     "VERCEL_ARTIFACTS_TOKEN",
                 )),
             }
-        }
-        // from this point below, there's no token we can do anything with
-        // ------------------------------------------------
-        else {
+        } else {
             Output {
-                // prefer TURBO_TEAMID to VERCEL_ARTIFACTS_OWNER
                 team_id: input.TURBO_TEAMID.or(input.VERCEL_ARTIFACTS_OWNER),
-                // No alternative source for team_slug so always use TURBO_TEAM
                 team_slug: input.TURBO_TEAM,
                 token: None,
                 token_origin: None,
@@ -245,17 +233,11 @@ mod test {
     #[test]
     fn test_all_the_combos() {
         let cases: &[TestCase] = &[
-            //
-            // Get nothing back
-            // ------------------------------
             TestCase::new().reason("no env vars set"),
             TestCase::new()
                 .reason("just VERCEL_ARTIFACTS_TOKEN")
                 .VERCEL_ARTIFACTS_TOKEN(),
             TestCase::new().reason("just TURBO_TOKEN").TURBO_TOKEN(),
-            //
-            // When 3rd Party Wins with all three
-            // ------------------------------
             TestCase::new()
                 .reason("we can use all of TURBO_TEAM, TURBO_TEAMID, and TURBO_TOKEN")
                 .TURBO_TEAM()
@@ -292,9 +274,6 @@ mod test {
                 .team_id(TURBO_TEAMID)
                 .team_slug(TURBO_TEAM)
                 .token(TURBO_TOKEN),
-            //
-            // When 3rd Party Wins with team_slug
-            // ------------------------------
             TestCase::new()
                 .reason("golden path for 3rd party, not deployed on Vercel")
                 .TURBO_TEAM()
@@ -308,20 +287,17 @@ mod test {
                 )
                 .TURBO_TEAM()
                 .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_TOKEN() // disregarded
+                .VERCEL_ARTIFACTS_TOKEN()
                 .team_slug(TURBO_TEAM)
                 .token(TURBO_TOKEN),
             TestCase::new()
                 .reason("golden path for 3rd party, deployed on Vercel")
                 .TURBO_TEAM()
                 .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER() // normally this would map to team_id, but not with a complete 3rd party pair
+                .VERCEL_ARTIFACTS_OWNER()
                 .VERCEL_ARTIFACTS_TOKEN()
                 .team_slug(TURBO_TEAM)
                 .token(TURBO_TOKEN),
-            //
-            // When 3rd Party Wins with team_id
-            // ------------------------------
             TestCase::new()
                 .reason("if they pass a TURBO_TEAMID and a TURBO_TOKEN, we use them")
                 .TURBO_TEAMID()
@@ -346,9 +322,6 @@ mod test {
                 .VERCEL_ARTIFACTS_TOKEN()
                 .team_id(TURBO_TEAMID)
                 .token(TURBO_TOKEN),
-            //
-            // When Vercel Wins
-            // ------------------------------
             TestCase::new()
                 .reason("golden path on Vercel zero config")
                 .VERCEL_ARTIFACTS_OWNER()
@@ -386,9 +359,6 @@ mod test {
                 .team_id(VERCEL_ARTIFACTS_OWNER)
                 .team_slug(TURBO_TEAM)
                 .token(VERCEL_ARTIFACTS_TOKEN),
-            //
-            // Just get a team_id
-            // ------------------------------
             TestCase::new()
                 .reason("just VERCEL_ARTIFACTS_OWNER")
                 .VERCEL_ARTIFACTS_OWNER()
@@ -397,25 +367,16 @@ mod test {
                 .reason("just TURBO_TEAMID")
                 .TURBO_TEAMID()
                 .team_id(TURBO_TEAMID),
-            //
-            // Just get a team_slug
-            // ------------------------------
             TestCase::new()
                 .reason("just TURBO_TEAM")
                 .TURBO_TEAM()
                 .team_slug(TURBO_TEAM),
-            //
-            // just team_slug and team_id
-            // ------------------------------
             TestCase::new()
                 .reason("if we just have TURBO_TEAM+TURBO_TEAMID, that's ok")
                 .TURBO_TEAM()
                 .TURBO_TEAMID()
                 .team_slug(TURBO_TEAM)
                 .team_id(TURBO_TEAMID),
-            //
-            // just set team_id and team_slug
-            // ------------------------------
             TestCase::new()
                 .reason("if we just have a TURBO_TEAM and TURBO_TEAMID we can use them both")
                 .TURBO_TEAM()

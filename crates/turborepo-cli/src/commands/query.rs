@@ -262,8 +262,6 @@ pub(crate) async fn run(
     include_schema: bool,
     query_server: &dyn QueryServer,
 ) -> Result<i32, cli::Error> {
-    // `turbo query ls` plans its own tasks with filter/affected opts,
-    // so handle it before constructing the general-purpose query plan.
     if let Some(QuerySubcommand::Ls(ls_args)) = subcommand {
         ls::run(
             base,
@@ -290,7 +288,6 @@ pub(crate) async fn run(
         match &subcommand {
             QuerySubcommand::Affected(args) => {
                 let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
-                // Diagnostics report typed errors against the equivalent GraphQL document.
                 let query = build_affected_query(&input);
                 let request = affected_query_request(&input);
                 let result = match input.selector {

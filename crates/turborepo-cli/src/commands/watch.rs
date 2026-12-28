@@ -37,12 +37,8 @@ impl CliCommand for Watch<'_> {
             return Ok(1);
         }
 
-        // Like `turbo run`: activate managed tools before any discovery,
-        // and reselect them for every rerun so drift fails with guidance.
         let input = base.managed_builder_input()?;
         let select_managed: turborepo_watch::ManagedSelector = {
-            // Drop the startup RootConfig so watch reruns reload root
-            // configuration edits from disk.
             let base = base.clone().with_root_config(None);
             Box::new(move || managed::select(&base))
         };
@@ -60,9 +56,7 @@ impl CliCommand for Watch<'_> {
         .await?;
         match client.start().await {
             Ok(()) => {}
-            Err(turborepo_watch::Error::SignalInterrupt) => {
-                // Normal shutdown via Ctrl+C — not an error.
-            }
+            Err(turborepo_watch::Error::SignalInterrupt) => {}
             Err(e) => {
                 client.shutdown().await;
                 return Err(e.into());

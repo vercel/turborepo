@@ -1,6 +1,6 @@
 //! Production binary qualification: no loopback/policy override, no Node
 //! probes.
-#![allow(clippy::unwrap_used)] // Fixture failures fail the test.
+#![allow(clippy::unwrap_used)]
 use turborepo_cli::test_support::RecordedInstallation;
 use turborepo_setup::{
     lock::{Lock, Platform, Snapshot},
@@ -162,8 +162,6 @@ fn production_no_lock_ci_healthy_repeat_has_positive_pins_record_and_no_traffic(
             assert_eq!(after.bin, before.bin);
             assert_eq!(snapshot(root), original);
             assert_eq!(root.join("turbo.lock").exists(), existing);
-            // Without turbo.lock the record keeps the seeded clone-local
-            // selection; with one, the lock's digest replaces it.
             let selection = if existing {
                 None
             } else {
@@ -188,8 +186,6 @@ fn production_no_lock_without_node_names_the_missing_declaration() {
     write(root, "turbo.json", ENABLED);
     write(root, "package.json", r#"{"packageManager":"pnpm@10.0.0"}"#);
     let words = ["setup", "--no-lock", "--tools-only"];
-    // The helper prepares its git-only PATH before snapshotting the fixture,
-    // then asserts the command leaves every file and directory unchanged.
     let text = failure(root, &words, true, "--no-lock needs a Node declaration");
     assert!(
         diagnostic_contains(&text, "Declare Node in .nvmrc"),
@@ -213,8 +209,6 @@ fn production_exec_uses_the_clone_local_selection_and_drift_runs_nothing() {
         String::from_utf8_lossy(&output.stdout),
         "clone-local --version\n"
     );
-    // This build as a repository-local turbo activates clone-local
-    // selections, so exec hands off to it and keeps the selection.
     let package = f
         .root()
         .join("node_modules/@turbo")
@@ -247,7 +241,6 @@ fn production_exec_uses_the_clone_local_selection_and_drift_runs_nothing() {
         String::from_utf8_lossy(&output.stdout),
         "clone-local --version\n"
     );
-    // Strict like a lock: drift names the clone-local fix, never a commit.
     write(f.root(), ".nvmrc", "26.x");
     let output = turbo(&f, "apps/web/src", &exec).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

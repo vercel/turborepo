@@ -99,12 +99,9 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
     let agents_path = match fs::canonicalize(&agents_path) {
         Ok(resolved) => resolved,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A dangling link must still be created through, not replaced.
             match fs::read_link(&agents_path) {
                 Ok(target) => {
                     let lexical = normalize_lexically(&repo_root.join(target));
-                    // The parent directory may itself be a symlink leaving the
-                    // repository, so resolve it before the containment check.
                     match (lexical.parent(), lexical.file_name()) {
                         (Some(parent), Some(name)) => fs::canonicalize(parent)
                             .map(|parent| parent.join(name))
@@ -117,11 +114,9 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
         }
         Err(error) => return Err(error),
     };
-    // Never edit, or create, a file outside the repository on behalf of a link.
     if !agents_path.starts_with(&repo_root) {
         return Ok(MaintenanceStatus::OutsideRepository);
     }
-    // Never overwrite clone-private Git state such as `.git/config`.
     if is_git_metadata_path(&repo_root, &agents_path) {
         return Ok(MaintenanceStatus::GitMetadata);
     }
@@ -139,8 +134,6 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
 
     let temp_path = write_temp_file(&agents_path, &updated, original.as_deref())?;
 
-    // Do not replace the file if another editor changed it after we read it.
-    // All turbo invocations additionally share the pid lock above.
     match replace_if_unchanged(&agents_path, &temp_path, original.as_deref()) {
         Ok(true) => Ok(MaintenanceStatus::Updated),
         Ok(false) => {
@@ -278,8 +271,6 @@ fn create_temp_file(temp_path: &Path, private: bool) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Existing guidance may be private; stage it where other local users
-        // cannot read it before the original mode is restored.
         if private {
             options.mode(0o600);
         }
@@ -461,8 +452,6 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        // Join every worker before asserting so a failure cannot drop the
-        // temporary directory while other workers are still using it.
         let results = handles
             .into_iter()
             .map(|handle| handle.join())

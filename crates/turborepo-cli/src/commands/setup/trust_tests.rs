@@ -76,7 +76,6 @@ fn recorded_versions_are_the_installed_lock_versions_until_the_record_goes() {
     for (id, version) in &recorded {
         assert_eq!(locked.get(id), Some(version), "{id}");
     }
-    // A record for another directory identity says nothing about this one.
     let (path, mut value) = record(&f);
     value["inode"] = Value::from(0);
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -126,8 +125,6 @@ fn a_removed_or_corrupt_record_is_rewritten_from_the_installed_store_without_tra
         }
         assert!(trust(&f).recorded().unwrap().is_none());
         f.run(&u, FROZEN).unwrap();
-        // The store's trees and environment are the user's own; only the
-        // record binding this repository is written again.
         assert_eq!(u.hits(), 3);
         assert_eq!(record(&f).1, before);
         assert!(trust(&f).recorded().unwrap().is_some());
@@ -142,8 +139,6 @@ fn lock_drift_is_setup_reuse_not_run_authority_and_failed_setup_keeps_record() {
     f.run(&u, FROZEN).unwrap();
     let (path, old) = record(&f);
     fs::write(f.owned.root().join("turbo.lock"), format!("{}\n", f.lock)).unwrap();
-    // The same tools under other lock bytes: setup reuses every tree, but run
-    // consumers are not authorized until setup records the new digest.
     let trust = trust(&f);
     assert!(trust.recorded().unwrap().unwrap().stale);
     assert_ne!(
@@ -157,12 +152,10 @@ fn lock_drift_is_setup_reuse_not_run_authority_and_failed_setup_keeps_record() {
     assert_eq!(u.hits(), 3);
     assert_ne!(record(&f).1["lock_sha256"], old["lock_sha256"]);
     assert_eq!(record(&f).1["env"], old["env"]);
-    // A forced setup that must restage a damaged tree from a corrupt source
-    // fails without touching the record.
     let before = fs::read(&path).unwrap();
     let current = Installed::open(&f.owned).current().unwrap().unwrap();
     turborepo_setup::test_support::damage(&current.tree("pnpm").join("dist/resource"), "damaged");
-    let broken = Upstream::new(&f, true, None); // Corrupt pnpm bytes.
+    let broken = Upstream::new(&f, true, None);
     assert!(
         f.run(&broken, &["--force", "--tools-only", "--frozen"])
             .is_err()
@@ -182,7 +175,6 @@ fn shell_hook_view_keeps_recorded_tools_on_lock_drift_but_never_repo_state() {
         assert!(fresh.activation.bin() == bin && !fresh.stale);
         match case {
             0 => fs::write(f.owned.root().join("turbo.lock"), format!("{}\n", f.lock)).unwrap(),
-            // The editor link is not evidence.
             1 => fs::remove_file(f.owned.root().join(".turbo/bin")).unwrap(),
             2 => fs::remove_dir_all(bin.parent().unwrap()).unwrap(),
             _ => fs::remove_file(record(&f).0).unwrap(),
@@ -207,7 +199,6 @@ fn moved_and_same_path_recloned_roots_cannot_reuse_records() {
         let moved = f.owned.root().with_file_name("moved-repo");
         fs::rename(f.owned.root(), &moved).unwrap();
         let root = if same_path {
-            // Keep the old inode alive, and recreate a clone at its former path.
             fs::create_dir(f.owned.root()).unwrap();
             fs::write(f.owned.root().join("turbo.lock"), f.lock.to_string()).unwrap();
             fs::rename(moved.join(".turbo"), f.owned.root().join(".turbo")).unwrap();
@@ -227,8 +218,6 @@ fn a_directory_restored_on_another_device_keeps_the_recorded_tools() {
     f.run(&u, FROZEN).unwrap();
     let installed = trust(&f).recorded().unwrap().unwrap();
     let (path, mut value) = record(&f);
-    // A repository restored, copied or remounted on another device at the same
-    // path keeps this path and inode but gets a new device id.
     value["device"] = Value::from(value["device"].as_u64().unwrap() + 1);
     fs::write(&path, value.to_string()).unwrap();
     let recorded = trust(&f).recorded().unwrap().unwrap();
@@ -291,8 +280,6 @@ fn existing_store_ancestors_only_need_to_be_unwritable_by_everyone() {
     assert_eq!(fs::metadata(records).unwrap().mode() & 0o777, 0o700);
     let empty = LoopbackServer::new([], |_| {}).unwrap();
     f.run(&empty, FROZEN).unwrap();
-    // The record directory stays private, nobody else may write the store,
-    // and a world-writable ancestor fails closed before traffic.
     let store_mode = fs::metadata(store).unwrap().mode() & 0o777;
     for (path, mode, restore) in [
         (records, 0o750, 0o700),

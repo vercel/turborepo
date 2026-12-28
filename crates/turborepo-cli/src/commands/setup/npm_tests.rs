@@ -21,7 +21,6 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
         for (flags, downloaded_bytes, tools_installed, tools_reused) in [
             (FROZEN, artifacts, owners, 0),
             (FROZEN, 0, 0, owners),
-            // Force re-verifies healthy trees: nothing to download.
             (FORCE, 0, 0, owners),
         ] {
             let mut report = telemetry::Report::default();
@@ -275,7 +274,7 @@ fn npm_proposed_refresh_reuses_independent_npm_when_resolutions_are_unchanged() 
     }
     assert!(!report.contains("turbo.lock changes"), "{report}");
     assert!(!report.contains("Dependencies"), "{report}");
-    assert_eq!(u.hits(), 4); // Node index/checksums and npm metadata/archive, not Node's archive.
+    assert_eq!(u.hits(), 4);
     assert!(!u.requests().contains(&n.f.node_path));
     assert_eq!(checks::snapshot(n.f.owned.root().parent().unwrap()), before);
     n.untouched();
@@ -352,7 +351,7 @@ fn npm_bundled_proposed_first_lock_reports_missing_tools_without_installing() {
         report.contains("turbo.lock changes\n  node: locked 24.0.0\n  npm: locked 11.6.1"),
         "{report}"
     );
-    assert_eq!(u.hits(), 2); // Only Node index and checksums; npm belongs to Node.
+    assert_eq!(u.hits(), 2);
     assert!(u.requests().iter().all(|path| !path.starts_with("/npm/")));
     assert_eq!(checks::snapshot(n.f.owned.root().parent().unwrap()), before);
     assert!(!n.f.owned.root().join(".turbo").exists());
@@ -389,7 +388,6 @@ fn npm_non_host_variants_fail_all_consumers_before_traffic_or_writes() {
                 3 => package["sha256"] = json!("0".repeat(64)),
                 _ => package["format"] = json!("zip"),
             }
-            // Generic schema-valid, but not a valid portable native npm cohort.
             let lock = Lock::parse(&n.f.lock.to_string().into_bytes()).unwrap();
             fs::write(
                 n.f.owned.root().join("turbo.lock"),
@@ -481,7 +479,6 @@ fn npm_local_first_lock_repeat_frozen_force_and_check_use_complete_host_cohort()
         let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
         let force = n.upstream();
         assert_eq!(f.run(&force, FORCE).unwrap(), 0);
-        // Healthy trees are re-verified in place.
         assert_eq!(force.hits(), 0);
         assert!(
             force
@@ -551,7 +548,6 @@ fn npm_bundled_to_independent_then_pnpm_switch_reconciles_executable_owners() {
     .unwrap();
     let u = n.upstream();
     n.f.run(&u, LOCAL).unwrap();
-    // Ownership is the environment's; Node's tree is reused as it is.
     assert_eq!(u.hits(), 4);
     let after = n.lock().tools()["node"].clone();
     assert_eq!(after.version, before.version);
@@ -598,7 +594,6 @@ fn npm_failed_integrity_or_late_drift_never_publishes_a_partial_generation() {
         f.run(&n.upstream(), FROZEN).unwrap();
         let before = f.manifest().unwrap();
         let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
-        // Damage both trees, so force must download and verify both again.
         let installed = Installed::open(&f.owned).current().unwrap().unwrap();
         for (id, path) in [
             ("node", "resource"),
@@ -611,7 +606,6 @@ fn npm_failed_integrity_or_late_drift_never_publishes_a_partial_generation() {
             routes.last_mut().unwrap().1 = b"corrupt".to_vec();
         }
         if case == 1 {
-            // Internally valid registry SHA-512, but not the committed SHA-256.
             let changed = archive("package", &[("package.json", "changed bytes")]);
             let metadata = &mut routes[3].1;
             let mut value: Value = serde_json::from_slice(metadata).unwrap();
@@ -682,7 +676,7 @@ fn npm_authored_constraints_are_checked_before_traffic_and_bind_reuse() {
     );
     let u = n.upstream();
     assert!(n.f.run(&u, FROZEN).is_err());
-    assert_eq!(u.hits(), 1); // Node reused; authored SHA-512 fails registry preflight.
+    assert_eq!(u.hits(), 1);
     assert_eq!(n.f.manifest().unwrap(), before);
     assert!(n.f.check(CHECK).is_err());
     n.untouched();
@@ -828,7 +822,6 @@ fn locked_npm_dependencies_install_with_managed_npm_and_repeat_safely() {
     let u = n.upstream();
     assert_eq!(n.f.run(&u, &["--frozen"]).unwrap(), 0);
     assert_eq!(n.args(), ["ci"]);
-    // The managed bin directory comes first, and it is the one exporting npm.
     let path = fs::read_to_string(root.join("npm-path")).unwrap();
     assert!(
         std::path::Path::new(path.trim()).join("npm").exists(),
@@ -839,12 +832,10 @@ fn locked_npm_dependencies_install_with_managed_npm_and_repeat_safely() {
         "{path}"
     );
     assert!(root.join("node_modules/.installed").exists());
-    // A repeat reruns npm ci, so removed dependencies are repaired.
     fs::remove_dir_all(root.join("node_modules")).unwrap();
     assert_eq!(n.f.run(&u, &["--frozen"]).unwrap(), 0);
     assert!(root.join("node_modules/.installed").exists());
     assert_eq!(n.args(), ["ci", "ci"]);
-    // Checks never run the installer.
     assert_eq!(n.f.run(&u, &["--check"]).unwrap(), 0);
     assert_eq!(n.args().len(), 2);
     n.no_tasks();
@@ -852,17 +843,14 @@ fn locked_npm_dependencies_install_with_managed_npm_and_repeat_safely() {
 
 #[test]
 fn offline_npm_dependencies_install_from_the_npm_cache_without_traffic() {
-    // npm fails offline while `cold` exists, like a cache miss.
     let n = installing("[ -f cold ] && exit 4\nmkdir -p node_modules");
     let (root, lock) = (n.f.owned.root(), n.lock());
     let u = n.upstream();
     assert_eq!(n.f.run(&u, &["--frozen"]).unwrap(), 0);
     let hits = u.hits();
-    // An offline repeat reuses the trusted tools and runs npm offline.
     fs::remove_dir_all(root.join("node_modules")).unwrap();
     assert_eq!(n.f.run(&u, &["--frozen", "--offline"]).unwrap(), 0);
     assert!(root.join("node_modules").exists());
-    // A cache miss passes npm's status through; nothing is reported ready.
     fs::write(root.join("cold"), "").unwrap();
     assert_eq!(n.f.run(&u, &["--offline"]).unwrap(), 4);
     assert_eq!(n.f.run(&u, &["--force", "--offline"]).unwrap(), 4);
@@ -899,7 +887,6 @@ fn npm_plans_and_checks_report_the_install_without_running_it() {
             .unwrap(),
         Vec::<String>::new()
     );
-    // Plans and checks run end to end without running npm.
     let u = n.upstream();
     assert_eq!(n.f.run(&u, &["--plan"]).unwrap(), 0);
     assert_eq!(n.f.run(&u, FROZEN).unwrap(), 0);
@@ -930,11 +917,9 @@ fn missing_stale_and_rewritten_npm_locks_fail_readably_and_stay_unchanged() {
         error.contains("requires a committed npm-shrinkwrap.json or package-lock.json"),
         "{error}"
     );
-    // Checked before any download or storage, and never created.
     assert_eq!(u.hits(), 0);
     assert!(!root.join(".turbo").exists() && !root.join("package-lock.json").exists());
 
-    // npm ci's failure status passes through; the next run recovers.
     let n = installing("[ -f stale ] && exit 3\nmkdir -p node_modules");
     let u = n.upstream();
     fs::write(n.f.owned.root().join("stale"), "").unwrap();
@@ -944,7 +929,6 @@ fn missing_stale_and_rewritten_npm_locks_fail_readably_and_stay_unchanged() {
     assert!(n.f.owned.root().join("node_modules").exists());
     n.no_tasks();
 
-    // A lockfile the manager rewrites is restored, and setup fails.
     let n = installing("echo rewritten > package-lock.json");
     let error = n.f.run(&n.upstream(), &["--frozen"]).unwrap_err();
     let error = error.to_string();
@@ -981,14 +965,12 @@ fn npm_no_lock_provisions_bundled_or_registry_npm_that_turbo_run_activates() {
         );
         let current = Installed::open(&f.owned).current().unwrap().unwrap();
         assert_eq!(current.tools.len(), if bundled { 1 } else { 2 });
-        // Healthy repeats keep pins and generation without traffic.
         let empty = LoopbackServer::new([], |_| {}).unwrap();
         assert_eq!(f.run(&empty, NO_LOCK).unwrap(), 0);
         assert_eq!(empty.hits(), 0);
         assert_eq!(selection(f), pinned);
         let repeat = Installed::open(&f.owned).current().unwrap().unwrap();
         assert_eq!(repeat.bin, current.bin);
-        // Plain turbo run puts the same clone-local npm first on PATH.
         let tools = crate::commands::managed::inspect(
             root,
             &root.join("turbo.json"),
@@ -1025,7 +1007,6 @@ fn npm_no_lock_pin_change_reconciles_owners_without_a_lock() {
     .unwrap();
     let u = n.upstream();
     n.f.run(&u, NO_LOCK).unwrap();
-    // Ownership is the environment's; Node's tree is reused as it is.
     assert_eq!(u.hits(), 4);
     assert!(!root.join("turbo.lock").exists());
     let after = selection(&n.f);

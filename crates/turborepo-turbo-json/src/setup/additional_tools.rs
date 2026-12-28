@@ -34,7 +34,7 @@ const BUILTIN_EXECUTABLES: &str = "bun bunx cargo cargo-clippy cargo-fmt clippy-
                                    go gofmt node npm npx pip pip3 pnpm pnpx python python3 \
                                    rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc \
                                    rustfmt rustup turbo uv uvx yarn yarnpkg";
-const MAX_EXECUTABLES: usize = 64; // The lock's per-artifact bound.
+const MAX_EXECUTABLES: usize = 64;
 
 /// The OS, architecture, and Linux C library that an artifact runs on.
 #[derive(
@@ -261,7 +261,6 @@ pub(super) fn validate(
     registries: &[SetupRegistry],
 ) -> Result<BTreeMap<String, AdditionalTool>, Error> {
     let mut tools = BTreeMap::new();
-    // Executables of every additional tool are active together on a platform.
     let mut owners: BTreeMap<(ArtifactPlatform, String), &str> = BTreeMap::new();
     for (id, raw_tool) in raw.into_iter().flatten() {
         let checked = validate_tool(id, raw_tool, registries, &mut owners);

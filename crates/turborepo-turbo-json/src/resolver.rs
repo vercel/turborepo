@@ -99,7 +99,6 @@ pub fn resolve_extends(
     };
     let matches = graph.resolve_package_selector(selector);
     match matches.as_slice() {
-        // Preserve the authored name for the loader's missing-config diagnostic.
         [] => Ok(PackageName::from(selector)),
         [only] => Ok(only.clone()),
         _ => {
@@ -304,10 +303,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
         let mut extends_by_package: HashMap<PackageName, Vec<PackageName>> = HashMap::new();
 
         enum ReadReq {
-            // An inferred check we perform for each package to see if there is a package specific
-            // turbo.json
             Infer(PackageName),
-            // A specifically requested read from a package name being present in `extends`
             Request(Spanned<PackageName>),
         }
 
@@ -333,9 +329,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
         while let Some((read_req, mut path)) = read_stack.pop() {
             let package_name = read_req.package_name();
 
-            // Check for cycle by seeing if this package is already in the current path
             if let Some(cycle_index) = path.iter().position(|p: &PackageName| p == package_name) {
-                // Found a cycle - build the cycle portion for error
                 let mut cycle = path[cycle_index..]
                     .iter()
                     .map(|p| p.to_string())
@@ -353,7 +347,6 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                 })));
             }
 
-            // Skip if we've already fully processed this package
             if visited.contains(package_name) {
                 continue;
             }
@@ -376,7 +369,6 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                     return Err(ChainError::MissingRootTurboJson);
                 }
                 if configs.is_empty() {
-                    // If there is no package turbo.json extend from root by default
                     read_stack.push((ReadReq::Infer(PackageName::Root), path));
                 }
                 continue;
@@ -390,7 +382,6 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
             }
             visited.insert(package_name.clone());
 
-            // Add current package to path for cycle detection
             path.push(package_name.clone());
 
             let (extends, span) = turbo_json.extends.clone().split();
@@ -432,8 +423,6 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             for (index, child) in extends.iter().enumerate() {
-                // A package listed later in this extends array is applied at
-                // its own position, after this one.
                 if deferred.contains(child) {
                     continue;
                 }
