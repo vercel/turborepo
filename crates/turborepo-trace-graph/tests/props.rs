@@ -1,8 +1,4 @@
-//! Property tests on random graphs against naive reference implementations.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// The reference implementations index by node number on purpose.
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -198,7 +194,6 @@ proptest! {
             }
             (p, k) => prop_assert!(false, "somepath {:?} vs naive distance {:?}", p, k),
         }
-        // allpaths = {v : a reaches v and v reaches b}.
         let all = e.allpaths(&set(s.n, &[a]), &set(s.n, &[b]));
         let ra = reach(&s, a);
         for v in 0..s.n {
@@ -230,10 +225,8 @@ proptest! {
         let opts = AffectedOptions::default().policy(policy);
         let rep = e.affected(&cs, &set(s.n, &entries), &opts);
 
-        // Naive seeds.
         let mut seed = vec![false; s.n];
         for &m in modified.iter().chain(&deleted) { seed[m % s.n] = true; }
-        // Adds and deletes (of nodes or of missing paths) change directory listings.
         let deleted_paths: Vec<String> = deleted.iter().map(|&d| path_of(&s, d % s.n)).collect();
         let listing_changes: Vec<&String> =
             added.iter().chain(&gone).chain(&deleted_paths).collect();
@@ -274,8 +267,6 @@ proptest! {
             rep.entries.iter().map(|r| (r.entry.0 as usize, r.verdict)).collect();
         prop_assert_eq!(&got, &expect);
 
-        // Witnesses: start at a seed (or an uncertain node), end at the entry, follow edges,
-        // and are shortest.
         for r in &rep.entries {
             let w = &r.witness;
             prop_assert_eq!(*w.last().unwrap(), r.entry);
@@ -288,8 +279,6 @@ proptest! {
             prop_assert_eq!(Some(w.len() - 1), dist(&s, r.entry.0 as usize, targets));
         }
 
-        // After-change mode (graph refreshed from the working tree): additionally, a deleted
-        // path seeds the nodes whose probes it matches, exactly like an added path does.
         let rep2 = e.affected(&cs, &set(s.n, &entries), &opts.clone().after_change(true));
         let mut seed2 = seed.clone();
         for &(f, d, name) in &s.probes {

@@ -15,16 +15,12 @@ pub fn package_graph_to_data(pkg_graph: &PackageGraph) -> PackageGraphData {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
 
-    // Iterate over authoritative execution scopes. This preserves aggregate
-    // visualization while omitting the compatibility root in pure Cargo repos.
     for (name, path) in pkg_graph.package_scope_directories() {
         let (id, display_name, is_root) = match &name {
             PackageName::Root => (ROOT_PACKAGE_ID.to_string(), "(root)".to_string(), true),
             PackageName::Other(n) => (n.clone(), n.clone(), false),
         };
 
-        // Available native tasks from the catalog (not a live PackageJson scripts
-        // read).
         let scripts: Vec<String> = pkg_graph
             .package_task_context(&name)
             .map(|context| context.native_tasks().script_names())

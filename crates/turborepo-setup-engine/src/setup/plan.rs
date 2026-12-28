@@ -168,7 +168,6 @@ fn inspect_with(
     let excludes = exclude_dirs(root, tool_store);
     let host_tools =
         turborepo_setup::host_tools::probe_active_for_lock(&sources, lock, host_config, &excludes)?;
-    // Share frozen provisioning's native request, artifact and integrity gates.
     let inventory = provision::plans_with_host(&sources, lock, &host_tools)?.tools();
     let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
     let store = super::trust::user_store(tool_store, root)?;
@@ -267,7 +266,6 @@ fn propose(
         .as_ref()
         .and_then(provision::Transports::tool_store);
     provision::resolvable(&sources)?;
-    // The same gates as setup's resolution, minus the writer it would take.
     let check = || {
         preflight()?;
         revalidate(discovery)?;
@@ -287,8 +285,6 @@ fn propose(
         .enable_all()
         .build()
         .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("propose", source)))?;
-    // Read for reuse below, and so Python resolution can list downloads with
-    // an installed uv.
     let store = super::trust::user_store(tool_store.as_deref(), root)?;
     let mode = match request.lock {
         LockMode::Frozen => reconcile::Mode::Frozen,
@@ -300,8 +296,6 @@ fn propose(
         mode,
         request.offline,
         |resolution| {
-            // Setup's own resolver, so the proposal is the candidate it would
-            // write, except that planning runs only a uv the store holds.
             provision::resolve(
                 &runtime,
                 resolution,
@@ -325,7 +319,6 @@ fn propose(
         &excludes,
     )?;
     let desired = provision::plans_with_host(&sources, &outcome.lock, &host_tools)?.tools();
-    // Same per-tool reuse as setup's preparation: a sealed tree in the store.
     let tools = outcome
         .lock
         .tools()
@@ -375,7 +368,6 @@ fn propose(
     });
     heading(&mut lines, "Toolchains", toolchains);
     if change.is_some() {
-        // Exactly the diff setup prints after writing, minus its commit header.
         let diff = provision::lock_report(previous, &outcome.lock);
         let diff = diff.lines().skip(1).map(str::to_owned).collect();
         heading(&mut lines, "turbo.lock changes", [diff]);

@@ -579,6 +579,24 @@ impl EcosystemDescriptor {
             .is_some_and(|built_in| dir.join_component(built_in.root_manifest).exists())
     }
 
+    /// Whether `dir` holds either this ecosystem's root manifest or any of its
+    /// declared package manifests.
+    pub fn has_any_manifest(&self, dir: &AbsoluteSystemPath) -> bool {
+        self.defines_root(dir)
+            || self
+                .package_manifests
+                .iter()
+                .any(|manifest| dir.join_component(manifest.file_name()).exists())
+    }
+
+    /// The repository-root-relative resolution lockfile owned by this
+    /// ecosystem's [`ResolutionDiff`], when it provides one.
+    pub fn resolution_file(&self) -> Option<String> {
+        self.adapter
+            .resolution_diff()
+            .map(|diff| diff.resolution_file().to_owned())
+    }
+
     /// The diagnostic for a filter that names a package this ecosystem would
     /// provide, when the repository defines its root but has not enabled it.
     /// `None` for an adapter registered without declarations.

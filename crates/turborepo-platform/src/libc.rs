@@ -459,7 +459,6 @@ mod tests {
             let shell = elf(machine, Some(&format!("/{loader}")));
             for (releases, expected) in [
                 (&["1.2.5"][..], musl("1.2.5")),
-                // Repeats of one release and git builds are unambiguous.
                 (&["1.1.24", "1.1.24"][..], musl("1.1.24")),
                 (
                     &["1.2.5-git-12-gabcdef0"][..],
@@ -483,10 +482,8 @@ mod tests {
             "cannot resolve the C library loader"
         );
         for contents in [
-            // Another architecture's loader, or no banner at all.
             musl_loader("aarch64", &["1.2.5"]),
             b"1.2.5\0".to_vec(),
-            // No release, a malformed one, or two different ones.
             musl_loader("x86_64", &[]),
             musl_loader("x86_64", &["1.2", "1.2.5-", "v1.2.5", "1.2.x"]),
             musl_loader("x86_64", &["1.2.4", "1.2.5"]),
@@ -561,8 +558,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_files_agree_with_the_running_host() {
-        // glibc-linked test binaries compare the file-based result with the
-        // version reported by the glibc that loaded this process.
         let files = detect(Path::new("/"), Platform::current().arch());
         assert_eq!(host_libc(), files.map(Some));
     }

@@ -108,18 +108,14 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
 enum Tok {
     Word {
         word: Word,
-        /// `NAME=` prefix (unquoted, valid name): the name and the value word.
         assign: Option<(String, Word)>,
         start: usize,
         end: usize,
-        /// Entirely unquoted (keywords are recognized only then).
         bare: bool,
     },
     Op(Connector, usize),
-    /// Newline or `;` (a sequence point).
     Sep(usize),
     Redir(String, usize),
-    /// `<(` or `>(`: a process substitution (the parenthesis is consumed).
     ProcSubst(usize),
     LParen(usize),
     RParen(usize),
@@ -130,50 +126,25 @@ struct Lexer {
     s: Vec<char>,
     i: usize,
     issues: Vec<String>,
-    /// Here-document delimiters whose bodies start after the next newline.
     heredocs: Vec<String>,
-    /// Nesting of command substitutions being evaluated
-    /// ([`Lexer::directory_of`]).
     depth: usize,
-    /// Arrays assigned so far (`NAME=( … )`) with their words: one list per
-    /// literal the name was given (branches assign different ones; a
-    /// conditional append gives one with and one without). `None` once the
-    /// contents are not known (an element assignment, an append to an
-    /// unknown array, too many literals).
     arrays: BTreeMap<String, Option<Vec<Vec<Word>>>>,
-    /// Shared by every lexer in one parse (nested array elements and
-    /// command substitutions included), so a per-parse budget covers all of
-    /// them.
     budget: Rc<ExpansionBudget>,
-    /// Whether the current word is a redirection target, which charges
-    /// [`ExpansionBudget::recovery_used`] instead of the word budget so
-    /// input/output paths survive exhausted command arguments.
     redirect_target: bool,
-    /// Whether the current word is an assignment value, which also charges
-    /// [`ExpansionBudget::recovery_used`] so output variables derived after
-    /// exhausted command arguments stay known.
     assignment_value: bool,
-    /// Whether the current word is the argument of an output option.
     output_option_value: bool,
-    /// Names whose current shell value came from a dynamic assignment.
     unknown: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
 struct ExpansionBudget {
-    /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
     used: Cell<usize>,
-    /// Bytes of expanded values written into redirection targets and
-    /// assignment values so far ([`MAX_RECOVERY_EXPANSION`]).
     recovery_used: Cell<usize>,
     snapshot_bytes: Cell<usize>,
-    /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
 
 impl ExpansionBudget {
-    /// Retained recovery state outlives the command. Charge both the strings
-    /// and the map entries before cloning, even for unexpanded literal values.
     fn reserve_snapshot(&self, sizes: impl Iterator<Item = usize>) -> bool {
         const LIMIT: usize = 4 * 1024 * 1024;
         let mut used = self.snapshot_bytes.get();
@@ -194,31 +165,11 @@ impl ExpansionBudget {
 }
 
 const MAX_NEST: usize = 64;
-/// Maximum nesting of evaluated command substitutions.
 const MAX_SUBST: usize = 4;
-/// Maximum number of literals tracked for one array name.
 const MAX_ARRAY_LITERALS: usize = 8;
-/// Most bytes expanding a known variable may add to one word. A word is one
-/// argument, a path or a flag; sequential assignments that duplicate a value
-/// (`A=$A$A`) would otherwise grow it exponentially from a few hundred bytes
-/// of source. Past it the word keeps its source text and is dynamic.
 const MAX_WORD: usize = 4 * 1024;
-/// Most bytes one parse copies out of the environment. Each assignment of a
-/// duplicated value hands the next expansion a value no bigger than
-/// [`MAX_WORD`], but the copies still add up, so the parse as a whole is
-/// bounded too. Real scripts expand a few dozen values of a few dozen bytes.
 const MAX_EXPANSION: usize = 64 * 1024;
-/// Most bytes one parse copies into redirection targets and assignment values.
-/// Kept separate from [`MAX_EXPANSION`] so input and output paths survive a
-/// command whose arguments exhausted the main budget; losing an output path
-/// would also lose the links from importers to the producing task.
 const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
-/// Expanded values at most this long still resolve after both budgets are
-/// exhausted. Short values are common in paths and output variables; keeping
-/// them preserves producer links without allowing a flood of large arguments.
-/// Redirection targets, assignment values, and path-like values are kept
-/// regardless of length so long known output paths also keep their producer
-/// links.
 const MAX_POST_BUDGET_VALUE: usize = 256;
 
 impl Lexer {
@@ -243,13 +194,9 @@ impl Lexer {
         self.issues.push(d.into());
     }
 
-    /// Skips blanks, line continuations and comments; not newlines.
     fn skip_blank(&mut self) {
         loop {
             match self.peek() {
-                // Every whitespace `is_word_end` stops at, except the newline (a command
-                // separator); otherwise a vertical tab, form feed, NBSP or U+2028 yields empty
-                // words forever.
                 Some(c) if c != '\n' && c.is_whitespace() => self.i += 1,
                 Some('\\') if self.peek_at(1) == Some('\n') => self.i += 2,
                 Some('#') => {
@@ -320,7 +267,6 @@ impl Lexer {
                 '(' => {
                     self.i += 1;
                     if self.peek() == Some('(') {
-                        // `(( … ))` arithmetic command.
                         self.issue("arithmetic command `(( … ))`");
                         self.skip_balanced('(', ')');
                         continue;
@@ -337,7 +283,6 @@ impl Lexer {
                     }
                 }
                 '0'..='9' => {
-                    // `2>file`, `2>&1`.
                     let mut j = self.i;
                     while self.s.get(j).is_some_and(|c| c.is_ascii_digit()) {
                         j += 1;
@@ -357,8 +302,6 @@ impl Lexer {
         }
     }
 
-    /// `None` when the redirection was an unsupported here-document: its
-    /// delimiter and body are consumed and no token is produced.
     fn redir(&mut self, start: usize, fd: String) -> Option<Tok> {
         let mut op = fd;
         let c = self.peek().unwrap_or('>');
@@ -391,8 +334,6 @@ impl Lexer {
         Some(Tok::Redir(op, start))
     }
 
-    /// Reads a here-document delimiter; the body is skipped at the next
-    /// newline.
     fn heredoc_delim(&mut self) {
         if self.peek() == Some('-') {
             self.i += 1;
@@ -411,7 +352,6 @@ impl Lexer {
         self.heredocs.push(delim);
     }
 
-    /// After a newline: skips pending here-document bodies.
     fn skip_heredoc_bodies(&mut self) {
         for delim in std::mem::take(&mut self.heredocs) {
             loop {
@@ -434,8 +374,6 @@ impl Lexer {
         }
     }
 
-    /// Skips to the char after the matching `close` (the opener is already
-    /// consumed), honoring quotes and nesting.
     fn skip_balanced(&mut self, open: char, close: char) {
         let mut depth = 1usize;
         while let Some(c) = self.peek() {
@@ -473,10 +411,6 @@ impl Lexer {
         self.i = self.i.min(self.s.len());
     }
 
-    /// Skips an array literal to the char after its closing `)` (the opener is
-    /// already consumed): quotes, nested parentheses and `#` comments are
-    /// honored, so a newline or an operator between its elements does not
-    /// end it.
     fn skip_array(&mut self) {
         let mut depth = 1usize;
         let mut word_start = true;
@@ -521,8 +455,6 @@ impl Lexer {
         self.i = self.i.min(self.s.len());
     }
 
-    /// The words of an array literal's inside, or `None` when it holds anything
-    /// but words.
     fn array_words(&mut self, inner: &str, env: &Env) -> Option<Vec<Word>> {
         let mut lx = Lexer {
             s: inner.chars().collect(),
@@ -533,9 +465,6 @@ impl Lexer {
             arrays: BTreeMap::new(),
             budget: Rc::clone(&self.budget),
             redirect_target: false,
-            // An array element is an assignment value: a known expansion past
-            // the word cap keeps its value within the recovery budget instead
-            // of leaving source to resolve against a later environment.
             assignment_value: true,
             output_option_value: false,
             unknown: self.unknown.clone(),
@@ -566,8 +495,6 @@ impl Lexer {
         result
     }
 
-    /// At the `'` of `$'…'` (ANSI-C quoting): the decoded text up to the
-    /// closing quote.
     fn ansi_c(&mut self, w: &mut Word) {
         self.i += 1;
         loop {
@@ -608,17 +535,11 @@ impl Lexer {
         }
     }
 
-    /// The directory a command substitution prints, when it is one of the
-    /// idioms that derive a directory from a known absolute one: `cd DIR &&
-    /// pwd` (also `;`, `-P`, `--`, output redirections) and `dirname PATH`.
-    /// `None` for anything else, and when `DIR` is relative or not known
-    /// (the substitution's own working directory is not).
     fn directory_of(&mut self, inner: &str, env: &Env) -> Option<String> {
         let t = inner.trim_start();
         if !(t.starts_with("cd ") || t.starts_with("dirname ")) || self.depth >= MAX_SUBST {
             return None;
         }
-        // A start directory no real path is below: a result below it is relative.
         const UNKNOWN_ROOT: &str = "/\u{1}unknown-cwd";
         const UNKNOWN: &str = "/\u{1}unknown-cwd/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16";
         let mut p = Parser {
@@ -681,11 +602,7 @@ impl Lexer {
         };
         let mut bare = true;
         let mut assign: Option<String> = None;
-        // The assignment does not give the variable a value this parser knows: an
-        // append (`NAME+=x`), an array element (`NAME[i]=x`) or an array
-        // (`NAME=(…)`).
         let mut opaque = false;
-        // Assignment prefix: NAME=, NAME+= or NAME[index]= with NAME unquoted.
         {
             let mut j = self.i;
             if self
@@ -702,7 +619,6 @@ impl Lexer {
                 }
                 let mut k = j;
                 if self.s.get(k) == Some(&'[') {
-                    // An index: up to the `]` on the same word.
                     let mut e = k + 1;
                     while self
                         .s
@@ -726,8 +642,6 @@ impl Lexer {
             }
         }
         if assign.is_some() && self.peek() == Some('(') {
-            // `NAME=( … )`: an array. Its elements are words, not commands; the parser
-            // does not track array values.
             let a = self.i;
             self.i += 1;
             self.skip_array();
@@ -745,7 +659,6 @@ impl Lexer {
             };
             let append = a >= 2 && self.s.get(a - 2) == Some(&'+');
             let known = match (opaque, self.arrays.remove(&name), words) {
-                // `NAME=( … )`: the first literal, or one more.
                 (false, None, Some(w)) => Some(vec![w]),
                 (false, Some(Some(mut alts)), Some(w)) => {
                     if !alts.contains(&w) {
@@ -753,7 +666,6 @@ impl Lexer {
                     }
                     Some(alts)
                 }
-                // `NAME+=( … )` to an array whose words are known: with and without it.
                 (true, Some(Some(mut alts)), Some(w)) if append => {
                     let longer: Vec<Vec<Word>> = alts
                         .iter()
@@ -789,7 +701,6 @@ impl Lexer {
             std::mem::replace(&mut self.assignment_value, next_assignment_value);
         while let Some(c) = self.peek() {
             if Self::is_word_end(c) {
-                // `${…}` / `$(…)` are consumed by `dollar`, so a terminator here ends the word.
                 break;
             }
             match c {
@@ -898,11 +809,10 @@ impl Lexer {
         }
         let end = self.i;
         w.dynamic |= opaque;
-        if let Some(name) = assign.as_ref().filter(|_| opaque) {
-            // `NAME[i]=x`, `NAME+=x`: whatever array it was is no longer known.
-            if let Some(a) = self.arrays.get_mut(name) {
-                *a = None;
-            }
+        if let Some(name) = assign.as_ref().filter(|_| opaque)
+            && let Some(a) = self.arrays.get_mut(name)
+        {
+            *a = None;
         }
         self.assignment_value = previous_assignment_value;
         match assign {
@@ -952,8 +862,6 @@ impl Lexer {
         w.explicit = false;
     }
 
-    /// At a `$`: expands a known variable or keeps the source and marks the
-    /// word dynamic.
     fn dollar(&mut self, env: &Env, w: &mut Word, quoted: bool) {
         let a = self.i;
         self.i += 1;
@@ -1054,12 +962,6 @@ impl Lexer {
         }
     }
 
-    /// Appends the expanded value `v` to `w`, keeping the source text
-    /// `self.s[src]` in its place once the word ([`MAX_WORD`]) or this parse
-    /// ([`MAX_EXPANSION`], or [`MAX_RECOVERY_EXPANSION`] for a redirection
-    /// target or assignment value) is past its budget. The word is then
-    /// dynamic: the shell may expand it to anything, so the parser stops
-    /// copying the value and reports it as a shell uncertainty.
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
         let len = w.text.len().saturating_add(v.len());
         let fits_word = len <= MAX_WORD;
@@ -1121,9 +1023,6 @@ impl Lexer {
     }
 }
 
-/// Appends an expanded value to `w`, recording the `$` characters it
-/// introduces: the outer shell does not expand them again, so inline shell
-/// recovery leaves them for the child shell.
 fn push_expanded(w: &mut Word, v: &str) {
     let base = w.text.len();
     for (i, b) in v.bytes().enumerate() {
@@ -1140,12 +1039,9 @@ struct Parser {
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
     out: Vec<Command>,
-    /// The working directory is not known: a `cd` to a computed directory came
-    /// before.
     cwd_unknown: bool,
 }
 
-/// Whether a word is an option whose next argument may name an output path.
 fn is_output_option(s: &str) -> bool {
     s.starts_with("--") || s.eq_ignore_ascii_case("-o") || s.eq_ignore_ascii_case("-O")
 }
@@ -1155,7 +1051,6 @@ const KEYWORDS_SKIP: &[&str] = &[
 ];
 
 impl Parser {
-    /// Parses a list until EOF or (at depth > 0) a closing paren.
     fn list(&mut self, cwd: &mut PathBuf, stack: &mut Vec<PathBuf>, depth: usize) {
         let mut cur = Command {
             cwd: cwd.clone(),
@@ -1164,11 +1059,8 @@ impl Parser {
         let mut start: Option<usize> = None;
         let mut end = 0usize;
         let mut pending_redir: Option<String> = None;
-        // Words to skip until the next separator (`for x in …`).
         let mut skip_to_sep = false;
         let mut in_case = false;
-        // Inside `[[ … ]]`: `&&`, `||`, `<`, `>` and parentheses are operators of the
-        // test, not of the shell, so its words stay one command.
         let mut in_test = false;
         let mut after_op = false;
         loop {
@@ -1181,7 +1073,6 @@ impl Parser {
                 match &tok {
                     Tok::Op(..) | Tok::LParen(_) | Tok::RParen(_) | Tok::Redir(..) => continue,
                     Tok::ProcSubst(_) => {}
-                    // A line break continues the test only after `&&` or `||`.
                     Tok::Sep(_) if was_op => continue,
                     Tok::Sep(_) | Tok::Eof => in_test = false,
                     Tok::Word { word, bare, .. } => {
@@ -1207,7 +1098,6 @@ impl Parser {
                 Tok::RParen(_) => self.lx.issue("unbalanced parentheses"),
                 Tok::LParen(p) => {
                     if !cur.argv.is_empty() {
-                        // `name() { …; }`: a function definition.
                         self.lx.issue("function definition");
                         cur.argv.clear();
                         start = None;
@@ -1218,7 +1108,6 @@ impl Parser {
                         self.lx.issue("nesting too deep");
                         continue;
                     }
-                    // Subshell: its cwd changes don't leak.
                     let mut sub_cwd = cwd.clone();
                     let mut sub_stack = stack.clone();
                     let unknown = self.cwd_unknown;
@@ -1240,8 +1129,6 @@ impl Parser {
                     pending_redir = Some(op);
                 }
                 Tok::ProcSubst(p) => {
-                    // `cmd <(other)`, `done < <(other)`: `other` runs, and the word is
-                    // the name of a pipe (never a file of the repository).
                     start.get_or_insert(p);
                     let redirected = pending_redir.take().is_some();
                     if depth >= MAX_NEST {
@@ -1267,7 +1154,6 @@ impl Parser {
                     bare,
                 } => {
                     if let Some(op) = pending_redir.take() {
-                        // `2>&1`-style: the word after `>&` is a descriptor.
                         let mut target = word;
                         if op.ends_with('&') {
                             target.text = format!("&{}", target.text);
@@ -1291,15 +1177,11 @@ impl Parser {
                     if skip_to_sep {
                         continue;
                     }
-                    // `"${NAME[@]}"`: the words of the array, when it was assigned as a
-                    // literal (`cmd=(tool --flag); "${cmd[@]}" file`).
                     if assign.is_none()
                         && let Some(mut alts) = self.array_expansion(&word)
                         && (alts.len() == 1 || cur.argv.is_empty())
                         && let Some(last) = alts.pop()
                     {
-                        // An array given several literals, expanded as the command: the
-                        // last one takes the arguments that follow, the others run too.
                         for argv in alts {
                             let text = argv
                                 .iter()
@@ -1347,7 +1229,6 @@ impl Parser {
                             _ => {}
                         }
                     }
-                    // `NAME=value` prefixes; the value may be quoted (`NODE_OPTIONS='--x y' tsc`).
                     if at_cmd_start && let Some((name, val)) = assign {
                         start.get_or_insert(s);
                         end = e;
@@ -1362,8 +1243,6 @@ impl Parser {
         }
     }
 
-    /// The literals `word` may expand to when it is exactly `${NAME[@]}` (or
-    /// `[*]`) of an array whose literals are known and not empty.
     fn array_expansion(&self, word: &Word) -> Option<Vec<Vec<Word>>> {
         if !word.dynamic {
             return None;
@@ -1376,8 +1255,6 @@ impl Parser {
         (!alts.is_empty() && alts.iter().all(|a| !a.is_empty())).then(|| alts.clone())
     }
 
-    /// Completes the current command: handles builtins that change state, or
-    /// pushes it.
     fn finish(
         &mut self,
         cur: &mut Command,
@@ -1390,7 +1267,6 @@ impl Parser {
         let mut c = std::mem::take(cur);
         cur.cwd = cwd.clone();
         if c.argv.is_empty() && c.redirects.is_empty() {
-            // Bare assignments update the environment.
             for (k, v) in c.assigns {
                 if self.exported.contains(&k) {
                     self.changed_exports.insert(k.clone());
@@ -1555,7 +1431,6 @@ mod tests {
         assert_eq!(c.program_name(), Some("tsc"));
         assert_eq!(c.assigns[0].1.text, "--max-old-space-size=8192");
         assert_eq!(c.assigns[1].1.text, "x y");
-        // A quoted assignment-looking word after the program is an argument.
         let r = p("env 'A=b' tsc");
         assert_eq!(r.commands[0].argv.len(), 3);
     }
@@ -1575,7 +1450,6 @@ mod tests {
         assert_eq!(argv(c), ["node", "build.js", "dist/x", "$MISSING"]);
         assert!(c.argv[3].dynamic);
         assert_eq!(r.uncertainties.len(), 1);
-        // Bare assignments carry over.
         let r = p("X=lib; tsc --outDir $X");
         assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "lib"]);
     }
@@ -1635,9 +1509,6 @@ mod tests {
         );
     }
 
-    /// An array literal is one assignment: its elements, on one line or
-    /// several, are words, never commands; an append and an element
-    /// assignment are assignments too.
     #[test]
     fn arrays_and_appends_are_assignments() {
         let r =
@@ -1650,12 +1521,10 @@ mod tests {
         let r = p("msg+=$'\\n'\"  - <$URL/$ws/x|$label>\"\nm[1]=a/b\nnext");
         let progs: Vec<_> = r.commands.iter().filter_map(|c| c.program()).collect();
         assert_eq!(progs, ["next"]);
-        // The variable no longer has a value the parser knows.
         let r = p("X=lib; X+=/sub; tsc --outDir $X");
         assert!(r.commands[0].argv[2].dynamic);
     }
 
-    /// A command kept in an array runs where the array is expanded.
     #[test]
     fn an_array_expands_to_its_words() {
         let r = p(
@@ -1667,12 +1536,10 @@ mod tests {
             ["gotestsum", "--format", "testdox", "--", "$1", "./pkg"]
         );
         assert!(c.argv[4].dynamic);
-        // An append may be conditional: as an argument the array is then not known.
         let r = p("args=(-t x); args+=(--build-arg \"A=1\")\ndocker build \"${args[@]}\" .");
         assert_eq!(argv(&r.commands[0]), ["docker", "build", "${args[@]}", "."]);
         let r = p("args=(-t x)\ndocker build \"${args[@]}\" .");
         assert_eq!(argv(&r.commands[0]), ["docker", "build", "-t", "x", "."]);
-        // Branches give the name different commands: each one runs.
         let r = p(
             "if x; then fmt=(pnpm exec oxfmt); else fmt=(pnpm dlx \"oxfmt@$v\"); \
              fi\n\"${fmt[@]}\" --write a.yaml",
@@ -1685,16 +1552,12 @@ mod tests {
                 vec!["pnpm", "dlx", "oxfmt@$v", "--write", "a.yaml"]
             ]
         );
-        // Not known: an element assignment, an append to an array that was never
-        // assigned.
         let r = p("a=(x y); a[0]=z; b+=(q)\nrun \"${a[@]}\" \"${b[@]}\"");
         let c = &r.commands[0];
         assert_eq!(argv(c), ["run", "${a[@]}", "${b[@]}"]);
         assert!(c.argv[1].dynamic && c.argv[2].dynamic);
     }
 
-    /// `<(cmd)` runs `cmd`; it is no function definition and no redirection
-    /// from a file.
     #[test]
     fn process_substitution_runs_its_command() {
         let r = p("read -r a b < <(awk '\n  /^## / { n++ }\n  END { print n }\n' \"$f\")\nnext");
@@ -1722,13 +1585,10 @@ mod tests {
     fn ansi_c_quoting() {
         let r = p("printf $'a\\tb\\n' x");
         assert_eq!(argv(&r.commands[0]), ["printf", "a\tb\n", "x"]);
-        // Inside double quotes `$'` is a dollar sign and a quote.
         let r = p("echo \"cost: $'5'\" y");
         assert_eq!(argv(&r.commands[0]), ["echo", "cost: $'5'", "y"]);
     }
 
-    /// `[[ … ]]` is one command: `&&`, `||`, `<` and parentheses inside it
-    /// belong to the test.
     #[test]
     fn double_bracket_test_is_one_command() {
         let r = p("if [[ \"${A:-}\" == 1 && \"${PWD##*/}\" == site ]]; then exit 0; fi\nnext");
@@ -1740,13 +1600,10 @@ mod tests {
         let r = p("[[ -n $a ||\n  -n $b ]]\nnext");
         let progs: Vec<_> = r.commands.iter().filter_map(|c| c.program()).collect();
         assert_eq!(progs, ["[[", "next"]);
-        // An unterminated test ends at the line.
         let r = p("[[ -n $a\nnext x");
         assert_eq!(r.commands.len(), 2);
     }
 
-    /// A substitution that derives a directory from a known absolute one has a
-    /// value.
     #[test]
     fn directory_substitutions_are_evaluated() {
         let mut env = Env::new();
@@ -1764,8 +1621,6 @@ mod tests {
             "A=$(cd -- \"$HERE/../..\" >/dev/null 2>&1; pwd -P); B=$(dirname \"$HERE\"); x $A $B",
         );
         assert_eq!(argv(&r.commands[0]), ["x", "/r", "/r/pkg"]);
-        // Not evaluated: a relative directory (the substitution's working directory is
-        // not known here), an unknown one, and any other command.
         for s in [
             "x $(cd .. && pwd)",
             "x $(cd \"$NOPE/..\" && pwd)",
@@ -1778,8 +1633,6 @@ mod tests {
         }
     }
 
-    /// After a `cd` to a computed directory the working directory is not known,
-    /// until the subshell ends or a `cd` to an absolute directory.
     #[test]
     fn computed_cd_marks_the_commands_after_it() {
         let r = p("a; (cd \"$d\" && go test ./b); c; cd \"$e\"; f; cd /abs; g");
@@ -1827,7 +1680,6 @@ mod tests {
 
     #[test]
     fn never_panics() {
-        // A deterministic pseudo-random fuzz over shell-ish alphabets.
         let alphabet: Vec<char> = "ab $(){}[]'\"`\\|&;<>#=*?~\n\t-0129cdx!".chars().collect();
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         for _ in 0..20_000 {
@@ -1857,8 +1709,6 @@ mod tests {
 
     #[test]
     fn unicode_and_control_whitespace_terminates() {
-        // Each used to loop forever: `is_word_end` stopped at them but `skip_blank`
-        // didn't skip them.
         for ws in ['\u{0b}', '\u{0c}', '\u{a0}', '\u{2028}', '\u{3000}'] {
             let src = format!("tsc{ws}-p{ws}tsconfig.json");
             let parsed = p(&src);
@@ -1867,9 +1717,6 @@ mod tests {
         }
     }
 
-    /// Sequential assignments that duplicate a value (`A=$A$A`) stop at the
-    /// expansion budget instead of growing the value exponentially. The
-    /// variable is no longer known afterwards, so a later `$A` stays dynamic.
     #[test]
     fn expansion_past_the_budget_is_dynamic() {
         let mut src = String::from("A=0123456789");
@@ -1890,21 +1737,17 @@ mod tests {
             r.uncertainties
         );
         assert!(r.expansion_budget_exhausted);
-        // The assignment whose expansion ran out is not kept either.
         assert!(
             r.uncertainties
                 .iter()
                 .any(|u| u.detail.contains("unknown variable `$A`"))
         );
-        // An expansion that fits is unaffected.
         let r = p("B=out; tsc --outDir $B/dist");
         assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "out/dist"]);
         assert!(r.uncertainties.is_empty());
         assert!(!r.expansion_budget_exhausted);
     }
 
-    /// Redirection targets keep their own expansion budget, so input and
-    /// output paths survive a command that exhausted the argument budget.
     #[test]
     fn exhausted_argument_budget_still_resolves_redirection_paths() {
         let mut src = format!("A={}", "x".repeat(4096));
@@ -1959,8 +1802,6 @@ mod tests {
             ]
         );
 
-        // Exhaust the recovery budget too, then check short output paths still
-        // resolve as command arguments, assignment values, and redirects.
         let mut src = format!("A={}", "x".repeat(4096));
         for _ in 0..17 {
             src.push_str("; echo $A");
@@ -1997,8 +1838,6 @@ mod tests {
         assert_eq!(c.redirects[0].target.text, long);
         assert!(!c.redirects[0].target.dynamic);
 
-        // A known inline shell command larger than the word limit remains
-        // static so the shell recognizer can still parse its redirect.
         let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
         let src = format!("CMD=\"{inline}\"; bash -c \"$CMD\"");
         let r = p(&src);
@@ -2012,8 +1851,6 @@ mod tests {
                 .is_some_and(|env| env.contains_key("CMD"))
         );
 
-        // An interpolation inside an inline command keeps the surrounding
-        // command and redirect intact even when the value itself is plain.
         let plain = "x".repeat(4200);
         let src = format!("A={plain}; bash -c \"node gen.js --pad=$A > dist/out.js\"");
         let r = p(&src);
@@ -2022,7 +1859,6 @@ mod tests {
         assert_eq!(c.argv[2].text, "node gen.js --pad=$A > dist/out.js");
         assert!(c.argv[2].dynamic);
 
-        // A separate output-option argument keeps its path after exhaustion.
         let mut src = format!("A={}", "x".repeat(4096));
         for _ in 0..17 {
             src.push_str("; echo $A");
@@ -2066,8 +1902,6 @@ mod tests {
         assert!(!c.argv[3].dynamic);
     }
 
-    /// Array elements run in nested lexers, but they spend the same per-parse
-    /// budget as the parent: two arrays cannot each keep 64 KiB of copies.
     #[test]
     fn arrays_share_the_parse_expansion_budget() {
         let mut src = String::from("A=0123456789");

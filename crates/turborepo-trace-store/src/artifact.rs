@@ -139,7 +139,6 @@ const TABLES: &str = "cache/tables";
 /// header that names the binary. The result is used only on a graph that gives
 /// every recorded answer again.
 pub const CHECKED: &[&str] = &["cache/xfile-trace"];
-/// Largest header [`read_header`] accepts.
 const MAX_HEADER: usize = 64 << 20;
 
 /// The header of an artifact.
@@ -186,9 +185,6 @@ pub struct Located {
     pub shards: Vec<String>,
 }
 
-/// Where the file of a section lives for the graph directory `out`: a
-/// `cache/<name>` section in the graph's `cache` directory, every other one in
-/// `out`.
 fn file_of(out: &Path, cache: &Path, name: &str) -> PathBuf {
     match name.strip_prefix("cache/") {
         Some(rest) => cache.join(rest),
@@ -286,8 +282,6 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ArtifactError + '_ {
     move |e| ArtifactError::Io(path.to_path_buf(), e)
 }
 
-/// [`crate::real_dir`]'s errors as artifact errors: a link at the graph
-/// directory is an install failure, not a rejected artifact.
 fn install(e: crate::Error) -> ArtifactError {
     match e {
         crate::Error::Linked(path) => ArtifactError::Linked(path),
@@ -344,7 +338,6 @@ fn sum_hex(b: &[u8]) -> String {
 }
 
 /// Packs the graph in `out` (a graph directory) into the file `dest`.
-// Invariant: our own structs (string keys, derived impls) serialize to a Vec.
 #[allow(clippy::expect_used)]
 pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, ArtifactError> {
     let t0 = Instant::now();
@@ -352,8 +345,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
     let mut manifest = Manifest::read(out).ok_or_else(|| ArtifactError::NotBuilt(out.into()))?;
     let store = out.join("store");
     if opts.caches {
-        // Composes (or reads back) the graph of this manifest and its tables, which
-        // writes both cache files for exactly this manifest.
         let g = crate::Graph::from_manifest_with_cache(out, manifest.clone(), &cache)
             .map_err(|e| ArtifactError::Store(e.to_string()))?;
         g.warm();
@@ -373,7 +364,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
         .zip(&shards)
         .collect();
     let pack_bytes = shard::Pack::bytes(&list);
-    // Shards that name the directory of this checkout (see the module docs).
     let located = (manifest.root.len() > 1)
         .then(|| {
             let find = memchr::memmem::Finder::new(manifest.root.as_bytes());
@@ -403,7 +393,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
         })?,
         None => Vec::new(),
     };
-    // The root is where this checkout happens to be: not part of the artifact.
     manifest.root = String::new();
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serializes");
     manifest_bytes.push(b'\n');
@@ -418,7 +407,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
             contents.push((name, std::fs::read(&p).map_err(io(&p))?));
         }
     }
-    // What is checked against the graph it is used with: when the directory has it.
     for name in CHECKED {
         if let Ok(bytes) = std::fs::read(file_of(out, &cache, name))
             && !bytes.is_empty()
@@ -434,7 +422,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
     }
     let t1 = Instant::now();
 
-    // Compress every chunk of every section in parallel.
     let chunk = opts.chunk.max(64 << 10);
     let jobs: Vec<(usize, &[u8])> = contents
         .iter()
@@ -519,8 +506,6 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
     })
 }
 
-/// The header of the artifact in `bytes` and the offset of its first chunk.
-// Invariant: a fixed-width range of the slice converts to an array of that width.
 #[allow(clippy::expect_used)]
 fn parse_header(bytes: &[u8], src: &Path) -> Result<(Header, usize), ArtifactError> {
     let not = || ArtifactError::NotAnArtifact(src.to_path_buf());
@@ -549,7 +534,6 @@ fn parse_header(bytes: &[u8], src: &Path) -> Result<(Header, usize), ArtifactErr
 
 /// Reads the header of the artifact `src` (its checksum is checked, its chunks
 /// are not).
-// Invariant: a fixed-width range of the slice converts to an array of that width.
 #[allow(clippy::expect_used)]
 pub fn read_header(src: &Path) -> Result<Header, ArtifactError> {
     use std::io::Read;
@@ -585,8 +569,6 @@ pub struct UnpackReport {
     pub timings_ms: [u64; 3],
 }
 
-/// Checks that this binary can reuse what `h` describes, apart from the options
-/// digest (which needs the languages: the caller of [`unpack`] supplies it).
 fn check_binary(h: &Header) -> Result<(), ArtifactError> {
     if h.format != shard::FORMAT_VERSION {
         return Err(ArtifactError::Incompatible(format!(
@@ -607,8 +589,6 @@ fn check_binary(h: &Header) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// One chunk to decompress: section, offset of its content in the section, the
-/// frame, and its header record.
 struct Job<'a> {
     section: usize,
     at: u64,
@@ -668,15 +648,11 @@ pub fn unpack_with_cache(
     force: bool,
 ) -> Result<UnpackReport, ArtifactError> {
     let t0 = Instant::now();
-    // A checkout controls `.turbo/trace`: a link at it, above it, or at the store
-    // must not carry the installed graph outside the repository.
     let base = std::fs::canonicalize(root)
         .map(|p| turborepo_trace_core::fs::normalize(&p))
         .ok();
     crate::real_dir(out, base.as_deref()).map_err(install)?;
     crate::real_dir(&out.join("store"), base.as_deref()).map_err(install)?;
-    // Neither at the directory of its caches, whose files are replaced or
-    // removed: below the graph directory unless the host keeps it elsewhere.
     crate::real_dir(cache_dir, base.as_deref()).map_err(install)?;
     let file = std::fs::File::open(src).map_err(io(src))?;
     let len = file.metadata().map_err(io(src))?.len();
@@ -702,7 +678,6 @@ pub fn unpack_with_cache(
         return Err(ArtifactError::Exists(out.to_path_buf()));
     }
 
-    // The chunk table against the file.
     let mut jobs: Vec<Job<'_>> = Vec::new();
     let mut pos = data as u64;
     for (si, s) in header.sections.iter().enumerate() {
@@ -728,11 +703,6 @@ pub fn unpack_with_cache(
     if pos != len {
         return Err(ArtifactError::Corrupt("bytes after the last chunk".into()));
     }
-    // Every frame as it is in the file, before any of them is used: with the
-    // header's own checksum and the lengths above, no byte of the file is left
-    // unchecked. (The content checksums below do not see a damaged frame that
-    // decompresses to the same content, nor the frames of a section that is not
-    // installed here.)
     jobs.par_iter().try_for_each(|j| {
         if sum_hex(j.frame) == j.chunk.zsum {
             return Ok(());
@@ -755,8 +725,6 @@ pub fn unpack_with_cache(
         Ok(Some(parts.concat()))
     };
 
-    // Every chunk is checked before a file of the graph directory is replaced: the
-    // small sections in memory, the pack under a temporary name.
     let manifest_bytes =
         small(MANIFEST)?.ok_or_else(|| ArtifactError::Corrupt("no manifest".into()))?;
     let mut manifest: Manifest = serde_json::from_slice(&manifest_bytes)
@@ -784,10 +752,6 @@ pub fn unpack_with_cache(
             ));
         }
     }
-    // At another root, the shards that name the root they were built at are not
-    // this tree's ([`Located`]): the installed pack forgets them and the
-    // manifest leaves them out, so the refresh traces their packages again and
-    // writes their shards.
     let root = std::fs::canonicalize(root)
         .map(|p| turborepo_trace_core::fs::normalize(&p))
         .unwrap_or_else(|_| root.to_path_buf());
@@ -795,8 +759,6 @@ pub fn unpack_with_cache(
         .located
         .as_ref()
         .filter(|l| l.root != root_digest(&root.to_string_lossy()));
-    // Each cache is checked against the manifest's key when it is opened. Composed
-    // from shards that are traced again here, the caches stay behind.
     let caches: Vec<(&str, Option<Vec<u8>>)> = [COMPOSED, TABLES]
         .into_iter()
         .map(|name| match moved {
@@ -804,7 +766,6 @@ pub fn unpack_with_cache(
             Some(_) => Ok((name, None)),
         })
         .collect::<Result<_, _>>()?;
-    // Valid for any graph, so also here, where some shards are traced again.
     let checked: Vec<(&str, Vec<u8>)> = CHECKED
         .iter()
         .filter_map(|name| small(name).map(|b| Some((*name, b?))).transpose())
@@ -816,7 +777,6 @@ pub fn unpack_with_cache(
     std::fs::create_dir_all(&store).map_err(io(&store))?;
     let mut written = 0u64;
 
-    // The pack: every chunk decompressed and written at its offset, in parallel.
     let pack_path = store.join(shard::PACK_FILE);
     let tmp = crate::temporary_file(&pack_path).map_err(io(&pack_path))?;
     {
@@ -826,8 +786,6 @@ pub fn unpack_with_cache(
         f.set_len(raw_len).map_err(io(&pack_path))?;
         let pack_jobs: Vec<&Job<'_>> = jobs.iter().filter(|j| j.section == pack_si).collect();
         if raw_len > 0 && turborepo_trace_core::debug::var_os("UNPACK_MMAP").is_some() {
-            // Measurement switch: decompress into a shared mapping of the file instead of
-            // into a buffer that is then written.
             // SAFETY: the file was just created under a temporary name by this process.
             let mut map = unsafe { memmap2::MmapMut::map_mut(f) }.map_err(io(&pack_path))?;
             let mut rest: &mut [u8] = &mut map;
@@ -854,7 +812,6 @@ pub fn unpack_with_cache(
                 f.write_all_at(&raw, j.at).map_err(io(&pack_path))
             })?;
         }
-        // A pack of exactly the manifest's shards.
         let p = shard::Pack::from_file(f)
             .ok_or_else(|| ArtifactError::Corrupt("the pack does not parse".into()))?;
         if let Some(e) = manifest.shards.iter().find(|e| !p.contains(&e.key)) {
@@ -868,11 +825,9 @@ pub fn unpack_with_cache(
             shard::Pack::forget(f, &l.shards).map_err(io(&pack_path))?;
         }
     }
-    // A graph that is being replaced stops being one before its shards go.
     let _ = std::fs::remove_file(out.join(MANIFEST));
     tmp.persist(&pack_path)
         .map_err(|e| io(&pack_path)(e.error))?;
-    // Shards of whatever was here before are referenced by nothing now.
     let _ = std::fs::remove_file(store.join(shard::LOG_FILE));
     written += header.sections[pack_si].raw;
     let t2 = Instant::now();
@@ -895,8 +850,6 @@ pub fn unpack_with_cache(
             }
         }
     }
-    // (One that a replaced graph left behind stays: it is checked like the
-    // artifact's.)
     for (name, bytes) in &checked {
         written += put(&file_of(out, cache_dir, name), bytes)?;
     }
@@ -1001,8 +954,6 @@ mod tests {
             parse_header(&file(&other), src),
             Err(ArtifactError::NotAnArtifact(_))
         ));
-        // A header of this schema written by another binary parses; the binary check
-        // rejects it.
         assert!(matches!(
             check_binary(&back),
             Err(ArtifactError::Incompatible(_))

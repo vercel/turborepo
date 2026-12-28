@@ -82,7 +82,6 @@ impl Recognizer for Buf {
         let pos = positionals(&args);
         let mut sub = pos.first().copied().unwrap_or("");
         let mut rest = &pos[pos.len().min(1)..];
-        // `buf beta …`, `buf alpha …`, `buf mod …`, `buf dep …`
         if matches!(
             sub,
             "beta" | "alpha" | "mod" | "dep" | "registry" | "config"
@@ -187,7 +186,6 @@ impl Recognizer for Buf {
                 if sub == "format" && (flag(&args, &["-w", "--write"])) {
                     for d in dirs {
                         output_pattern(out, d, "**/*.proto", &[]);
-                        // A formatter rewrites sources in place.
                         if let Some(o) = out.outputs.last_mut() {
                             o.kind = OutputKind::InPlace;
                         }
@@ -218,7 +216,6 @@ impl Recognizer for Buf {
     }
 }
 
-/// A v2 template `inputs` item.
 fn template_input(
     fs: &Fsx,
     cmd: &Command,
@@ -263,9 +260,6 @@ fn template_input(
     Vec::new()
 }
 
-/// A buf input: a local directory (module roots from
-/// `buf.yaml`/`buf.work.yaml`), a proto file, or a remote reference
-/// (uncertain). Returns the module roots.
 fn buf_input(
     fs: &Fsx,
     cmd: &Command,
@@ -330,8 +324,6 @@ fn buf_input(
     dirs
 }
 
-/// Module roots of a directory from its `buf.yaml` (v2 `modules`, v1
-/// `build.roots`).
 fn module_roots(
     fs: &Fsx,
     dir: &Path,
@@ -398,7 +390,6 @@ fn module_roots(
     res
 }
 
-/// buf.gen.yaml `plugins`: tools and outputs.
 fn plugins(
     cmd: &Command,
     tv: &ConfigVal,
@@ -467,8 +458,6 @@ fn plugins(
     }
 }
 
-/// A local plugin binary: `node_modules/.bin/x` is an npm package, a path an
-/// input, a bare name a system tool.
 fn plugin_binary(cmd: &Command, bin: &str, out: &mut TaskSpec) {
     if let Some((_, b)) = bin.split_once("node_modules/.bin/") {
         out.tool("npm", npm_plugin_package(b));
@@ -485,7 +474,6 @@ fn plugin_binary(cmd: &Command, bin: &str, out: &mut TaskSpec) {
     }
 }
 
-/// The npm package that provides a protoc plugin binary.
 fn npm_plugin_package(bin: &str) -> &str {
     match bin {
         "protoc-gen-ts_proto" => "ts-proto",
@@ -497,7 +485,6 @@ fn npm_plugin_package(bin: &str) -> &str {
     }
 }
 
-/// Output file patterns of well-known plugins.
 fn plugin_pattern(name: &str) -> Option<&'static str> {
     Some(match name {
         "go" => "**/*.pb.go",
@@ -535,9 +522,6 @@ fn plugin_pattern(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Adds a plugin's output directory: a known plugin's pattern, else files named
-/// after the inputs (`stems`), else the whole directory when it holds no
-/// inputs.
 fn add_plugin_output(
     cmd: &Command,
     plugin: &str,
@@ -599,7 +583,6 @@ impl Recognizer for Protoc {
             "grpc_tools_ruby_protoc" => out.tool("gem", "grpc-tools"),
             "protoc" => out.tool("system", "protoc"),
             p => {
-                // A plugin run directly reads a CodeGeneratorRequest from stdin.
                 plugin_binary(cmd, p, out);
                 unknown(
                     out,
@@ -633,7 +616,6 @@ impl Recognizer for Protoc {
                             format!("protoc arguments file `@{v}`"),
                         );
                     } else if w.starts_with('-') {
-                        // A flag this branch does not use.
                     } else if word.glob || crate::glob::is_glob(w) {
                         broad = true;
                         crate::recognizers::util::add_glob(
@@ -688,7 +670,6 @@ impl Recognizer for Protoc {
                         }
                     };
                     let plugin = k.trim_end_matches("_out").to_string();
-                    // `--go_out=plugins=grpc:dir`: the directory is after the last `:`.
                     let dir = v.rsplit(':').next().unwrap_or(&v).to_string();
                     outs.push((plugin, dir));
                 }
@@ -711,7 +692,6 @@ impl Recognizer for Protoc {
         let mut input_dirs: Vec<PathBuf> = files.iter().map(|f| config::dir_of(f)).collect();
         input_dirs.extend(includes.iter().cloned());
         if outs.is_empty() && files.is_empty() && !broad && out.uncertainties.len() == before {
-            // `protoc --version`, `protoc --help`.
             return Recognition::Ignored;
         }
         for (plugin, dir) in outs {
@@ -725,11 +705,6 @@ impl Recognizer for Protoc {
     }
 }
 
-/// The most include path candidates [`proto_closure`] looks up and records,
-/// resolution and unresolved probes together. Every import is looked up in
-/// every include path and every unresolved one probes all of them, so both are
-/// the include paths times the imports: a long `-I` list and one proto file of
-/// missing imports ask for a quadratic number of paths.
 const MAX_PROBES: usize = 4096;
 
 /// Adds `files` and every proto they import (transitively, through `includes`)
@@ -739,8 +714,6 @@ const MAX_PROBES: usize = 4096;
 /// include path is recorded instead of the individual imports, with an
 /// uncertainty.
 pub fn proto_closure(fs: &Fsx, files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec) {
-    // A script may name the same include path again: it resolves and probes the
-    // same files.
     let mut unique = std::collections::BTreeSet::new();
     let includes: Vec<&PathBuf> = includes.iter().filter(|d| unique.insert(*d)).collect();
     let mut todo: Vec<PathBuf> = files.to_vec();
@@ -757,7 +730,6 @@ pub fn proto_closure(fs: &Fsx, files: &[PathBuf], includes: &[PathBuf], out: &mu
         };
         let mut done = std::collections::BTreeSet::new();
         for imp in proto_imports(&text) {
-            // The same import resolves to the same file and probes the same paths.
             if !done.insert(imp.clone()) {
                 continue;
             }
@@ -778,7 +750,6 @@ pub fn proto_closure(fs: &Fsx, files: &[PathBuf], includes: &[PathBuf], out: &mu
                 Some(p) => todo.push(p),
                 None if imp.starts_with("google/protobuf/") => {}
                 None => {
-                    // Probes: the import resolves once one of these exists.
                     for d in &includes {
                         if probes == MAX_PROBES {
                             truncated = true;
@@ -792,10 +763,6 @@ pub fn proto_closure(fs: &Fsx, files: &[PathBuf], includes: &[PathBuf], out: &mu
         }
     }
     if truncated {
-        // Every file the rest of the closure would add is below an include
-        // path: a resolved import is found there. An import names a path, not a
-        // `*.proto` one (`protoc` reads `descriptor.protodevel` too), so the
-        // whole directory is the membership that covers what was not probed.
         for d in &includes {
             out.membership(d.as_path(), "**", "protoc include path");
         }
@@ -890,10 +857,6 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
-    /// Every unresolved import is probed on every include path, so a script of
-    /// `-I` flags and one proto file of missing imports asks for the product of
-    /// the two. Past the budget the include paths cover it instead, and the
-    /// spec says so.
     #[test]
     fn import_probes_are_bounded() {
         const DIRS: usize = 200;
@@ -935,9 +898,6 @@ mod tests {
         );
     }
 
-    /// An import names a path, not a `*.proto` one: `protoc` reads
-    /// `descriptor.protodevel` as well. A closure the budget cut short must
-    /// still cover a shared schema that other packages import.
     #[test]
     fn truncated_probes_cover_every_import_name() {
         const DIRS: usize = 100;
@@ -946,7 +906,6 @@ mod tests {
         for i in 0..IMPORTS {
             src.push_str(&format!("import \"m{i}.proto\";\n"));
         }
-        // Past the budget: the imports below are never looked up.
         src.push_str("import \"shared/descriptor.protodevel\";\n");
         let root = tree("protodevel", &[("entry.proto", &src)]);
         let includes: Vec<PathBuf> = (0..DIRS)
@@ -979,7 +938,6 @@ mod tests {
         );
     }
 
-    /// A script may repeat an include path: the probes below it are the same.
     #[test]
     fn repeated_include_paths_probe_once() {
         let root = tree("dedupe", &[("entry.proto", "import \"missing.proto\";\n")]);

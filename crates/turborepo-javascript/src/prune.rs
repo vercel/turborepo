@@ -552,8 +552,6 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             extra_packages.dedup();
         }
 
-        // Exclusion decisions use the complete retained selection, including
-        // package.json scopes owned by another prune domain.
         let retained: HashSet<String> = if options.retained_packages.is_empty() {
             kept_packages
                 .iter()
@@ -783,7 +781,6 @@ mod tests {
         root_manifest: serde_json::Value,
         manifests: HashMap<AbsoluteSystemPathBuf, PackageJson>,
     ) -> PackageGraph {
-        // The graph is built synchronously in tests through the same builder.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

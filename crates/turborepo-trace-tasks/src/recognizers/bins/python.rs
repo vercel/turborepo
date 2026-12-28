@@ -31,10 +31,8 @@ pub struct ConsoleScript {
     pub probe: PathBuf,
 }
 
-/// Workspace globs expanded for one lookup, and member pyprojects kept.
 const MAX_GLOBS: usize = 64;
 const MAX_MEMBERS: usize = 1024;
-/// Directory entries read while expanding those globs.
 const MAX_DIR_ENTRIES: usize = 4096;
 
 /// A console-script lookup that stopped because a pyproject or its workspace
@@ -148,8 +146,6 @@ pub fn find(
     Ok(None)
 }
 
-/// `dir/<glob>` with `*` only in the last segment (`packages/*`), or a plain
-/// path; the `pyproject.toml` of each match.
 fn expand_one_level(fs: &Fsx, dir: &Path, g: &str) -> Vec<PathBuf> {
     let g = g.trim_end_matches('/');
     match g.rsplit_once('/') {

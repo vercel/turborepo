@@ -24,7 +24,6 @@ test-support = []
 workspace = true
 
 [dev-dependencies]
-# Exercise ambiguous automatic selection: bootstrap must explicitly install once.
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
@@ -32,9 +31,7 @@ tokio-rustls = { workspace = true }
 [dependencies]
 reqwest = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std"] }
-# Reads the PEM roots named by SSL_CERT_FILE and SSL_CERT_DIR.
 rustls-pemfile = "2.1.2"
-# Only borrow P-521 signature verification; keep ring cipher suites/key exchange.
 rustls-webpki = { version = "0.103.16", default-features = false, features = [
   "aws-lc-rs",
   "std",

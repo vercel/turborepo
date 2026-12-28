@@ -24,7 +24,6 @@ fn source(file: &'static str, field: &'static str, request: &str) -> GoSource {
         request: Some(request.into()),
     }
 }
-// Newest release 1.23.4, previous language 1.22.12, unreleased 1.24rc1.
 fn published() -> Vec<GoVersion> {
     [
         "1.21.13", "1.22.0", "1.22.3", "1.22.12", "1.23.0", "1.23.4", "1.24rc1",
@@ -67,7 +66,6 @@ fn versions_follow_go_ordering_and_canonical_spelling() {
 fn go_1_22_is_a_minimum_resolved_by_the_go_switch_rule() {
     let minimum = required(&[(GO_WORK, "go 1.22\n\nuse ./member\n")]);
     assert_eq!(minimum.sources(), [source(GO_WORK, "go", "1.22")]);
-    // The oldest supported candidate satisfying the minimum, not 1.22.0.
     assert_eq!(minimum.select(&published()).unwrap(), v("1.22.12"));
     for (request, expected) in [
         ("1.21", "1.22.12"),
@@ -84,10 +82,8 @@ fn go_1_22_is_a_minimum_resolved_by_the_go_switch_rule() {
         too_new.unwrap_err().to_string(),
         "no published Go release satisfies go.mod go 1.25"
     );
-    // Unchanged minimums accept any locked toolchain that satisfies them.
     assert!(minimum.matches_locked(v("1.23.4")) && minimum.matches_locked(v("1.22.0")));
     assert!(!minimum.matches_locked(v("1.21.13")) && !minimum.matches_locked(v("1.22")));
-    // Go's implicit go.work minimum applies when the line is absent.
     let implicit = required(&[(GO_WORK, "use .\n")]);
     assert_eq!(implicit.sources()[0].request, None);
     assert_eq!(implicit.select(&published()).unwrap(), v("1.22.12"));
@@ -105,25 +101,21 @@ fn exact_toolchain_is_the_preferred_selection() {
     );
     assert_eq!(exact.select(&published()).unwrap(), v("1.22.3"));
     assert!(exact.matches_locked(v("1.22.3")) && !exact.matches_locked(v("1.22.12")));
-    // An unpublished exact toolchain never falls back to another release.
     let missing = required(&[(GO_WORK, "go 1.22\ntoolchain go1.22.4\n")]);
     assert!(matches!(
         missing.select(&published()),
         Err(GoDiscoveryError::NoMatchingRelease(_))
     ));
-    // `toolchain default` states no preference beyond the minimum.
     let default = required(&[(GO_MOD, "module m\ngo 1.23.0\ntoolchain default\n")]);
     assert_eq!(default.select(&published()).unwrap(), v("1.23.4"));
 }
 
 #[test]
 fn go_work_governs_and_conflicts_name_files_and_fixes() {
-    // A root module outside the workspace is ignored, as by the go command.
     let module = "module m\ngo 1.23\ntoolchain go1.23.4\n";
     let unused = required(&[(GO_WORK, "go 1.22\nuse ./member\n"), (GO_MOD, module)]);
     assert_eq!(unused.sources(), [source(GO_WORK, "go", "1.22")]);
     assert_eq!(unused.select(&published()).unwrap(), v("1.22.12"));
-    // A used root module is recorded as a minimum; its toolchain is ignored.
     let used = required(&[
         (GO_WORK, "go 1.23.0\nuse (\n\t.\n\t./member\n)\n"),
         (GO_MOD, "module m\ngo 1.22\ntoolchain go1.22.3\n"),
@@ -185,7 +177,6 @@ fn unsupported_and_malformed_directives_are_actionable() {
         let error = read(&[(GO_WORK, text)]).unwrap_err().to_string();
         assert!(error.contains(expected), "{text:?}: {error}");
     }
-    // Comments, quoting, and unrelated directives do not change declarations.
     let text = "// go 1.99\ngo \"1.22\" // note\nreplace example.com/x => \"./x//y\"\ngodebug \
                 default=go1.21\n";
     assert_eq!(

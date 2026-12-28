@@ -163,9 +163,6 @@ impl DirectLockfile {
         let lockfile = match &self.lockfile {
             DirectLockfileRead::Loaded(lockfile) => lockfile.as_ref(),
             DirectLockfileRead::TransferredToGraph => {
-                // Unreachable: lockfilePackages() serves from the graph
-                // whenever it exists, and this state only exists when the
-                // graph holds the lockfile.
                 return LockfilePackages::new(
                     Vec::new(),
                     vec![LockfileError {
@@ -340,8 +337,6 @@ impl Workspace {
             }),
         }?;
         let mut workspace_state = WorkspaceState::infer(&reference_dir)?;
-        // This API exposes JavaScript package-manager and lockfile metadata.
-        // Native-only roots are valid repositories, but cannot supply it.
         let javascript =
             workspace_state
                 .javascript
@@ -349,12 +344,6 @@ impl Workspace {
                 .ok_or_else(|| Error::JavaScriptRootRequired {
                     path: workspace_state.root.clone(),
                 })?;
-        // The CLI requires a declared package manager (`packageManager` or
-        // `devEngines.packageManager`), but this library analyzes repositories
-        // it doesn't control, so fall back to lockfile-based detection when the
-        // declaration is missing or unusable — mirroring the CLI's
-        // `--dangerously-allow-missing-package-manager` behavior. If detection
-        // also fails, surface the original declaration error below.
         if javascript.package_manager.is_err()
             && let Ok(resolved) = JavaScriptWorkspace::resolve(
                 &workspace_state.root,
@@ -363,8 +352,6 @@ impl Workspace {
                 PackageManagerFallback::DetectKeepingDeclaration,
             )
         {
-            // Unresolved JavaScript workspace globs can promote the inferred
-            // mode, but must not erase an already recognized native workspace.
             if resolved.workspace_globs().is_some() {
                 workspace_state.mode = WorkspaceType::MultiPackage;
             }
@@ -422,12 +409,6 @@ impl Workspace {
             let mut options = LoadOptions::new()
                 .with_single_package_mode(!is_multi_package)
                 .with_package_manager(*package_manager);
-            // Hand the already-parsed lockfile to the graph so it is not read
-            // and parsed a second time. Single-package graphs skip lockfile
-            // resolution entirely, so direct ownership is kept there. The
-            // nub-family managers resolve to a different lockfile manager
-            // inside the builder, so the transfer is only valid when that
-            // resolution is an identity.
             if is_multi_package
                 && (*package_manager).with_resolved_nub_lockfile(workspace_root) == *package_manager
                 && let Some(loaded) = lockfile.take_loaded()
@@ -751,19 +732,15 @@ mod tests {
                 .await
                 .unwrap();
 
-        // The graph owns the parsed lockfile...
         let graph = workspace.graph.as_ref().expect("graph built");
         assert!(graph.javascript().lockfile().is_some());
-        // ...and the direct read was transferred, not duplicated.
         assert!(matches!(
             workspace.lockfile.lockfile,
             DirectLockfileRead::TransferredToGraph
         ));
-        // Failure reporting still reads as success.
         assert!(workspace.lockfile.error_kind().is_none());
         assert!(workspace.lockfile.error_message().is_none());
 
-        // Lockfile listing keeps working, served from the graph.
         let packages = workspace.lockfile_packages().await;
         assert!(
             packages.errors.is_empty(),
@@ -810,8 +787,6 @@ mod tests {
             .unwrap();
 
         assert!(!workspace.is_multi_package);
-        // Single-package graphs skip lockfile resolution, so the direct read
-        // must stay owned by the workspace.
         assert!(matches!(
             workspace.lockfile.lockfile,
             DirectLockfileRead::Loaded(_)

@@ -1,8 +1,3 @@
-# orval: `orval [--config f] [--project p]`, or `orval --input spec --output target`.
-# Config projects (`orval.config.*`): `input` (or `input.target`) specs with the files their
-# `$ref`s reach; `output` (or `output.target`, relative to `output.workspace`) is the target
-# file with its `<stem>.*` siblings, or its directory for the `tags` modes; `schemas`
-# directories and the workspace `index.ts` are outputs too.
 id = "orval"
 programs = ["orval"]
 toolchain = ["npm:orval"]

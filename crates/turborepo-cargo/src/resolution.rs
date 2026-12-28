@@ -287,8 +287,6 @@ impl ResolutionDiff for CargoResolutionDiff {
         let domain = context
             .domain()
             .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-        // A domain resolved without the lockfile has no closures to compare
-        // against.
         if !matches!(
             domain.data(),
             ExternalResolutionData::Resolved {

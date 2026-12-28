@@ -342,7 +342,6 @@ pub trait QueryServer: Send + Sync {
     ) -> Result<Vec<QueryPackageDetail>, Error>;
 }
 
-// Compile-time assertions that both traits remain object-safe.
 const _: () = {
     fn _assert_query_run_object_safe(_: &dyn QueryRun) {}
     fn _assert_query_server_object_safe(_: &dyn QueryServer) {}

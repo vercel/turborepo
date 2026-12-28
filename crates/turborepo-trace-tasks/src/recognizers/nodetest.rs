@@ -39,14 +39,12 @@ use crate::{
     spec::{Command, OutputKind, TaskSpec},
 };
 
-/// Why the run cannot be mapped because of what the task builds before it.
 fn built_before(run: &Run, out: &TaskSpec) -> Option<String> {
     for o in &out.outputs {
         if o.kind != OutputKind::Artifact || !o.path.starts_with(&run.cwd) {
             continue;
         }
         let name = o.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        // Reports of a coverage tool hold no test files.
         if matches!(name, "coverage" | ".nyc_output") || o.path.extension().is_some() {
             continue;
         }
@@ -87,7 +85,6 @@ pub fn record(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> bool {
     let parsed = nodetest::parse(cx.fs, program, &args, node_options, &real.cwd);
     let run = match parsed {
         Parsed::NotATestRun => {
-            // Another program of the node family with `--test` (`ts-node --test`).
             if nodetest::parse(cx.fs, "node", &args, None, &real.cwd) == Parsed::NotATestRun {
                 return false;
             }
@@ -115,13 +112,6 @@ pub fn record(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> bool {
     true
 }
 
-/// Whether the adapter lists the files of `run` as tests, with what the run
-/// loads as their inputs: the script of this task, in the manifest of its
-/// package, holds the same run as the adapter reads it. (The adapter reads
-/// the script's text for what the words of one command do not show: the
-/// environment the commands before it leave, the env files of a wrapper, an
-/// `.npmrc`. Another script's equal command line says nothing about this
-/// one.)
 fn claimed(run: &Run, cx: &RecognizeCx<'_>) -> bool {
     let Some(script) = cx.task_name else {
         return false;
@@ -131,9 +121,6 @@ fn claimed(run: &Run, cx: &RecognizeCx<'_>) -> bool {
         .any(|(name, runs)| name == script && runs.iter().any(|r| r.same_command(run)))
 }
 
-/// Whether a file the run names is a symbolic link: Node runs it by the
-/// link's path, and the graph has the file it leads to, which the run may not
-/// name.
 fn names_a_link(fs: &Fsx, run: &Run) -> bool {
     use turborepo_trace_frameworks::{TestPattern, pattern::CompiledPattern};
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());

@@ -136,8 +136,6 @@ fn rust_setup_then_plain_run_uses_the_locked_toolchain_without_host_rust() {
         ],
         routes(outside.path()),
     );
-    // Setup resolves the stable channel from a nested directory, then repeats
-    // frozen without traffic.
     journey.setup("crates/app", LOCAL);
     journey.setup("", &["--frozen", "--tools-only"]);
     let bin = journey.bin();
@@ -150,13 +148,10 @@ fn rust_setup_then_plain_run_uses_the_locked_toolchain_without_host_rust() {
         &["build"],
         &["managed-cargo build", &toolchain, "cargo_home=cargo/"],
     );
-    // turbo's own Cargo discovery and compiler identity used the managed tools.
     let calls = journey.calls();
     for probe in ["cargo metadata --format-version 1", "rustc -vV"] {
         assert!(calls.contains(probe), "{probe}: {calls}");
     }
-    // Host RUSTUP_TOOLCHAIN and a host CARGO_HOME with an external config must
-    // not leak into managed Cargo task hashes or disable Cargo task caching.
     let host_cargo_home = journey.owned.home().join("host-cargo-home");
     fs::create_dir(&host_cargo_home).unwrap();
     fs::write(host_cargo_home.join("config.toml"), "[net]\nretry = 2\n").unwrap();
@@ -176,7 +171,6 @@ fn rust_setup_then_plain_run_uses_the_locked_toolchain_without_host_rust() {
         poisoned["tasks"][0]["environmentVariables"]["specified"]["env"]
     );
     journey.calls();
-    // Commands that discover the repository without tasks activate them too.
     journey.discovers_managed("cargo metadata");
     journey.prunes_managed("app", "cargo metadata");
     journey.pinned_cli_needs_upgrade();

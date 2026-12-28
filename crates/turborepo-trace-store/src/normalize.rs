@@ -126,22 +126,14 @@ pub struct Tables {
     /// Config inputs.
     pub configs: Vec<String>,
     config_ix: HashMap<String, u32>,
-    /// Per config input: whether its contents enter the key (any content read
-    /// of it).
     config_content: Vec<bool>,
-    /// [`locate`] results: the same paths recur in many groups of a shard
-    /// (shared framework observations are merged into every test's group).
     located: Located,
 }
 
 /// Memoized [`locate`] results.
 #[derive(Debug, Default)]
 pub struct Located {
-    /// Per observed path: where it really is, and the package directory it was
-    /// seen through.
     map: HashMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
-    /// The package directories the current group's observations went through
-    /// ([`Normalized::seen`]), collected by [`locate_in`].
     seen: BTreeSet<PathBuf>,
 }
 
@@ -160,15 +152,6 @@ pub struct Normalized {
     memberships: Vec<MembershipRec>,
     configs: Vec<String>,
     path_configs: Vec<String>,
-    /// The symbolic links the group's observations crossed
-    /// ([`turborepo_trace_core::record::link`]), and the package directories (a
-    /// `node_modules/<name>` link or directory, absolute) that
-    /// observations of the group lay inside: they were recorded at the place
-    /// the directory leads to (a workspace package), or dropped (an
-    /// installed package). Either way what the group stores depends on
-    /// where the directory leads: a lookup that failed inside the package
-    /// has no edge that would say so, and a link that goes or leads elsewhere
-    /// leaves every recorded path as it was.
     pub(crate) seen: Vec<PathBuf>,
 }
 
@@ -190,9 +173,6 @@ impl Normalized {
         }
     }
 
-    /// The records as a value: sorted, each once, without the directories they
-    /// were located through. Two sets of observations with the same records
-    /// are equal.
     pub(crate) fn canonical(mut self) -> Normalized {
         fn sorted<T: Ord>(v: &mut Vec<T>) {
             v.sort_unstable();
@@ -211,8 +191,6 @@ impl Normalized {
 pub fn normalize(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Normalized {
     memo.seen.clear();
     let mut n = normalize_records(cx, obs, memo);
-    // The links the observer crossed itself are places seen, like the package
-    // directories.
     memo.seen.extend(obs.links.iter().cloned());
     n.seen = std::mem::take(&mut memo.seen).into_iter().collect();
     n
@@ -225,7 +203,6 @@ fn normalize_records(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) ->
         memberships: memberships(cx, obs, memo),
         configs: {
             let mut v = configs(cx, &obs.reads, memo);
-            // A manifest read through its resolution view is another input than the file.
             if !obs.view_reads.is_empty() {
                 v.extend(
                     configs(cx, &obs.view_reads, memo)
@@ -233,7 +210,6 @@ fn normalize_records(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) ->
                         .map(|c| c + VIEW_SUFFIX),
                 );
             }
-            // And one read by a config loader, through its narrower view, a third.
             if !obs.loader_reads.is_empty() {
                 v.extend(
                     configs(cx, &obs.loader_reads, memo)
@@ -272,9 +248,6 @@ pub fn add_key_only(
     shard: &mut crate::shard::Shard,
 ) -> Vec<PathBuf> {
     let n = normalize(cx, obs, &mut Located::default());
-    // The records the shard has, indexed once: a project with thousands of package
-    // directories has as many key-only records, each looked up here (in push order,
-    // so the tables and the key are what a lookup in the vectors gives).
     let mut probes: std::collections::HashSet<ProbeRec> = shard.probes.iter().cloned().collect();
     for p in n.probes {
         if probes.insert(p.clone()) {
@@ -294,7 +267,6 @@ pub fn add_key_only(
     }
     for c in n.configs {
         match configs.get(&c) {
-            // Already an input by path: its contents are keyed now.
             Some(&i) => shard.path_configs.retain(|&j| j as usize != i),
             None => {
                 configs.insert(c.clone(), shard.configs.len());
@@ -314,7 +286,6 @@ pub fn config_rels(cx: &NormCx<'_>, paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// [`locate`], memoized in `memo`.
 fn locate_in(cx: &NormCx<'_>, memo: &mut Located, p: &Path) -> Option<PathBuf> {
     let (at, through) = match memo.map.get(p) {
         Some(r) => r.clone(),
@@ -352,7 +323,6 @@ impl Tables {
         out
     }
 
-    /// Interns one config input; `content`: its contents enter the key.
     fn config(&mut self, c: String, content: bool) -> u32 {
         let i = match self.config_ix.get(&c) {
             Some(&i) => i,
@@ -433,11 +403,6 @@ impl Tables {
     }
 }
 
-/// Where an observed path really is. A path inside an installed package
-/// directory that is a link to a first-party (workspace) package is translated
-/// to the real path, which is what edits touch. A path inside a real
-/// third-party package is `None` (dropped) unless `follow`. Anything else is
-/// kept as is.
 fn locate(cx: &NormCx<'_>, p: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     if cx.follow {
         return (Some(p.to_path_buf()), None);
@@ -460,9 +425,6 @@ fn name_of(p: &Path) -> &str {
     p.file_name().and_then(OsStr::to_str).unwrap_or("")
 }
 
-/// If `p` is a walk-up path for package `name`, the level directory and the
-/// suffix (`""` for the package directory itself, `None` suffix for a missing
-/// marker or scope).
 fn walkup_level(p: &Path, name: &str) -> Option<(PathBuf, Option<String>)> {
     let file = name_of(p);
     if file == MARKER {
@@ -495,12 +457,9 @@ fn walkup_level(p: &Path, name: &str) -> Option<(PathBuf, Option<String>)> {
     Some((marker_dir.parent()?.to_path_buf(), Some(suffix.to_owned())))
 }
 
-/// The stem of a path: everything up to the first `.` of the file name (not
-/// counting a leading dot).
 fn stem_split(p: &str) -> (&str, &str) {
     let name_start = p.rfind('/').map_or(0, |i| i + 1);
     let name = &p[name_start..];
-    // Skip the name's first character, which may take more than one byte.
     let first = name.chars().next().map_or(0, char::len_utf8);
     match name[first..].find('.') {
         Some(i) => p.split_at(name_start + first + i),
@@ -519,13 +478,7 @@ fn probes(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<ProbeR
     let mut names: Vec<&str> = obs.packages.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
-    // A missing marker directory is shared by every name looked up through it, so
-    // every name sees the full set; claimed paths are removed once all names
-    // are done.
     let mut claimed = BTreeSet::new();
-    // Only paths at most two levels below a `node_modules` directory (or one
-    // itself) can be walk-up paths of any name; test the names against those
-    // alone.
     let walkish: Vec<&PathBuf> = if names.is_empty() {
         Vec::new()
     } else {
@@ -537,8 +490,6 @@ fn probes(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<ProbeR
     for name in names.into_iter().filter(|name| canonical_name(name)) {
         let mut levels: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for &p in &walkish {
-            // When the repository itself is named node_modules its parent
-            // is outside the walk. Keep that lookup as an ordinary probe.
             if let Some((dir, suffix)) = walkup_level(p, name)
                 && dir.starts_with(cx.repo)
                 && suffix
@@ -555,7 +506,6 @@ fn probes(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<ProbeR
         if levels.is_empty() {
             continue;
         }
-        // Runs of consecutive ancestors, deepest first.
         let mut dirs: Vec<(PathBuf, BTreeSet<String>)> = levels.into_iter().collect();
         dirs.sort_by(|a, b| {
             b.0.components()
@@ -633,9 +583,6 @@ fn memberships(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<M
                 .then(|| (dir.to_path_buf(), pat.clone()))
         })
         .collect();
-    // A listing is subsumed by a `**` listing of itself (unless it is that listing)
-    // or of any ancestor: one set lookup per ancestor instead of a scan over
-    // every `**` listing.
     let whole: std::collections::HashSet<PathBuf> = list
         .iter()
         .filter(|(_, p)| p == "**")
@@ -656,9 +603,6 @@ fn memberships(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<M
 }
 
 fn configs(cx: &NormCx<'_>, reads: &[PathBuf], memo: &mut Located) -> Vec<String> {
-    // A read inside a real third-party package (its manifest, a config it ships) is
-    // covered by the package identity; through a workspace link it is a
-    // first-party file.
     let set: BTreeSet<PathBuf> = reads
         .iter()
         .filter_map(|p| locate_in(cx, memo, p))
@@ -668,20 +612,10 @@ fn configs(cx: &NormCx<'_>, reads: &[PathBuf], memo: &mut Located) -> Vec<String
         .collect()
 }
 
-/// Paths one shard's walk-up records may expand to, across every level and
-/// suffix of the probe, guard, and above expansions together.
 const WALKUP_MAX_PATHS: usize = 4_000_000;
-/// Bytes of those paths. High enough that a walk-up the normalizer records
-/// (a real directory, a handful of suffixes) fits, and low enough that a
-/// cached record cannot multiply a short file into an unbounded allocation.
 const WALKUP_MAX_BYTES: usize = 256 * 1024 * 1024;
-/// Levels an expansion will run without a package root. A real path cannot be
-/// this deep; the package-aware limit in [`walkup_ancestor_limit`] is tighter.
 const WALKUP_LEVEL_CAP: u32 = 100_000;
 
-/// A directory path as shards store one: `/`, empty (the package root), a
-/// relative path, or a run of `..` then a relative path. No `.`, no empty
-/// segment, no `..` after a real segment, no NUL.
 pub(crate) fn canonical_dir(dir: &str) -> bool {
     if dir.is_empty() || dir == "/" {
         return true;
@@ -730,7 +664,6 @@ fn canonical_segment(seg: &str) -> bool {
         && !seg.contains('\\')
 }
 
-/// `name` as a walk-up stores it: one segment, or `@scope/name` segments.
 fn canonical_name(name: &str) -> bool {
     !name.is_empty() && name.split('/').all(canonical_segment)
 }
@@ -739,9 +672,6 @@ fn canonical_suffix(suffix: &str) -> bool {
     !suffix.is_empty() && !suffix.contains('/') && !suffix.contains('\0') && !suffix.contains('\\')
 }
 
-/// How many ancestor levels a walk-up at `dir` can cover inside the repository,
-/// given the shard's package root (both in shard spelling). `None` when `dir`
-/// is not a canonical directory, or a relative `dir` leaves the repository.
 pub(crate) fn walkup_ancestor_limit(pkg_root: &str, dir: &str) -> Option<u32> {
     if !canonical_dir(dir) {
         return None;
@@ -771,8 +701,6 @@ fn absolute_levels(dir: &str) -> u32 {
     (comps as u32).saturating_add(1)
 }
 
-/// Running total of an expansion. Charging fails without changing the total
-/// when the next record would pass the budget.
 struct WalkBudget {
     paths: usize,
     bytes: usize,
@@ -796,9 +724,6 @@ impl WalkBudget {
     }
 }
 
-/// Probe, guard, and above path counts and bytes of one walk-up, or `None`
-/// when the record is not canonical, `levels` exceeds `limit`, or the
-/// expansion passes the remaining budget. Does not allocate the paths.
 fn walkup_cost(
     dir: &str,
     levels: u32,
@@ -864,8 +789,6 @@ fn walkup_base_lens(d: &str, marker: &str, name: &str) -> (usize, usize) {
     (probe, guard)
 }
 
-/// Parent of `d` in place ([`parent_rel`]). `false` when the next step would
-/// leave the filesystem root (`d` is then `"\0"`).
 fn parent_rel_in_place(d: &mut String) -> bool {
     if d == "/" {
         d.clear();
@@ -897,10 +820,6 @@ fn archived_suffix_lens(
     Some(suffixes.iter().map(|s| s.len()))
 }
 
-/// Whether every walk-up in `probes` is a canonical record whose levels stay
-/// inside the repository of `pkg_root`, and whose expansions together stay
-/// inside [`WALKUP_MAX_PATHS`] and [`WALKUP_MAX_BYTES`]. A shard that fails is
-/// not expanded: the load is a cache miss and the package is traced again.
 pub(crate) fn walkups_ok(pkg_root: &str, probes: &[crate::shard::ArchivedProbeRec]) -> bool {
     use crate::shard::ArchivedProbeRec as P;
     let mut budget = WalkBudget::new();
@@ -931,8 +850,6 @@ pub(crate) fn walkups_ok(pkg_root: &str, probes: &[crate::shard::ArchivedProbeRe
     true
 }
 
-/// Whether one walk-up may be expanded at all. Callers that have the package
-/// root use [`walkups_ok`] first and do not expand a shard that fails it.
 fn walkup_expandable(w: &crate::shard::ArchivedWalkUpRec) -> bool {
     let Some(suffixes) = archived_suffix_lens(&w.suffixes) else {
         return false;
@@ -1008,7 +925,6 @@ pub fn expand_guards(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) 
         return;
     }
     let marker = w.marker.as_str();
-    // As `walkup_level` reads a name: everything before the first `/` is its scope.
     let scope = w.name.split_once('/').map(|(s, _)| s);
     let mut d = w.dir.to_string();
     for _ in 0..w.levels.to_native() {
@@ -1036,8 +952,6 @@ pub fn probe_dirs(probes: &[crate::shard::ArchivedProbeRec]) -> Vec<String> {
     dirs.into_iter().map(str::to_owned).collect()
 }
 
-/// The directory the probed paths of `p` lie in ([`probe_dirs`]); none for a
-/// walk-up record.
 pub(crate) fn probe_dir(p: &crate::shard::ArchivedProbeRec) -> Option<&str> {
     use crate::shard::ArchivedProbeRec as P;
     let path = match p {
@@ -1052,28 +966,8 @@ pub(crate) fn probe_dir(p: &crate::shard::ArchivedProbeRec) -> Option<&str> {
     })
 }
 
-/// The tag under which a probe's state says that the directory of its paths is
-/// not there ([`probe_dir`]; the key says which of those directories are,
-/// [`probe_dirs`]).
-///
-/// An answer is an observation, whichever answer it is. A lookup that asks "is
-/// `d` a directory?" and gets a yes goes on inside `d`, and what it asks there
-/// is what it records. The yes is held by those records: each of them is the
-/// answer "`d/x` is not there, and `d` is". When `d` goes (or a file takes its
-/// place) every such answer is another one, although no path of the record
-/// exists before or after, and the lookup asks other questions (`d.json`
-/// instead of `d/tsconfig.json`). So the state of a probe is the whole answer
-/// the file system gave: which of its paths are there and as what
-/// ([`presence`]), and whether their directory is.
-///
-/// Without the directory, the answer is "not there, from [`nearest_dir`] on":
-/// the path stops at the first name that is missing, and anything that appears
-/// at that name (a directory, or a link to one: a link leads the rest of the
-/// path elsewhere, where a trace records it) makes it another answer.
 pub(crate) const DIR_ABSENT: &str = "probe-dir-absent";
 
-/// The nearest directory at or above `dir` (as [`probe_dir`] gives it) that
-/// `is_dir` says is there; `"\0"` when none is.
 pub(crate) fn nearest_dir(dir: &str, is_dir: impl Fn(&str) -> bool) -> String {
     let mut d = dir.to_owned();
     while d != "\0" && !is_dir(&d) {
@@ -1082,11 +976,6 @@ pub(crate) fn nearest_dir(dir: &str, is_dir: impl Fn(&str) -> bool) -> String {
     d
 }
 
-/// [`nearest_dir`] of the directory `dir` of the package at `root` on the file
-/// system `fs`, where a directory is one that is there under exactly that
-/// spelling ([`turborepo_trace_core::DirCache::dir_exact`]). The one function
-/// for a shard's key, a probe's state and the key dump: the three say the same
-/// thing or the dump explains nothing.
 pub(crate) fn nearest_dir_on(
     fs: &turborepo_trace_core::DirCache,
     root: &Path,
@@ -1131,44 +1020,16 @@ pub fn expand_above(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
     });
 }
 
-/// An expansion of a probe record into paths.
 pub(crate) type Expand = fn(&crate::shard::ArchivedProbeRec, &mut Vec<String>);
 
-/// The tag of [`expand_above`] in [`PRESENCE`]. Its paths count only inside the
-/// repository: probes outside it are not recorded, so a walk-up that reached
-/// the repository's root has its next level outside.
 pub(crate) const ABOVE: &str = "above-present";
 
-/// What a shard's key and a probe's state hash of a probe record: which of the
-/// paths of each expansion exist, and as what ([`presence`]), under the
-/// expansion's tag.
 pub(crate) const PRESENCE: [(&str, Expand); 3] = [
     ("probe-present", expand_probe),
     ("guard-present", expand_guards),
     (ABOVE, expand_above),
 ];
 
-/// What is at the probed path `p`: `None` for nothing, else its kind. A lookup
-/// asks more than whether a path is there (is it a file, is it a directory), so
-/// a path that was a file and is a directory now is another answer: a shard's
-/// key and a probe's state hash the kind of what is there.
-///
-/// A symbolic link that leads to nothing is another answer than no entry at
-/// all, although a lookup finds nothing at either: it follows the link and
-/// looks where the link leads, which is another place than the one it was asked
-/// for. Where it leads is not part of this state: a trace that follows the link
-/// records it as a place seen, whose state says where a place that leads
-/// nowhere would lead ([`crate::build::seen_state`]); a trace that
-/// does not records nothing of the place, and its records are the same wherever
-/// the link leads. (The probe's state carried the link's text until the place
-/// seen did; no case told the two apart after that.)
-///
-/// A link that leads to something says so too (a link to a file, to a
-/// directory): what it leads to answers "is it a file" like the file would, and
-/// a lookup that asks where a path really is (a config's `realpathSync`,
-/// [`turborepo_trace_core::fsx::realpath`]) gets another answer when a
-/// directory or a file on the way comes to be a link. Where such a link leads
-/// is the link's own record (a link that was crossed is a place seen).
 pub(crate) fn presence(
     fs: &turborepo_trace_core::DirCache,
     p: &Path,
@@ -1188,9 +1049,6 @@ pub(crate) fn presence(
     })
 }
 
-/// The parent of a package-relative (or absolute) directory: `a/b` → `a`, `a` →
-/// ``, `` → `..`, `../x` → `..`, `..` → `../..`, `/a` → `/`, `/` → stop
-/// (`"\0"`).
 fn parent_rel(d: &str) -> String {
     if d == "/" {
         return "\0".to_owned();
@@ -1255,8 +1113,6 @@ mod tests {
             .iter()
             .filter(|p| matches!(p, ProbeRec::WalkUp(_)))
             .collect();
-        // `/r/p/src`, `/r/p` and `/r` are consecutive ancestors: one record. `/` is
-        // outside the repository and dropped.
         assert_eq!(
             walk,
             [&ProbeRec::WalkUp(WalkUpRec {
@@ -1272,10 +1128,8 @@ mod tests {
             suffixes: vec!["".into(), ".ts".into(), ".tsx".into()],
         })));
         assert!(t.probes.contains(&ProbeRec::Path("src/c.json".into())));
-        // Inside an installed package: dropped.
         assert_eq!(t.probes.len(), 3);
 
-        // Expansion covers every collapsed path.
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&t.probes).unwrap();
         let arch =
             rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -1292,8 +1146,6 @@ mod tests {
         ] {
             assert!(all.iter().any(|a| a == want), "{want} in {all:?}");
         }
-        // What the walk-up was conditional on: the marker directory of each level.
-        // Other records have no guards.
         let mut guards = Vec::new();
         for p in arch.iter() {
             expand_guards(p, &mut guards);
@@ -1302,8 +1154,6 @@ mod tests {
             guards,
             ["src/node_modules", "node_modules", "../node_modules"]
         );
-        // Where the walk went on: one level above the last (here outside the
-        // repository, which the key leaves out).
         let mut above = Vec::new();
         for p in arch.iter() {
             expand_above(p, &mut above);
@@ -1366,7 +1216,6 @@ mod tests {
         assert_eq!(above("", 1), ["../node_modules/@s/n"]);
         assert_eq!(above("/x/y", 1), ["/x/node_modules/@s/n"]);
         assert_eq!(above("/x/y", 2), ["/node_modules/@s/n"]);
-        // The record ends at the filesystem root: no level above.
         assert!(above("/x/y", 3).is_empty());
     }
 
@@ -1397,7 +1246,6 @@ mod tests {
                 "../node_modules",
             ]
         );
-        // The probes themselves are unchanged by the guards.
         let mut probes = Vec::new();
         expand_probe(&arch[0], &mut probes);
         assert_eq!(probes.len(), 4);
@@ -1430,7 +1278,6 @@ mod tests {
                 }
             ]
         );
-        // Package-relative, interned in the order of their values.
         assert_eq!(t.configs, ["../tsconfig.json", "package.json"]);
     }
 
@@ -1478,8 +1325,6 @@ mod tests {
                 suffixes: vec![".js".into()],
             })]
         };
-        // Package `p`: `src` has three ancestors inside the repository (`src`, the
-        // package, the root).
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec(3)).unwrap();
         let ok =
             rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -1494,8 +1339,6 @@ mod tests {
         assert!(!walkups_ok("p", deep));
         let mut kept = vec!["kept".into()];
         expand_probe(&deep[0], &mut kept);
-        // Over the package-aware limit, but under the expansion cap: the record
-        // still expands when a caller asks. The load rejects it first.
         assert!(kept.len() > 1);
         let bad = vec![ProbeRec::WalkUp(WalkUpRec {
             dir: "src/../x".into(),

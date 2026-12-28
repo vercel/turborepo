@@ -1,4 +1,3 @@
-// Store generations and shims are qualified on Unix only.
 #![cfg(unix)]
 
 use std::{
@@ -202,8 +201,6 @@ async fn archives_install_with_resources_and_repeat_without_network() {
     let outcome = install(&store, &plans, &transport, ifneeded).await;
     assert_eq!(outcome.unwrap(), Outcome::Unchanged);
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
-    // Fresh preparation downloads and verifies again; the store keeps the
-    // identical sealed tree.
     let outcome = install(&store, &plans, &transport, Preparation::Fresh).await;
     assert_eq!(outcome.unwrap(), Outcome::Unchanged);
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
@@ -330,7 +327,6 @@ async fn removed_tools_leave_the_next_generation() {
     let current = store.current().unwrap().unwrap();
     assert_eq!(current.tools, [both[0].inventory_tool().clone()]);
     assert!(!current.bin.join("other").exists());
-    // The remaining tool was copied from the healthy generation.
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
 }
 
@@ -426,7 +422,6 @@ async fn plans_require_the_exact_locked_platform_and_shape() {
         ));
     }
 
-    // Windows artifacts install only on Windows hosts.
     let mut windows_lock = entry("1.2.3", "fixture.exe", SCRIPT.as_bytes(), "binary");
     let artifacts = windows_lock["installation"]["artifacts"]
         .as_object_mut()

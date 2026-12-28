@@ -136,7 +136,6 @@ pub fn with_decided_by(fs: &Fsx, f: impl FnOnce() -> Vec<DiscoveredTask>) -> Vec
         let (tasks, log) = fsx::with_log(f);
         if !tasks.is_empty() {
             turborepo_trace_core::record::pause(|| {
-                // Each path once (discovery asks about many twice), in the order asked.
                 let mut once: std::collections::HashSet<&Path> = std::collections::HashSet::new();
                 let dirs = log.listed.iter().map(|(d, _)| d);
                 for p in log.asked.iter().chain(dirs) {
@@ -194,10 +193,8 @@ pub struct Workspace {
     /// The host's repository configuration model.
     #[serde(skip)]
     pub model: turborepo_trace_core::repo::Model,
-    /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
-    /// Digest of the workspace's membership, built on first use.
     #[serde(skip)]
     membership: OnceLock<u128>,
 }
@@ -205,8 +202,6 @@ pub struct Workspace {
 /// Reads a `package.json` (absolute path) for [`Workspace::from_roots_with`].
 pub type ManifestReader<'a> = dyn Fn(&Path) -> Option<serde_json::Value> + Sync + 'a;
 
-/// Package indexes by directory and by name (first package in `rel` order per
-/// name).
 #[derive(Clone, Debug, Default)]
 struct PackageIndex {
     by_dir: std::collections::HashMap<PathBuf, usize>,
@@ -265,9 +260,6 @@ impl Workspace {
                 root.join(r)
             }
         };
-        // Manifests read up front, on several threads when nothing observes the reads
-        // (no recording frame, no shared dir cache: plain file reads, as on
-        // this thread).
         let manifests = match read {
             Some(read) => {
                 let threads = std::thread::available_parallelism()
@@ -340,8 +332,6 @@ impl Workspace {
         }
     }
 
-    /// A digest of the root and the workspace's packages, for caches whose
-    /// result depends on which packages the workspace contains.
     pub(crate) fn membership_key(&self) -> u128 {
         *self.membership.get_or_init(|| {
             let mut h = xxhash_rust::xxh3::Xxh3::new();
@@ -368,7 +358,6 @@ impl Workspace {
         self.index.get_or_init(|| {
             let mut ix = PackageIndex::default();
             for (i, p) in self.packages.iter().enumerate() {
-                // `package_of` takes the deepest match, ties to the last one.
                 ix.by_dir.insert(p.dir.clone(), i);
                 if let Some(n) = &p.name {
                     ix.by_name.entry(n.clone()).or_insert(i);
@@ -391,8 +380,6 @@ impl Workspace {
 
     /// The deepest package containing `path` (absolute).
     pub fn package_of(&self, path: &Path) -> Option<&Package> {
-        // Package directories are distinct, so the deepest one containing `path` is its
-        // nearest ancestor (or itself) that is a package directory.
         let ix = self.index();
         path.ancestors()
             .find_map(|a| ix.by_dir.get(a))
@@ -457,9 +444,7 @@ pub struct SourceCx<'a> {
     pub fs: &'a Fsx,
 }
 
-/// Directories one package discovery walk may enter.
 const MAX_DISCOVERY_DIRS: usize = 4_096;
-/// Files one package discovery walk may retain.
 const MAX_DISCOVERY_FILES: usize = 20_000;
 
 impl SourceCx<'_> {
@@ -490,8 +475,6 @@ impl SourceCx<'_> {
         let mut out = Vec::new();
         let mut incomplete = false;
         let root = self.fs.dir_identity(&self.workspace.root);
-        // Visit the shortest route first: a deep alias may have too little
-        // depth left to discover a project below the same directory.
         let mut queue = VecDeque::from([(self.package.dir.clone(), 0)]);
         let mut seen = HashSet::from([self.fs.dir_identity(&self.package.dir)]);
         'walk: while let Some((dir, depth)) = queue.pop_front() {
@@ -517,8 +500,6 @@ impl SourceCx<'_> {
                 {
                     continue;
                 }
-                // Ownership is lexical. A package may link to shared config in
-                // a sibling package, but discovery must stay in the checkout.
                 let identity = if is_link {
                     let Some(target) = self.fs.realpath(&path).filter(|p| p.starts_with(&root))
                     else {
@@ -615,10 +596,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v
 }
 
-/// `package.json` of each package directory (`dir_of(rel)`), in order. Read on
-/// scoped threads when the reads are unobserved (see
-/// [`Workspace::from_roots`]); otherwise on this thread through [`read_json`]
-/// (recorded, shared cache).
 fn read_manifests(
     fs: &Fsx,
     rels: &[String],

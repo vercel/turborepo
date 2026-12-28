@@ -129,8 +129,6 @@ impl Plan {
 
     pub fn report(&self) -> Vec<String> {
         if !self.1 {
-            // Keep established check/plan output unchanged when setup has no
-            // explicit repository decisions, even with --tools-only.
             return Vec::new();
         }
         self.0.iter().map(Toolchain::report).collect()
@@ -174,10 +172,8 @@ mod tests {
             (DependencyPolicy::Locked, Source::Inferred)
         );
 
-        // A repository can choose tools-only setup without the CLI flag.
         let repository = plan(r#"{"dependencies":"skip","rust":{"tools":"skip"}}"#, false);
         assert!(repository.tools_only());
-        // --tools-only overrides a locked repository policy for one invocation.
         let cli = plan(r#"{"dependencies":"locked","rust":{"tools":"skip"}}"#, true);
         assert!(cli.tools_only());
         assert_eq!(
@@ -205,7 +201,6 @@ mod tests {
             go: true,
         };
         assert_eq!(ecosystems(&all, &policy("{}")), every);
-        // A default skip applies to every toolchain; a toolchain override wins.
         let skip = policy(r#"{"tools":"skip","rust":{"tools":"managed"}}"#);
         let rust = Ecosystems {
             rust: true,
@@ -220,7 +215,6 @@ mod tests {
                 ..every
             }
         );
-        // Flags gate even managed tools, and nothing applies without setup.
         let no_cargo = FutureFlags {
             experimental_cargo_workspaces: false,
             ..all

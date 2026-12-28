@@ -40,7 +40,6 @@ impl Recognizer for Copy {
             "cpx",
             "copy",
             "install",
-            // Only `shx cp|mv|ln` (see `matches`).
             "shx",
         ]
     }
@@ -93,7 +92,6 @@ impl Recognizer for Copy {
             out.write(cx.fs, cmd.path(dest), cx.repo_root);
         }
         if prog == "mv" {
-            // Moving deletes the source: it is an output too.
             for s in &pos {
                 out.write(cx.fs, cmd.path(s), cx.repo_root);
             }
@@ -155,7 +153,6 @@ impl Recognizer for Touch {
         "touch"
     }
     fn programs(&self) -> &'static [&'static str] {
-        // `shx` only with `touch|mkdir` (see `matches`).
         &["touch", "mkdir", "mkdirp", "make-dir", "shx"]
     }
     fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
@@ -200,7 +197,6 @@ impl Recognizer for Tar {
                 let mut pos = positionals(&args);
                 if file.is_none() && !mode.starts_with('-') && mode.contains('f') && pos.len() >= 2
                 {
-                    // `tar czf out.tgz dir`
                     pos.remove(0);
                     file = Some(pos.remove(0));
                 } else if !mode.starts_with('-') && !pos.is_empty() {
@@ -273,7 +269,6 @@ impl Recognizer for Ignore {
     }
 }
 
-/// For `shx <cmd> …`: the command without `shx`, and the real program name.
 fn shx(cmd: &Command) -> (Command, String) {
     if cmd.program_name() == Some("shx") {
         let c = cmd.shifted(1);

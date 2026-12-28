@@ -549,20 +549,13 @@ fn project_affected_task_packages(
                         dependency_name: package_name,
                     })
                 }
-                TaskChangeReason::PackageDependencyChanged { package_name } => {
-                    // This seeds the owner's own tasks from a lockfile change,
-                    // not from a dependency on itself. Retain added/removed
-                    // external packages (or the conservative lockfile reason).
-                    legacy_packages
-                        .get(&PackageName::from(package_name))
-                        .cloned()
-                        .map(&convert_reason)
-                        .unwrap_or_else(|| {
-                            PackageChangeReason::AllPackagesChanged(AllPackagesChanged {
-                                empty: false,
-                            })
-                        })
-                }
+                TaskChangeReason::PackageDependencyChanged { package_name } => legacy_packages
+                    .get(&PackageName::from(package_name))
+                    .cloned()
+                    .map(&convert_reason)
+                    .unwrap_or_else(|| {
+                        PackageChangeReason::AllPackagesChanged(AllPackagesChanged { empty: false })
+                    }),
                 TaskChangeReason::GlobalFileChanged { file_path } => {
                     PackageChangeReason::DefaultGlobalFileChanged(DefaultGlobalFileChanged {
                         file_path,
@@ -571,21 +564,13 @@ fn project_affected_task_packages(
                 TaskChangeReason::GlobalDepsChanged { file_path } => {
                     PackageChangeReason::GlobalDepsChanged(GlobalDepsChanged { file_path })
                 }
-                TaskChangeReason::AllTasksChanged { .. } => {
-                    // The raw calculator uses a description for global changes.
-                    // Keep the original structured reason, even for task owners
-                    // absent from the legacy package map. With no global reason,
-                    // this is the input matcher's conservative fallback.
-                    global_reason
-                        .or(root_dependency_reason)
-                        .cloned()
-                        .map(&convert_reason)
-                        .unwrap_or_else(|| {
-                            PackageChangeReason::AllPackagesChanged(AllPackagesChanged {
-                                empty: false,
-                            })
-                        })
-                }
+                TaskChangeReason::AllTasksChanged { .. } => global_reason
+                    .or(root_dependency_reason)
+                    .cloned()
+                    .map(&convert_reason)
+                    .unwrap_or_else(|| {
+                        PackageChangeReason::AllPackagesChanged(AllPackagesChanged { empty: false })
+                    }),
             });
     }
     packages
@@ -791,9 +776,6 @@ impl RepositoryQuery {
             .future_flags
             .affected_using_task_inputs
         {
-            // Project raw affectedness, not the affectedTasks resolver's scheduled
-            // tasks: unchanged prerequisites are not affected packages. Keep the
-            // QueryRun method legacy, since the raw calculator calls it itself.
             let legacy_packages = self
                 .run
                 .calculate_affected_packages(base.clone(), head.clone())?;
@@ -868,11 +850,6 @@ impl RepositoryQuery {
                 .root_turbo_json()
                 .future_flags
                 .filter_using_tasks;
-        // A native aggregate is an alternative to running its children, not
-        // another job. When selecting a group by tag, keep just its affected
-        // children. Otherwise package fallback or dependency expansion would
-        // schedule every sibling again. Explicit requests and prerequisites
-        // of other jobs still expand the full aggregate.
         let mut omit = HashSet::new();
         if tasks.as_ref().is_none_or(Vec::is_empty)
             && let Some(predicate) = &task_filter

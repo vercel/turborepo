@@ -33,8 +33,6 @@ fn print_current_exe(current_exe: impl FnOnce() -> io::Result<PathBuf>) -> Resul
         operation: "print_current_exe",
         source,
     })?;
-    // NOTE: The Go version uses `base.UI.Output`, we should use the Rust equivalent
-    // eventually.
     turborepo_stdio::stdoutln!("{}", path.to_string_lossy());
 
     Ok(())

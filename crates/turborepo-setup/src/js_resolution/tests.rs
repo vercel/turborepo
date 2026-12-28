@@ -62,8 +62,6 @@ fn registry_routes(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
 }
 fn node_bytes(platform: Platform, version: &str) -> Vec<u8> {
     if matches!(platform, Platform::WindowsX64 | Platform::WindowsArm64) {
-        // Real empty ZIP, with a platform/version comment; metadata tests do
-        // not download/extract Node or claim Windows installation support.
         let comment = format!("{platform:?}-{version}");
         let mut zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
         zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
@@ -174,8 +172,7 @@ fn apply(
             &world.registry,
             &world.bun,
         ));
-        assert_eq!(lock_bytes(root), before); // Resolver never publishes.
-        // Only explicit response-hook drift may change this sentinel.
+        assert_eq!(lock_bytes(root), before);
         if result.is_ok() {
             assert_eq!(fs::read(root.join("package.json")).unwrap(), manifest);
         }
@@ -274,7 +271,6 @@ fn exact_range_alias_portable_cohort_and_all_native_integrities() {
         let canonical = result.lock.canonical_bytes().unwrap();
         assert_eq!(Lock::parse(&canonical).unwrap(), result.lock);
     }
-    // Identical exact dev-only alternatives are not flattened to a first entry.
     let repo = root(
         Some("24.0.0"),
         json!({"devEngines":{"packageManager":[
@@ -302,7 +298,6 @@ fn manager_only_add_remove_preserves_node_and_never_reads_index() {
         let old = Lock::new(old).unwrap();
         save(p, &old);
         write_manifest(p, json!({"packageManager":"pnpm@10.0.0"}));
-        // No Node routes: any accidental metadata refresh fails this test.
         let world = World::new(registry_routes(&pnpm_bytes()), |_| {});
         let next = apply(p, Mode::Local, false, &world).unwrap().lock;
         assert_eq!(next.tools()["node"], old.tools()["node"]);
@@ -455,8 +450,6 @@ fn fresh_source_drift_revalidation_fails_before_publication_and_next_traffic() {
     });
     rejected(p, &world, false, &PNPM_PATHS);
     assert_eq!(lock_bytes(p).unwrap(), old);
-    // Already stale captured inputs are refused by resolve itself, not merely
-    // by reconcile's outer entry check.
     fs::write(p.join(".nvmrc"), "24.0.0").unwrap();
     let snapshot = Snapshot::capture_with(p, Ecosystems::default()).unwrap();
     let world = World::new(vec![], |_| {});
@@ -535,8 +528,6 @@ fn portable_registry_validation_keeps_npm_and_pnpm_release_mappings() {
             validate_registry(&tool, &declaration).is_ok(),
             "{id}@{version}"
         );
-        // Every variant is checked, including a non-host target. npm must
-        // retain npx; pnpm must reject another release's entry points.
         let Installation::Managed { artifacts } = &mut tool.installation else {
             panic!()
         };

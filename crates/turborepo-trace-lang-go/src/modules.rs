@@ -20,6 +20,7 @@
 //! Only when an import is not provided by a listed module (older `go.mod`
 //! files), a minimal version selection over the module graph (`go.mod` files of
 //! the module cache) runs once per context, without graph pruning.
+
 #![allow(clippy::disallowed_methods)]
 
 use std::{
@@ -187,7 +188,6 @@ pub enum ReplaceScope {
     Module,
 }
 
-/// Modules and replacement directives aggregated from one workspace.
 const MAX_WORKSPACE_MODULES: usize = 4_096;
 const MAX_WORKSPACE_REPLACES: usize = 16_384;
 
@@ -215,7 +215,6 @@ pub struct Ctx {
     pub manifests: Vec<PathBuf>,
     /// The module cache.
     pub modcache: PathBuf,
-    /// The lazily computed MVS build list (fallback).
     mvs: OnceLock<HashMap<String, String>>,
 }
 
@@ -290,19 +289,10 @@ impl Ctx {
                     go_mod: Some(m.dir.join("go.mod")),
                 }
             } else {
-                // The package is the Go files of that directory, also while it is missing: a
-                // generator can write them later (a gitignored `gen/` tree). The membership
-                // makes an added file a change of the importer, and lets the graph store link
-                // the importer to the task that produces files there.
                 if fs.records() {
                     turborepo_trace_core::record::listing(&dir, "*.go");
                 }
-                PkgLoc::Missing(format!(
-                    // No directory in the message: details must not depend on where the
-                    // checkout lives (snapshots, shared reports).
-                    "package {import} is not in main module {}",
-                    m.path
-                ))
+                PkgLoc::Missing(format!("package {import} is not in main module {}", m.path))
             };
         }
         if let Some(v) = &self.vendor {
@@ -330,7 +320,6 @@ impl Ctx {
         if let Some(found) = self.locate_in(fs, import, &self.requires) {
             return found;
         }
-        // Not provided by a listed module: try the full build list.
         let mvs = self.mvs.get_or_init(|| self.build_list(fs));
         if let Some(found) = self.locate_in(fs, import, mvs) {
             return found;
@@ -339,8 +328,6 @@ impl Ctx {
         if !absent.is_empty() {
             return PkgLoc::NotDownloaded(absent);
         }
-        // Without the module cache's path: a record must not name a directory of the
-        // machine that built the graph.
         PkgLoc::Missing(format!(
             "no required module provides package {import} (or it is not in the module cache)"
         ))
@@ -373,12 +360,6 @@ impl Ctx {
         None
     }
 
-    /// The modules of `versions` that can provide `import` (their path is a
-    /// prefix of it) and whose directory is missing from the module cache,
-    /// longest path first. A module that is on disk (or replaced by a local
-    /// directory) and lacks the package does not provide it; one that was
-    /// never downloaded may. The directory lookups are recorded, so a
-    /// module cache that appears later re-resolves the import.
     fn not_downloaded(
         &self,
         fs: &DirCache,
@@ -396,8 +377,6 @@ impl Ctx {
             if local || fs.is_dir(&root) {
                 continue;
             }
-            // The identity is the one the module's files would have: after `replace M => N
-            // W`, the directory (and so the identity) is `N@W`.
             let (m, v) = match modcache_module(&self.modcache, &root.join("go.mod")) {
                 Some((_, m, v)) => (m, v),
                 None => (module.clone(), version.clone()),
@@ -407,11 +386,6 @@ impl Ctx {
         out
     }
 
-    /// Minimal version selection over the module graph, starting from the
-    /// requirements. Reads each module version's `go.mod` from the module
-    /// cache download directory (or the module directory / a local
-    /// replacement). Recording is paused: module cache contents are
-    /// immutable and keyed by the versions in the recorded `go.mod` files.
     fn build_list(&self, fs: &DirCache) -> HashMap<String, String> {
         const MAX_MODULES: usize = 20_000;
         turborepo_trace_core::record::pause(|| {
@@ -425,7 +399,7 @@ impl Ctx {
                     break;
                 }
                 if sel.get(&m) != Some(&v) {
-                    continue; // superseded by a higher version
+                    continue;
                 }
                 let Some(gm) = self.read_module_go_mod(fs, &m, &v) else {
                     continue;
@@ -558,7 +532,6 @@ fn read_sums(fs: &DirCache, paths: &[PathBuf], into: &mut GoSum) {
     }
 }
 
-/// `go 1.N[.M]` → `N`.
 fn go_minor(v: Option<&str>) -> u32 {
     v.and_then(|v| v.strip_prefix("1."))
         .and_then(|r| r.split('.').next())
@@ -668,8 +641,6 @@ pub fn work_ctx(fs: &DirCache, go_work: &Path, vendor: VendorMode, modcache: &Pa
     }
     let mut excludes = Vec::new();
     let mut sum_files = Vec::new();
-    // The `go.mod` of every workspace module: the build list is the union of their
-    // requirements, so each is an input of every file of the workspace.
     let mut mod_files = Vec::new();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     let mut parsed: HashMap<PathBuf, GoMod> = HashMap::new();
@@ -678,7 +649,6 @@ pub fn work_ctx(fs: &DirCache, go_work: &Path, vendor: VendorMode, modcache: &Pa
             break;
         }
         let dir = normalize(&root.join(u));
-        // The same directory written twice must not clone its replacements again.
         if !seen_dirs.insert(dir.clone()) {
             continue;
         }

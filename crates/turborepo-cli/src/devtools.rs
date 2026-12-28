@@ -140,7 +140,6 @@ impl ProperTaskGraphBuilder {
         opts: &Opts,
         root_config: Option<RootConfig>,
     ) -> Result<TaskGraphData, TaskGraphError> {
-        // Create turbo json loader
         let reader = TurboJsonReader::new(self.repo_root.clone()).with_root_config(root_config);
         let loader = match opts.run_opts.single_package {
             true => {
@@ -169,14 +168,11 @@ impl ProperTaskGraphBuilder {
             ),
         };
 
-        // Collect authoritative execution scopes, including aggregates.
         let workspaces: Vec<PackageName> = pkg_graph
             .package_scope_directories()
             .map(|(name, _)| name)
             .collect();
 
-        // Collect all root tasks from turbo.json AND root package.json scripts
-        // For devtools, we want to show all tasks including root tasks
         let mut root_tasks: Vec<TaskName<'static>> = loader
             .load(&PackageName::Root)
             .ok()
@@ -190,8 +186,6 @@ impl ProperTaskGraphBuilder {
             })
             .unwrap_or_default();
 
-        // Also add catalog-backed root tasks so //#script tasks appear even
-        // when not listed in turbo.json.
         if let Some(context) = pkg_graph.package_task_context(&PackageName::Root) {
             for native_task in context.native_tasks().tasks() {
                 if native_task.script().is_none() {
@@ -204,8 +198,6 @@ impl ProperTaskGraphBuilder {
             }
         }
 
-        // Build engine with all tasks
-        // We use `add_all_tasks` to get the complete task graph for visualization
         let engine_loader = EngineTurboJsonLoader::new(&loader);
         let engine = EngineBuilder::new(
             &self.repo_root,
@@ -216,26 +208,21 @@ impl ProperTaskGraphBuilder {
         .with_workspaces(workspaces)
         .with_root_tasks(root_tasks)
         .add_all_tasks()
-        .do_not_validate_engine() // Don't validate for devtools visualization
+        .do_not_validate_engine()
         .build()
         .map_err(|e| TaskGraphError::BuildError(format!("Failed to build task graph: {e}")))?;
 
-        // Convert engine to TaskGraphData
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
 
-        // Collect task nodes
         for task_node in engine.tasks() {
             match task_node {
-                EngineTaskNode::Root => {
-                    // Skip the synthetic root node in the output
-                }
+                EngineTaskNode::Root => {}
                 EngineTaskNode::Task(task_id) => {
                     let package = task_id.package().to_string();
                     let task = task_id.task().to_string();
                     let id = task_id.to_string();
 
-                    // Get display/script text from the native-task catalog.
                     let script = pkg_graph
                         .package_task_context(&PackageName::from(task_id.package()))
                         .and_then(|context| context.native_tasks().get(task_id.task()))
@@ -252,7 +239,6 @@ impl ProperTaskGraphBuilder {
             }
         }
 
-        // Collect edges from dependencies
         for task_node in engine.tasks() {
             if let EngineTaskNode::Task(task_id) = task_node
                 && let Some(deps) = engine.dependencies(task_id)
@@ -264,7 +250,6 @@ impl ProperTaskGraphBuilder {
                             target: dep_id.to_string(),
                         });
                     }
-                    // Skip edges to Root node
                 }
             }
         }

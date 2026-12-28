@@ -91,8 +91,6 @@ impl TaskSource for NpmScripts {
 /// <file>`).
 pub struct PackageManager;
 
-/// Arguments past this are not classified. The task depends on its whole
-/// package instead.
 const MAX_PM_ARGS: usize = 1024;
 
 impl Recognizer for PackageManager {
@@ -136,7 +134,6 @@ impl Recognizer for PackageManager {
         let mut dir: Option<String> = None;
         let mut rest: Vec<crate::spec::Word> = Vec::new();
         let mut args = Args::new(&cmd, 0, PM_VALUE_FLAGS);
-        // Global options before (and mixed with) the subcommand.
         while let Some(arg) = args.next_word_arg() {
             let (k, inline, current) = match arg {
                 WordArg::Pos { word, .. } => {
@@ -200,7 +197,6 @@ impl Recognizer for PackageManager {
                 (Some(n.to_string()), rest.get(1..).unwrap_or(&[]))
             }
             "workspace" if pm == "yarn" => {
-                // yarn workspace <name> [run] <script>
                 if let Some(ws) = rest.get(1) {
                     filters.push(ws.text.clone());
                 }
@@ -214,7 +210,6 @@ impl Recognizer for PackageManager {
                 )
             }
             "workspaces" if pm == "yarn" || pm == "npm" => {
-                // yarn workspaces run x / yarn workspaces foreach [opts] run x
                 recursive = true;
                 let pos = rest.iter().position(|w| w.text == "run");
                 match pos {
@@ -267,9 +262,6 @@ impl Recognizer for PackageManager {
             return bun(&cmd, "run", &texts, cx, out);
         }
         let reason = format!("{pm} run");
-        // A script that only formats in place, called with arguments that keep it that
-        // way (paths, no `--check`), and whose lifecycle hooks only format too: a
-        // dependency a producing task drops ([`crate::format`]).
         let formats = |dir: &std::path::Path| {
             let plain = extra.iter().all(|a| {
                 !crate::format::is_check_flag(&a.text) && (!a.dynamic || a.text.contains('/'))
@@ -299,7 +291,6 @@ impl Recognizer for PackageManager {
         } else if recursive {
             out.dep(TaskRef::All { name: script }, reason);
         } else if cmd.cwd != cx.package_root {
-            // `cd ../other && npm run x`
             out.dep(
                 TaskRef::Package {
                     package: cx_rel(cx, &cmd.cwd),
@@ -316,8 +307,6 @@ impl Recognizer for PackageManager {
     }
 }
 
-/// The package manager of the repository at `root`, from its lockfile (`npm` by
-/// default).
 fn package_manager_of(root: &std::path::Path) -> &'static str {
     if root.join("pnpm-lock.yaml").is_file() {
         "pnpm"
@@ -330,7 +319,6 @@ fn package_manager_of(root: &std::path::Path) -> &'static str {
     }
 }
 
-/// The repo-relative form of an absolute path.
 fn cx_rel(cx: &RecognizeCx<'_>, p: &std::path::Path) -> String {
     match p.strip_prefix(cx.repo_root) {
         Ok(r) if r.as_os_str().is_empty() => ".".into(),
@@ -418,7 +406,6 @@ fn bun(
             Recognition::Full
         }
         "run" => {
-            // `bun run file.ts` (not a script)
             let skip = cmd.argv.iter().position(|w| w.text == "run").unwrap_or(0);
             node_like(cmd, skip, cx, out)
         }
@@ -468,7 +455,6 @@ impl Recognizer for RunAll {
         }
         let mut complete = true;
         for n in names {
-            // Arguments to scripts: `build -- --watch` style "name args".
             let n = n.split_whitespace().next().unwrap_or("").to_string();
             if n.contains('*') {
                 let pat = n.replace(':', "/");
@@ -495,12 +481,8 @@ impl Recognizer for RunAll {
     }
 }
 
-/// How many concurrently recognitions may be active on this thread. Past this,
-/// or when the same command and environment are already active, recognition
-/// stops.
 const MAX_ACTIVE_CONCURRENTLY: usize = 8;
 
-/// One concurrently command being recognized.
 #[derive(Clone, PartialEq, Eq)]
 struct ActiveCommand {
     text: String,
@@ -536,7 +518,6 @@ fn active_command(cmd: &Command, cx: &RecognizeCx<'_>) -> ActiveCommand {
     }
 }
 
-/// Pops the active concurrently command when recognition returns.
 struct ActiveGuard;
 
 impl Drop for ActiveGuard {
@@ -547,8 +528,6 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// `Ok` after recording `cmd` as active. `Err` when this command and
-/// environment are already active, or the recursion budget is spent.
 fn enter_concurrently(cmd: &Command, cx: &RecognizeCx<'_>) -> Result<ActiveGuard, String> {
     let key = active_command(cmd, cx);
     let blocked = ACTIVE_CONCURRENTLY.with(|s| {
@@ -607,10 +586,6 @@ impl Recognizer for Concurrently {
             "--teardown",
             "--pad-prefix",
         ];
-        // Real invocations run a handful of commands. Beyond this many, recognizing
-        // each one (shell parse, registry dispatch, binary lookups on the
-        // filesystem) costs more than it buys: fall back to the whole package
-        // (the registry adds it for the uncertainty).
         const MAX_COMMANDS: usize = 64;
         let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
         let mut args = Args::new(cmd, 0, &[]).double_dash(DoubleDash::Word);
@@ -784,10 +759,6 @@ mod tests {
         spec::TaskSpec,
     };
 
-    /// `concurrently` reparses each argument as a command line. When an
-    /// oversized expansion left `$CMD` in an argument, the known value the
-    /// outer shell would have expanded is recovered instead of losing the
-    /// command's output.
     #[test]
     fn concurrently_recovers_a_known_command_variable() {
         let root = std::path::Path::new("/repo");

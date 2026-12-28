@@ -1,18 +1,5 @@
-//! Shared fixture.
-
 use turborepo_trace_graph::{EdgeSpec, MemGraph, RefFlags, RefKind, UncertaintyKind};
 
-/// ```text
-/// test/a.test.ts → src/a.ts → src/shared.ts → src/util.ts → node_modules/lodash/index.js (external)
-///                  src/a.ts ⇢ src/types.ts (type-only)
-/// test/b.test.ts → src/b.ts → src/shared.ts (require)
-///                  src/b.ts → src/x.ts ⇄ src/y.ts (cycle)
-/// test/c.test.ts → src/c.ts → data/config.json (fs_read), src/c.ts → ? (unresolved)
-/// test/d.test.ts → src/dyn.ts (computed_specifier)
-/// d/1.ts → d/2.ts, d/3.ts → d/4.ts (diamond)
-/// probes on src/a.ts: src/a-helper.ts, node_modules/left-pad
-/// membership on src/c.ts: locales/*.json
-/// ```
 pub(crate) fn graph() -> MemGraph {
     let mut b = MemGraph::builder();
     let ta = b.file("test/a.test.ts");

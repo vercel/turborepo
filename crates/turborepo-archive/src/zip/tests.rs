@@ -105,10 +105,8 @@ fn stored_deflate_descriptors_modes_and_cleanup() {
     assert!(unpack(zip(&entries, true, false), Zip, limits()).is_ok());
     let empty = zip(&[("pkg/bin/tool", 0, b"")], true, false);
     assert!(unpack(empty, Zip, limits()).is_ok());
-    // This payload's CRC equals the optional descriptor signature.
     let collision = zip(&[("pkg/bin/tool", 0, &[172, 10, 122, 213])], true, true);
     assert!(unpack(collision, Zip, limits()).is_ok());
-    // Unsigned data descriptor and EOCD comments are legal too.
     let mut bytes = valid(true, true);
     let at = central(&bytes);
     bytes.drain(at - 16..at - 12);
@@ -251,7 +249,6 @@ fn byte_entry_node_path_and_decompression_budgets() {
     put(&mut count, end + 8, 33, 2);
     put(&mut count, end + 10, 33, 2);
     rejected(count, Zip, limits(), LimitExceeded);
-    // Understated decoded size cannot bypass the bounded decoder.
     let mut lie = valid(true, false);
     let at = central(&lie);
     put(&mut lie, 22, 1, 4);
@@ -262,7 +259,6 @@ fn byte_entry_node_path_and_decompression_budgets() {
 #[test]
 fn malformed_encrypted_unsupported_and_inconsistent_records() {
     let bytes = valid(true, true);
-    // Every truncation must fail without panics or partial success.
     for length in 0..bytes.len() {
         assert!(unpack(bytes[..length].to_vec(), Zip, limits()).is_err());
     }
@@ -311,7 +307,6 @@ fn malformed_encrypted_unsupported_and_inconsistent_records() {
         corrupt[at] ^= 1;
         assert!(unpack(corrupt, Zip, limits()).is_err());
     }
-    // Corrupt DEFLATE bytes and payload CRC independently.
     let mut corrupt = valid(true, false);
     corrupt[42] = 0xff;
     rejected(corrupt, Zip, limits(), InvalidArchive);
@@ -341,13 +336,12 @@ fn record_coverage_and_decoder_end_are_exact() {
         let at = central(&bytes);
         let end = bytes.len() - 22;
         match case {
-            0 => put(&mut bytes, at + 58 + 42, 0, 4), // Overlap.
+            0 => put(&mut bytes, at + 58 + 42, 0, 4),
             1 => {
                 let reversed = [bytes[at + 58..end].to_vec(), bytes[at..at + 58].to_vec()].concat();
                 bytes[at..end].copy_from_slice(&reversed);
             }
             _ => {
-                // Hide a complete local record by omitting its index.
                 bytes.drain(at + 58..end);
                 let end = bytes.len() - 22;
                 put(&mut bytes, end + 8, 1, 2);
@@ -442,14 +436,12 @@ fn official_bun_1_2_central_records_may_repeat_every_extended_timestamp() {
             b"tool"
         );
     }
-    // Neither a partial time list nor an unknown flag bit is accepted.
     for central_times in [
         vec![7, 0, 0, 0, 0, 0, 0, 0, 0],
         [vec![15], vec![0; 16]].concat(),
     ] {
         rejected(bun_1_2(&central_times), Zip, limits(), InvalidArchive);
     }
-    // Local records must still list exactly the times their flags announce.
     let local = |len: u8| [vec![0x55, 0x54, len, 0, 7], vec![0; usize::from(len) - 1]].concat();
     assert!(super::extras(&local(13), false).is_ok());
     assert!(matches!(
@@ -464,7 +456,6 @@ fn unix_host_entries_ignore_dos_bit_0x4000_as_official_bun_archives_set_it() {
     let at = central(&bytes);
     put(&mut bytes, at + 38, (0o100755 << 16) | 0x4000, 4);
     assert!(unpack(bytes.clone(), Zip, limits()).is_ok());
-    // A DOS-host entry has no Unix mode, so the bit stays unsupported there.
     put(&mut bytes, at + 4, 0x0014, 2);
     put(&mut bytes, at + 38, 0x4000, 4);
     rejected(bytes, Zip, limits(), UnsupportedEntry);
@@ -476,7 +467,6 @@ fn unix_host_entries_ignore_dos_bit_0x8000_as_official_zig_archives_set_it() {
     let at = central(&bytes);
     put(&mut bytes, at + 38, (0o100755 << 16) | 0x8020, 4);
     assert!(unpack(bytes.clone(), Zip, limits()).is_ok());
-    // A DOS-host entry has no Unix mode, so the bit stays unsupported there.
     put(&mut bytes, at + 4, 0x0014, 2);
     put(&mut bytes, at + 38, 0x8020, 4);
     rejected(bytes, Zip, limits(), UnsupportedEntry);
@@ -490,7 +480,6 @@ fn dos_host_entries_ignore_the_not_content_indexed_bit_as_official_uv_zips_set_i
     put(&mut bytes, at + 4, 0x003f, 2);
     put(&mut bytes, at + 38, 0x2020, 4);
     assert!(unpack(bytes.clone(), Zip, limits()).is_ok());
-    // A reparse point beside it stays unsupported.
     put(&mut bytes, at + 38, 0x2420, 4);
     rejected(bytes, Zip, limits(), UnsupportedEntry);
 }
@@ -501,7 +490,6 @@ fn extras_are_bounded_validated_and_never_link_metadata() {
         super::extras(&[0x55, 0x54, 1, 0, 0, 0x55, 0x54, 1, 0, 0], false),
         Err(InvalidArchive)
     ));
-    // Old Info-ZIP Unix UID/GID appear only in local headers, at most once.
     let ux = |len: u8| [vec![0x55, 0x58, len, 0], vec![0; usize::from(len)]].concat();
     assert!(super::extras(&ux(12), false).is_ok());
     assert!(matches!(super::extras(&ux(12), true), Err(InvalidArchive)));
@@ -635,7 +623,6 @@ fn excluded_subtrees_skip_nonportable_zip_names() {
     assert!(artifact.root_path().join("bin/tool").is_file());
     assert!(!artifact.root_path().join("test").exists());
     rejected(bytes, Zip, limits(), UnsafePath);
-    // Skipped payloads still spend the shared decoded budget.
     let large = [0; 20_000];
     let mut entries = vec![entries[0], ("pkg/test/\u{de}a", 0o100644, &large[..])];
     let unpack = |entries: &[(&str, u32, &[u8])]| {

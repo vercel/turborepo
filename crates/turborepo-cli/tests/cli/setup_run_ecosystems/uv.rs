@@ -116,8 +116,6 @@ fn uv_setup_then_plain_run_uses_the_locked_uv_and_python_without_host_python() {
             "downloads=never",
         ],
     );
-    // turbo trusted exactly the managed uv inside the repository for its
-    // identity probes, and they selected the managed interpreter.
     let calls = journey.calls();
     for probe in ["uv --version", "uv python find", "python --version"] {
         assert!(calls.contains(probe), "{probe}: {calls}");

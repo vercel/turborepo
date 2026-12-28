@@ -86,8 +86,6 @@ pub enum Expr {
     Or(Vec<Expr>),
 }
 
-/// Nodes one expression may contain. Past this, parsing fails and the file is
-/// kept ([`HeaderConstraints::matches`]).
 const MAX_EXPR_NODES: usize = 8_192;
 
 fn and_expr(a: Expr, b: Expr) -> Expr {
@@ -161,8 +159,6 @@ impl std::fmt::Display for SyntaxError {
     }
 }
 
-/// Maximum nesting depth of a `//go:build` expression (Go uses 1000; deeper
-/// input is an error, not a stack overflow).
 const MAX_DEPTH: usize = 100;
 
 struct Parser<'a> {
@@ -400,12 +396,11 @@ fn is_go_build_line(line: &[u8]) -> bool {
 /// `parseFileHeader`), for Go, C and assembly files alike.
 pub fn header_constraints(src: &[u8]) -> HeaderConstraints {
     let mut out = HeaderConstraints::default();
-    let mut end = 0usize; // offset after the most recent blank line in the header
+    let mut end = 0usize;
     let mut in_slash_star = false;
     let mut pos = 0usize;
     let mut go_build_seen = false;
     let mut code_start = src.len();
-    // `+build` candidates with their line offsets; only those before `end` count.
     let mut plus: Vec<(usize, String)> = Vec::new();
     'lines: while pos < src.len() {
         let line_start = pos;
@@ -435,7 +430,6 @@ pub fn header_constraints(src: &[u8]) -> HeaderConstraints {
                 plus.push((line_start, String::from_utf8_lossy(args).trim().to_owned()));
             }
         }
-        // Skip comments; stop at the first code.
         let mut l = line;
         while !l.is_empty() {
             if in_slash_star {
@@ -498,7 +492,6 @@ mod tests {
         assert!(!eval("ignore", "linux/amd64"));
         assert!(eval("gc && !gccgo", "linux/amd64"));
         assert!(!eval("android", "linux/amd64"));
-        // Precedence: && binds tighter than ||.
         assert!(eval("windows && 386 || linux", "linux/amd64"));
         assert!(!eval("!(linux || darwin)", "linux/amd64"));
         let mut c = cx("linux/amd64");
@@ -554,28 +547,21 @@ mod tests {
         let h = header_constraints(b"// Copyright\n\n//go:build linux && !cgo\n\npackage x\n");
         assert_eq!(h.go_build.as_ref().unwrap().0.trim(), "linux && !cgo");
         assert!(!h.matches(&cx("linux/amd64")));
-        // After code, nothing counts.
         let h = header_constraints(b"package x\n//go:build ignore\n");
         assert!(!h.is_constrained());
-        // `+build` must be followed by a blank line before the code.
         let h = header_constraints(b"// +build linux\npackage x\n");
         assert!(h.plus_build.is_empty());
         let h = header_constraints(b"// +build linux\n// +build amd64\n\npackage x\n");
         assert_eq!(h.plus_build, ["linux", "amd64"]);
         assert!(!h.matches(&cx("linux/arm64")));
-        // `//go:build` wins over `+build`.
         let h = header_constraints(b"//go:build darwin\n// +build linux\n\npackage x\n");
         assert!(h.plus_build.is_empty());
         assert!(!h.matches(&cx("linux/amd64")));
-        // Inside a block comment it does not count.
         let h = header_constraints(b"/*\n//go:build ignore\n*/\npackage x\n");
         assert!(!h.is_constrained());
-        // Block comments are part of the header.
         let h = header_constraints(b"/* lic */\n//go:build windows\npackage x\n");
         assert!(h.go_build.is_some());
-        // `//go:buildx` is not a directive.
         assert!(!header_constraints(b"//go:buildx a\npackage x\n").is_constrained());
-        // Assembly header.
         let h = header_constraints(b"//go:build amd64 && !purego\n\n#include \"textflag.h\"\n");
         assert!(h.matches(&cx("linux/amd64")));
         assert!(!h.matches(&cx("linux/arm64")));

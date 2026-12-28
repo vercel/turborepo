@@ -42,7 +42,6 @@
 //! `futureFlags.experimentalCargoWorkspaces`.
 
 #![allow(clippy::disallowed_macros)]
-// Cargo resolution and contributor APIs return shared structured errors.
 #![allow(clippy::result_large_err)]
 
 use std::io;

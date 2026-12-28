@@ -180,7 +180,6 @@ impl ExpectedSha256 {
 pub struct ExpectedSha512([u8; 64]);
 
 impl ExpectedSha512 {
-    // Format validation is not publisher trust; callers supply a trusted pin.
     pub fn from_hex(digest: &str) -> Result<Self, Error> {
         if digest.is_empty() {
             return Err(Error::MissingSha512Digest);
@@ -194,7 +193,6 @@ impl ExpectedSha512 {
     }
 }
 
-// One streaming verification state inside the existing transport path.
 enum Verification {
     Sha256(ExpectedSha256, Sha256),
     Sha512(ExpectedSha512, Sha512, Option<ExpectedSha256>),
@@ -221,7 +219,6 @@ impl Verification {
                 if actual != expected.0 {
                     return Err(Error::Sha512DigestMismatch);
                 }
-                // Never derive/compare SHA-256 before mandatory SHA-512 matches.
                 if let Some(expected) = sha256 {
                     let actual: [u8; 32] = Sha256::digest(bytes).into();
                     if actual != expected.0 {
@@ -255,7 +252,6 @@ impl VerifiedArtifact {
         Ok(Self(bytes))
     }
 
-    // As with verify_bytes, the caller must bound local input before calling.
     pub fn verify_bytes_sha512(
         bytes: Vec<u8>,
         digest: ExpectedSha512,
@@ -267,8 +263,6 @@ impl VerifiedArtifact {
         Ok(Self(bytes))
     }
 
-    // Only verified or pinned bytes can produce this lock-ready artifact
-    // identity.
     pub fn sha256_hex(&self) -> String {
         hex::encode(Sha256::digest(&self.0))
     }
@@ -559,8 +553,6 @@ impl DownloadClient {
                 if status.is_success() {
                     break response;
                 }
-                // A retry that cannot start inside the time limit would only
-                // replace the status with a timeout, which says less.
                 let delay = delays.next().filter(|delay| {
                     transient(status)
                         && tokio::time::Instant::now()
@@ -643,12 +635,9 @@ impl DownloadClient {
             .and_then(|location| location.to_str().ok())
             .and_then(|location| from.join(location).ok())
             .ok_or(Error::RedirectRejected)?;
-        // Joined targets obey the same credential and authority rules.
         let next = parse_url(next.as_str()).map_err(|_| Error::RedirectRejected)?;
         let allowed = match &self.redirect_targets {
             RedirectTargets::Approved(origins) => origins.iter().any(|o| o.0 == next.origin()),
-            // Only a loopback fixture request starts on HTTP, and it may only
-            // stay on loopback; everything else must be HTTPS.
             RedirectTargets::Https => match payload {
                 Payload::Metadata => false,
                 Payload::Artifact => {
@@ -698,8 +687,6 @@ fn http_error(error: reqwest::Error) -> Error {
     if error.is_timeout() {
         return Error::TimedOut;
     }
-    // Classify typed errors only: no formatting/string matching of sources
-    // containing URLs, proxy credentials, certificate names, or filesystem paths.
     let mut source: Option<&(dyn StdError + 'static)> = Some(&error);
     while let Some(cause) = source {
         if matches!(

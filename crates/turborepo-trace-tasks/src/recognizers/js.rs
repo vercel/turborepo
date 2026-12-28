@@ -32,9 +32,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     ]
 }
 
-// ---------------------------------------------------------------------------------------
-// tsconfig
-
 /// A loaded tsconfig project (the `extends` chain merged).
 #[derive(Clone, Debug, Default)]
 pub struct TsProject {
@@ -89,7 +86,6 @@ fn resolve_extends(fs: &Fsx, dir: &Path, spec: &str) -> Option<PathBuf> {
         }
         return Some(p);
     }
-    // A package: walk up node_modules.
     let mut d = Some(dir);
     while let Some(x) = d {
         let base = x.join("node_modules").join(spec);
@@ -117,10 +113,6 @@ pub fn load_tsconfig(fs: &Fsx, file: &Path) -> TsProject {
     p
 }
 
-/// TypeScript 5.5's `${configDir}` template: a leading `${configDir}` stands
-/// for the directory of the tsconfig being loaded (the leaf), even when it is
-/// written in an extended base. Returns the absolute path string, or the value
-/// unchanged.
 fn expand_config_dir(s: &str, leaf_dir: &Path) -> String {
     match s.strip_prefix("${configDir}") {
         Some(rest) => {
@@ -154,7 +146,6 @@ fn load_into(fs: &Fsx, file: &Path, p: &mut TsProject, depth: usize) {
         }
         return;
     };
-    // Child values win: only set what is not set yet, then recurse into bases.
     let list = |key: &str, p: &mut TsProject| -> Option<(PathBuf, Vec<String>)> {
         let f = v.field(key)?;
         let (s, complete) = strings(&f);
@@ -203,8 +194,6 @@ fn load_into(fs: &Fsx, file: &Path, p: &mut TsProject, depth: usize) {
         if p.build_info.is_none() {
             p.build_info = path_opt("tsBuildInfoFile");
         }
-        // Inherited through `extends` like every compiler option (a shared base with
-        // `"noEmit": true` makes every app that extends it a type-check-only project).
         if p.no_emit.is_none()
             && let Some(ConfigVal::Bool(b)) = co.field("noEmit")
         {
@@ -232,68 +221,30 @@ fn load_into(fs: &Fsx, file: &Path, p: &mut TsProject, depth: usize) {
     }
 }
 
-/// Projects one `tsc -b` walks at most; beyond, the task is marked incomplete
-/// (a solution tsconfig of a big workspace can reference a hundred or more).
 const MAX_TS_PROJECTS: usize = 1024;
 
-/// Excluding globs one project keeps across its tsconfig memberships. Every
-/// include's membership repeats the excludes that reach it and both lists come
-/// from the analyzed tsconfig, so one project of N includes and N excludes asks
-/// for N² globs. A real project keeps a few hundred pairs at most.
 const MAX_TS_PROJECT_EXCLUDES: usize = 4096;
 
-/// Excluding globs one task keeps across every project it reads. A solution
-/// config may reference [`MAX_TS_PROJECTS`] projects that each extend one base
-/// of many includes and excludes, so a per-project cap alone multiplies back up
-/// to millions. This leaves room for every allowed project to keep an ordinary
-/// 64 pairs while still bounding a pathological solution.
 const MAX_TS_MEMBERSHIP_EXCLUDES: usize = 64 * MAX_TS_PROJECTS;
 
-/// What one tsconfig project contributes to a task: its inputs, and what `tsc`
-/// writes for it.
 struct TsUnit {
-    /// The project's tsconfig.
     file: PathBuf,
-    /// The config chain.
     configs: Vec<PathBuf>,
-    /// Packages providing base configs.
     packages: Vec<String>,
-    /// Unreadable parts.
     problems: Vec<String>,
-    /// Breadth past a budget ([`MAX_TS_PROJECT_EXCLUDES`],
-    /// [`MAX_TS_MEMBERSHIP_EXCLUDES`]).
     broad: Vec<String>,
-    /// `files`, and `include` entries that name a file.
     inputs: Vec<PathBuf>,
-    /// Whether the project emits JavaScript: importers of its output then run
-    /// copies of its sources. Otherwise `tsc` only reads them (a
-    /// type-check, declarations).
     emits_js: bool,
-    /// `include` (minus `exclude` and the output directories).
     memberships: Vec<Membership>,
-    /// What `tsc` emits for the project.
     outputs: Vec<Output>,
-    /// `references`.
     references: Vec<PathBuf>,
-    /// What reading the configuration observed (config reads, probes for config
-    /// bases).
     observations: turborepo_trace_core::Observations,
 }
 
-/// Declaration files below an emit directory: `x.d.ts`, `x.d.mts`, `x.d.cts`
-/// and their maps.
 const DECLARATION_PATTERNS: &[&str] = &["**/*.d.*ts", "**/*.d.*ts.map"];
 
-/// Reads the tsconfig project `file`.
-///
-/// Outputs follow what `tsc` emits. A `noEmit` project writes only its
-/// `tsBuildInfoFile`. An `emitDeclarationOnly` project writes declarations
-/// (`*.d.ts` and maps) into `outDir`, so a runtime import of `outDir/index.js`
-/// is not its product. `exact_emit: false` (emit flags on the command line
-/// override the config) keeps the whole emit directories instead.
 fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
     let (p, observations) = turborepo_trace_core::record::capture(|| load_tsconfig(fs, file));
-    // The enclosing frame (the task's) sees the same observations.
     turborepo_trace_core::record::replay(&observations);
     let cfg_dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
     let mut u = TsUnit {
@@ -319,8 +270,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
         (None, Some(_)) => None,
         (None, None) => Some((cfg_dir.clone(), vec!["**/*".to_string()])),
     };
-    // `tsc` never reads its own emit directories; keep them out of the
-    // user-exclude budget so truncation never turns emitted files into inputs.
     let mut emit_excludes: Vec<(PathBuf, String)> = Vec::new();
     if let Some(o) = &p.out_dir {
         emit_excludes.push((o.clone(), String::new()));
@@ -339,7 +288,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
             .map(|x| (cfg_dir.clone(), x.to_string()))
             .collect(),
     };
-    // A pattern written twice is one exclusion (`tsc` reads it once).
     let mut unique: std::collections::BTreeSet<_> = emit_excludes.iter().cloned().collect();
     excludes.retain(|x| unique.insert(x.clone()));
     let exclude_for_dir = |dir: &Path, ed: &Path, e: &str| -> Option<String> {
@@ -367,8 +315,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
     if let Some((d, pats)) = include {
         let mut expanded = std::collections::BTreeSet::new();
         let mut truncated = false;
-        // This project's share of the task budget, so one config cannot spend
-        // the whole task budget on its own.
         let mut added = 0;
         for pat in pats {
             let pat = if !crate::glob::is_glob(&pat) && Path::new(&pat).extension().is_none() {
@@ -376,7 +322,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
             } else {
                 pat
             };
-            // And a pattern written twice, or `src` and `src/**/*`, is one membership.
             if !expanded.insert(pat.clone()) {
                 continue;
             }
@@ -427,9 +372,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
     if !exact_emit || !p.no_emit.unwrap_or(false) {
         let declaration_only = exact_emit && p.emit_declaration_only.unwrap_or(false);
         if !declaration_only {
-            // The project emits JavaScript: whoever imports the output runs copies of these
-            // sources, so what they load at run time (their uncertainty) is the importer's.
-            // A type-check or declaration-only project only reads them.
             u.emits_js = true;
         }
         if let Some(o) = &p.out_dir {
@@ -457,8 +399,6 @@ fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit 
 }
 
 impl TsUnit {
-    /// Adds the project to `out`: configs, inputs, memberships and outputs.
-    /// With `part`, the outputs are tagged with the project's [`TaskPart`].
     fn add_to(&self, out: &mut TaskSpec, part: bool) {
         for c in &self.configs {
             out.config(c.clone());
@@ -472,8 +412,6 @@ impl TsUnit {
         for b in &self.broad {
             out.uncertain(UncertaintyKind::PatternTooBroad, b.clone());
         }
-        // The files the project names (`files`, an `include` entry such as `build.ts`):
-        // compiled like its other sources, or only read (see `emits_js`).
         if self.emits_js {
             out.inputs.extend(self.inputs.iter().cloned());
         } else {
@@ -487,8 +425,6 @@ impl TsUnit {
     }
 }
 
-/// Reads the project `file` and, with `references`, every project it references
-/// (transitively, each once, at most [`MAX_TS_PROJECTS`]) into `units`.
 #[allow(clippy::too_many_arguments)]
 fn collect_ts_projects(
     fs: &Fsx,
@@ -504,7 +440,6 @@ fn collect_ts_projects(
         return;
     }
     if seen.len() >= MAX_TS_PROJECTS {
-        // Dropping projects silently would drop their inputs: say so instead (once).
         if seen.len() == MAX_TS_PROJECTS {
             seen.push(PathBuf::new());
             out.uncertain(
@@ -541,12 +476,6 @@ pub fn add_ts_project(
     add_ts_projects(fs, &[file.to_path_buf()], references, true, None, out, seen);
 }
 
-/// [`add_ts_project`] for several projects. With `part` (`tsc -b`: the part
-/// kind and the npm package of the compiler), every project whose
-/// configuration, and that of every project it references, was read completely
-/// also becomes a [`TaskPart`] that owns the project's outputs: what `tsc -b`
-/// writes for a project depends on that project and its references only,
-/// whichever task runs it.
 fn add_ts_projects(
     fs: &Fsx,
     files: &[PathBuf],
@@ -557,17 +486,12 @@ fn add_ts_projects(
     seen: &mut Vec<PathBuf>,
 ) {
     let mut units = Vec::new();
-    // The budget is the task's, not one project's: [`MAX_TS_PROJECTS`] projects
-    // that each extend one base of many includes and excludes would otherwise
-    // multiply it, and the parts clone the memberships again.
     let mut kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
     for f in files {
         collect_ts_projects(
             fs, f, references, exact_emit, out, seen, &mut units, &mut kept,
         );
     }
-    // A project is complete when it has no problem and every project it references
-    // was read and is complete (to a fixed point: references may form cycles).
     let index: std::collections::HashMap<&Path, usize> = units
         .iter()
         .enumerate()
@@ -673,9 +597,6 @@ impl Recognizer for Tsc {
         let (memberships_before, inputs_before) = (out.memberships.len(), out.inputs.len());
         let pos = positionals(&args);
         let mut seen = Vec::new();
-        // Emit options on the command line override the configs (`tsc` option names are
-        // case-insensitive): the outputs are then not read from the configs exactly,
-        // and not a function of the project alone.
         let exact_emit = !cmd.args().any(|a| {
             let a = a.split('=').next().unwrap_or(a).to_ascii_lowercase();
             matches!(
@@ -700,8 +621,6 @@ impl Recognizer for Tsc {
                     .map(|p| tsconfig_path(cx.fs, cmd.path(p)))
                     .collect()
             };
-            // The compiler is part of what a project's outputs depend on: one part kind per
-            // compiler.
             let kind = if prog == "tsc" {
                 TS_PROJECT.to_string()
             } else {
@@ -720,7 +639,6 @@ impl Recognizer for Tsc {
                 &mut seen,
             );
         } else if !pos.is_empty() {
-            // Explicit files: tsconfig is ignored.
             for f in pos {
                 if crate::glob::is_glob(f) {
                     add_glob(cx.fs, &cmd.cwd, f, "tsc files", out);
@@ -746,8 +664,6 @@ impl Recognizer for Tsc {
         }
         if flag(&args, &["--noEmit"]) {
             out.outputs.truncate(outputs_before);
-            // A type-check, whatever the configs say about emit: the projects' sources are
-            // only read (the compiler variants that run transformer plugins aside).
             if matches!(prog, "tsc" | "tsgo" | "vue-tsc") {
                 for m in &mut out.memberships[memberships_before..] {
                     m.data = true;
@@ -757,7 +673,6 @@ impl Recognizer for Tsc {
             }
         }
         if prog == "tsc-alias" {
-            // Rewrites emitted files in place.
             cx.whole_package(out, "tsc-alias rewrites build output");
         }
         if out
@@ -771,9 +686,6 @@ impl Recognizer for Tsc {
         }
     }
 }
-
-// ---------------------------------------------------------------------------------------
-// next
 
 /// `next build|dev|start|lint|export [dir]`.
 pub struct Next;
@@ -889,7 +801,6 @@ impl Recognizer for Next {
             }
             "info" | "telemetry" => Recognition::Ignored,
             _ => {
-                // build, dev, typegen: every route file and the global inputs.
                 let fi = app.framework_inputs();
                 for proj in &fi.projects {
                     for f in &proj.global.config_files {
@@ -916,7 +827,6 @@ impl Recognizer for Next {
                 for f in &app.table.pages_special {
                     out.entry(root.join(f), EntryLang::Js);
                 }
-                // `next build` type-checks the tsconfig project.
                 let ts = root.join("tsconfig.json");
                 if cx.fs.is_file(&ts) {
                     add_ts_project(cx.fs, &ts, false, out, &mut Vec::new());
@@ -940,9 +850,6 @@ impl Recognizer for Next {
         }
     }
 }
-
-// ---------------------------------------------------------------------------------------
-// vite
 
 const VITE_CONFIGS: &[&str] = &[
     "vite.config.js",
@@ -1136,9 +1043,6 @@ pub fn html_entry(fs: &Fsx, html: &Path, root: &Path, out: &mut TaskSpec) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------------------
-// tsup, esbuild, rollup, webpack
 
 const TSUP_CONFIGS: &[&str] = &[
     "tsup.config.ts",
@@ -1354,7 +1258,6 @@ impl Recognizer for Esbuild {
                         partial = true;
                         continue;
                     }
-                    // `out=in` entry syntax.
                     let src = a.split_once('=').map_or(a, |(_, s)| s);
                     if word.glob || crate::glob::is_glob(src) {
                         add_glob(cx.fs, &cmd.cwd, src, "esbuild entry glob", out);
@@ -1447,7 +1350,6 @@ impl Recognizer for Rollup {
                         })
                     });
                     if let Some(v) = v {
-                        // `-c node:pkg` loads a package config.
                         if let Some(pkg) = v.strip_prefix("node:") {
                             out.tool("npm", pkg);
                         } else {
@@ -1675,8 +1577,6 @@ impl Recognizer for Webpack {
     }
 }
 
-/// webpack `entry`: a string, array, object of strings/arrays/`{ import }`
-/// descriptors.
 fn entry_values(v: &ConfigVal, out: &mut Vec<String>, partial: &mut bool) {
     match v {
         ConfigVal::Obj(o) => {
@@ -1699,9 +1599,6 @@ fn entry_values(v: &ConfigVal, out: &mut Vec<String>, partial: &mut bool) {
         },
     }
 }
-
-// ---------------------------------------------------------------------------------------
-// Linters and formatters
 
 const ESLINT_CONFIGS: &[&str] = &[
     "eslint.config.js",
@@ -1799,7 +1696,6 @@ impl Recognizer for Lint {
             },
         );
         if prog == "lint-staged" {
-            // Operates on the git index.
             out.uncertain(
                 UncertaintyKind::EnvDependent,
                 "lint-staged reads the git index",
@@ -1897,7 +1793,6 @@ impl Recognizer for Lint {
         }
         out.input(cmd.cwd.join("package.json"));
         let mut pos = positionals(&args);
-        // `biome check|lint|format|ci`, `markdownlint-cli2 …`, `dprint check|fmt`.
         if matches!(prog, "biome" | "dprint")
             && let Some(first) = pos.first()
             && !first.contains('.')
@@ -1913,8 +1808,6 @@ impl Recognizer for Lint {
             out.membership(cmd.cwd.clone(), "**", format!("{prog} default files"));
         }
         if lint_writes(prog, cmd) {
-            // Formatters and `--fix` rewrite the files they check in place: recorded, but
-            // never a producer (`OutputKind::InPlace`).
             let mut targets: Vec<&str> = pos
                 .iter()
                 .copied()
@@ -1952,14 +1845,10 @@ impl Recognizer for Lint {
     }
 }
 
-/// Whether a [`Lint`] tool rewrites its files: `prettier --write`, `oxfmt`
-/// without `--check`, `eslint --fix`, `biome format --write`, `dprint fmt`,
-/// `sort-package-json` without `--check`.
 fn lint_writes(prog: &str, cmd: &Command) -> bool {
     let has = |flags: &[&str]| cmd.args().any(|a| flags.contains(&a));
     match prog {
         "prettier" => has(&["--write", "-w"]),
-        // oxfmt writes unless told to check.
         "oxfmt" => !has(&["--check", "--list-different"]),
         "eslint" | "xo" | "standard" | "oxlint" | "stylelint" | "markdownlint"
         | "markdownlint-cli2" => has(&["--fix"]),
@@ -2000,12 +1889,6 @@ mod tests {
   "exclude": ["${configDir}/out", "${configDir}/node_modules"]
 }"#;
 
-    /// A shared base config can write `"outDir": "${configDir}/out"` and
-    /// exclude `${configDir}/node_modules`. Left literal, the outputs landed in
-    /// `<pkg>/node_modules/.../${configDir}/out` and the excludes never
-    /// matched, so the `**/*` membership covered `node_modules` and `out`, and
-    /// `tsc -b` became the producer of the whole package for every test
-    /// importing it.
     #[test]
     fn config_dir_template_resolves_to_the_leaf_tsconfig() {
         for (name, extends, base_path) in [
@@ -2053,7 +1936,6 @@ mod tests {
                 .iter()
                 .find(|m| m.dir == pkg)
                 .unwrap_or_else(|| panic!("{name}: {:?}", out.memberships));
-            // Sound: the sources are still inputs.
             assert_eq!(m.pattern, "**/*", "{name}");
             assert!(
                 m.exclude.contains(&"node_modules/**".to_string()),
@@ -2070,9 +1952,6 @@ mod tests {
         }
     }
 
-    /// `tsc -b` over a solution tsconfig with more than 64 references: every
-    /// project counts. (The walk used to stop silently after 64 projects,
-    /// dropping the later ones from a root `tsc -b`.)
     #[test]
     fn many_project_references_are_all_read() {
         let n = 70;
@@ -2112,12 +1991,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Every `include`'s membership repeats the excludes that reach it, and
-    /// both lists are the analyzed config's: 200 includes and 200 excludes
-    /// used to retain 40 000 excluding globs for the one project `tsc`
-    /// reads. Past the project budget the memberships keep their pattern and
-    /// drop the remaining excludes, which covers more files than `tsc` reads,
-    /// never fewer.
     #[test]
     fn include_and_exclude_expansion_is_bounded() {
         let n = 200;
@@ -2137,7 +2010,6 @@ mod tests {
             &mut out,
             &mut Vec::new(),
         );
-        // Sound: every include stays a membership, so no source is dropped.
         assert_eq!(out.memberships.len(), n);
         let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
         assert!(kept <= MAX_TS_PROJECT_EXCLUDES, "{kept} excludes");
@@ -2151,7 +2023,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `tsc` reads a repeated pattern once, so repeating one costs one entry.
     #[test]
     fn repeated_include_and_exclude_patterns_collapse() {
         let cfg = r#"{
@@ -2218,9 +2089,6 @@ mod tests {
 
     #[test]
     fn unapplied_excludes_past_cap_do_not_report_truncation() {
-        // Fill a project's cap exactly on `a/**`, then add `b/**` whose
-        // directory has none of the excludes under it: nothing is dropped, so
-        // no uncertainty.
         let excludes: Vec<String> = (0..MAX_TS_PROJECT_EXCLUDES)
             .map(|i| format!(r#""a/e{i}.ts""#))
             .collect();
@@ -2252,9 +2120,6 @@ mod tests {
 
     #[test]
     fn seeded_exclude_budget_above_cap_does_not_grow() {
-        // The task budget is seeded from memberships earlier commands already
-        // added, so it can start above the cap. The check must trip for any
-        // count past the budget, not only exactly at it.
         let second = r#"{ "include": ["src/**/*"], "exclude": ["**/*.test.ts"] }"#;
         let root = tree("seeded-cap", &[("second.json", second)]);
         let mut out = TaskSpec::default();
@@ -2285,9 +2150,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The budget is the task's, not one project's: a solution config that
-    /// references many projects which each extend one base of includes and
-    /// excludes multiplies it back up to millions of globs.
     #[test]
     fn the_exclude_budget_is_shared_by_the_tasks_projects() {
         let projects = 40;
@@ -2329,7 +2191,6 @@ mod tests {
             &mut out,
             &mut Vec::new(),
         );
-        // Every project keeps its own root, so no membership collapses another.
         assert_eq!(out.memberships.len(), projects * 64);
         let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
         assert!(
@@ -2346,9 +2207,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An ordinary solution build still fits: a hundred projects, each with
-    /// four include roots and a dozen `**` excludes, keeps 4 800 pairs, well
-    /// under the task budget, so it stays precise.
     #[test]
     fn an_ordinary_solution_build_stays_within_the_task_budget() {
         let projects = 100;

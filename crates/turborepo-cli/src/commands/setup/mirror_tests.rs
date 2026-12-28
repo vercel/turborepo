@@ -4,7 +4,6 @@ use turborepo_setup::mirror::{Mirror, Mirrors};
 
 use super::*;
 
-// Serve the standard resolution fixture beneath two mirror bases.
 fn mirrored(routes: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
     routes
         .into_iter()
@@ -55,8 +54,6 @@ fn mirrors_create_and_install_locks_with_canonical_provenance() {
     let (official, mirrored_fixture) = (fresh(), fresh());
     let u = LoopbackServer::new(routes(&official, "24.0.0", "10.0.0"), |_| {}).unwrap();
     assert_eq!(official.run(&u, LOCAL).unwrap(), 0);
-    // Native ecosystem configuration neither blocks setup nor substitutes for
-    // explicitly selected tool mirrors, even when it names different sources.
     for (path, contents) in [
         (
             mirrored_fixture.owned.home().join(".npmrc"),
@@ -87,7 +84,6 @@ fn mirrors_create_and_install_locks_with_canonical_provenance() {
     );
     assert_eq!(m.hits(), 7);
     assert!(m.requests().iter().all(|path| path.starts_with("/mirror/")));
-    // Transport locations never reach the committed lock.
     let lock = fs::read(mirrored_fixture.owned.root().join("turbo.lock")).unwrap();
     assert_eq!(
         lock,

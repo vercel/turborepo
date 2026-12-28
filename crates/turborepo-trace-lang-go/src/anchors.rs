@@ -81,15 +81,10 @@ use turborepo_trace_core::names::{Anchored, EVERYTHING_BELOW, MAX_UPS, NameKind}
 
 use crate::lex::{Kind, Tok, string_value, tokenize};
 
-/// Most source bytes followed per file.
 const MAX_BYTES: usize = 4 << 20;
-/// Most declarations, seeds and expressions followed per file.
 const MAX_STEPS: u32 = 4096;
-/// Most values of one name.
 const MAX_VALUES: usize = 8;
-/// Most entries of one file.
 const MAX_ENTRIES: usize = 64;
-/// Most passes over the file until the values of the names are stable.
 const MAX_ROUNDS: usize = 16;
 
 /// What following the location of a file found.
@@ -105,19 +100,12 @@ pub struct Followed {
     pub dirs: Vec<u32>,
 }
 
-/// A path relative to the directory of the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Loc {
-    /// Parent steps above the file's directory.
     ups: u32,
-    /// Segments below that.
     down: Vec<String>,
-    /// Something unknown follows: the path is at or below `ups` / `down`.
     open: bool,
-    /// The file itself (`down` and `ups` are its directory).
     file: bool,
-    /// Something was appended to the file itself (`file + ".bak"`, `Join(file,
-    /// name)`): not a path the follower places.
     below_file: bool,
 }
 
@@ -130,8 +118,6 @@ impl Loc {
         below_file: false,
     };
 
-    /// One parent step. For an open path the known directory is raised: with an
-    /// empty unknown part the step applies to it.
     fn up(&mut self) {
         if self.file {
             self.file = false;
@@ -140,7 +126,6 @@ impl Loc {
         }
     }
 
-    /// One more segment.
     fn seg(&mut self, s: &str) {
         match s {
             "" | "." => {}
@@ -155,15 +140,12 @@ impl Loc {
         }
     }
 
-    /// An unknown segment follows.
     fn unknown(&mut self) {
         self.below_file |= self.file;
         self.file = false;
         self.open = true;
     }
 
-    /// Unknown text is appended to the last segment (`root + "-old"`): a
-    /// sibling of it.
     fn partial(&mut self) {
         if self.file {
             self.file = false;
@@ -174,8 +156,6 @@ impl Loc {
         self.open = true;
     }
 
-    /// The literal `s` is appended as text. `sep`: the path so far ends with a
-    /// separator; returns the same for the result.
     fn text(&mut self, s: &str, sep: bool) -> bool {
         if s.is_empty() {
             return sep;
@@ -195,7 +175,6 @@ impl Loc {
         s.ends_with('/')
     }
 
-    /// The directory, relative to the file's: `""`, `../..`, `../../services`.
     fn rel(&self) -> String {
         let mut out: Vec<&str> = vec![".."; self.ups as usize];
         out.extend(self.down.iter().map(String::as_str));
@@ -203,61 +182,37 @@ impl Loc {
     }
 }
 
-/// The follower gave up: the file keeps its coarse mark.
 struct Coarse;
 
 type Step<T = ()> = Result<T, Coarse>;
 
-/// A function declaration of the file.
 struct Func<'s> {
-    /// Parameter names by position (`None`: unnamed or not a plain name) and
-    /// whether the parameter is variadic.
     params: Vec<(Option<&'s [u8]>, bool)>,
-    /// Named results.
     results: Vec<&'s [u8]>,
-    /// The braces of the body (indices of significant tokens).
     body: (usize, usize),
-    /// Names declared in the body, the parameters and the results.
     declared: HashSet<&'s [u8]>,
 }
 
-/// The callee of a call.
 enum Callee<'s> {
-    /// `name(`.
     Bare(&'s [u8]),
-    /// `recv.name(`: both names and the token of the receiver.
     Qualified(&'s [u8], &'s [u8], usize),
 }
 
-/// The `=` of a statement or an expression.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Eq {
-    /// `:=`
     Define,
-    /// `=`
     Assign,
-    /// `+=` and the like.
     Op,
-    /// `==`, `!=`, `<=`, `>=`.
     Compare,
 }
 
-/// What an expression that is one element of a comma list belongs to.
 enum Context {
-    /// An argument of the call whose `(` is at the index.
     Call(usize),
-    /// An element of a bracket that is not a call: a composite literal, an
-    /// index.
     Group,
-    /// The right side of the assignment whose `=` is at the index.
     Assign(usize, Eq),
-    /// A `return`.
     Return,
-    /// A `case`.
     Case,
-    /// A parameter list of a function literal: a declaration.
     Decl,
-    /// Anything else.
     Other,
 }
 
@@ -265,18 +220,12 @@ const NONE: usize = usize::MAX;
 
 struct Walk<'s> {
     src: &'s [u8],
-    /// The significant tokens.
     toks: Vec<Tok>,
-    /// A newline lies before the token.
     nl: Vec<bool>,
-    /// The matching bracket of each bracket.
     mate: Vec<usize>,
     funcs: Vec<Func<'s>>,
-    /// The functions (not methods) by name.
     by_name: HashMap<&'s [u8], usize>,
-    /// Per function: the located names and their values.
     vals: Vec<HashMap<&'s [u8], Vec<Loc>>>,
-    /// Entries: byte offset and directory.
     entries: Vec<(u32, String)>,
     literals: Vec<u32>,
     dirs: Vec<u32>,
@@ -315,7 +264,6 @@ fn keyword(w: &[u8]) -> bool {
     )
 }
 
-/// `strings` / `bytes` functions whose result is a truth value or a number.
 fn measures(name: &[u8]) -> bool {
     matches!(
         name,
@@ -333,7 +281,6 @@ fn measures(name: &[u8]) -> bool {
     )
 }
 
-/// `strings` / `bytes` functions that cut their first argument with the others.
 fn cuts(name: &[u8]) -> bool {
     matches!(
         name,
@@ -421,7 +368,6 @@ impl<'s> Walk<'s> {
         self.p(i, b')') || self.p(i, b']') || self.p(i, b'}')
     }
 
-    /// Whether the tokens `i` and `i + 1` touch.
     fn adjacent(&self, i: usize) -> bool {
         match (self.toks.get(i), self.toks.get(i + 1)) {
             (Some(a), Some(b)) => a.span.end == b.span.start,
@@ -429,7 +375,6 @@ impl<'s> Walk<'s> {
         }
     }
 
-    /// Whether a newline after the token `i` ends a statement.
     fn can_end(&self, i: usize) -> bool {
         self.toks.get(i).is_some_and(|t| match t.kind {
             Kind::Ident | Kind::Str | Kind::RawStr | Kind::Rune | Kind::Number => true,
@@ -438,12 +383,10 @@ impl<'s> Walk<'s> {
         })
     }
 
-    /// Whether a statement starts at the token `i`.
     fn starts(&self, i: usize) -> bool {
         i == 0 || (self.nl[i] && self.can_end(i - 1)) || self.p(i - 1, b';')
     }
 
-    /// What the `=` at `i` is.
     fn eq(&self, i: usize) -> Eq {
         if self.p(i + 1, b'=') && self.adjacent(i) {
             return Eq::Compare;
@@ -463,7 +406,6 @@ impl<'s> Walk<'s> {
         }
     }
 
-    /// The top-level elements of the bracket `open`: token ranges.
     fn elements(&self, open: usize) -> Vec<(usize, usize)> {
         turborepo_trace_core::lexkit::brackets::elements(
             &self.mate,
@@ -474,7 +416,6 @@ impl<'s> Walk<'s> {
         )
     }
 
-    /// The names of a parameter or result list.
     fn params(&self, open: usize) -> Vec<(Option<&'s [u8]>, bool)> {
         self.elements(open)
             .into_iter()
@@ -489,7 +430,6 @@ impl<'s> Walk<'s> {
             .collect()
     }
 
-    /// Charges one unit of work against the file-wide budget.
     fn charge(&mut self) -> Step {
         self.steps += 1;
         if self.steps > MAX_STEPS {
@@ -498,7 +438,6 @@ impl<'s> Walk<'s> {
         Ok(())
     }
 
-    /// The function declarations of the file.
     fn declarations(&mut self) -> Step {
         let n = self.toks.len();
         let mut i = 0;
@@ -524,7 +463,6 @@ impl<'s> Walk<'s> {
                 continue;
             };
             j += 1;
-            // Type parameters.
             if self.p(j, b'[') && self.mate[j] != NONE {
                 j = self.mate[j] + 1;
             }
@@ -547,8 +485,6 @@ impl<'s> Walk<'s> {
                 }
                 j = self.mate[j] + 1;
             }
-            // The body: the first brace that is not the one of `interface{}` / `struct{}`
-            // in the result type.
             let mut body = None;
             while j < n {
                 if self.p(j, b'{') {
@@ -563,7 +499,6 @@ impl<'s> Walk<'s> {
                     break;
                 }
                 if self.starts(j) && j > i + 1 {
-                    // A declaration without a body.
                     break;
                 }
                 if (self.p(j, b'(') || self.p(j, b'[')) && self.mate[j] != NONE {
@@ -580,7 +515,6 @@ impl<'s> Walk<'s> {
             declared.extend(params.iter().filter_map(|p| p.0));
             declared.extend(results.iter().copied());
             for k in body.0 + 1..body.1 {
-                // `a, b := …`
                 if self.p(k, b'=') && self.eq(k) == Eq::Define {
                     let mut t = k - 1;
                     while t > body.0 + 1 {
@@ -593,7 +527,6 @@ impl<'s> Walk<'s> {
                         }
                     }
                 }
-                // `var a, b …`
                 if self.word(k, b"var") {
                     let mut t = k + 1;
                     while let Some(w) = self.id(t) {
@@ -605,7 +538,6 @@ impl<'s> Walk<'s> {
                         }
                     }
                 }
-                // The parameters of a function literal.
                 if self.word(k, b"func") && self.p(k + 1, b'(') {
                     declared.extend(self.params(k + 1).iter().filter_map(|p| p.0));
                 }
@@ -625,7 +557,6 @@ impl<'s> Walk<'s> {
         Ok(())
     }
 
-    /// The name `name` of the function `f` also has the values `vals`.
     fn add(&mut self, f: usize, name: &'s [u8], vals: &[Loc]) -> Step {
         let have = self.vals[f].entry(name).or_default();
         for v in vals {
@@ -640,10 +571,6 @@ impl<'s> Walk<'s> {
         Ok(())
     }
 
-    /// Everything at or below the directory of each value is named. The file
-    /// itself is not followed further: the first parent step that whoever
-    /// gets it applies only removes the file name, which the coarse rule
-    /// knows and an entry cannot say.
     fn escape(&mut self, at: usize, vals: &[Loc]) -> Step {
         if vals.iter().any(|v| v.file || v.below_file) {
             return Err(Coarse);
@@ -668,7 +595,6 @@ impl<'s> Walk<'s> {
         Ok(())
     }
 
-    /// The callee of the call whose `(` is at `open`.
     fn callee(&self, open: usize) -> Option<Callee<'s>> {
         if open == 0 {
             return None;
@@ -684,8 +610,6 @@ impl<'s> Walk<'s> {
         Some(Callee::Bare(name))
     }
 
-    /// Whether the `(` at `open` groups an expression: it follows no name and
-    /// no bracket.
     fn grouping(&self, open: usize) -> bool {
         open == 0
             || !(self.closer(open - 1)
@@ -694,8 +618,6 @@ impl<'s> Walk<'s> {
                     .is_some_and(|w| !keyword(w) || w == b"func"))
     }
 
-    /// What the comma-list element that starts at `a` belongs to, and its
-    /// index.
     fn context(&self, a: usize) -> (Context, usize) {
         let mut k = a;
         let mut index = 0;
@@ -744,7 +666,6 @@ impl<'s> Walk<'s> {
         }
     }
 
-    /// The targets of the assignment whose `=` is at `eq`: token ranges.
     fn targets(&self, eq: usize, kind: Eq) -> Vec<(usize, usize)> {
         let end = if kind == Eq::Define { eq - 1 } else { eq };
         let mut out = Vec::new();
@@ -778,8 +699,6 @@ impl<'s> Walk<'s> {
         out
     }
 
-    /// How many elements follow the element that ends before `b` on the right
-    /// side of an assignment.
     fn elements_after(&self, b: usize) -> usize {
         let mut k = b;
         let mut count = 0;
@@ -802,8 +721,6 @@ impl<'s> Walk<'s> {
         count
     }
 
-    /// Whether the name at `i` is a target of an assignment (`root, err := …`),
-    /// and not a use. A name that is extended in place cannot be followed.
     fn target(&self, i: usize) -> Step<bool> {
         if self.p(i + 1, b'+') && self.p(i + 2, b'=') && self.adjacent(i + 1) {
             return Err(Coarse);
@@ -816,10 +733,6 @@ impl<'s> Walk<'s> {
         Ok(define || (self.p(k, b'=') && self.eq(k) == Eq::Assign))
     }
 
-    /// Whether the key at `i` (`{root: …`) is the name of a field: its braces
-    /// follow a type name that is not the value type of a map
-    /// (`harness{root: root}`, the cases of `switch x {`). A key of a map
-    /// is a value that can be read back.
     fn field_name(&self, i: usize) -> bool {
         let mut k = i;
         let open = loop {
@@ -847,13 +760,11 @@ impl<'s> Walk<'s> {
             && !(open.saturating_sub(8)..open).any(|j| self.word(j, b"map"))
     }
 
-    /// The single string literal of the tokens `[a, b)`.
     fn literal(&self, a: usize, b: usize) -> Option<(String, u32)> {
         let t = self.toks.get(a).filter(|t| b == a + 1 && t.is_string())?;
         Some((string_value(self.src, t)?.into_owned(), t.span.start))
     }
 
-    /// The `+` chain around `[a, b)`: its token range.
     fn chain(&self, a: usize, b: usize) -> (usize, usize) {
         let boundary = |k: usize| {
             self.kw(k)
@@ -910,7 +821,6 @@ impl<'s> Walk<'s> {
         (ra, rb)
     }
 
-    /// The terms of the `+` chain `[a, b)`.
     fn terms(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut start = a;
@@ -930,7 +840,6 @@ impl<'s> Walk<'s> {
         out
     }
 
-    /// Follows the use of the located name at `i` in the function `f`.
     fn occurrence(&mut self, f: usize, i: usize) -> Step {
         let Some(name) = self.id(i) else {
             return Ok(());
@@ -938,7 +847,6 @@ impl<'s> Walk<'s> {
         let Some(vals) = self.vals[f].get(name).cloned() else {
             return Ok(());
         };
-        // A field or a method of that name, a declaration, a target, a key.
         if i > 0 && (self.p(i - 1, b'.') || self.word(i - 1, b"var")) {
             return Ok(());
         }
@@ -946,7 +854,6 @@ impl<'s> Walk<'s> {
         if self.target(i)? {
             return Ok(());
         }
-        // `root string`: a parameter of a function literal, a field.
         if self.id(i + 1).is_some() && !self.nl[i + 1] {
             return Ok(());
         }
@@ -959,16 +866,13 @@ impl<'s> Walk<'s> {
         }
         let (mut a, mut b) = (i, i + 1);
         let mut vals = vals;
-        // The result of the expression is `(string, error)`.
         let mut pair = false;
         loop {
-            // Parentheses that group.
             if a > 0 && self.p(a - 1, b'(') && self.mate[a - 1] == b && self.grouping(a - 1) {
                 a -= 1;
                 b += 1;
                 continue;
             }
-            // A whole argument of a path function.
             let whole = a > 0
                 && (self.p(a - 1, b'(') || self.p(a - 1, b','))
                 && (self.p(b, b')') || self.p(b, b','));
@@ -999,13 +903,11 @@ impl<'s> Walk<'s> {
                                 }
                                 None => vals.iter_mut().for_each(Loc::unknown),
                             }
-                            // Something below the file itself: not a path.
                             if vals.iter().any(|v| v.below_file) {
                                 return Err(Coarse);
                             }
                         }
                     }
-                    // A located path below another path.
                     b"Join" => return Err(Coarse),
                     _ => break,
                 }
@@ -1014,7 +916,6 @@ impl<'s> Walk<'s> {
                 b = self.mate[open] + 1;
                 continue;
             }
-            // A `+` chain.
             let plus = |k: usize| self.p(k, b'+') && !self.p(k + 1, b'=') && !self.p(k + 1, b'+');
             if plus(b) || (a > 0 && plus(a - 1) && !(a >= 2 && self.p(a - 2, b'+'))) {
                 let (ra, rb) = self.chain(a, b);
@@ -1023,8 +924,6 @@ impl<'s> Walk<'s> {
                     return Err(Coarse);
                 };
                 if own != 0 {
-                    // Text before the located path (`"--dir=" + root`): the path is
-                    // handed on as it is.
                     return self.escape(a, &vals);
                 }
                 let mut sep = false;
@@ -1065,13 +964,10 @@ impl<'s> Walk<'s> {
         self.consume(f, a, b, &vals, pair)
     }
 
-    /// What becomes of the expression `[a, b)` with the values `vals`.
     fn consume(&mut self, f: usize, a: usize, b: usize, vals: &[Loc], pair: bool) -> Step {
-        // A selector, an index, a slice, a call.
         if self.p(b, b'.') || self.p(b, b'[') || self.p(b, b'(') {
             return Err(Coarse);
         }
-        // A comparison, on either side.
         let compared = |k: usize| {
             (self.p(k, b'=') && self.eq(k) == Eq::Compare) || self.p(k, b'<') || self.p(k, b'>')
         };
@@ -1081,7 +977,6 @@ impl<'s> Walk<'s> {
         {
             return Ok(());
         }
-        // What follows.
         let ends = b >= self.toks.len()
             || (self.nl[b] && self.can_end(b - 1))
             || self.p(b, b',')
@@ -1092,9 +987,7 @@ impl<'s> Walk<'s> {
         if !ends {
             return self.escape(a, vals);
         }
-        // What comes before.
         if self.starts(a) {
-            // An expression statement: the value is dropped.
             return Ok(());
         }
         let t = a - 1;
@@ -1120,14 +1013,12 @@ impl<'s> Walk<'s> {
         }
     }
 
-    /// The values are the argument `index` of the call whose `(` is at `open`.
     fn argument(&mut self, f: usize, open: usize, index: usize, a: usize, vals: &[Loc]) -> Step {
         match self.callee(open) {
             Some(Callee::Bare(name)) => {
                 if matches!(name, b"panic" | b"print" | b"println") {
                     return Ok(());
                 }
-                // A function of this file, unless a variable of that name hides it.
                 if !self.funcs[f].declared.contains(name)
                     && let Some(&g) = self.by_name.get(name)
                     && let Some(&(Some(param), false)) = self.funcs[g].params.get(index)
@@ -1150,13 +1041,10 @@ impl<'s> Walk<'s> {
                         return if measures(name) || (cuts(name) && index >= 1) {
                             Ok(())
                         } else {
-                            // The path is cut or rewritten.
                             Err(Coarse)
                         };
                     }
                     b"fmt" if matches!(name, b"Sprintf" | b"Sprint" | b"Sprintln") => {
-                        // Text can follow the path without a separator, unless the
-                        // format says `%s/…`.
                         let first = self.elements(open).first().copied();
                         let joined = name == b"Sprintf"
                             && index == 1
@@ -1181,8 +1069,6 @@ impl<'s> Walk<'s> {
         }
     }
 
-    /// The values are the element `index` of the right side of the assignment
-    /// at `eq`.
     #[allow(clippy::too_many_arguments)]
     fn assign(
         &mut self,
@@ -1208,7 +1094,6 @@ impl<'s> Walk<'s> {
             return Err(Coarse);
         };
         let var = x > 0 && self.word(x - 1, b"var");
-        // `var root string = …`
         let typed = var && y > x + 1 && self.id(x).is_some();
         if y == x + 1 || typed {
             let Some(name) = self.id(x) else {
@@ -1218,15 +1103,12 @@ impl<'s> Walk<'s> {
                 return Ok(());
             }
             if self.funcs[f].results.contains(&name) {
-                // A named result: the value is returned.
                 self.escape(a, vals)?;
             } else if !(kind == Eq::Define || var || self.funcs[f].declared.contains(name)) {
-                // A package variable.
                 return self.escape(a, vals);
             }
             return self.add(f, name, vals);
         }
-        // `cmd.Dir = …`
         if y == x + 3
             && self.p(x + 1, b'.')
             && self.word(x + 2, b"Dir")
@@ -1238,8 +1120,6 @@ impl<'s> Walk<'s> {
         self.escape(a, vals)
     }
 
-    /// The values are the working directory of the child process `cmd` of the
-    /// function `f`.
     fn child(&mut self, f: usize, cmd: &'s [u8], a: usize, vals: &[Loc]) -> Step {
         let body = self.funcs[f].body;
         let mut words: Vec<String> = Vec::new();
@@ -1248,7 +1128,6 @@ impl<'s> Walk<'s> {
             if self.id(i) != Some(cmd) || self.p(i - 1, b'.') {
                 continue;
             }
-            // A field or a method other than a read of `Dir`.
             if self.p(i + 1, b'.') {
                 let dir = self.word(i + 2, b"Dir");
                 if !dir || (self.p(i + 3, b'=') && self.eq(i + 3) == Eq::Assign) {
@@ -1256,7 +1135,6 @@ impl<'s> Walk<'s> {
                 }
                 return self.escape(a, vals);
             }
-            // `cmd := exec.Command(…)`, `cmd = exec.CommandContext(ctx, …)`.
             let r = if self.p(i + 1, b':') && self.p(i + 2, b'=') {
                 i + 3
             } else if self.p(i + 1, b'=') && self.eq(i + 1) == Eq::Assign {
@@ -1278,7 +1156,6 @@ impl<'s> Walk<'s> {
             for &(x, y) in self.elements(r + 3).iter().skip(usize::from(context)) {
                 match self.literal(x, y) {
                     Some((s, _)) => words.push(s),
-                    // A part of the command line that is not a literal.
                     None => return self.escape(a, vals),
                 }
             }
@@ -1286,7 +1163,6 @@ impl<'s> Walk<'s> {
         if commands == 0 || vals.iter().any(|v| v.open || v.file) {
             return self.escape(a, vals);
         }
-        // The paths of the command line are relative to the directory.
         for s in &words {
             for w in turborepo_trace_core::names::words(s) {
                 if w.starts_with('/')
@@ -1307,8 +1183,6 @@ impl<'s> Walk<'s> {
         Ok(())
     }
 
-    /// The files `runtime.Caller` reports: `_, file, _, _ := runtime.Caller(0)`
-    /// in a function binds `file`. `false`: there is none.
     fn seeds(&mut self) -> Step<bool> {
         let mut any = false;
         let mut func = 0;
@@ -1333,7 +1207,6 @@ impl<'s> Walk<'s> {
                 .get(i + 2)
                 .is_some_and(|t| t.kind == Kind::Number && t.text(self.src) == b"0");
             if !(self.p(i + 1, b'(') && zero && self.p(i + 3, b')')) {
-                // Another frame: the file of a caller.
                 return Err(Coarse);
             }
             let after = i + 4;
@@ -1351,7 +1224,6 @@ impl<'s> Walk<'s> {
             let targets = self.targets(eq, kind);
             let name = |&(x, y): &(usize, usize)| self.id(x).filter(|_| y == x + 1);
             let names: Vec<Option<&'s [u8]>> = targets.iter().map(name).collect();
-            // The program counter leads to the file as well.
             let pc = names.first().copied().flatten();
             let Some(file) = names.get(1).copied().flatten() else {
                 return Err(Coarse);
@@ -1363,7 +1235,6 @@ impl<'s> Walk<'s> {
                 continue;
             }
             if kind == Eq::Assign && !self.funcs[f].declared.contains(file) {
-                // A package variable.
                 return Err(Coarse);
             }
             self.add(f, file, &[Loc::FILE])?;
@@ -1438,9 +1309,6 @@ mod tests {
 
     use super::*;
 
-    /// The entries of the body of a test function that has the file's directory
-    /// two levels up in `root`: `(line, directory)`. Line 5 is the first
-    /// line of `body`.
     fn of(body: &str, rest: &str) -> Option<Vec<(u32, String)>> {
         let src = format!(
             "package p\nfunc TestX(t *testing.T) {{\n\t_, file, _, _ := runtime.Caller(0)\n\troot \
@@ -1466,7 +1334,6 @@ mod tests {
 
     #[test]
     fn a_root_joined_with_literal_segments_names_that_subtree() {
-        // A known path and a path with an unknown tail, read in the same function.
         assert_eq!(
             of(
                 "\tos.ReadFile(filepath.Join(root, \"configs\", \
@@ -1475,7 +1342,6 @@ mod tests {
             ),
             some(&[(5, "../../configs/app.json"), (6, "../../services")])
         );
-        // Through a variable, with a segment written as a path, and by `+`.
         assert_eq!(
             of(
                 "\tdir := filepath.Join(root, \
@@ -1489,12 +1355,10 @@ mod tests {
                 (8, "../../data")
             ])
         );
-        // Text appended without a separator is a sibling.
         assert_eq!(
             of("\tother.Load(root + \"-old\")", ""),
             some(&[(5, "../../..")])
         );
-        // A parent step after an unknown part raises what is known.
         assert_eq!(
             of(
                 "\tother.Load(filepath.Join(root, \"a\", \"b\", name, \"..\"))",
@@ -1502,7 +1366,6 @@ mod tests {
             ),
             some(&[(5, "../../a")])
         );
-        // The directory of the file, by `Dir` and by a parent step.
         assert_eq!(
             entries(
                 "package p\nfunc f() {\n\t_, file, _, _ := runtime.Caller(0)\n\tt.Logf(\"in %s\", \
@@ -1521,7 +1384,6 @@ mod tests {
                     filepath.Base(root)\n\t_ = fmt.Errorf(\"in %s\", root)\n\tabs, err := \
                     filepath.Abs(root)\n\t_, _ = abs, err";
         assert_eq!(of(body, ""), some(&[]));
-        // The target of `Rel` is a path that is handed on.
         assert_eq!(
             of("\trel, _ := filepath.Rel(other, root)\n\t_ = rel", ""),
             some(&[(5, "../..")])
@@ -1530,7 +1392,6 @@ mod tests {
 
     #[test]
     fn the_working_directory_of_a_child_process() {
-        // A literal command line: nothing is read by this process.
         assert_eq!(
             of(
                 "\tcmd := exec.Command(\"git\", \"rev-parse\", \"HEAD\")\n\tcmd.Dir = \
@@ -1539,7 +1400,6 @@ mod tests {
             ),
             some(&[])
         );
-        // Its words that are paths are relative to the directory.
         assert_eq!(
             of(
                 "\tcmd := exec.CommandContext(ctx, \"go\", \"run\", \"./cmd/gen\", \
@@ -1552,7 +1412,6 @@ mod tests {
                 (6, "../../tools/configs/a.json")
             ])
         );
-        // A part that is not a literal: the directory escapes.
         assert_eq!(
             of(
                 "\tcmd := exec.Command(\"pnpm\", \"run\", script)\n\tcmd.Dir = root\n\tcmd.Run()",
@@ -1560,7 +1419,6 @@ mod tests {
             ),
             some(&[(6, "../..")])
         );
-        // The command is handed on, its directory is read back, or it is no command.
         for body in [
             "\tcmd := exec.Command(\"make\")\n\tcmd.Dir = root\n\tstart(cmd)",
             "\tcmd := exec.Command(\"make\")\n\tcmd.Dir = root\n\tos.ReadFile(cmd.Dir)",
@@ -1584,13 +1442,10 @@ mod tests {
             of("\tload(t, filepath.Join(root, \"pkg\"), \"a.json\")", rest),
             some(&[(13, "../../pkg/testdata")])
         );
-        // The helper runs a command it is given: its parts are not literals there.
         assert_eq!(
             of("\trun(root, \"git\", \"status\")", rest),
             some(&[(18, "../..")])
         );
-        // A variadic or a missing parameter, a method, a function of another file, and
-        // a variable that hides the function.
         for body in [
             "\trun(\"x\", \"cat\", root)",
             "\th.sweep(ctx, root)",
@@ -1604,8 +1459,6 @@ mod tests {
 
     #[test]
     fn what_reaches_package_scope_escapes() {
-        // The shapes of a harness: a function that returns the root, with and without
-        // resolving links.
         let plain = "package e2e\nfunc moduleRoot() string {\n\t_, src, _, _ := \
                      runtime.Caller(0)\n\treturn filepath.Clean(filepath.Join(filepath.Dir(src), \
                      \"..\", \"..\", \"..\"))\n}\n";
@@ -1615,14 +1468,12 @@ mod tests {
                      \"..\", \"..\", \"..\"))\n\tif resolved, err := filepath.EvalSymlinks(root); \
                      err == nil {\n\t\treturn resolved\n\t}\n\treturn root\n}\n";
         assert_eq!(entries(links), some(&[(6, "../../..")]));
-        // A subdirectory is all that is returned.
         let fixtures = "package d\nfunc fixturesDir(t *testing.T) string {\n\t_, self, _, found \
                         := runtime.Caller(0)\n\tif !found {\n\t\tt.Fatal(\"caller \
                         unknown\")\n\t}\n\treturn filepath.Join(filepath.Dir(self), \"..\", \
                         \"..\", \"..\", \"..\", \"fixtures\")\n}\n";
         assert_eq!(entries(fixtures), some(&[(7, "../../../../fixtures")]));
         for (body, line) in [
-            // A struct field, a composite literal, a map, a slice, a channel.
             ("\th := &harness{repoRoot: root, n: 1}\n\t_ = h", 5),
             ("\th.repoRoot = root", 5),
             ("\tdirs := []string{root}\n\t_ = dirs", 5),
@@ -1631,7 +1482,6 @@ mod tests {
             ("\th := &harness{root: root}\n\t_ = h", 5),
             ("\tdirs = append(dirs, root)", 5),
             ("\tch <- root", 5),
-            // A package variable, the environment, another package, a closure's result.
             ("\tshared = root", 5),
             ("\tos.Setenv(\"ROOT\", root)", 5),
             ("\tos.Chdir(root)", 5),
@@ -1640,12 +1490,9 @@ mod tests {
         ] {
             assert_eq!(of(body, ""), some(&[(line, "../..")]), "{body}");
         }
-        // A named result.
         let named = "package p\nfunc root() (dir string, err error) {\n\t_, file, _, _ := \
                      runtime.Caller(0)\n\tdir = filepath.Dir(file)\n\treturn\n}\n";
         assert_eq!(entries(named), some(&[(4, "")]));
-        // Text of a format: a separator after the path keeps it, anything else may be a
-        // sibling.
         assert_eq!(
             of(
                 "\tp := fmt.Sprintf(\"%s/out/%d\", root, n)\n\tother.Load(p)",
@@ -1677,14 +1524,11 @@ mod tests {
             assert_eq!(of(body, ""), None, "{body}");
         }
         for src in [
-            // The file of a caller, a kept program counter, a call that is not bound.
             "package p\nfunc f() string {\n\t_, file, _, _ := runtime.Caller(1)\n\treturn \
              filepath.Dir(file)\n}\n",
             "package p\nfunc f() string {\n\tpc, file, _, _ := runtime.Caller(0)\n\t_ = \
              pc\n\treturn filepath.Dir(file)\n}\n",
             "package p\nfunc f() {\n\tg(runtime.Caller(0))\n}\n",
-            // The file itself is handed on: the parent step of whoever gets it only removes
-            // the file name.
             "package p\nfunc here() string {\n\t_, file, _, _ := runtime.Caller(0)\n\treturn \
              file\n}\n",
             "package p\nfunc f() {\n\t_, file, _, _ := runtime.Caller(0)\n\tother.Use(file)\n}\n",
@@ -1694,14 +1538,12 @@ mod tests {
              runtime.Caller(0)\n\tother.Use(filepath.Join(file, name))\n}\n",
             "package p\nfunc f() {\n\t_, file, _, _ := \
              runtime.Caller(0)\n\tother.Use(fmt.Sprintf(\"%s.bak\", file))\n}\n",
-            // Outside a function declaration, and a package variable.
             "package p\nvar root = func() string {\n\t_, file, _, _ := \
              runtime.Caller(0)\n\treturn filepath.Dir(file)\n}()\n",
             "package p\nvar file string\nfunc init() {\n\t_, file, _, _ = runtime.Caller(0)\n}\n",
         ] {
             assert_eq!(entries(src), None, "{src}");
         }
-        // No file is bound: there is no location.
         assert_eq!(
             entries(
                 "package p\nfunc f() int {\n\t_, _, line, _ := runtime.Caller(0)\n\treturn \
@@ -1718,36 +1560,26 @@ mod tests {
                    runtime.Caller(0)\n\tif !found {\n\t\tt.Fatal(\"caller \
                    unknown\")\n\t}\n\treturn filepath.Join(filepath.Dir(self), \"..\", \"..\", \
                    \"..\", \"..\", \"fixtures\")\n}\n";
-        // Without following: everything below the location, raised by five parent
-        // steps.
         let coarse = names_with(src.as_bytes(), false, false);
         assert_eq!((coarse.anchor, coarse.ups), (Some(7), 5));
         assert!(coarse.anchored.is_empty());
-        // The string climbs; the `Dir` is in a helper, which can run more than once,
-        // so it names its shape anywhere; the location covers where it goes from
-        // there.
         assert_eq!(
             (coarse.names[0].climbs, coarse.names[0].climbs_from_cwd),
             (true, 0)
         );
-        // With: the directory, and no parent step is left to apply to it.
         let n = names(src.as_bytes(), false);
         assert_eq!((n.anchor, n.ups), (None, 0));
-        // The location followed above its directory can be the base of a climbing
-        // string of another file of the package: the file is marked.
         assert_eq!(
             n.encode(),
             "names:0,0,0,0,0,1\n7\tfixtures\n@L\t7\t../../../../fixtures\t**"
         );
         assert!(!n.names[0].climbs);
-        // Parent steps elsewhere in the file still count, for every entry.
         let more = format!(
             "{src}func other(p string) string {{\n\treturn filepath.Join(filepath.Dir(p), \"..\", \
              \"x\")\n}}\n"
         );
         let n = names(more.as_bytes(), false);
         assert_eq!((n.anchor, n.ups, n.anchored.len()), (None, 2, 1));
-        // A file whose location cannot be followed is as before.
         let cut = "package p\nfunc f() string {\n\t_, file, _, _ := runtime.Caller(0)\n\treturn \
                    strings.TrimSuffix(filepath.Dir(file), \"/e2e\")\n}\n";
         assert_eq!(
@@ -1783,8 +1615,6 @@ mod tests {
         ] {
             let _ = follow(src.as_bytes());
         }
-        // Every prefix of a file with most of the constructs, and the same with one
-        // bracket removed.
         let src = "package p\nfunc TestX(t *testing.T) {\n\t_, file, _, _ := \
                    runtime.Caller(0)\n\troot := filepath.Clean(filepath.Join(filepath.Dir(file), \
                    \"..\", \"..\"))\n\tif resolved, err := filepath.EvalSymlinks(root); err == \
@@ -1811,8 +1641,6 @@ mod tests {
     fn many_functions_and_callers_stay_bounded_and_follow_in_order() {
         use std::fmt::Write as _;
 
-        // Within budget: callers across sparse functions (including two in one
-        // function body) map to their enclosing functions in a single pass.
         let mut sparse = String::from("package p\n");
         let _ = writeln!(
             sparse,
@@ -1848,12 +1676,10 @@ mod tests {
             ])
         );
 
-        // A caller between two functions is outside any function body.
         let between = "package p\nfunc before() {}\nvar _ = func() string {\n\t_, file, _, _ := \
                        runtime.Caller(0)\n\treturn filepath.Dir(file)\n}()\nfunc after() {}\n";
         assert_eq!(entries(between), None);
 
-        // Over the declaration and seeding budget: falls back to the coarse mark.
         let mut many = String::from("package p\n");
         for i in 0..20_000 {
             let _ = writeln!(
@@ -1866,7 +1692,6 @@ mod tests {
         assert!(n.anchor.is_some());
         assert!(n.anchored.is_empty());
 
-        // Over the byte cap: falls back before tokenizing.
         let mut huge = String::from(
             "package p\nfunc f() {\n\t_, file, _, _ := \
              runtime.Caller(0)\n\tother.Use(filepath.Dir(file))\n}\n// ",

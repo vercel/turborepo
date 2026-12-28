@@ -1,30 +1,3 @@
-//! Differential test against cargo's dep-info: for every crate
-//! cargo compiled (`target/debug/deps/*.d`,
-//! `target/debug/build/*/build_script_build-*.d`), compare the source files
-//! rustc read with our build-phase module closure from the same crate root
-//! (`mod` edges, `include*!` embeds, the build-phase workspace `Cargo.toml`;
-//! dependency crates are separate roots).
-//!
-//! Ignored by default. Build a project first, then:
-//!
-//! ```text
-//! TURBO_TRACE_DEBUG_DEPINFO_ROOT=/path/to/ripgrep [TURBO_TRACE_DEBUG_DEPINFO_TARGET=/path/to/target] \
-//!   cargo test -p turborepo-trace-lang-rust --test depinfo -- --ignored --nocapture
-//! ```
-//!
-//! Mismatches are categorized:
-//!
-//! | Category | Meaning |
-//! |---|---|
-//! | `generated` | rustc read a file below `OUT_DIR`; we report `GeneratedFile` |
-//! | `uncertain` | missing, but the crate has an uncertainty record we emitted (computed path, macro) |
-//! | `conditional` | extra file reached only through CONDITIONAL edges (unknown `cfg`: `test`, `feature`, `doc`, …) |
-//! | `changed since build` | the file is newer than the dep-info file (edited after the build) |
-//! | `uncategorized` | anything else: a bug, or a case to categorize |
-//!
-//! The test fails if any rustc-read file is missing without a category.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -37,7 +10,6 @@ use std::{
 use turborepo_trace_core::{RefFlags, RefKind, Target, Tracer, UncertaintyKind};
 use turborepo_trace_lang_rust::RustLanguage;
 
-/// One dep-info file: the crate root and every source file it lists.
 struct DepInfo {
     root: PathBuf,
     mtime: std::time::SystemTime,
@@ -147,8 +119,6 @@ fn depinfo_differential() {
         target.display()
     );
 
-    // One trace from every crate root (dependency crates included through Package
-    // edges).
     let roots: BTreeSet<PathBuf> = infos.iter().map(|d| d.root.clone()).collect();
     let roots: Vec<PathBuf> = roots.into_iter().filter(|r| r.is_file()).collect();
     let tracer = Tracer::builder()
@@ -161,7 +131,6 @@ fn depinfo_differential() {
     let trace = tracer.trace(&roots).expect("trace");
     let trace_time = t0.elapsed();
 
-    // Adjacency over module-tree edges only.
     let mut adj: HashMap<PathBuf, Vec<(PathBuf, bool)>> = HashMap::new();
     let mut uncertain_files: BTreeSet<PathBuf> = BTreeSet::new();
     for e in trace.edges() {
@@ -181,8 +150,6 @@ fn depinfo_differential() {
         {
             uncertain_files.insert(from.clone());
         }
-        // Module tree plus the workspace `Cargo.toml` (a build-phase manifest): rustc's
-        // dep-info lists it when a crate inherits `[workspace.package]` fields.
         let manifest = e.kind == RefKind::Manifest
             && e.phase == turborepo_trace_core::Phase::Build
             && &*e.spec == "workspace Cargo.toml";
@@ -197,7 +164,6 @@ fn depinfo_differential() {
                 .push((p.to_path_buf(), e.flags.contains(RefFlags::CONDITIONAL)));
         }
     }
-    // Per root: files reached, and whether only conditionally.
     let closure = |r: &Path| -> (BTreeMap<PathBuf, bool>, bool) {
         let mut seen: BTreeMap<PathBuf, bool> = BTreeMap::new();
         let mut stack = vec![(r.to_path_buf(), false)];

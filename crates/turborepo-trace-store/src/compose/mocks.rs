@@ -1,29 +1,3 @@
-//! Manual mocks that files other than tests register: an edge from the mocked
-//! module to its manual mock ([`Graph::mock_patch`]).
-//!
-//! `jest.mock('./db')` / `vi.mock('./db')` without a factory loads nothing. The
-//! runner loads the manual mock (`__mocks__/db`) when `./db` is first requested
-//! after the call (the runtime mock oracle). When a helper or a file a setup
-//! file imports makes that call, the tests that run the mock are the ones that
-//! request the module, not the ones that load the helper. A test's own call is
-//! an edge of the test; a helper's is a fact about another file, the module, so
-//! it cannot be stored with the helper's references. The framework layer leaves
-//! a marker on the registering file (`mock:manual <runner> <mock> for
-//! <module>`, an unresolved edge), and this layer turns every marker into an
-//! edge
-//!
-//! ```text
-//! <module> → <mock>      <runner>:manual_mock by:<file node>
-//! ```
-//!
-//! Whatever reaches the module then reaches the mock: changes, uncertainty and
-//! names travel as for an import. `affected` narrows it for tests: the edge
-//! counts for a test that also loads a registering file
-//! (`turborepo_trace_graph::barrel::mocks::lazy`).
-//!
-//! The layer is a function of the composed graph: [`Graph::mock_patch_cached`]
-//! keeps it in the store's cache of derived layers.
-
 use turborepo_trace_graph::{
     EdgeAttr, GraphView, NodeId, Patch, Phase, RefFlags, RefKind,
     barrel::mocks::{TAG_HAZARD, TAG_INDEX, TAG_MODULE},
@@ -32,10 +6,8 @@ use turborepo_trace_graph::{
 use super::{Graph, NONE};
 use crate::shard::kind;
 
-/// The prefix of every marker's specifier.
 const MARK: &str = "mock:";
 
-/// The marker of a manual mock a file registers.
 const MANUAL: &str = "mock:manual ";
 
 impl Graph {
@@ -90,7 +62,6 @@ impl Graph {
                 edges += 1;
             }
         }
-        // The pass was made: an absent tag means that no node has it.
         if !self.nodes.is_empty() {
             patch.tag(NodeId(0), TAG_INDEX);
         }
@@ -124,8 +95,6 @@ impl Graph {
     }
 }
 
-/// A marker whose mock and module paths are length-prefixed, so a path that
-/// contains ` for ` is not split into a different file.
 pub(crate) fn manual_marker(fw: &str, mock: &str, module: &str) -> String {
     format!(
         "mock:manual {fw} {}:{} {}:{}",
@@ -136,7 +105,6 @@ pub(crate) fn manual_marker(fw: &str, mock: &str, module: &str) -> String {
     )
 }
 
-/// The next length-prefixed component of `s` (`<len>:<bytes>`), and the rest.
 fn take_counted(s: &str) -> Option<(&str, &str)> {
     let (n, rest) = s.split_once(':')?;
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
@@ -149,12 +117,6 @@ fn take_counted(s: &str) -> Option<(&str, &str)> {
     Some((&rest[..n], &rest[n..]))
 }
 
-/// The runner, the mock and the module of a marker.
-///
-/// Length-prefixed (`mock:manual <runner> <len>:<mock> <len>:<module>`) is the
-/// form this layer writes. A legacy ` for ` label is read only when the
-/// separator occurs once. More than once is ambiguous and rejected, so the
-/// edge is not attached to a suffix path that happens to exist.
 fn parse(spec: &str) -> Option<(&str, &str, &str)> {
     let rest = spec.strip_prefix(MANUAL)?;
     let (runner, rest) = rest.split_once(' ')?;
@@ -197,7 +159,6 @@ mod tests {
             )),
             Some(("jest", "src/__mocks__/a for b.ts", "src/a for b.ts"))
         );
-        // The separator occurs twice. The suffix `b.ts` must not win.
         assert_eq!(
             parse("mock:manual jest src/__mocks__/a.ts for src/a for b.ts"),
             None

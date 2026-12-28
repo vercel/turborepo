@@ -47,7 +47,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 const WHEEL: &str = "wheel";
 const SDIST: &str = "sdist";
 
-/// Directories setuptools' flat-layout auto-discovery never treats as packages.
 const FLAT_EXCLUDE: &[&str] = &[
     "tests",
     "test",
@@ -105,7 +104,6 @@ fn parse_py_depth(s: &str, depth: usize) -> Py {
     if depth > 16 || s.is_empty() {
         return Py::Dyn(s.to_string());
     }
-    // `a + b` at the top level (lists or strings).
     let parts = split_top_plus(s);
     if parts.len() > 1 {
         let vals: Vec<Py> = parts.iter().map(|p| parse_py_depth(p, depth + 1)).collect();
@@ -131,7 +129,6 @@ fn parse_py_depth(s: &str, depth: usize) -> Py {
         }
         return Py::Dyn(s.to_string());
     }
-    // String literals, with implicit concatenation.
     if let Some((first, n)) = py_string(s) {
         let mut v = first;
         let mut rest = s[n..].trim_start();
@@ -217,7 +214,6 @@ fn parse_py_depth(s: &str, depth: usize) -> Py {
     Py::Dyn(s.to_string())
 }
 
-/// The `:` of a dict item (outside strings and brackets).
 fn dict_colon(item: &str) -> Option<usize> {
     let b = item.as_bytes();
     let mut d = 0i32;
@@ -241,7 +237,6 @@ fn dict_colon(item: &str) -> Option<usize> {
     None
 }
 
-/// Splits on top-level `+`.
 fn split_top_plus(s: &str) -> Vec<&str> {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -271,10 +266,6 @@ fn split_top_plus(s: &str) -> Vec<&str> {
     out
 }
 
-/// Module-level `NAME = <expr>` assignments of a Python file (paren-balanced,
-/// possibly spanning lines). The second value is set when the scan stopped
-/// because its budget was spent. Continuation lines advance bracket and quote
-/// state once each. The accumulated expression is not rescanned.
 fn assignments(src: &str) -> (Vec<(String, String)>, bool) {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
@@ -363,13 +354,10 @@ fn setup_kwargs_inner(src: &str) -> (Vec<(String, Py)>, bool) {
     (out, over)
 }
 
-/// Normalized import name of a project (`My-Pkg` → `my_pkg`).
 fn import_name(project: &str) -> String {
     project.to_ascii_lowercase().replace(['-', '.'], "_")
 }
 
-/// Converts a gitignore-style pattern (hatch) to globs relative to the project
-/// root.
 fn gitignore_globs(p: &str) -> Vec<String> {
     let p = p.trim();
     let anchored = p.starts_with('/');
@@ -391,27 +379,17 @@ fn gitignore_globs(p: &str) -> Vec<String> {
     }
 }
 
-/// Directories one package walk may enter. Independent of the depth cap: a
-/// diamond of directory aliases is wide, not deep.
 const MAX_PKG_DIRS: usize = 8_192;
 
-/// Package entries one discovery may record.
 const MAX_PKG_ENTRIES: usize = 8_192;
 
 struct PkgWalk {
     dirs: usize,
     truncated: bool,
-    /// Canonical directories on the active path.
     stack: Vec<PathBuf>,
-    /// Physical directories already entered.
     seen: HashSet<PathBuf>,
 }
 
-/// Packages found under `where_dir` (directories with `__init__.py`; any
-/// directory when `namespaces`), as (dotted name, dir), filtered by
-/// include/exclude patterns. The flag is set when a directory or package
-/// budget was spent. Callers then cover the tree instead of treating the
-/// partial list as complete.
 fn find_packages(
     fs: &Fsx,
     where_dir: &Path,
@@ -512,11 +490,8 @@ fn find_packages(
     (out, walk.truncated || pattern_truncated)
 }
 
-/// `find_packages` arguments: `where`, `include`, `exclude`, namespaces.
 type Find = (Vec<String>, Vec<String>, Vec<String>, bool);
 
-/// Setuptools configuration gathered from `pyproject.toml`, `setup.cfg` and
-/// `setup.py`.
 #[derive(Default)]
 struct Setuptools {
     packages: Option<Vec<String>>,
@@ -527,7 +502,6 @@ struct Setuptools {
     include_package_data: Option<bool>,
     data_files: Vec<String>,
     dynamic: Vec<String>,
-    /// A `setup.py` scan or package walk stopped early.
     incomplete: bool,
 }
 
@@ -749,9 +723,7 @@ impl Setuptools {
         }
     }
 
-    /// The directory of package `name` given `package_dir`.
     fn package_path(&self, root: &Path, name: &str) -> PathBuf {
-        // The longest `package_dir` key that is a prefix of the name.
         let mut best: Option<(&str, &str)> = None;
         for (k, v) in &self.package_dir {
             let matches = k.is_empty() || name == k || name.starts_with(&format!("{k}."));
@@ -793,7 +765,6 @@ impl Setuptools {
                 pkgs.extend(found);
             }
         } else if self.py_modules.is_empty() {
-            // Auto-discovery: src layout, else flat layout.
             let src = root.join("src");
             if fs.is_dir(&src) {
                 let (found, over) = find_packages(fs, &src, &[], &[], true);
@@ -806,11 +777,6 @@ impl Setuptools {
                     let top = n.split('.').next().unwrap_or(n);
                     !FLAT_EXCLUDE.contains(&top)
                 }));
-                // A single-module distribution. A project without a name (at the root of
-                // the checkout, whose directory name is no part of the tree) is not asked
-                // for `<name>.py`: the build backend takes the modules it finds next to the
-                // project file, so every one of them is an input, and so is one that is
-                // added.
                 let name = import_name(project);
                 if !pkgs.is_empty() {
                 } else if name.is_empty() {
@@ -931,13 +897,6 @@ pub fn manifest_in(fs: &Fsx, src: &str, root: &Path, spec: &mut TaskSpec) {
     }
 }
 
-/// Bytes of expanded include and exclude globs one packaging config may retain.
-///
-/// Each include membership used to clone the whole exclude list. A compact
-/// config of distinct patterns becomes gigabytes of copies. Patterns are
-/// deduplicated first. The exclude list is one shared allocation, copied onto
-/// a membership only while this budget holds. Past it, one membership covers
-/// the project and keeps that list once.
 const MAX_PACKAGING_BYTES: usize = 1 << 20;
 
 fn dedup_patterns(ps: &[String]) -> Vec<&str> {
@@ -961,7 +920,6 @@ fn take_bytes(budget: &mut usize, n: usize) -> bool {
     }
 }
 
-/// Expanded exclude globs, shared by every membership that still fits.
 fn expanded_excludes(exclude: &[&str], budget: &mut usize) -> (Arc<Vec<String>>, bool) {
     let mut ex = Vec::new();
     for e in exclude {
@@ -975,7 +933,6 @@ fn expanded_excludes(exclude: &[&str], budget: &mut usize) -> (Arc<Vec<String>>,
     (Arc::new(ex), false)
 }
 
-/// Adds hatch-style include/exclude patterns as memberships of `root`.
 fn gitignore_memberships(
     fs: &Fsx,
     root: &Path,
@@ -993,7 +950,6 @@ fn gitignore_memberships(
             break;
         }
         for g in gitignore_globs(i) {
-            // `name/**` for a pattern that names an existing file adds nothing.
             if let Some(f) = g.strip_suffix("/**")
                 && !crate::glob::is_glob(f)
                 && fs.is_file(&fsx::join(root, f))
@@ -1042,7 +998,6 @@ fn gitignore_memberships(
     }
 }
 
-/// A path that ships as a whole: a directory membership or a file input.
 fn add_path(fs: &Fsx, root: &Path, p: &str, reason: &str, spec: &mut TaskSpec) {
     let abs = fsx::join(root, p);
     if fs.is_dir(&abs) {
@@ -1052,8 +1007,6 @@ fn add_path(fs: &Fsx, root: &Path, p: &str, reason: &str, spec: &mut TaskSpec) {
     }
 }
 
-/// The default package of `project` under `root`: `src/<name>`, `<name>`, or
-/// the single module `<name>.py` / `src/<name>.py`.
 fn default_package(fs: &Fsx, root: &Path, project: &str) -> Option<String> {
     if project.is_empty() {
         return None;
@@ -1158,7 +1111,6 @@ fn poetry(fs: &Fsx, t: &toml::Table, root: &Path, project: &str, spec: &mut Task
                 add_glob(fs, &base, inc, WHEEL, spec);
             } else {
                 add_path(fs, &base, inc, WHEEL, spec);
-                // `include = "foo"` is also `foo.py`.
                 let m = base.join(format!("{inc}.py"));
                 if fs.is_file(&m) {
                     spec.input(m);
@@ -1220,14 +1172,6 @@ impl TaskSource for PyDist {
         &["pyproject.toml", "setup.cfg", "setup.py", "MANIFEST.in"]
     }
 
-    /// Package discovery (setuptools' auto-discovery, `find:`, the default
-    /// package of hatch, pdm and poetry) lists directories and asks which
-    /// of their entries hold an `__init__.py`: none of that is a config
-    /// file, and the task's memberships are only the packages found. What
-    /// the whole discovery asked of the tree is the task's
-    /// [`DiscoveredTask::decided_by`], so that a package that comes or goes
-    /// (also one whose files no compiled language claims) makes a store
-    /// analyze the project again.
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         crate::sources::with_decided_by(cx.fs, || self.discover_project(cx))
     }
@@ -1320,9 +1264,6 @@ impl PyDist {
                 })
             })
             .unwrap_or_else(|| {
-                // The directory's name, as the build backends fall back to it. Not for the
-                // checkout itself: what that directory is called is no part of the tree, so
-                // a project without a name at the root has no default package.
                 if cx.fs.is_checkout_dir(root) {
                     return String::new();
                 }
@@ -1330,7 +1271,6 @@ impl PyDist {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        // sdist metadata files every backend includes.
         for g in [
             "README*", "LICENSE*", "LICENCE*", "COPYING*", "NOTICE*", "AUTHORS*",
         ] {
@@ -1427,9 +1367,6 @@ impl PyDist {
                 );
             }
         }
-        // No `dist/` output: the store would link every task that lists the project
-        // root as a consumer of this one (generated-file linking), and nothing
-        // reads `dist/`.
         let rel = repo_rel(&cx.workspace.root, root);
         let mut t = DiscoveredTask::new(TaskId::other("py-dist", rel), "dist", root.clone());
         t.spec = spec;

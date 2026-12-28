@@ -82,19 +82,12 @@ pub struct DirectiveScan {
     pub truncated: bool,
 }
 
-/// Directives materialized from one file.
 pub(crate) const MAX_DIRECTIVES: usize = 512;
-/// Expanded command bytes materialized from one file.
 pub(crate) const MAX_DIRECTIVE_BYTES: usize = 256 * 1024;
-/// Directive tasks one package discovery records before stopping.
 pub(crate) const MAX_GENERATE_TASKS: usize = 1024;
-/// Expanded command bytes one package discovery records before stopping.
 pub(crate) const MAX_GENERATE_BYTES: usize = 1024 * 1024;
-/// Nested `go generate` recognitions, including the outermost.
 const MAX_GENERATE_DEPTH: usize = 8;
-/// Commands one `go generate` recognition tree dispatches.
 const MAX_GENERATE_CALLS: usize = 1024;
-/// Directories one Go package walk lists.
 const MAX_GO_WALK_DIRS: usize = 4096;
 
 /// The directives of a Go source file (a cheap byte scan: files without
@@ -576,8 +569,6 @@ pub fn local_package_dir(fs: &Fsx, cwd: &Path, repo_root: &Path, path: &str) -> 
     }
 }
 
-/// A Go package directory as an input: a Go entry (its imports count) and its
-/// `*.go` files, minus `exclude` (generated outputs in the same directory).
 fn go_package(dir: &Path, exclude: &[String], out: &mut TaskSpec) {
     out.entry(dir.to_path_buf(), EntryLang::Go);
     out.memberships.push(Membership {
@@ -590,7 +581,6 @@ fn go_package(dir: &Path, exclude: &[String], out: &mut TaskSpec) {
     });
 }
 
-/// Rel name of `p` inside `dir`, for membership excludes.
 fn rel_in(dir: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(dir)
         .ok()
@@ -635,7 +625,6 @@ pub fn go_tool_program(path: &str) -> Option<&'static str> {
     KNOWN.iter().copied().find(|k| *k == last)
 }
 
-/// Flags of `go run` that take a separate value.
 const GO_RUN_VALUE_FLAGS: &[&str] = &[
     "-tags", "-mod", "-modfile", "-C", "-exec", "-ldflags", "-gcflags", "-p", "-overlay", "-pgo",
 ];
@@ -645,7 +634,6 @@ const GO_RUN_VALUE_FLAGS: &[&str] = &[
 pub struct GoRunTool;
 
 impl GoRunTool {
-    /// The import path / tool name and its index in argv.
     fn split(cmd: &Command) -> Option<(String, usize)> {
         let mut args = cmd.args();
         match args.next()? {
@@ -701,8 +689,6 @@ impl Recognizer for GoRunTool {
         let prog = go_tool_program(&path)
             .map(str::to_string)
             .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
-        // Rewrite as `<prog> args…` (argv[0] replaced by the program, the go words
-        // dropped).
         let mut c = cmd.shifted(at);
         c.argv[0] = Word::lit(prog.clone());
         match registry().find_with(cx.fs, &c) {
@@ -719,7 +705,6 @@ impl Recognizer for GoRunTool {
     }
 }
 
-/// Output flags of ad-hoc generators run with `go run`.
 const GEN_OUTPUT_FLAGS: &[&str] = &[
     "-o",
     "--o",
@@ -748,7 +733,6 @@ const GEN_OUTPUT_FLAGS: &[&str] = &[
 pub struct GoRunGenerator;
 
 impl GoRunGenerator {
-    /// The argv index of the first generator argument and the package words.
     fn split(cmd: &Command) -> Option<(usize, Vec<String>)> {
         if cmd.args().next() != Some("run") {
             return None;
@@ -833,8 +817,6 @@ impl Recognizer for GoRunGenerator {
     }
 }
 
-/// A generator argument that names an existing file: an input (specs with their
-/// `$ref`s).
 fn gen_arg_input(fs: &Fsx, cmd: &Command, v: &str, out: &mut TaskSpec) {
     let p = cmd.path(v);
     if v.is_empty() || !fs.is_file(&p) {
@@ -897,7 +879,6 @@ impl Recognizer for GoJsonschema {
             add_spec(cx.fs, &cmd.cwd, p, &cmd.cwd, out);
         }
         for o in crate::recognizers::util::opts(&args, &["--schema-output"]) {
-            // `--schema-output=<schema id>=<file>`
             if let Some((_, f)) = o.rsplit_once('=') {
                 out.output(cmd.path(f));
             }
@@ -1039,27 +1020,26 @@ impl Recognizer for OapiCodegen {
                     {
                         output = Some(cmd.path(&o));
                     }
-                    if let Some(t) = get_path(&v, &["output-options", "user-templates"]) {
-                        // Values are file paths, URLs or inline templates.
-                        if let Ok(es) = entries(&t) {
-                            for (_, x) in es {
-                                if let Some(s) = as_str(&x)
-                                    && !s.contains('\n')
-                                    && !s.contains("{{")
-                                {
-                                    if config::is_url(&s) {
-                                        unknown(
-                                            out,
-                                            &dir,
-                                            UncertaintyKind::EnvDependent,
-                                            format!(
-                                                "oapi-codegen remote template `{}`",
-                                                crate::spec::redact_location(&s)
-                                            ),
-                                        );
-                                    } else {
-                                        out.input(cmd.path(&s));
-                                    }
+                    if let Some(t) = get_path(&v, &["output-options", "user-templates"])
+                        && let Ok(es) = entries(&t)
+                    {
+                        for (_, x) in es {
+                            if let Some(s) = as_str(&x)
+                                && !s.contains('\n')
+                                && !s.contains("{{")
+                            {
+                                if config::is_url(&s) {
+                                    unknown(
+                                        out,
+                                        &dir,
+                                        UncertaintyKind::EnvDependent,
+                                        format!(
+                                            "oapi-codegen remote template `{}`",
+                                            crate::spec::redact_location(&s)
+                                        ),
+                                    );
+                                } else {
+                                    out.input(cmd.path(&s));
                                 }
                             }
                         }
@@ -1319,7 +1299,6 @@ impl Recognizer for Gqlgen {
                 out,
             );
         }
-        // Generated files.
         let file_or_dir = |key: &str, def: Option<&str>, out: &mut TaskSpec| {
             let sec = get(&v, key);
             let layout = sec
@@ -1372,7 +1351,6 @@ impl Recognizer for Gqlgen {
         if get(&v, "resolver").is_some() {
             file_or_dir("resolver", None, out);
         }
-        // Go packages whose types are bound into the generated code.
         let mut pkgs: Vec<String> = get(&v, "autobind")
             .map(|a| str_list(&a).0)
             .unwrap_or_default();

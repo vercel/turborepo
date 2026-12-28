@@ -1,154 +1,3 @@
-//! The environment registry: paths that travel through environment variables
-//! ([`Graph::env_patch`]).
-//!
-//! `readFileSync(process.env.DATAFILE)` or `readFile(getEnv('TOKEN_PATH',
-//! DEFAULT))` name a file through the process environment. The file that reads
-//! cannot know the value: it is assigned in other files (a test's setup, the
-//! `env` object of a spawned process) or outside the repository. Every
-//! first-party file therefore carries facts ([`turborepo_trace_core::env`], a
-//! pure function of its text, stored with its extraction in its shard): its
-//! *uses* (references whose path is a template over variables and calls of
-//! imported helpers), its *assignments* (variable, evaluated value) and its
-//! *helpers* (exported functions that return environment values, as templates
-//! over their arguments). This module joins them over the composed graph:
-//!
-//! - the **registry** maps a variable to every value the repository assigns to
-//!   it;
-//! - every use is evaluated against the registry: variables are replaced by
-//!   their assigned values, helper calls by the helper's template with the
-//!   call's arguments;
-//! - the resulting paths are resolved like ordinary references, on the file
-//!   with the use:
-//!
-//! | Value | Added to the file |
-//! |---|---|
-//! | a path below the directory of the assigning file (`path.join(__dirname, 'fixtures/a.json')`) that stays in the repository | an edge to the file when it is a node, a config input when it exists without being one, a probe when it is missing; for a directory, its files and a `**` membership; for a path with unknown segments, the files the glob matches and a membership |
-//! | an absolute path (`/var/run/secrets/x/token`, `/tmp/sample.json`), a path in the temporary directory, a URL | nothing: outside the repository (an absolute path below the repository root counts as a path in it) |
-//! | a relative path (`dev/sample.json`, or `process.cwd()`-relative) | relative to the working directory of whoever runs the reader, which is not known here: every repository file whose path ends with it, and a `**/<path>` membership |
-//! | a variable followed by literal text (`${DATA_DIR}/seed.json`) | the assigned values with the text appended; and, because the variable may also be set outside the repository to any directory, every repository file whose path ends with the text |
-//! | for a module load: a file-anchored path, or `./x` relative to the place the load searches from | the module candidates (extensions, `index` files) as edges and probes; a bare specifier stays open, and so does a load whose variable the repository never assigns or declares (see below) |
-//! | for a module load: a literal path relative to the working directory (`path.resolve(process.cwd(), '../cfg/seed.config.ts')`) | the module candidates in every repository directory that holds one (at most 32 directories), and memberships for a candidate created elsewhere; a path with unknown segments stays open |
-//!
-//! A module load asked of a `require` function
-//! (`createRequire(p)(process.env.X)`) says where that function searches from
-//! ([`EnvFrom`]): the file (its own `require`, or a function made for the file
-//! or a file next to it), a known directory elsewhere, or a place that is not
-//! known. Only a relative value depends on it: it is resolved from that
-//! place, and where the place is not known it is not resolved at all (the
-//! record stays open and says so). Every other value names the same module for
-//! every `require` function.
-//!
-//! Every file that assigns one of the use's variables becomes a config input of
-//! the file with the use: editing an assignment re-runs the readers.
-//!
-//! When every alternative of a use was evaluated and resolved, its uncertainty
-//! record is dropped. It stays open when an assignment of one of its variables
-//! cannot be evaluated, when a helper is not a template, or when a value
-//! matches too many files.
-//!
-//! A record is named by its kind, line and span, and a reference has one record
-//! per origin of its unknown alternatives. Where another alternative of the
-//! reference has a record with the same key (`require(c ? getEnv('X', F) :
-//! other)`: the helper's value and the parameter are both `computed_specifier`
-//! at the same place), the key is **shared**: the dependencies are added and
-//! the records are left as they are, since dropping the key would close the
-//! alternative nothing resolved. The layer sees that from the records
-//! (one of another origin has the key); for a load asked of its callee, whose
-//! records all end with the origin `unknown`, the use says it
-//! (`EnvFact::Use::shared`). A variable read directly (`process.env.X ??
-//! other`) has a record kind of its own and shares nothing.
-//!
-//! This layer owns every read that is fed by the environment. A use it cannot
-//! resolve keeps a record that says so: `env_dependent` with origin `env` and
-//! the reason in its detail, also when the extractor recorded a call of a
-//! helper (`computed_specifier`, origin `call`). The name scan
-//! (`turborepo_trace_graph::names`) bounds computed reads by the path-like
-//! strings of the code loaded with them; a value from the environment is
-//! not such a string, so those records must not reach it. A call of a function
-//! that is not an environment helper is not this layer's: it stays a computed
-//! read, and so does a record that stands for such a call next to a helper's
-//! (`read(c ? getEnv('X', F) : pick())`: one record of origin `call` for both),
-//! since the other function's value is not the environment's ([`env_fed`]).
-//!
-//! # Values set outside the repository
-//!
-//! A variable can also be set by something the repository does not contain: a
-//! CI setting, a deploy system, a developer's shell. The repository has no file
-//! whose change alters such a value, so it adds no dependency *on an
-//! assignment*. What the value names is the question:
-//!
-//! - A path outside the repository (a mounted secret, a temporary file) is no
-//!   dependency.
-//! - A path inside the repository is a dependency the repository does not
-//!   declare. For a template with literal text the registry still covers it:
-//!   whatever directory the variable names, the file read ends with the literal
-//!   text, and all such repository files are dependencies. For a use that is
-//!   the bare variable nothing bounds it. Without an assignment or declaration,
-//!   keep that reader open. A declaration supplies the paths instead:
-//!
-//!   ```toml
-//!   [[env]]
-//!   name = "FIXTURE_FILE"
-//!   values = ["fixtures/sample.json"] # repository-relative; globs allowed
-//!   ```
-//!
-//! A module load is different from a read: the variable names code. When the
-//! repository assigns it (a test, a setup file) or declares it, those values
-//! are the loads. When nothing in the repository gives it a value, nothing
-//! bounds what runs, and the record stays open; `[[env]]` with the modules (or
-//! with `values = []`: nothing in the repository) closes it.
-//!
-//! A few variables have a meaning by convention: `GITHUB_WORKSPACE` is the
-//! repository root; `HOME`, `USERPROFILE`, `PATH`, `APPDATA`, `LOCALAPPDATA`
-//! and the `XDG_*` directories are outside the repository unless the repository
-//! assigns them.
-//!
-//! # Soundness
-//!
-//! A dropped record is sound under these assumptions:
-//!
-//! 1. *Names are literal where values are given.* The repository gives a
-//!    variable a value only in a form the extractor records with the variable's
-//!    literal name (see `turborepo_trace_lang_js::flow::env`: member writes,
-//!    object keys, name-and-value calls, `NAME=value` in command-line text). A
-//!    name computed at runtime (`process.env[prefix + '_PATH'] = v`) or a value
-//!    given far from the name (parallel arrays) is not seen.
-//! 2. *First-party JS / TS and task command lines.* Assignments are read from
-//!    JS / TS files and from the command lines of the graph's tasks (`X=value
-//!    cmd` in a package.json script: relative to the package, with the
-//!    package.json as the readers' input). Not read: `.env` files, YAML
-//!    (workflow `env:`, docker-compose, Kubernetes manifests), shell scripts,
-//!    Dockerfiles, other languages. On the two repositories this was sized on,
-//!    none of the 174 such assignments of a variable that is read as a path
-//!    names a repository path (they are mounted secrets, absolute paths and
-//!    plain words). Declare what they set to repository paths with `[[env]]`.
-//! 3. Where a variable has assignments, those cover its repository paths. A
-//!    broad suffix under an externally supplied directory (`${DIR}/${id}.json`)
-//!    is still assumed external.
-//! 4. The join is global and flow-insensitive: a reader depends on every value
-//!    any file assigns to the variable, whichever process runs it. That
-//!    over-approximates and never drops a value.
-//!
-//! # Invalidation
-//!
-//! Facts live in the shard of their file and are re-extracted exactly when the
-//! file's content changes (the shard key). The registry and the resolution are
-//! not stored: they are recomputed from the composed graph whenever a graph is
-//! opened, like the per-test working directories ([`Graph::cwd_patch`]). An
-//! assignment added, changed or removed anywhere therefore changes every
-//! reader's edges on the next open, with nothing to invalidate by hand. Paths
-//! are checked against the snapshot's walked-file list and the graph's nodes,
-//! never against the file system.
-//!
-//! Recomputing costs tens of milliseconds on a large repository, so the result
-//! is kept in the store's cache of derived layers, keyed by the manifest and
-//! the declared values ([`Graph::env_patch_cached`]): an unchanged repository
-//! reads it back.
-//!
-//! `TURBO_TRACE_DEBUG_ENV=0` (at build and at query time) turns the mechanism
-//! off. `TURBO_TRACE_DEBUG_ENV_REPORT=<file>` writes what every use resolved
-//! to, as JSON lines.
-
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -168,20 +17,10 @@ use super::{
 };
 use crate::shard::kind;
 
-/// Maximum alternatives of one evaluated value.
 const MAX_VALUES: usize = 64;
-/// Maximum nesting of helper calls and variable references.
 const MAX_DEPTH: u32 = 8;
-/// Maximum evaluation steps of one use: a memoized variable keeps a chain of
-/// assignments shared by many files linear, and a shape no memoized variable
-/// covers (calls of helpers nested in helpers) gives up here, with the use's
-/// record kept, instead of spending more CPU on one file read.
 const MAX_STEPS: usize = 500_000;
-/// Maximum expressions the recovery pass of one use visits. Recovery follows
-/// helper summaries without evaluating them; repeated invocations are
-/// memoized, and this bounds the rest.
 const MAX_RECOVERY_STEPS: usize = 500_000;
-/// Stands for unknown text in an assembled path.
 const WILD: char = '\u{0}';
 
 /// A value declared for a variable in `turbotrace.toml` (`[[env]]`): something
@@ -237,29 +76,21 @@ pub struct EnvStats {
     pub edges: usize,
 }
 
-/// One assignment of a variable.
 struct SetSite {
     node: u32,
     candidate: bool,
     line: u32,
     value: EnvValue,
-    /// Byte span of the assigned expression, when the extractor could not
-    /// evaluate it.
     at: Option<[u32; 2]>,
 }
 
-/// The assignment facts of the graph by variable, decoded on first use: a
-/// repository has many assignments (every upper-case object key) and few
-/// variables that are read as paths.
 #[derive(Default)]
 struct SetIndex<'g> {
-    /// Variable to `(node, serialized fact)`.
     raw: HashMap<&'g str, Vec<(u32, &'g str)>>,
     decoded: RefCell<HashMap<String, Rc<Vec<SetSite>>>>,
 }
 
 impl SetIndex<'_> {
-    /// The assignments of `name`.
     fn get(&self, name: &str) -> Option<Rc<Vec<SetSite>>> {
         if let Some(v) = self.decoded.borrow().get(name) {
             return Some(v.clone());
@@ -296,8 +127,6 @@ impl SetIndex<'_> {
     }
 }
 
-/// The walked files by file name, built on first use (for paths relative to an
-/// unknown working directory).
 #[derive(Default)]
 struct NameIndex<'w> {
     by_name: std::cell::OnceCell<HashMap<&'w str, Vec<u32>>>,
@@ -316,14 +145,12 @@ impl<'w> NameIndex<'w> {
     }
 }
 
-/// The variable of a serialized assignment fact, without decoding it.
 fn set_name(fact: &str) -> Option<&str> {
     let rest = fact.strip_prefix("env:{\"set\":{\"name\":\"")?;
     let name = &rest[..rest.find('"')?];
     (!name.contains('\\')).then_some(name)
 }
 
-/// One use.
 struct UseSite<'g> {
     node: u32,
     span: [u32; 2],
@@ -331,49 +158,31 @@ struct UseSite<'g> {
     kind: RefKind,
     origin: u8,
     value: &'g EnvValue,
-    /// Where a module load of the use searches from.
     from: &'g EnvFrom,
-    /// Its record stands for other alternatives too: the records are left
-    /// alone.
     shared: bool,
 }
 
-/// The facts of the graph: uses and helpers decoded, assignments indexed by
-/// variable.
 #[derive(Default)]
 struct Facts<'g> {
-    /// Per fact file: node and its use and helper facts.
     files: Vec<(u32, Vec<EnvFact>)>,
     sets: SetIndex<'g>,
 }
 
-/// The anchor of an evaluated value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CBase {
-    /// Plain text: absolute, or relative to the reader's working directory.
     Str,
-    /// Relative to the working directory.
     Cwd,
-    /// Relative to this repository directory.
     Dir(String),
 }
 
-/// An evaluated alternative: an anchor and text, where [`WILD`] stands for
-/// unknown text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Conc {
     base: CBase,
     text: String,
-    /// The path consists solely of this externally supplied variable.
     bare: Option<Box<str>>,
-    /// The text starts with a variable that only something outside the
-    /// repository sets (not one whose assignment in the repository could
-    /// not be evaluated).
     ext_head: bool,
 }
 
-/// Where a term is evaluated: the file its text is in, the calls its parts
-/// refer to, and for a helper's template the call being expanded.
 #[derive(Clone, Copy)]
 struct Cx<'a> {
     node: u32,
@@ -381,14 +190,11 @@ struct Cx<'a> {
     bind: Option<&'a Bind<'a>>,
 }
 
-/// The call whose helper template is evaluated, in the caller's context.
 struct Bind<'a> {
     call: &'a EnvCall,
     cx: Cx<'a>,
 }
 
-/// The call whose helper summary is being followed while collecting variable
-/// names, with the context its arguments were written in.
 #[derive(Clone, Copy)]
 struct NameFrame<'a> {
     call: &'a EnvCall,
@@ -396,9 +202,6 @@ struct NameFrame<'a> {
     node: u32,
 }
 
-/// What the recovery pass of one use has collected: the variable names it has
-/// seen (each once), the helper invocations it has already expanded, and its
-/// step budget.
 #[derive(Default)]
 struct Recovery {
     names: Vec<String>,
@@ -420,12 +223,9 @@ impl Recovery {
     }
 }
 
-/// What a variable means by convention when the repository does not assign it.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Known {
-    /// Outside the repository.
     Outside,
-    /// The repository root.
     Root,
 }
 
@@ -444,27 +244,18 @@ fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-/// An assignment in the command line of a task (`X=value cmd` in a package.json
-/// script): the processes the command starts see the value.
 struct TaskSet {
-    /// The task id, for messages.
     task: String,
-    /// The node of the file that defines the task (the package's
-    /// `package.json`).
     def: Option<u32>,
-    /// The directory the command runs in, when it is known (a package script
-    /// runs in its package).
     dir: Option<String>,
     value: String,
 }
 
-/// The assignments in the command lines of the graph's tasks, by variable.
 fn task_sets(g: &Graph) -> HashMap<String, Vec<TaskSet>> {
     let mut out: HashMap<String, Vec<TaskSet>> = HashMap::new();
     for (_, t) in g.tasks() {
         let id = t.id.as_str();
         let package_script = t.sources.iter().any(|s| s.as_str() == "npm");
-        // `task:<package dir>#<script>`.
         let dir = id
             .strip_prefix("task:")
             .and_then(|r| r.rsplit_once('#'))
@@ -497,11 +288,8 @@ fn task_sets(g: &Graph) -> HashMap<String, Vec<TaskSet>> {
     out
 }
 
-/// A literal module path below an unknown directory is resolved in at most this
-/// many directories of the repository; more bound nothing.
 const MAX_MODULE_DIRS: usize = 32;
 
-/// The evaluator of one use.
 struct Eval<'g> {
     g: &'g Graph,
     tasks: &'g HashMap<String, Vec<TaskSet>>,
@@ -509,37 +297,20 @@ struct Eval<'g> {
     sets: &'g SetIndex<'g>,
     helpers: &'g HashMap<(u32, &'g str), &'g EnvValue>,
     decls: &'g HashMap<&'g str, Vec<&'g str>>,
-    /// Variables being evaluated (a variable assigned from itself adds
-    /// nothing).
     visiting: Vec<String>,
-    /// Files with an assignment of a variable the use reads.
     sites: Vec<u32>,
-    /// Variables the use reads.
     vars: Vec<String>,
-    /// One of them is declared in the hints file.
     declared: bool,
-    /// An environment value had no bounded value: a bare variable nothing
-    /// assigns or declares, or an assignment that could not be evaluated.
     open_env: bool,
-    /// The value of a variable already evaluated, by depth: files that share an
-    /// acyclic chain of assignments would otherwise expand it once per path
-    /// through the chain.
     memo: HashMap<String, Vec<(u32, Rc<Memo>)>>,
-    /// Evaluation steps taken, bounded by [`MAX_STEPS`].
     steps: usize,
-    /// Evaluations that stopped at a variable already being evaluated: what
-    /// they produce depends on that, so it is not memoized.
     cuts: usize,
 }
 
-/// The value of one variable, and what evaluating it added to the use.
 struct Memo {
     out: Vec<Conc>,
-    /// Variables the use reads (appended to [`Eval::vars`]).
     vars: Vec<String>,
-    /// Files with an assignment of one of them (appended to [`Eval::sites`]).
     sites: Vec<u32>,
-    /// The variable is declared in the hints file ([`Eval::declared`]).
     declared: bool,
 }
 
@@ -573,9 +344,6 @@ impl<'g> Eval<'g> {
         Ok(out)
     }
 
-    /// Keep successful paths even if another branch calls an unknown function.
-    /// Only whole paths are independent: an unknown part of a nested expression
-    /// must still fail that expression rather than produce a partial path.
     fn read_alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>) -> (Vec<Conc>, Result<(), String>) {
         let mut out = Vec::new();
         let mut status = Ok(());
@@ -656,10 +424,6 @@ impl<'g> Eval<'g> {
                             names
                         }
                     };
-                    // Next to literal text the variable's value does not have to be
-                    // known: whatever directory or name it is, the path contains the
-                    // literal text, which bounds it like a value set outside the
-                    // repository. The files that assign it are inputs either way.
                     let bounded = parts
                         .iter()
                         .any(|p| matches!(p, EnvPart::Lit(s) if !s.is_empty()));
@@ -704,18 +468,14 @@ impl<'g> Eval<'g> {
         Ok(acc)
     }
 
-    /// The value of argument `k` of the call being expanded (`returns`: what
-    /// calling it returns).
     fn arg(&mut self, cx: Cx<'_>, k: u32, returns: bool, depth: u32) -> Result<Vec<Conc>, String> {
         let Some(bind) = cx.bind else {
             return Err("malformed fact".to_owned());
         };
         let Some(arg) = bind.call.args.get(k as usize) else {
-            // Not passed: `undefined`, never a path.
             return Ok(Vec::new());
         };
         if returns {
-            // A string argument cannot be called; an unknown one could return anything.
             if let Some(EnvAlt::Unknown(r)) =
                 arg.value.iter().find(|a| matches!(a, EnvAlt::Unknown(_)))
             {
@@ -729,8 +489,6 @@ impl<'g> Eval<'g> {
         self.alts(&arg.value, bind.cx, depth + 1)
     }
 
-    /// Every value of variable `name`: what the repository assigns and
-    /// declares, and "set outside the repository".
     fn variable(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
         if self.visiting.iter().any(|v| v == name) {
             self.cuts += 1;
@@ -759,10 +517,6 @@ impl<'g> Eval<'g> {
         out
     }
 
-    /// The value of `name` at `depth` that an earlier evaluation of it
-    /// produced, with the variables and files that evaluation found: a value
-    /// is the same whatever path reached it, since an evaluation that stopped
-    /// at a variable already being evaluated is not kept.
     fn remembered(&mut self, name: &str, depth: u32) -> Result<Option<Vec<Conc>>, String> {
         let Some(memo) = self
             .memo
@@ -787,8 +541,6 @@ impl<'g> Eval<'g> {
         Ok(Some(memo.out.clone()))
     }
 
-    /// The values of `name` that come from no assignment of it in the
-    /// repository.
     fn own(&mut self, name: &str) -> Vec<Conc> {
         if !self.vars.iter().any(|v| v == name) {
             self.vars.push(name.to_owned());
@@ -801,7 +553,6 @@ impl<'g> Eval<'g> {
                 bare: None,
                 ext_head: false,
             }),
-            // Set outside the repository to a path outside it: no alternative.
             Some(Known::Outside) => {}
             None => out.push(Conc {
                 base: CBase::Str,
@@ -824,8 +575,6 @@ impl<'g> Eval<'g> {
         out
     }
 
-    /// Charges one evaluation step to the use, and gives up when the budget is
-    /// spent: the value stays unknown, and the use's record says why.
     fn step(&mut self) -> Result<(), String> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
@@ -834,17 +583,12 @@ impl<'g> Eval<'g> {
         Ok(())
     }
 
-    /// The files whose assignments a use reads, following the variables an
-    /// assignment names instead of evaluating it. The budget stops evaluation.
-    /// A skipped expression still reads the assignments of the variables it
-    /// names, so an edit to one of those files must re-run the use.
     fn assignment_files(&self, roots: &[String]) -> Vec<u32> {
         let mut queue: Vec<String> = roots.to_vec();
         let mut seen: HashSet<String> = queue.iter().cloned().collect();
         let mut found: Vec<u32> = Vec::new();
         let mut recovery = Recovery::default();
         while let Some(name) = queue.pop() {
-            // Command lines of tasks: `X=value cmd`.
             for t in self.tasks.get(&name).map_or(&[][..], Vec::as_slice) {
                 if let Some(d) = t.def
                     && !found.contains(&d)
@@ -868,8 +612,6 @@ impl<'g> Eval<'g> {
                     &mut recovery,
                     0,
                 );
-                // A cross-file evaluator answers for the expressions the file's own
-                // facts cannot read: what its answer names is read too.
                 if let Some(at) = s.at
                     && let Some(answer) = (self.oracle)(NodeId(s.node), at)
                 {
@@ -891,10 +633,6 @@ impl<'g> Eval<'g> {
         found
     }
 
-    /// The variables `alts` name, with the arguments of the calls they make and
-    /// the summaries of the helpers those calls reach. `bindings` is the stack
-    /// of helper calls being expanded; its top frame names the variable an
-    /// argument passes.
     fn named_vars<'a>(
         &'a self,
         alts: &'a [EnvAlt],
@@ -912,11 +650,9 @@ impl<'g> Eval<'g> {
             for p in &t.parts {
                 match p {
                     EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
-                    // In a helper summary: the variable the call's argument `i` names.
                     EnvPart::Var(EnvName::Arg(i)) => {
                         self.arg_name_vars(*i, bindings, out, depth + 1);
                     }
-                    // In a helper summary: argument `i`'s value, forwarded.
                     EnvPart::Arg(i) | EnvPart::ArgCall(i) => {
                         self.arg_value_vars(*i, bindings, out, depth + 1);
                     }
@@ -929,8 +665,6 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// The variable names the value of argument `i` assembles, in a helper
-    /// summary whose invocation is the top binding frame.
     fn arg_name_vars<'a>(
         &'a self,
         i: u32,
@@ -957,8 +691,6 @@ impl<'g> Eval<'g> {
         bindings.push(frame);
     }
 
-    /// The literal variable names argument `i` can assemble, in a helper
-    /// summary whose invocation is the top binding frame.
     fn arg_name_values<'a>(
         &'a self,
         i: u32,
@@ -984,8 +716,6 @@ impl<'g> Eval<'g> {
         names
     }
 
-    /// The variables the value of argument `i` reads, in a helper summary
-    /// whose invocation is the top binding frame.
     fn arg_value_vars<'a>(
         &'a self,
         i: u32,
@@ -1005,7 +735,6 @@ impl<'g> Eval<'g> {
         bindings.push(frame);
     }
 
-    /// The variables a call's arguments and its helper summary read.
     fn call_vars<'a>(
         &'a self,
         i: u32,
@@ -1044,11 +773,6 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// The literal variable names an expression can assemble, for a name read
-    /// from the environment (`process.env[arg]`). Literal parts and the values
-    /// of forwarded arguments concatenate, so `'CHAIN_' + key` with `key =
-    /// 'INDEP'` names `CHAIN_INDEP`; variables the expression reads are
-    /// collected in `out`.
     fn name_values<'a>(
         &'a self,
         alts: &'a [EnvAlt],
@@ -1065,8 +789,6 @@ impl<'g> Eval<'g> {
         for a in alts {
             let EnvAlt::Term(t) = a else { continue };
             if !matches!(t.base, EnvBase::Str) {
-                // An anchored path is not an environment variable name; keep the
-                // variables it reads.
                 self.named_vars(
                     std::slice::from_ref(a),
                     calls,
@@ -1139,9 +861,6 @@ impl<'g> Eval<'g> {
         names
     }
 
-    /// A fingerprint of a helper invocation: the helper and its arguments after
-    /// forwarded arguments are resolved through `bindings`. Two invocations
-    /// with the same fingerprint collect the same variable names.
     fn helper_key<'a>(
         &'a self,
         target: u32,
@@ -1293,11 +1012,9 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// [`Eval::variable`] without the memo.
     fn evaluate(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
         let mut out = self.own(name);
         let mut failed = None;
-        // Command lines of tasks: `X=value cmd`.
         for t in self.tasks.get(name).map_or(&[][..], Vec::as_slice) {
             self.step()?;
             if let Some(d) = t.def
@@ -1306,7 +1023,6 @@ impl<'g> Eval<'g> {
                 self.sites.push(d);
             }
             let mut v = t.value.as_str();
-            // The directory the command runs in, spelled out.
             for cwd in ["$PWD/", "${PWD}/", "$(pwd)/", "$INIT_CWD/", "${INIT_CWD}/"] {
                 if let Some(rest) = v.strip_prefix(cwd) {
                     v = rest;
@@ -1347,9 +1063,6 @@ impl<'g> Eval<'g> {
             };
         };
         self.visiting.push(name.to_owned());
-        // The budget bounds evaluation, not the record of the files that assign the
-        // variable: a site past it still gives the use a config input, and only the
-        // value stays unknown.
         let mut spent = false;
         for s in sites.iter() {
             if !self.sites.contains(&s.node) {
@@ -1367,7 +1080,6 @@ impl<'g> Eval<'g> {
                 calls: &s.value.calls,
                 bind: None,
             };
-            // What the file's own facts cannot evaluate, a cross-file evaluator may.
             let asked = s.at.and_then(|at| (self.oracle)(NodeId(s.node), at));
             let evaluated = match asked {
                 Some(answer) => {
@@ -1376,8 +1088,6 @@ impl<'g> Eval<'g> {
                             self.sites.push(f.0);
                         }
                     }
-                    // The answer has no calls of its own: what it could not follow is
-                    // unknown.
                     let acx = Cx {
                         node: s.node,
                         calls: &[],
@@ -1390,8 +1100,6 @@ impl<'g> Eval<'g> {
             match evaluated {
                 Ok(vals) => {
                     for v in vals {
-                        // A variable assigned from a variable set outside: covered by this
-                        // variable's own outside alternative.
                         if !out.contains(&v) {
                             out.push(v);
                         }
@@ -1414,12 +1122,9 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// The result of `call`: the helper it names, with the call's arguments.
     fn call(&mut self, call: &EnvCall, cx: Cx<'_>, depth: u32) -> Result<Vec<Conc>, String> {
         let mut targets: Vec<u32> = Vec::new();
         for e in GraphView::out_edges(self.g, NodeId(cx.node)) {
-            // An import also links the package's manifest: only source files can define
-            // the function.
             if e.specifier == Some(call.module.as_str())
                 && let Some(t) = e.to
                 && GraphView::lang(self.g, t).is_some_and(|l| LangTraits::of(l).env_facts)
@@ -1457,20 +1162,11 @@ impl<'g> Eval<'g> {
     }
 }
 
-/// A declared path or glob as text with [`WILD`] for its wildcards.
 fn glob_text(glob: &str) -> String {
     glob.replace("**", &WILD.to_string())
         .replace('*', &WILD.to_string())
 }
 
-/// Whether a use's value is the environment's: every alternative is fed by the
-/// environment (a variable, or a call of a helper whose template reads one),
-/// and none has a part that another function returns. Calls of other functions
-/// are not this module's.
-///
-/// One record stands for every alternative of its origin. An alternative that
-/// supplied by the environment keeps its original record: `readFileSync(c ?
-/// getEnv('X', F) : pick())` must still account for `pick()`.
 fn env_fed(
     alts: &[EnvAlt],
     cx: Cx<'_>,
@@ -1504,23 +1200,17 @@ fn env_fed(
         })
 }
 
-/// `prefix` followed by `v`. At the head of a term the value brings its own
-/// anchor.
 fn splice(prefix: &Conc, v: &Conc, head: bool) -> Result<Conc, String> {
     if head && prefix.text.is_empty() {
         let absolute = v.text.starts_with('/') || v.text.starts_with(WILD);
         return match (&prefix.base, &v.base) {
             (CBase::Str, _) | (CBase::Cwd, CBase::Dir(_) | CBase::Cwd) => Ok(v.clone()),
             (CBase::Cwd, CBase::Str) => Ok(Conc {
-                // `path.resolve(v)`: an absolute value stays, a relative one is relative to
-                // the working directory.
                 base: if absolute { CBase::Str } else { CBase::Cwd },
                 text: v.text.clone(),
                 bare: v.bare.clone(),
                 ext_head: v.ext_head,
             }),
-            // `path.join(__dirname, v)`: a relative value, or one set outside the
-            // repository (unknown segments below the directory).
             (CBase::Dir(d), CBase::Str) if !v.text.starts_with('/') => Ok(Conc {
                 base: CBase::Dir(d.clone()),
                 text: v.text.clone(),
@@ -1541,28 +1231,15 @@ fn splice(prefix: &Conc, v: &Conc, head: bool) -> Result<Conc, String> {
     })
 }
 
-/// What an evaluated value names.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    /// Nothing in the repository.
     Nothing,
-    /// A repository path.
     Exact(String),
-    /// Repository paths matching a glob.
     Glob(String),
-    /// Repository paths that end with this path or glob (relative to an unknown
-    /// working directory). With `true`: the unknown directory is a variable
-    /// that only something outside the repository sets; when the suffix is
-    /// too broad to bound anything, the path is taken to be outside the
-    /// repository, like the bare variable.
     Suffix(String, bool),
-    /// A module specifier relative to the place the load searches from: the
-    /// loading file, unless the use says otherwise ([`EnvFrom`]).
     Relative(String),
 }
 
-/// Normalizes `text` (with [`WILD`] for unknown text) below `dir` into a
-/// repository path or glob. `None`: it leaves the repository.
 fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
     let mut parts: Vec<String> = dir
         .split('/')
@@ -1585,12 +1262,10 @@ fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
                 if s.chars().all(|c| c == WILD) {
                     parts.push("**".to_owned());
                 } else {
-                    // Unknown text at the end of a segment may also contain separators.
                     let pat = s.replace(WILD, "*");
                     if !s.ends_with(WILD) {
                         parts.push(pat);
                     } else if segs[i + 1..].iter().all(|r| r.is_empty() || *r == ".") {
-                        // The last segment: the name itself, or anything below it.
                         parts.push(format!("{pat}{{,/**}}"));
                     } else {
                         parts.push(pat);
@@ -1604,19 +1279,6 @@ fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
     Some(Ok(parts.join("/")))
 }
 
-/// The repository paths that `text`, an absolute path the code writes out,
-/// names for a reference that loads a module (`module`) or reads a file: the
-/// repository seen from another place
-/// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), each reading that the
-/// walked files have. A reading that starts with unknown text names nothing
-/// (the mount point itself), and neither does one whose known part is no file
-/// or directory of the tree (`walked`, sorted): the layer is made again for a
-/// tree that has it.
-///
-/// `Err` for a value whose name is open: a pattern, or a path too long to read
-/// in full ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]). The
-/// caller keeps the reference's uncertainty on an `Err`, where a partial
-/// enumeration reported as [`Target::Nothing`] would resolve it away.
 fn absolute_targets(
     text: &str,
     module: bool,
@@ -1643,7 +1305,6 @@ fn absolute_targets(
         let known = known.join("/");
         let below = format!("{known}/");
         let at = walked.partition_point(|f| *f < known.as_str());
-        // A module path may name the file with an extension added.
         let with_extension = module && known == e.rel;
         let in_tree = walked[at..]
             .iter()
@@ -1670,15 +1331,6 @@ fn absolute_targets(
 }
 
 impl Graph {
-    /// What the evaluated value `c` names for a reference of `kind`: one
-    /// target, or for a value that is an absolute path every file of the
-    /// repository that its trailing components name
-    /// ([`absolute_targets`]). The code that sets the
-    /// variable writes the path of the place it runs at (`process.env.DATA
-    /// = '/app/data/x.json'`), and the tree does not say where that is: the
-    /// repository seen from another place
-    /// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), the same wherever
-    /// the checkout is.
     fn env_targets(
         &self,
         c: &Conc,
@@ -1695,11 +1347,8 @@ impl Graph {
         absolute_targets(text, module, walked, truncated)
     }
 
-    /// What the evaluated value `c` names for a reference of `kind` (a value
-    /// that is no absolute path: [`Graph::env_targets`]).
     fn env_target(&self, c: &Conc, module: bool) -> Result<Target, String> {
         if c.bare.is_some() {
-            // The caller has checked for a bare variable with no known values.
             return Ok(Target::Nothing);
         }
         let literal = c.text.replace(WILD, "");
@@ -1723,7 +1372,6 @@ impl Graph {
                 }
                 let t = t.strip_prefix("file://").unwrap_or(t);
                 if t.starts_with('/') {
-                    // Absolute: [`Graph::env_targets`].
                     return Ok(Target::Nothing);
                 }
                 let scheme = t.split_once("://").is_some_and(|(s, _)| {
@@ -1742,8 +1390,6 @@ impl Graph {
                         ))
                     };
                 }
-                // Relative to a working directory this module does not know: leading
-                // `..` and unknown directories are dropped, the rest is a path suffix.
                 let ext = c.ext_head && t.starts_with(WILD);
                 let mut rest = t;
                 loop {
@@ -1753,8 +1399,6 @@ impl Graph {
                         rest = r;
                     } else if let Some(r) = rest.strip_prefix(WILD) {
                         if r.is_empty() {
-                            // Nothing but unknown text: below a directory that only
-                            // something outside the repository names, it is outside too.
                             return if ext {
                                 Ok(Target::Nothing)
                             } else {
@@ -1762,7 +1406,6 @@ impl Graph {
                             };
                         }
                         if !r.starts_with('/') && !r.starts_with(WILD) {
-                            // Unknown text glued to a name (`${X}.json`).
                             return match normalize("", &format!("{WILD}{r}")) {
                                 Some(Ok(p)) => Ok(Target::Suffix(p, ext)),
                                 Some(Err(e)) => Err(e),
@@ -1784,9 +1427,6 @@ impl Graph {
         }
     }
 
-    /// Adds what `target` names for a reference of `kind` in file `reader` to
-    /// `out`. `from`: where a module load searches from, which is what a
-    /// relative specifier is resolved against.
     #[allow(clippy::too_many_arguments)]
     fn env_resolve<'w>(
         &self,
@@ -1829,7 +1469,6 @@ impl Graph {
                 let own = dir_of(self.path_of(reader as usize));
                 let dir = match from {
                     EnvFrom::File => own.to_owned(),
-                    // A `require` function made for a file in another directory.
                     EnvFrom::Dir(d) => match normalize(own, d) {
                         Some(Ok(p)) if !is_glob(&p) => p,
                         _ => {
@@ -1839,7 +1478,6 @@ impl Graph {
                             ));
                         }
                     },
-                    // Resolving it from the file would be a guess.
                     EnvFrom::Unknown => {
                         return Err(format!(
                             "`{rel}` is relative to the place the `require` function searches \
@@ -1853,9 +1491,6 @@ impl Graph {
             Target::Suffix(p, _) if module && is_glob(&p) => {
                 Err("a module path with unknown parts".to_owned())
             }
-            // A literal module path below a directory that is not known here (the working
-            // directory of whoever runs the loader): the module is resolved in every
-            // directory of the repository that holds one of its candidates.
             Target::Suffix(p, _) if module => {
                 let mut cands: Vec<String> = vec![p.clone()];
                 cands.extend(MODULE_EXTS.iter().map(|e| format!("{p}{e}")));
@@ -1889,7 +1524,6 @@ impl Graph {
                 for d in dirs {
                     add(self.resolve_in_cwd(walked, d, &site(p.clone())), &p)?;
                 }
-                // A candidate created in another directory.
                 for pattern in [
                     format!("**/{p}"),
                     format!("**/{p}.*"),
@@ -1915,7 +1549,6 @@ impl Graph {
                 };
                 let lo = walked.partition_point(|f| *f < prefix.as_str());
                 let mut n = 0;
-                // A literal every match contains: a cheap test before the glob.
                 let lit = crate::build::required_literal(&p).unwrap_or("");
                 for f in walked[lo..]
                     .iter()
@@ -1945,8 +1578,6 @@ impl Graph {
                     .then(|| Glob::new(&pattern).map_err(|e| format!("`{p}`: {e}")))
                     .transpose()?;
                 let tail = format!("/{p}");
-                // Too many matches bound nothing: the read stays open, unless the unknown
-                // directory can only be set outside the repository.
                 let mut hits: Vec<&str> = Vec::new();
                 let mut broad = false;
                 match &glob {
@@ -1962,7 +1593,6 @@ impl Graph {
                             }
                         }
                     }
-                    // Files with the path's last name, then the whole suffix.
                     None => {
                         let name = p.rsplit('/').next().unwrap_or(&p);
                         for &i in names.get(walked).get(name).map_or(&[][..], Vec::as_slice) {
@@ -1996,7 +1626,6 @@ impl Graph {
         }
     }
 
-    /// The decoded environment facts of the first-party files.
     fn env_facts(&self) -> Facts<'_> {
         let mut facts = Facts::default();
         for (ni, node) in self.nodes.iter().enumerate() {
@@ -2019,7 +1648,6 @@ impl Graph {
                 if let Some(name) = set_name(f) {
                     facts.sets.raw.entry(name).or_default().push((ni as u32, f));
                 } else if f.starts_with("env:{\"set\"") {
-                    // A name with escapes: no variable is written that way.
                 } else if let Some(d) = EnvFact::decode(f) {
                     decoded.push(d);
                 }
@@ -2208,9 +1836,6 @@ impl Graph {
                         ev.vars.join(", ")
                     ));
                 }
-                // Check each alternative independently. A fallback or a known value
-                // for X cannot bound Y in `read(process.env.X ?? process.env.Y)`,
-                // and the known alternatives still name dependencies.
                 let mut unbound: Option<String> = None;
                 for c in &concs {
                     if !module
@@ -2240,7 +1865,6 @@ impl Graph {
                 Ok(())
             })();
             let from = NodeId(u.node);
-            // What was found is a dependency either way.
             if !res.edges.is_empty() {
                 let label = patch.intern(&format!(
                     "env {}: {}:{}",
@@ -2271,15 +1895,11 @@ impl Graph {
             for (d, p) in &res.members {
                 patch.membership(from, d, p);
             }
-            // Editing an assignment of a variable the use reads re-runs the readers.
             for &s in &ev.sites {
                 if s != u.node {
                     patch.input(from, self.path_of(s as usize));
                 }
             }
-            // A budget spent before the walk finished leaves the assignments the use
-            // reads unknown, so the files whose assignment the walk never reached are
-            // inputs too, starting from the variables of the use's own expression.
             if ev.steps > MAX_STEPS {
                 let mut roots = ev.vars.clone();
                 let mut bindings = Vec::new();
@@ -2303,9 +1923,6 @@ impl Graph {
                     }
                 }
             }
-            // The records of the use: resolved ones go; one that stays and is fed by the
-            // environment is relabelled as an environment read with the reason, whatever
-            // origin the extractor gave it (a call of a helper), so that one layer owns it.
             let origin = crate::convert::query_origin(u.origin);
             let span = q::Span {
                 start: u.span[0],
@@ -2313,8 +1930,6 @@ impl Graph {
             };
             let records: Vec<(q::UncertaintyKind, u32, Option<q::Span>, String, q::Effect)> =
                 GraphView::uncertainties(self, from)
-                    // An aliased loader keeps its record: the value is known, the loader
-                    // is assumed.
                     .filter(|r| {
                         r.span == Some(span)
                             && r.origin == origin
@@ -2327,15 +1942,6 @@ impl Graph {
                     })
                     .map(|r| (r.kind, r.line, r.span, r.detail.to_owned(), r.effect))
                     .collect();
-            // A patch names a record by kind, line and span, and a reference has one
-            // record per origin of its unknown alternatives: next to the value of an
-            // environment helper (origin `call`) a parameter, an imported binding, the
-            // command line or a value nothing knows has a record of the same kind at the
-            // same place. Dropping the key for this use would drop that record too and
-            // close an alternative nothing resolved (`require(c ? getEnv('X', F) : p)`),
-            // so a key that a record of another origin has is shared, whatever the use
-            // says: for a load asked of its callee the records all end as `unknown`, and
-            // only the use can say so.
             let shared = u.shared
                 || GraphView::uncertainties(self, from).any(|r| {
                     r.origin != origin
@@ -2344,8 +1950,6 @@ impl Graph {
                         })
                 });
             match &outcome {
-                // Names can bound the other alternative, not the environment
-                // value. Keep its record and add the unresolved read separately.
                 Err(reason)
                     if !module
                         && ev.open_env
@@ -2438,7 +2042,6 @@ impl Graph {
     }
 }
 
-/// Splits a glob into its static directory and the pattern below it.
 fn split_glob(p: &str) -> (String, String) {
     let segs: Vec<&str> = p.split('/').collect();
     let k = segs.iter().position(|s| is_glob(s)).unwrap_or(segs.len());
@@ -2501,27 +2104,22 @@ mod tests {
     #[test]
     fn an_absolute_value_of_an_unreadable_length_is_open_not_nothing() {
         let walked = ["data/x.json", "packages/lib/index.js"];
-        // A reading whose known part is in the tree names it.
         let mut truncated = false;
         assert_eq!(
             absolute_targets("/app/data/x.json", false, &walked, &mut truncated),
             Ok(vec![Target::Exact("data/x.json".to_owned())])
         );
         assert!(!truncated);
-        // None in the tree: the value names nothing there, as before.
         assert_eq!(
             absolute_targets("/app/data/missing.json", false, &walked, &mut truncated),
             Ok(vec![Target::Nothing])
         );
         assert!(!truncated);
-        // Past the budget the enumeration is incomplete: an error the caller keeps the
-        // reference's record for, never a resolved Nothing.
         let long = format!("/{}/data/x.json", vec!["a"; 200].join("/"));
         let got = absolute_targets(&long, true, &walked, &mut truncated);
         assert!(got.is_err(), "{got:?}");
         assert!(truncated);
         assert!(!got.as_ref().unwrap_err().contains("glob"), "{got:?}");
-        // Exactly the budget is still read: 64 components, none of which the tree has.
         let deep = format!("/{}/x.json", vec!["a"; 63].join("/"));
         let mut deep_truncated = false;
         assert_eq!(
@@ -2540,14 +2138,12 @@ mod tests {
         let anchored = conc(CBase::Dir("pkg".into()), "fixtures/a.json");
         assert_eq!(splice(&head, &abs, true), Ok(abs.clone()));
         assert_eq!(splice(&head, &anchored, true), Ok(anchored.clone()));
-        // `path.resolve(v)`.
         let cwd = conc(CBase::Cwd, "");
         assert_eq!(splice(&cwd, &abs, true), Ok(abs.clone()));
         assert_eq!(
             splice(&cwd, &rel, true),
             Ok(conc(CBase::Cwd, "dev/sample.json"))
         );
-        // After a prefix only plain text can follow.
         let pre = conc(CBase::Str, "config/");
         assert_eq!(
             splice(&pre, &conc(CBase::Str, "test"), false),

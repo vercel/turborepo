@@ -54,21 +54,17 @@ pub fn load(fs: &Fsx, path: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 return Some(from_json(&v));
             }
-            if ext.is_empty() {
-                // rc files may be YAML.
-                if let Some(v) = std::str::from_utf8(&bytes).ok().and_then(parse_yaml)
-                    && matches!(v, ConfigVal::Obj(_))
-                {
-                    return Some(v);
-                }
+            if ext.is_empty()
+                && let Some(v) = std::str::from_utf8(&bytes).ok().and_then(parse_yaml)
+                && matches!(v, ConfigVal::Obj(_))
+            {
+                return Some(v);
             }
-            // JSONC: the JS evaluator reads it as an expression.
             load_js_json(fs, path)
         }
     }
 }
 
-/// A JSON-with-comments file through the JS evaluator.
 fn load_js_json(fs: &Fsx, path: &Path) -> Option<ConfigVal> {
     let l = turborepo_trace_frameworks::jsconfig::load(
         fs,
@@ -349,12 +345,8 @@ pub fn add_location(
     true
 }
 
-/// Directories listed by one glob expansion, independent of how many files
-/// match.
 const MAX_GLOB_DIRS: usize = 4096;
-/// Directory entries examined by one glob expansion.
 const MAX_GLOB_ENTRIES: usize = 32_768;
-/// Matching files retained by one glob expansion.
 const MAX_GLOB_FILES: usize = 2000;
 const MAX_GLOB_DEPTH: usize = 16;
 
@@ -367,8 +359,6 @@ fn dir_key(fs: &Fsx, p: &Path) -> PathBuf {
     fs.realpath(p).unwrap_or_else(|| fsx::normalize(p))
 }
 
-/// Loads matching JS modules. A walk that stops early records uncertainty; the
-/// membership already added is the conservative coverage.
 fn expand_code(
     fs: &Fsx,
     base: &Path,

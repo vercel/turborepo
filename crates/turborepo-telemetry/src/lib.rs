@@ -84,7 +84,6 @@ impl Telemetry {
                 }
             }
             Self::Uninitialized => {
-                // If we're in debug mode - log a warning
                 if cfg!(debug_assertions) && !cfg!(test) {
                     turborepo_stdio::stdoutln!(
                         "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
@@ -157,7 +156,6 @@ fn init(
         telemetry: Telemetry::Enabled(tx.clone()),
     };
 
-    // return
     Ok((telemetry_handle, tx, enabled))
 }
 
@@ -332,7 +330,6 @@ mod tests {
 
     #[derive(Clone)]
     struct DummyClient {
-        // A vector that stores each batch of events
         events: Arc<Mutex<RefCell<Vec<Vec<TelemetryEvent>>>>>,
         tx: mpsc::UnboundedSender<()>,
     }
@@ -357,7 +354,6 @@ mod tests {
         }
     }
 
-    // Asserts that we get the message after the timeout
     async fn expect_timeout_then_message(rx: &mut UnboundedReceiver<()>) {
         let timeout = tokio::time::sleep(std::time::Duration::from_millis(150));
 
@@ -372,7 +368,6 @@ mod tests {
         rx.recv().await;
     }
 
-    // Asserts that we get the message immediately before the timeout
     async fn expected_immediate_message(rx: &mut UnboundedReceiver<()>) {
         let timeout = tokio::time::sleep(std::time::Duration::from_millis(150));
 
@@ -391,8 +386,6 @@ mod tests {
         (temp_dir, path)
     }
 
-    // Each scenario gets its own process so environment variables and the
-    // one-time initialization guard cannot race with other tests.
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_telemetry_state() {
@@ -510,7 +503,6 @@ mod tests {
             assert_eq!(first.key, "env_mode");
             assert_eq!(first.value, "strict");
             assert_eq!(child.value, "loose");
-            // The existing process cache must survive removal of the config.
             let hash = TelemetryConfig::one_way_hash("sensitive");
             config_path.remove_file().unwrap();
             assert_eq!(hash, TelemetryConfig::one_way_hash("sensitive"));
@@ -541,7 +533,6 @@ mod tests {
         assert!(command.child().get_id().is_empty());
         assert!(repo.child().get_id().is_empty());
         assert!(task.child().get_id().is_empty());
-        // Direct events are also silently ignored, not queued.
         telemetry.send(TelemetryEvent::Generic(TelemetryGenericEvent {
             id: String::new(),
             parent_id: None,
@@ -555,8 +546,6 @@ mod tests {
             .map_or(scenario.as_str(), |case| case.name.as_str());
         match opt_out_case.as_ref().and_then(|case| case.config) {
             Some(config) => {
-                // The env rule short-circuits before the config file is read,
-                // so an existing config keeps its contents.
                 let contents = config_path.read_to_string().unwrap();
                 let written: serde_json::Value = serde_json::from_str(&contents).unwrap();
                 assert_eq!(
@@ -617,7 +606,6 @@ mod tests {
                 .unwrap();
         }
         let found = client.events();
-        // Should have no events since we haven't flushed yet
         assert_eq!(found.len(), 0);
 
         expect_timeout_then_message(&mut rx).await;
@@ -712,7 +700,6 @@ mod tests {
         }
         drop(telemetry_sender);
 
-        // close() should return near-instantly even though the client takes 5s
         tokio::time::timeout(Duration::from_millis(200), telemetry_handle.close())
             .await
             .expect("close() blocked waiting for slow HTTP response")
@@ -765,8 +752,6 @@ mod tests {
     async fn test_close_drains_queued_events_while_sender_remains_open() {
         let (_tmp, temp_dir) = temp_dir();
         let config_path = temp_dir.join_components(&["turborepo", "telemetry.json"]);
-        // Exercise the race between enqueueing events and closing `exit_ch`
-        // while the sender stays open (matching the enabled telemetry value).
         for _ in 0..50 {
             let config = TelemetryConfig::new(config_path.clone()).unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();

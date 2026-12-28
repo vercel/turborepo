@@ -127,8 +127,6 @@ impl RepoState {
             &serde_json::Map<String, serde_json::Value>,
         ) -> Registry,
     ) -> Result<Self, Error> {
-        // Explicit content is validated once and applies to every genuine
-        // candidate. Never borrow flags from a candidate's default config.
         let selected_flags = config_path
             .map(|config| future_flags(reference_dir, Some(config)))
             .transpose()?;
@@ -146,10 +144,6 @@ impl RepoState {
                     let Some(current) = root.as_ref() else {
                         return Err(error);
                     };
-                    // An invalid default config cannot enable native adapters.
-                    // Determine JS ownership without borrowing any native flags:
-                    // discarded ancestors must not poison a nearer package, but
-                    // an owning workspace must retain its config diagnostic.
                     let javascript = InferInfo::at(path, &Registry::default(), None)?;
                     if let Some(candidate) = javascript
                         && candidate.is_workspace_root_of(current.0.root())?
@@ -164,14 +158,11 @@ impl RepoState {
                     Some(current) if !candidate.is_workspace_root_of(current.0.root())? => current,
                     _ => candidate,
                 };
-                // Preserve nearest independent-workspace behavior. An ancestor
-                // may replace a standalone package only when it actually owns it.
                 if selected.repo_mode() == RepoMode::MultiPackage {
                     return Ok(selected.into());
                 }
                 root = Some(selected);
             }
-            // Never borrow a repository from outside a nested clone/worktree.
             if path.join_component(".git").exists() {
                 break;
             }
@@ -422,8 +413,6 @@ mod test {
             assert_eq!(inferred.mode, RepoMode::MultiPackage);
         }
 
-        // Merely encountering a workspace isn't enough to stop: a standalone
-        // package excluded from the inner workspace may belong to the outer one.
         let standalone = inner.join_component("standalone");
         standalone.create_dir_all().unwrap();
         standalone
@@ -435,24 +424,6 @@ mod test {
 
     #[test]
     fn test_repo_state_infer() {
-        // Directory layout:
-        // <tmp_dir>
-        //   irrelevant/
-        //   monorepo_root/
-        //     package.json
-        //     standalone/
-        //       package.json
-        //     standalone_monorepo/
-        //       package.json
-        //       packages/
-        //         app-2/
-        //     packages/
-        //       app-1/
-        //         package.json
-        //         src/
-        //   single_root/
-        //     package.json
-        //     src/
         let (_tmp, tmp_dir) = tmp_dir();
         let irrelevant = tmp_dir.join_component("irrelevant");
         irrelevant.create_dir_all().unwrap();
@@ -573,7 +544,6 @@ mod test {
                     Err(package_manager::Error::MissingPackageManager),
                 ),
             ),
-            // Nested, technically not supported
             (
                 &standalone,
                 javascript_repo(
@@ -925,7 +895,6 @@ mod test {
         for package in [&owned, &excluded, &unrelated] {
             write(package, "package.json", r#"{"name":"nested"}"#);
         }
-        // A JS package forces ancestor membership checks, unlike a bare cwd.
         for with_javascript in [false, true] {
             if with_javascript {
                 write(&root, "package.json", r#"{"name":"irrelevant"}"#);
@@ -1036,7 +1005,6 @@ mod test {
         let root = outer.join_component("repository");
         native_fixture(&root, &id);
         root.join_component(".git").create_dir_all().unwrap();
-        // Neither candidate defaults nor the config's location select the root.
         write(&root, "turbo.json", "{");
         let member = root.join_components(&["members", "owned"]);
         let excluded = root.join_components(&["members", "excluded"]);
@@ -1115,7 +1083,6 @@ mod test {
                 assert_eq!(inferred.mode, RepoMode::SinglePackage);
             }
         }
-        // Even an unrelated parent's config is a hard error when it is selected.
         assert!(matches!(
             RepoState::infer(&outer),
             Err(Error::Config { .. })
@@ -1147,7 +1114,6 @@ mod test {
         write(&root, "package.json", r#"{"name":"irrelevant"}"#);
         let member = root.join_components(&["members", "owned"]);
         write(&member, "package.json", r#"{"name":"member"}"#);
-        // If the disabled adapter probes this directory it will fail to read it.
         let manifest = match id.as_str() {
             "rust" => "Cargo.toml",
             "python" => "pyproject.toml",
@@ -1181,7 +1147,6 @@ mod test {
                 Err(Error::NotFound(_))
             ));
         }
-        // JavaScript can still identify a single package, not a native workspace.
         write(&root, "package.json", r#"{"name":"irrelevant"}"#);
         let inferred = RepoState::infer(&src).unwrap();
         assert_eq!(inferred.root, root);
@@ -1254,8 +1219,6 @@ mod test {
 
         const TRAP: &str = "TURBO_INFERENCE_TOOLCHAIN_TRAP";
         if std::env::var_os(TRAP).is_some() {
-            // Run in an isolated test process: never mutate the parallel test
-            // harness's PATH. Root inference and ownership must both stay cheap.
             let (_tmp, root) = tmp_dir();
             native_fixture(&root, &id);
             assert_native_root(&root, &root, false);
@@ -1436,7 +1399,6 @@ mod test {
         assert_eq!(visited.borrow().last(), Some(&root));
         assert!(visited.borrow().contains(&javascript));
 
-        // An aggregate at the root must not claim arbitrary descendant packages.
         let unrelated = root.join_component("unrelated");
         write(&unrelated, "package.json", r#"{"name":"unrelated"}"#);
         let inferred = RepoState::infer_with_registry(&unrelated, None, registry_for).unwrap();
@@ -1472,8 +1434,6 @@ mod test {
 
     #[test]
     fn native_workspace_root_stops_ancestor_walk() {
-        // A native multi-package root is selected like a JS one: an outer JS
-        // workspace that globs over it can't replace it.
         let (_tmp, outer) = tmp_dir();
         outer
             .join_component("package.json")
@@ -1499,7 +1459,6 @@ mod test {
         assert_eq!(inferred.root, inner);
         assert_eq!(inferred.mode, RepoMode::MultiPackage);
 
-        // Without the flag, the inner root is a JS package of the outer workspace.
         turbo_json
             .create_with_contents(r#"{"futureFlags":{}}"#)
             .unwrap();
