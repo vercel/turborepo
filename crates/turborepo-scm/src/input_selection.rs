@@ -16,7 +16,6 @@ use turbopath::{
 
 use crate::{Error, GitHashes, OidHash, SlowestFiles, source_view::SourceView};
 
-/// One authored input resolved against its package directory.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedInput {
     raw: String,
@@ -57,7 +56,6 @@ impl ResolvedInput {
     }
 }
 
-/// An input pattern that could not be resolved against its package.
 #[derive(Debug)]
 pub(crate) struct InputGlobError {
     pub(crate) glob: String,
@@ -100,30 +98,22 @@ pub struct InputSpec {
 
 #[derive(Clone)]
 pub(crate) enum InputSpecKind {
-    /// Explicitly listed inputs and the exclusions they carry.
     Listed {
         inclusions: Vec<ResolvedInput>,
         exclusions: Vec<ResolvedInput>,
     },
-    /// Authored inputs whose exclusions remove literal inclusions and
-    /// directory trees.
     Exact {
         inclusions: Vec<ResolvedInput>,
         exclusions: Vec<ResolvedInput>,
     },
-    /// Explicitly listed inputs combined with the package's default files.
     InputsAndDefaults {
         inclusions: Vec<ResolvedInput>,
         exclusions: Vec<ResolvedInput>,
     },
-    /// The package's default files, as reported by the source view.
     DefaultFiles,
 }
 
 impl InputSpec {
-    /// Resolve a package hashing request into its input specification.
-    ///
-    /// An empty input list selects the package's default files.
     pub(crate) fn for_package<S: AsRef<str>>(
         turbo_root: &AbsoluteSystemPath,
         package_path: &AnchoredSystemPath,
@@ -173,7 +163,6 @@ impl InputSpec {
         &self.kind
     }
 
-    /// Whether selection asks the view for the package's default files.
     pub(crate) fn uses_default_files(&self) -> bool {
         matches!(
             self.kind,
@@ -246,8 +235,6 @@ impl InputSpec {
                 inclusions.push(input);
             }
         }
-        // Config files join an explicit input walk. Default files already
-        // include them in the view's selection.
         if !inclusions.is_empty() {
             for name in globwalk::PACKAGE_CONFIG_INPUTS {
                 inclusions.push(resolve_input(package_unix_path.as_str(), name)?);
@@ -536,8 +523,6 @@ fn select_default_files(
     let mut linked_directories = Vec::new();
     for view_relative in default_files {
         let absolute = view_root.join_unix_path(&view_relative);
-        // A view can report a symlinked directory as one entry. Keep the link,
-        // and select the files it names within the repository.
         let is_linked_directory = absolute
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.file_type().is_symlink())

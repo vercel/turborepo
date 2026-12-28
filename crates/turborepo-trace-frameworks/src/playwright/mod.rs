@@ -52,14 +52,9 @@ pub const CONFIG_NAMES: &[&str] = &[
 /// Playwright's default `testMatch`.
 pub const DEFAULT_TEST_MATCH: &str = "**/*.@(spec|test).?(c|m)[jt]s?(x)";
 
-/// Projects materialized from one config. Past this, the rest is an
-/// uncertainty.
 const MAX_PROJECTS: usize = 256;
-/// Pattern text copied into those projects.
 const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
 
-/// Bytes of pattern text. Used to stop project inheritance before it copies
-/// the same patterns once per project without bound.
 fn pattern_bytes_of(ps: &[TestPattern]) -> usize {
     ps.iter()
         .map(|p| match p {
@@ -69,8 +64,6 @@ fn pattern_bytes_of(ps: &[TestPattern]) -> usize {
         .sum()
 }
 
-/// Whether another project fits the count and byte budgets. Sets `over` when it
-/// does not, so later projects are not allocated.
 fn admit_project(over: &mut bool, expanded: &mut usize, n: usize, cost: usize) -> bool {
     if *over || n >= MAX_PROJECTS || expanded.saturating_add(cost) > MAX_PATTERN_BYTES {
         *over = true;
@@ -155,9 +148,6 @@ impl Framework for Playwright {
     }
 }
 
-/// `v` with every string that is one of several known strings (a template with
-/// a conditional: `` `*.${KIND === 'e2e' ? 'e2e' : 'spec'}.chromium.ts` ``) as
-/// alternatives of those strings, so that each one is read as a pattern.
 fn string_alternatives(v: &ConfigVal) -> ConfigVal {
     fn strings(v: &Value, out: &mut Vec<ConfigVal>) {
         match v {
@@ -177,10 +167,6 @@ fn string_alternatives(v: &ConfigVal) -> ConfigVal {
     }
 }
 
-/// The patterns of `field` (`testMatch`, `testIgnore`): `None` when the config
-/// does not set it. Alternatives (a value the environment decides) are united.
-/// `Some(vec![])` with an uncertainty on `field` when nothing of the value
-/// could be evaluated.
 fn patterns(r: &mut Reader<'_>, field: &str, v: Option<ConfigVal>) -> Option<Vec<TestPattern>> {
     let v = v?;
     if v.is_null() {
@@ -208,10 +194,6 @@ fn patterns(r: &mut Reader<'_>, field: &str, v: Option<ConfigVal>) -> Option<Vec
     )
 }
 
-/// `testMatch` of the reader's object: its patterns, or `default` when it is
-/// not set. A `testMatch` of which nothing could be evaluated (reported on the
-/// field) must not leave the project without specs: `default` again, next to
-/// the report.
 fn test_match(r: &mut Reader<'_>, default: &[TestPattern]) -> Vec<TestPattern> {
     let v = r.get("testMatch");
     let unknown = v.as_ref().is_some_and(ConfigVal::has_unknown);
@@ -221,8 +203,6 @@ fn test_match(r: &mut Reader<'_>, default: &[TestPattern]) -> Vec<TestPattern> {
     }
 }
 
-/// How many levels of helpers a Playwright config follows: the factory of a
-/// shared package and what the factory itself imports.
 const HELPER_DEPTH: u32 = 2;
 
 /// Loads a config: the inputs and each project's `use.baseURL`.
@@ -261,9 +241,6 @@ pub fn load_config(fs: &Fsx, config: &Path) -> (FrameworkInputs, BaseUrls) {
         });
         return (inputs, base_urls);
     };
-    // A value without fields is not a config: a factory that was not followed
-    // (`defineConfig(__dirname)` of a package that is not installed is
-    // `__dirname`). Every default applies then, which must not go unsaid.
     if !matches!(
         cfg,
         ConfigVal::Obj(_)
@@ -298,8 +275,6 @@ pub fn load_config(fs: &Fsx, config: &Path) -> (FrameworkInputs, BaseUrls) {
             }
         }
     }
-    // A `testDir` written relative to the config without `..` is the same directory
-    // of the tree wherever the checkout is.
     let plain = |s: &str| {
         let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
         crate::location::stays_inside(&repo, &dir, s)
@@ -330,15 +305,9 @@ pub fn load_config(fs: &Fsx, config: &Path) -> (FrameworkInputs, BaseUrls) {
     // config writes it for whoever keeps the project to check whether the place
     // of the checkout decides something ([`crate::location`]). Directories
     // called `node_modules` are skipped below `testDir` only.
-    //
-    // Inherited patterns and the discovery spec are built once and shared.
-    // Projects past the count or byte budget are not allocated; the uncertainty
-    // is the conservative result.
     let global = Arc::new(global);
     let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
     let repo_s = repo.to_string_lossy().into_owned();
-    // Read once. Each project's patterns decide whether they name the checkout;
-    // inherited projects reuse the spec built from the base patterns.
     let config_names_repo = repo_s.len() > 1
         && global.config_files.iter().any(|f| {
             fs.read_to_string(f)

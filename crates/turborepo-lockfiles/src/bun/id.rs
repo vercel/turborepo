@@ -1,4 +1,3 @@
-/// An iterator that returns increasingly less specific keys
 pub(crate) struct PossibleKeyIter<'a> {
     key: Option<&'a str>,
 }
@@ -22,7 +21,6 @@ impl<'a> Iterator for PossibleKeyIter<'a> {
 fn less_specific_key(key: &str) -> Option<&str> {
     let slash_idx = key.find('/')?;
     let after_slash = &key[slash_idx + 1..];
-    // We have a scope so ignore first '/' we find
     if key.starts_with('@') {
         let next_slash_idx = after_slash.find('/')?;
         Some(&after_slash[next_slash_idx + 1..])

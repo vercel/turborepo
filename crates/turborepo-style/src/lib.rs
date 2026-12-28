@@ -17,12 +17,7 @@ pub fn start_spinner(color_config: &ColorConfig, message: &str) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
     let ticks = spinner_ticks(color_config);
     let tick_strings: Vec<&str> = ticks.iter().map(String::as_str).collect();
-    pb.set_style(
-        ProgressStyle::default_spinner()
-            // For more spinners check out the cli-spinners project:
-            // https://github.com/sindresorhus/cli-spinners/blob/main/spinners.json
-            .tick_strings(&tick_strings),
-    );
+    pb.set_style(ProgressStyle::default_spinner().tick_strings(&tick_strings));
     pb.set_message(message.to_string());
     // Ticking draws immediately, so it starts only once style and message are
     // set; otherwise the first frame is indicatif's unstyled default.
@@ -196,16 +191,10 @@ impl ColorConfig {
     }
 
     /// Apply the UI color mode to the given styled object
-    ///
-    /// This is required to match the Go turborepo coloring logic which differs
-    /// from console's coloring detection.
     pub fn apply<D>(&self, obj: StyledObject<D>) -> StyledObject<D> {
-        // Setting this to false will skip emitting any ansi codes associated
-        // with the style when the object is displayed.
         obj.force_styling(!self.should_strip_ansi())
     }
 
-    // Ported from Go code. Converts an index to a color along the rainbow
     fn rainbow_rgb(i: usize) -> (u8, u8, u8) {
         let f = 0.275;
         let r = (f * i as f64 + 4.0 * PI / 3.0).sin() * 127.0 + 128.0;
@@ -222,7 +211,6 @@ impl ColorConfig {
         }
 
         // On the macOS Terminal, the rainbow colors don't show up correctly.
-        // Instead, we print in bold magenta
         if matches!(env::var("TERM_PROGRAM"), Ok(terminal_program) if terminal_program == "Apple_Terminal")
         {
             return BOLD.apply_to(MAGENTA.apply_to(text)).to_string().into();
@@ -296,7 +284,6 @@ mod test {
             true,
             true
         )));
-        // FORCE_COLOR turning color on wins over NO_COLOR, on any console.
         assert!(on(ColorConfig::infer_from(Some("3"), true, false, true)));
         assert!(off_inferred(ColorConfig::infer_from(
             Some("3"),
@@ -304,11 +291,9 @@ mod test {
             true,
             false
         )));
-        // NO_COLOR is a user request even where ANSI isn't supported.
         assert!(off_by_user(ColorConfig::infer_from(
             None, true, true, false
         )));
-        // A non-TTY or a console without ANSI support isn't a user request.
         assert!(off_inferred(ColorConfig::infer_from(
             None, false, false, true
         )));

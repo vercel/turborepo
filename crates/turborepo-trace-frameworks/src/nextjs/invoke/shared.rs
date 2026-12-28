@@ -155,7 +155,6 @@ impl SharedRelation {
                     one_method: true,
                     wide: inv.wide,
                 });
-                // The witness is a site that targets the route by precedence, if any.
                 if e.wide && !inv.wide {
                     e.first = inv;
                     e.file = &f.file;
@@ -258,11 +257,8 @@ impl SharedRelation {
     }
 }
 
-/// A graph node with sites: its path, its sites and its URL-like strings (by
-/// index).
 type NodeFiles = (String, Vec<usize>, Vec<usize>);
 
-/// Bit sets stored back to back.
 struct Bits {
     words: usize,
     data: Vec<u64>,
@@ -286,7 +282,6 @@ impl Bits {
     fn set(&mut self, i: usize, bit: usize) {
         self.data[i * self.words + bit / 64] |= 1 << (bit % 64);
     }
-    /// `self[i] |= self[j]` for `j < i`.
     fn or_from(&mut self, i: usize, j: usize) {
         debug_assert!(j < i);
         let (a, b) = self.data.split_at_mut(i * self.words);
@@ -321,12 +316,9 @@ fn count(bits: &[u64]) -> usize {
     bits.iter().map(|x| x.count_ones() as usize).sum()
 }
 
-/// What a set of files adds up to.
 #[derive(Clone)]
 struct Agg {
-    /// Route targets of dependency sites.
     dep: Vec<u64>,
-    /// Handler routes matched by URL-like strings.
     strs: Vec<u64>,
     unknown: bool,
     unbounded: bool,
@@ -347,7 +339,6 @@ impl Agg {
         self.unknown |= a.unknown;
         self.unbounded |= a.unbounded;
     }
-    /// Handler routes matched by strings that no dependency site targets.
     fn extra(&self) -> Vec<u64> {
         self.strs
             .iter()
@@ -357,7 +348,6 @@ impl Agg {
     }
 }
 
-/// Sets of files, shared by content.
 struct Interner {
     sets: Vec<Vec<u32>>,
     aggs: Vec<Agg>,
@@ -385,7 +375,6 @@ impl Interner {
         Some(i)
     }
 
-    /// The route that refers to `ids`, and what its sets add up to.
     fn route(&self, ids: &[Option<u32>], bound: bool) -> (RouteSets, Agg) {
         let mut agg = Agg::new(self.rw);
         let mut r = RouteSets::default();
@@ -402,9 +391,6 @@ impl Interner {
     }
 }
 
-/// For every node reachable from `seeds` over module edges: the files with
-/// sites its closure reaches, as a bit set per strongly connected component.
-/// Returns `(component per node, sets)`.
 fn reach_sets<G: GraphView>(
     g: &G,
     seeds: &[u32],
@@ -430,8 +416,6 @@ fn reach_sets<G: GraphView>(
     let mut stack: Vec<u32> = Vec::new();
     let mut next = 0u32;
     let mut bits = Bits::new(files.div_ceil(64));
-    // Tarjan, iteratively: a component is complete after every component it
-    // reaches.
     let mut frames: Vec<(u32, usize)> = Vec::new();
     for &seed in seeds {
         if (seed as usize) >= n || index[seed as usize] != u32::MAX {
@@ -492,7 +476,6 @@ fn reach_sets<G: GraphView>(
                                     bits.or_from(c, cs as usize);
                                 }
                             }
-                            // The successors are no longer needed.
                             adj[m as usize] = None;
                         }
                     }
@@ -524,7 +507,6 @@ pub fn shared_relation<'a, G: GraphView>(
             format!("{app_rel}/{f}")
         }
     };
-    // The segment files of every route, and the middleware: where closures start.
     let seg_nodes = |fs: &[String]| -> Vec<u32> {
         fs.iter()
             .filter_map(|f| g.node_by_path(&in_graph(f)).map(|n| n.0))
@@ -547,9 +529,6 @@ pub fn shared_relation<'a, G: GraphView>(
     seeds.sort_unstable();
     seeds.dedup();
 
-    // Reachability first: only the sites and strings some route (or the middleware)
-    // reaches are mapped to routes; a repository has many more (other apps,
-    // tests, scripts).
     let reached = {
         let mut ids: HashMap<&'a std::path::Path, u32> = HashMap::new();
         let mut file_of: Vec<u32> = vec![u32::MAX; g.node_count() as usize];
@@ -582,7 +561,6 @@ pub fn shared_relation<'a, G: GraphView>(
             }
         }
         let on = |i: u32| (i as usize) < count && all[i as usize / 64] & (1 << (i % 64)) != 0;
-        // The middleware's own redirects and rewrites: the sites its closure reaches.
         let mut of_mw = vec![0u64; count.div_ceil(64).max(1)];
         for &x in &mw {
             let c = comp[x as usize];
@@ -607,7 +585,6 @@ pub fn shared_relation<'a, G: GraphView>(
     let t1 = std::time::Instant::now();
     let mapped = &prep.mapped;
 
-    // Routes by index.
     let mut route_keys: Vec<String> = app.table.routes.iter().map(route_key).collect();
     route_keys.sort();
     route_keys.dedup();
@@ -626,8 +603,6 @@ pub fn shared_relation<'a, G: GraphView>(
         }
     }
 
-    // Files with sites or handler-matching strings: graph nodes only, sorted by
-    // path.
     let mut per_node: HashMap<u32, NodeFiles> = HashMap::new();
     let mut node_of_file: HashMap<&std::path::Path, Option<u32>> = HashMap::new();
     let node = |p: &'_ std::path::Path| -> Option<(u32, String)> {
@@ -711,8 +686,6 @@ pub fn shared_relation<'a, G: GraphView>(
                 sites: 0,
                 wide,
             };
-            // Wide targets: entries of their own, until a site targets the route by
-            // precedence.
             for (t, url) in &mapped[i].wide {
                 let e = acc
                     .entry((s.kind, t))
@@ -727,7 +700,6 @@ pub fn shared_relation<'a, G: GraphView>(
                     .entry((s.kind, t))
                     .or_insert_with(|| fresh(t, url, false));
                 if e.wide {
-                    // The witness is this site.
                     let sites = e.sites;
                     *e = fresh(t, url, false);
                     e.sites = sites;
@@ -781,7 +753,6 @@ pub fn shared_relation<'a, G: GraphView>(
     }
     let fw = files.len().div_ceil(64).max(1);
 
-    // Closures: one pass over the import graph.
     let t2 = std::time::Instant::now();
     let (comp, reach) = reach_sets(g, &seeds, &file_of, files.len());
     let t3 = std::time::Instant::now();
@@ -796,7 +767,6 @@ pub fn shared_relation<'a, G: GraphView>(
         bits
     };
 
-    // Sets, shared by content, with what they add up to.
     let mut interner = Interner {
         sets: Vec::new(),
         aggs: Vec::new(),
@@ -815,8 +785,6 @@ pub fn shared_relation<'a, G: GraphView>(
     let mut bound_total: Vec<usize> = Vec::new();
     let mut routes: BTreeMap<String, RouteSets> = BTreeMap::new();
     for (ri, r) in app.table.routes.iter().enumerate() {
-        // What the shared segment files reach (the same for every route below them),
-        // and what only the route's own file reaches.
         let own: Vec<String> = closures[ri]
             .iter()
             .filter(|f| **f == r.file)
@@ -873,7 +841,6 @@ pub fn shared_relation<'a, G: GraphView>(
         Some(interner.route(&ids, opts.bound_unknown).0)
     };
 
-    // Counts over the sites some route reaches.
     let handler_keys: std::collections::HashSet<&str> = ones(&handler_bits)
         .map(|i| route_keys[i as usize].as_str())
         .collect();

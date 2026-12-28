@@ -7,7 +7,7 @@
 //! the port.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,15 +24,30 @@ pub struct TurboGlobals {
     pub pass_through_env: Vec<String>,
 }
 
-/// The root configuration's future flags that native task discovery reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Enabled native toolchain IDs from the root configuration's `futureFlags`
+/// (such as `"rust"`, `"python"`, `"go"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurboFutureFlags {
-    /// `experimentalCargoWorkspaces`.
-    pub cargo: bool,
-    /// `experimentalPythonWorkspaces`.
-    pub python: bool,
-    /// `experimentalGoWorkspaces`.
-    pub go: bool,
+    enabled: BTreeSet<String>,
+}
+
+impl TurboFutureFlags {
+    /// Build a flag set from the canonical IDs of enabled native toolchains.
+    pub fn from_toolchains(toolchains: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            enabled: toolchains.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether the native toolchain with canonical ID `toolchain` is enabled.
+    pub fn is_enabled(&self, toolchain: &str) -> bool {
+        self.enabled.contains(toolchain)
+    }
+
+    /// Whether no native toolchains are enabled.
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_empty()
+    }
 }
 
 /// A resolved task definition from the repository's task configuration.

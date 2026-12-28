@@ -416,7 +416,6 @@ impl JsPackageManager {
         }
     }
 
-    /// Returns the set of globs for the workspace.
     pub fn get_workspace_globs(
         &self,
         root_path: &AbsoluteSystemPath,
@@ -434,9 +433,6 @@ impl JsPackageManager {
     ) -> Result<WorkspaceGlobs, Error> {
         let globs =
             configured?.ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(*self)))?;
-        // Normalize globs by stripping leading "./" since paths are relative to the
-        // root anyway and other parts of the codebase don't include the "./"
-        // prefix. See https://github.com/vercel/turborepo/issues/8599
         let (inclusions, mut exclusions): (Vec<String>, Vec<String>) =
             globs.into_iter().partition_map(|glob| {
                 if let Some(exclusion) = glob.strip_prefix('!') {
@@ -467,7 +463,6 @@ impl JsPackageManager {
             (Family::Yarn, LockfileFormat::Berry) => {
                 ["**/node_modules", "**/.git", "**/.yarn"].as_slice()
             }
-            // Yarn classic does its own handling above
             (Family::Yarn, _) => [].as_slice(),
             (Family::Npm | Family::Vlt | Family::Nub | Family::Aube, _) => {
                 ["**/node_modules/**"].as_slice()
@@ -587,7 +582,6 @@ impl JsPackageManager {
         };
 
         let spec = Self::parse_package_manager_spec(package_manager)?;
-        // if version is a https attempt to check that instead
         if spec.version.starts_with("http") {
             let manager = match spec.family {
                 Family::Aube => {
@@ -649,7 +643,6 @@ impl JsPackageManager {
                 let message = match err {
                     EntryError::ExpectedObject => "`devEngines.packageManager` must be an object",
                     EntryError::MissingName => {
-                        // An empty object has a distinct legacy diagnostic on the property key.
                         let message = if package_manager
                             .as_object()
                             .is_some_and(|obj| obj.is_empty())
@@ -693,7 +686,6 @@ impl JsPackageManager {
                     ),
                 }
             })?;
-        // Graph discovery still requires a version and deliberately ignores onFail.
         let Some(version) = version else {
             return Err(Self::invalid_dev_engines_package_manager_key_at(
                 dev_engines,
@@ -1069,12 +1061,6 @@ impl JsPackageManager {
             .join_component(aube::LOCKFILE)
             .exists()
             .then(|| JsPackageManager::aube(aube::underlying_lockfile_manager(repo_root)));
-        // nub is recognized ONLY through the `packageManager` field /
-        // `devEngines.packageManager` (handled in `get_package_manager`), never
-        // from the presence of its lockfile: nub is lockfile-compatible with
-        // whatever the project already uses, so a file alone is not a reliable
-        // nub signal. Lockfile parsing still happens once nub is detected via
-        // the field — only name-based *detection* is excluded here.
         let detected_package_managers = native_aube
             .into_iter()
             .map(Ok)
@@ -1126,10 +1112,6 @@ impl JsPackageManager {
 
     fn parse_package_manager_spec(manager: &Spanned<String>) -> Result<Spec<'_>, Error> {
         let spec = parse_spec(manager);
-        // Most invocations have a plain numeric version here. Avoid compiling
-        // the Unicode regex (including its large digit tables) on the startup
-        // path. This accepts only a subset of the legacy pattern; everything
-        // else still goes through it, preserving validation and diagnostics.
         if let Ok(spec) = spec {
             let mut components = spec.version.split('.');
             let numeric = |part: Option<&str>| {
@@ -1271,7 +1253,6 @@ impl JsPackageManager {
                 repo_root,
                 repo_files,
             ),
-            // vlt links a workspace named by a plain range its version satisfies.
             Family::Yarn => match self.lockfile_format() {
                 LockfileFormat::Berry => berry::link_workspace_packages(repo_root),
                 _ => true,
@@ -1321,8 +1302,6 @@ impl JsPackageManager {
                     pnpm::read_catalogs(repo_root, repo_files)
                 }
             }
-            // Berry catalogs are handled during lockfile parsing, not here.
-            // Bun catalogs are handled during lockfile parsing, not here.
             _ => None,
         }
     }
@@ -1563,7 +1542,6 @@ mod tests {
             )
             .unwrap();
         }
-        // A matching directory without a manifest is not a package.
         std::fs::create_dir_all(
             repo_root
                 .join_components(&["packages", "missing"])
@@ -1919,8 +1897,6 @@ mod tests {
         let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, JsPackageManager::vlt());
 
-        // nub has no lockfile of its own, so with none present it resolves to the
-        // npm-compatible default lockfile.
         package_json.package_manager = Some(Spanned::new("nub@0.1.0".to_string()));
         let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(
@@ -1952,8 +1928,6 @@ mod tests {
     #[test_case("pnpm", "9.12.3-alpha.0", JsPackageManager::pnpm() ; "pnpm prerelease")]
     #[test_case("nub", "0.1.0", JsPackageManager::nub(JsPackageManager::npm().lockfile_format()) ; "nub")]
     #[test_case("aube", "0.1.0", JsPackageManager::aube(JsPackageManager::npm().lockfile_format()) ; "aube")]
-    // `devEngines.packageManager.version` is a semver range; the variant is
-    // selected from the range's minimum satisfying version.
     #[test_case("pnpm", "^9.0.0", JsPackageManager::pnpm9() ; "pnpm9 caret range")]
     #[test_case("pnpm", "9", JsPackageManager::pnpm9() ; "pnpm9 major-only range")]
     #[test_case("pnpm", ">=9.0.0 <10.0.0", JsPackageManager::pnpm9() ; "pnpm9 comparator range")]
@@ -2379,9 +2353,6 @@ mod tests {
     #[test]
     fn test_native_nub_lockfile_is_ignored_by_detection() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        // A native `nub.lock` does not participate in detection (nub is
-        // field-only), so a co-present `pnpm-lock.yaml` resolves cleanly to pnpm
-        // rather than producing an ambiguous multi-manager result.
         std::fs::write(
             repo_root.join_component(nub::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
@@ -2409,11 +2380,6 @@ mod tests {
     #[test]
     fn test_nub_links_workspace_packages_unlike_underlying_pnpm() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        // A pnpm9 manager with no workspace config defaults link-workspace-packages
-        // to false; nub links bare specifiers (`"*"`) to local workspace packages,
-        // so the Nub variant must report true regardless of its pnpm9 lockfile.
-        // Without this, every internal workspace edge declared without the
-        // `workspace:` protocol is dropped from the graph.
         assert!(!JsPackageManager::pnpm9().link_workspace_packages(&repo_root, &RepoFiles::new()));
         assert!(
             JsPackageManager::nub(JsPackageManager::pnpm9().lockfile_format())
@@ -2693,7 +2659,6 @@ mod tests {
             JsPackageManager::vlt()
         );
 
-        // a declaration has to agree with it
         let package_json = dev_engines_package_manager(json!("npm"), json!("10.5.0"));
         let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
         assert!(matches!(
@@ -2720,9 +2685,6 @@ mod tests {
             },
         )?;
 
-        // Two lockfiles do not say which package manager is in use, whether
-        // the question is asked without a declaration or to check
-        // `devEngines.packageManager`.
         for declared in ["npm", "vlt"] {
             let package_json = dev_engines_package_manager(json!(declared), json!("10.5.0"));
             let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
@@ -2737,7 +2699,6 @@ mod tests {
             Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
         ));
 
-        // the `packageManager` field settles it without looking at lockfiles
         let mut package_json = PackageJson::default();
         for (declared, expected) in [
             ("npm@10.5.0", JsPackageManager::npm()),
@@ -2765,7 +2726,6 @@ mod tests {
             ["vlt.json", "pnpm-workspace.yaml"]
         );
 
-        // a single package: nothing declares workspaces
         write("package.json", "{}").map_err(|source| crate::package_manager::Error::Io {
             operation: "test_vlt_workspace_configuration",
             source,
@@ -2779,7 +2739,6 @@ mod tests {
             ["vlt.json"]
         );
 
-        // the fallback of the fallback is carried along while it is in use
         write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n").map_err(|source| {
             crate::package_manager::Error::Io {
                 operation: "test_vlt_workspace_configuration",
@@ -2809,8 +2768,6 @@ mod tests {
             repo_root.join_component("package.json")
         );
 
-        // vlt refuses a vlt.json it cannot read, so there are no packages
-        // to fall back to
         write("vlt.json", r#"{"workspaces": ["packages/*"],}"#).map_err(|source| {
             crate::package_manager::Error::Io {
                 operation: "test_vlt_workspace_configuration",
@@ -3023,15 +2980,12 @@ mod tests {
         }
     }
 
-    /// Test that workspace globs with leading "./" are normalized
-    /// See https://github.com/vercel/turborepo/issues/8599
     #[test]
     fn test_workspace_globs_leading_dot_slash_normalized() -> Result<(), Error> {
         let tmpdir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
         let package_json_path = repo_root.join_component("package.json");
 
-        // Test with leading "./" in workspace globs
         std::fs::write(
             package_json_path.as_std_path(),
             r#"{"workspaces": ["./packages/*", "!./packages/excluded"]}"#,
@@ -3044,16 +2998,12 @@ mod tests {
         let pm = JsPackageManager::npm();
         let globs = pm.get_workspace_globs(repo_root, &RepoFiles::new())?;
 
-        // Verify the leading "./" is stripped from inclusions
         assert_eq!(globs.raw_inclusions, vec!["packages/*"]);
-        // Exclusions include both the configured exclusion (normalized) and default
-        // exclusions
         assert!(
             globs
                 .raw_exclusions
                 .contains(&"packages/excluded".to_string())
         );
-        // Make sure it's normalized (doesn't have leading "./")
         assert!(
             !globs
                 .raw_exclusions

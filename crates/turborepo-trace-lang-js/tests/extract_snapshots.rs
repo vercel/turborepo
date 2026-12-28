@@ -1,11 +1,3 @@
-//! Extraction snapshots for `fixtures/js/extract/*`: every
-//! reference with its position, kind, specifier, base (when not the file's
-//! directory), flags and uncertainty, plus file diagnostics.
-//!
-//! Accept changes with `INSTA_UPDATE=always cargo test -p
-//! turborepo-trace-lang-js --test extract_snapshots` (or `cargo insta review`).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -23,8 +15,6 @@ const DIR: &str = concat!(
     "/../turborepo-trace-testkit/fixtures/js/extract"
 );
 
-/// Extracts a fixture through the `Language` trait (so the dialect comes from
-/// the file name) and renders the result.
 fn render(name: &str) -> String {
     let path = PathBuf::from(DIR).join(name);
     let src = std::fs::read(&path).unwrap();
@@ -114,7 +104,6 @@ fixture!(loaders, "loaders.js");
 fixture!(ts_type_positions, "ts_type_positions.ts");
 fixture!(real_world, "real_world.js");
 
-/// Every fixture has a snapshot test above.
 #[test]
 fn all_fixtures_covered() {
     let src = include_str!("extract_snapshots.rs");

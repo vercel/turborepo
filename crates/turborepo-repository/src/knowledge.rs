@@ -1,8 +1,3 @@
-//! Immutable, parser-neutral facts observed about a repository.
-//!
-//! This module deliberately contains no package manifests or native metadata.
-//! Parsers contribute normalized facts here.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -71,9 +66,6 @@ impl RelationshipKnowledge {
             }
         }
 
-        // Stable sorting makes source grouping deterministic while preserving
-        // declaration order within each source, where first occurrence carries
-        // compatibility precedence.
         groups.sort_by(|left, right| left.source.cmp(&right.source));
 
         Ok(Self {
@@ -208,8 +200,6 @@ pub struct RepositoryKnowledge {
     scope_lookup: HashMap<String, usize>,
     /// Identities that needed qualification, indexed by manifest name.
     pub qualified_scopes: HashMap<String, Vec<String>>,
-    /// Directories shared by multiple task namespaces, including the root
-    /// namespace and aggregate scopes (but not the structural graph sentinel).
     shared_directories: HashSet<AnchoredSystemPathBuf>,
     shared_physical_directories: Arc<HashSet<std::path::PathBuf>>,
 }
@@ -328,9 +318,6 @@ impl RepositoryKnowledge {
         observations: &[PackageScopeObservation],
         workspace_root_observations: &[WorkspaceRootObservation],
     ) -> Result<Self, Error> {
-        // Physical identity is a snapshot for this build. Reuse the root and
-        // each manifest's resolution for containment and duplicate detection
-        // instead of walking the same filesystem paths for both checks.
         let physical_repository_root = canonical_physical_path(repository_root.as_std_path());
         let root_definition_path = AnchoredSystemPathBuf::try_from("package.json")?;
         let root_javascript_scope =
@@ -446,10 +433,6 @@ impl RepositoryKnowledge {
             });
         }
 
-        // The root task namespace always exists, even without package.json.
-        // Count physical execution directories, not manifest targets: manifests
-        // themselves may be symlinks. Cache each lexical directory's resolution
-        // so co-located scopes do not repeat filesystem work.
         let root_directory = AnchoredSystemPathBuf::default();
         let physical_root =
             physical_repository_root.unwrap_or_else(|| repository_root.as_std_path().to_owned());
@@ -468,8 +451,6 @@ impl RepositoryKnowledge {
                 .or_default()
                 .push(scope.directory.clone());
         }
-        // Build from the complete scope inventory, independent of loaded tasks
-        // or filters. Retain every lexical alias of each shared directory.
         let shared_physical_directories = Arc::new(
             directories
                 .iter()
@@ -582,8 +563,6 @@ fn path_is_contained(
 }
 
 fn canonical_physical_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    // Discovery normally supplies existing manifests. Canonicalization already
-    // checks existence, so don't issue a separate metadata lookup first.
     if let Ok(canonical) = dunce::canonicalize(path) {
         return Some(canonical);
     }
@@ -931,7 +910,6 @@ mod tests {
             RepositoryKnowledge::build(&root, None, &observations, &roots),
             Err(Error::DefinitionOutsideRepository { .. })
         ));
-        // Missing files still resolve their existing symlinked parent for containment.
         std::fs::remove_file(outside.path().join("package.json")).unwrap();
         assert!(matches!(
             RepositoryKnowledge::build(&root, None, &observations, &roots),

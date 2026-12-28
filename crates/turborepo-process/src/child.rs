@@ -145,16 +145,9 @@ impl Child {
 
         let (command_tx, mut command_rx) = ChildCommandChannel::new();
 
-        // we use a watch channel to communicate the exit code back to the
-        // caller. we are interested in three cases:
-        // - the child process exits
-        // - the child process is killed (and doesn't have an exit code)
-        // - the child process fails somehow (some syscall fails)
         let (exit_tx, exit_rx) = watch::channel(None);
 
         let _task = tokio::spawn(async move {
-            // On Windows it is important that this gets dropped once the child process
-            // exits
             let controller = controller;
             debug!("waiting for task: {pid:?}");
             let mut manager = ChildStateManager {
@@ -239,7 +232,6 @@ impl Child {
     /// Wait for the `Child` to exit, returning the exit code.
     pub async fn wait(&mut self) -> Option<ChildExit> {
         trace!("watching exit channel of {}", self.label);
-        // If sending end of exit channel closed, then return last value in the channel
         match self.exit_channel.changed().await {
             Ok(()) => trace!("exit channel was updated"),
             Err(_) => trace!("exit channel sender was dropped"),
@@ -253,16 +245,12 @@ impl Child {
     }
 
     pub async fn shutdown(&mut self, shutdown_style: ShutdownStyle) -> Option<ChildExit> {
-        // if this fails, it's because the channel is dropped (toctou)
-        // we can just ignore it
         self.command_channel.shutdown(shutdown_style).ok();
         self.wait().await
     }
 
     /// Kill the `Child` process immediately.
     pub async fn kill(&mut self) -> Option<ChildExit> {
-        // if this fails, it's because the channel is dropped (toctou)
-        // we can just ignore it
         self.command_channel.kill().ok();
         self.wait().await
     }
@@ -339,7 +327,6 @@ impl Child {
 
 #[cfg(test)]
 impl Child {
-    // Helper method for checking if child is running
     fn is_running(&self) -> bool {
         !self.command_channel.0.is_closed()
     }

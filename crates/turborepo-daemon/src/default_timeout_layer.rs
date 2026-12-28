@@ -114,7 +114,6 @@ mod test {
             }
 
             fn call(&mut self, req: Request<TestBody>) -> Self::Future {
-                // get the content of the header
                 let header = self.0.clone();
                 async move {
                     let mut header = header.lock().unwrap();

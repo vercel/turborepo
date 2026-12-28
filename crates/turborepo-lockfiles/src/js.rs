@@ -36,9 +36,6 @@ pub fn detect_js(file_name: &str, contents: &str) -> Option<JsLockfileKind> {
         "bun.lockb" | "vlt-lock.json" => return None,
         _ => {}
     }
-    // The 4096-byte prefix may split a UTF-8 character. Search the bytes so a
-    // multibyte comment at the cut cannot panic, and so an ASCII marker that
-    // sits in the valid prefix is still seen.
     let head = &contents.as_bytes()[..contents.len().min(4096)];
     let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
     if has(b"__metadata:") {

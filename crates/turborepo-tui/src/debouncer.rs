@@ -48,7 +48,6 @@ impl<T> Debouncer<T> {
     }
 
     fn insert_value(&mut self, value: Option<T>) {
-        // If there isn't a start set, bump it
         self.start.get_or_insert_with(Instant::now);
         if let Some(value) = value {
             self.value = Some(value);

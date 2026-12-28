@@ -181,12 +181,10 @@ use crate::{
 /// Default `exports` conditions.
 pub const DEFAULT_CONDITIONS: &[&str] = &["node", "import", "require", "default"];
 
-/// Extensions probed for JS files, in Node's preference order.
 const JS_EXTENSIONS: &[&str] = &[
     ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".jsx", ".json", ".node",
 ];
 
-/// Extensions probed for TS files: TypeScript prefers sources over emitted JS.
 const TS_EXTENSIONS: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node",
 ];
@@ -234,10 +232,6 @@ impl Default for JsResolveOptions {
     }
 }
 
-/// TypeScript's `.js -> .ts` mapping. TS files prefer the TS source; JS files
-/// prefer the JS file (Node semantics) but fall back to a TS source rather than
-/// failing (allowJs projects, bundlers), following the over-approximation
-/// principle.
 fn extension_alias(ts: bool) -> Vec<(String, Vec<String>)> {
     let pairs: [(&str, &[&str]); 4] = if ts {
         [
@@ -260,7 +254,6 @@ fn extension_alias(ts: bool) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// Module system of a reference.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum System {
     Esm,
@@ -271,36 +264,19 @@ type Oxc = ResolverGeneric<CachedFs>;
 
 /// The JS / TS resolver. Shares one oxc cache across all variants.
 pub struct JsResolver {
-    /// Indexed by `[system][is_ts]`.
     oxc: [[Oxc; 2]; 2],
-    /// `exports` ignored, for the legacy resolution (`None` with
-    /// `exports_only`).
     legacy: Option<Oxc>,
-    /// Case-mismatch diagnosis for failed relative specifiers.
     case_probe: PathResolver,
     externals: Externals,
     include_types: bool,
-    /// Nearest `package.json` per directory.
     nearest_pkg: DashMap<Box<[u8]>, Option<Arc<Path>>>,
-    /// Package special cases and native addons.
     special: Special,
-    /// Shared libraries next to native addons.
     sharedlibs: SharedLibs,
-    /// `--all-conditions`.
     all_conditions: bool,
-    /// Per-file `tsconfig.json` / `jsconfig.json` discovery (`None` without
-    /// `tsconfig`).
     tsconfigs: Option<Tsconfigs>,
-    /// Configs whose load failures were already reported.
     reported_configs: DashMap<PathBuf, ()>,
-    /// Workspace root per directory holding a `node_modules` (`--externals
-    /// stop|list`).
     workspace_roots: DashMap<PathBuf, PathBuf>,
-    /// Resolvers for `--all-conditions` and `module-sync`, by `(conditions,
-    /// system is CJS, is TS)`.
     cond_variants: DashMap<(Vec<String>, bool, bool), Oxc>,
-    /// `browser` is one of the conditions: apply `package.json` `browser`
-    /// remappings.
     browser: bool,
 }
 
@@ -368,8 +344,6 @@ impl JsResolver {
             }
             root.clone_with_options(o)
         };
-        // Configs are loaded by loaders of their own, on the same file system
-        // ([`Tsconfigs::load`]).
         let tsconfigs = opts.tsconfig.then(|| {
             Tsconfigs::new(
                 CachedFs::new_shared(Arc::clone(project.fs)),
@@ -420,13 +394,6 @@ impl JsResolver {
         &self.oxc[(system == System::Cjs) as usize][ts as usize]
     }
 
-    /// The nearest `package.json` at or above `dir`, answered from the dir
-    /// cache and memoized per directory.
-    ///
-    /// While recording, the lookup chain is reported on every call (the memo
-    /// would otherwise make it depend on which file asked first): each
-    /// `package.json` missing on the way up as a probe, and the one found
-    /// as a read.
     fn nearest_package_json(&self, fs: &DirCache, dir: &Path) -> Option<Arc<Path>> {
         if !fs.records() || !record::is_recording() {
             return self.nearest_package_json_memo(fs, dir);
@@ -441,8 +408,6 @@ impl JsResolver {
             record::missing(&d.join("package.json"));
             cur = d.parent();
         }
-        // Whoever reads the manifest for resolution gets its view
-        // ([`turborepo_trace_core::manifest`], `DirCache::read_manifest`).
         if let Some(m) = &found {
             record::view_read(m);
         }
@@ -465,48 +430,6 @@ impl JsResolver {
         found
     }
 
-    /// Records the config discovery of a file ([`tsconfig`]): discovery walks
-    /// up from the file's directory to the first config that covers it, and
-    /// the fallback depends on the configs below the package root, so every
-    /// ancestor's `tsconfig.json` (else `jsconfig.json`) is recorded, as a
-    /// probe when missing and as a read (with its `extends` chain and
-    /// project references) when present. Records what the choice of the
-    /// file's governing tsconfig depends on (P13): exactly the levels
-    /// discovery consulted ([`Tsconfigs::walk`]), not every ancestor.
-    ///
-    /// - the governing config and its `extends` chain: content inputs (they
-    ///   decide `paths`/`baseUrl`); when a project reference governs, also the
-    ///   config listing it (dropping the reference changes the choice). "The
-    ///   chain" is everything the load of the config read and every place it
-    ///   looked at ([`tsconfig::DirConfig::observed`]): the configs, the
-    ///   manifests a package request went through, the candidates that were not
-    ///   there;
-    /// - the config of every level the walk passed (it did not cover the file,
-    ///   but an edit could make it): content inputs;
-    /// - missing config candidates at the consulted levels: probes;
-    /// - project references that were checked and did not cover the file:
-    ///   probes of the places their load looked at and found empty (a file that
-    ///   appears there is noticed), and no input: editing a referenced
-    ///   package's tsconfig selects nothing through the files below the
-    ///   referencing config;
-    /// - levels above the governing one: nothing (discovery never looked there,
-    ///   and [`JsResolver::config_errors`] reports nothing from there).
-    ///
-    /// What discovery loaded at a consulted level without the file's result
-    /// reading it is a **key observation** ([`record::key`]): the file's
-    /// records hold as long as it stays as it is, and no query selects
-    /// through it. Whether a referenced project loads is reported on every
-    /// file that consults the level, and which files it includes decides
-    /// whether it governs them, so the project's config and its `extends` chain
-    /// are key observations of a file it does not govern (a project that
-    /// comes to be broken, or to include the file, is seen by a refresh);
-    /// so are the references after the governing one, and the `extends`
-    /// chain of a config whose reference governs.
-    ///
-    /// All of it is the same for every file that consults a directory with the
-    /// same governing reference: it is observed once
-    /// ([`level_observations`]), the inputs are replayed and the key
-    /// observations are one shared set.
     fn record_tsconfig_chain(
         &self,
         tsconfigs: &Tsconfigs,
@@ -522,7 +445,6 @@ impl JsResolver {
             if gov_level.is_some_and(|g| i > g) {
                 break;
             }
-            // The reference of this level that governs the file, if one does.
             let governing = gov_ref.filter(|_| gov_level == Some(i));
             let level = tsconfigs.level_record(d, governing, || {
                 let (inputs, key) = level_observations(d, dc.as_deref(), governing, cx);
@@ -536,14 +458,6 @@ impl JsResolver {
         }
     }
 
-    /// The config governing the referencing file when the resolver does not
-    /// apply its `paths`, `baseUrl` or `rootDirs` to it although the runner
-    /// does: the file is a file of the repository ([`in_node_modules`] is
-    /// false) in a checkout below a directory called `node_modules`
-    /// (`/ci/node_modules/app`). oxc takes every file below such a
-    /// directory, by its absolute path, for a file of an installed package, and
-    /// resolves its imports without the config's aliases. `None` when the
-    /// config has none of them.
     fn aliases_not_applied(&self, cx: &ResolveCx<'_>) -> Option<Arc<TsConfig>> {
         if !cx
             .from_dir
@@ -555,12 +469,6 @@ impl JsResolver {
         self.aliasing(cx)
     }
 
-    /// The config governing the referencing file when it gives `paths`,
-    /// `baseUrl` or `rootDirs`, whether the resolver applies them or not
-    /// ([`record::aliased`]): then where the checkout lies decides the
-    /// file's records ([`JsResolver::aliases_not_applied`]). `None` for a
-    /// file of an installed package (no config governs it) and for a config
-    /// without them.
     fn aliasing(&self, cx: &ResolveCx<'_>) -> Option<Arc<TsConfig>> {
         if in_node_modules(cx.fs, cx.from_path) {
             return None;
@@ -568,7 +476,6 @@ impl JsResolver {
         self.governing(cx).filter(|ts| gives_aliases(ts))
     }
 
-    /// The config governing the referencing file, if any.
     fn governing(&self, cx: &ResolveCx<'_>) -> Option<Arc<TsConfig>> {
         let t = self.tsconfigs.as_ref()?;
         record::pause(|| {
@@ -577,14 +484,6 @@ impl JsResolver {
         })
     }
 
-    /// Load failures of the configs a file's discovery consults (the levels of
-    /// `walk`: up to the governing config, every level when none covers the
-    /// file), as one uncertainty edge per config. A config above the
-    /// governing one is not consulted, so its failures say nothing about
-    /// the file, and nothing of it is in the file's record. Outside graph
-    /// mode each config is reported once per trace, on the first file that
-    /// consults it; in graph mode on every such file, so that per-file
-    /// results do not depend on scheduling.
     fn config_errors(&self, walk: &tsconfig::Walk, cx: &ResolveCx<'_>, out: &mut Vec<ExtraEdge>) {
         let every_file = cx.fs.records() && record::is_recording();
         for (_, dc) in &walk.levels {
@@ -603,22 +502,12 @@ impl JsResolver {
                     dc.path.to_string_lossy().into_owned(),
                 )
                 .with_uncertainty(Uncertainty::new(
-                    // A config that names another one that is not there (`extends`, a
-                    // project reference) is a literal reference that does not resolve:
-                    // the file's recorded chain has the config as a read and a probe for
-                    // every place it looked, so only that file appearing or an edit of
-                    // the config changes how the file's imports resolve. Any other
-                    // failure (a config that does not parse, a cycle) says nothing about
-                    // what would fix it.
                     if dc.only_missing && tsconfig_probed() {
                         UncertaintyKind::UnresolvedSpecifier
                     } else {
                         UncertaintyKind::ParseIncomplete
                     },
                     turborepo_trace_core::Span::DUMMY,
-                    // The resolver's message names where it looked: for a config that
-                    // extends one above the repository that is a directory of this
-                    // machine.
                     turborepo_trace_core::fs::from_base(
                         &cx.options.base,
                         &format!("tsconfig {}: {}", dc.path.display(), dc.errors.join("; ")),
@@ -628,10 +517,6 @@ impl JsResolver {
         }
     }
 
-    /// Whether a package path is third party for `--externals stop|list`: its
-    /// real path is inside a `node_modules` directory or outside the
-    /// workspace. A workspace package linked into `node_modules` is first
-    /// party.
     fn is_third_party(&self, path: &Path, cx: &ResolveCx<'_>) -> bool {
         if !in_node_modules(cx.fs, path) {
             return false;
@@ -641,8 +526,6 @@ impl JsResolver {
             if in_node_modules(cx.fs, &real) {
                 return true;
             }
-            // The directory holding the `node_modules` the link was found in (the first
-            // one of the path that is no part of where the checkout lives).
             let bytes = path.as_os_str().as_bytes();
             let from = cx.fs.local_offset(path);
             let Some(i) = memchr::memmem::find(&bytes[from..], b"/node_modules/") else {
@@ -653,14 +536,6 @@ impl JsResolver {
         })
     }
 
-    /// The workspace root for packages installed under `dir`: the nearest
-    /// ancestor (or `dir`) with `pnpm-workspace.yaml` or a `package.json`
-    /// declaring `workspaces`, else the trace base.
-    ///
-    /// The result is memoized per directory, so the lookups are never recorded:
-    /// they would land on whichever file asked first, which depends on
-    /// thread scheduling. A caller whose result depends on the root records
-    /// it for itself ([`JsResolver::record_workspace_root`]).
     fn workspace_root(&self, dir: &Path, cx: &ResolveCx<'_>) -> PathBuf {
         if let Some(r) = self.workspace_roots.get(dir) {
             return r.clone();
@@ -681,14 +556,6 @@ impl JsResolver {
         root
     }
 
-    /// Records what makes `root` the workspace root of `dir`
-    /// ([`JsResolver::workspace_root`]) for the reference being resolved: a
-    /// `pnpm-workspace.yaml` in a directory between them would move the
-    /// root, so each is a probe. The same probes for every file of a
-    /// directory, whoever computed the root first. (A `workspaces` field added
-    /// to a `package.json` in between is not seen: recording those files'
-    /// contents would make every such file depend on every manifest above
-    /// it.)
     fn record_workspace_root(dir: &Path, root: &Path) {
         for d in dir.ancestors().take_while(|d| *d != root) {
             record::missing(&d.join("pnpm-workspace.yaml"));
@@ -703,7 +570,6 @@ impl JsResolver {
             return self.resolve_module_string(spec, cx);
         }
         if let Some(mut res) = self.host_module(r, spec, cx) {
-            // As for every module reference: the referencing file's own package scope.
             if let Some(m) = record::pause(|| self.nearest_package_json(cx.fs, cx.from_dir)) {
                 res.manifests.insert(0, cx.intern(&m));
             }
@@ -711,8 +577,6 @@ impl JsResolver {
         }
         match spec {
             Specifier::Literal(s) => match module_system(r) {
-                // The edge keeps the specifier as written, query included. The
-                // lookup uses the path: a `?raw` import still resolves the file.
                 Some(system) => self.resolve_module(r, module_lookup(s), system, cx),
                 None => JS_ASSET_RULES.resolve_path(r, s, cx),
             },
@@ -739,20 +603,6 @@ impl JsResolver {
         }
     }
 
-    /// A module string (the extractor's [`MODULE_STRING_BASE`] anchor): a
-    /// string literal in a registry position that may name a module some
-    /// loader imports later (a route table's handler paths). It becomes an
-    /// edge only when it names an existing first-party source file, as a
-    /// path relative to the workspace root, to the file's package root or, for
-    /// `./` and `../`, to the file's directory, with the usual extension and
-    /// `index` probing. Anything else yields nothing: no edge and no
-    /// uncertainty.
-    ///
-    /// Only in graph mode (change-impact queries): deployment traces keep nft's
-    /// file set. Probes are recorded when the directory the string points
-    /// into exists (a handler that a table names before its file is added),
-    /// and not otherwise, so the many path-like strings that name nothing
-    /// (`'application/json'`) leave no trace.
     fn resolve_module_string(&self, spec: &Specifier<'_>, cx: &ResolveCx<'_>) -> Resolution {
         let Specifier::Literal(s) = spec else {
             return Resolution::none();
@@ -796,12 +646,6 @@ impl JsResolver {
                 {
                     return Resolution::file(cx.intern(&path));
                 }
-                // The string names an existing file that is no module (`input:
-                // './openapi.yaml'` in a tool's config): no edge. The result still depends
-                // on the file being there: once it is gone, the lookup records probes for
-                // the path and its module extensions. That dependency is recorded as the
-                // file's membership of its directory, so deleting the file re-traces this
-                // one (a refreshed graph equals a fresh build) and editing it does not.
                 if path != cx.from_path
                     && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
                 {
@@ -812,8 +656,6 @@ impl JsResolver {
         Resolution::none()
     }
 
-    /// A module reference with a partially known specifier: a glob over files,
-    /// like webpack context modules and nft's wildcard requires.
     fn resolve_module_pattern(
         &self,
         r: &RawRef<'_>,
@@ -824,16 +666,10 @@ impl JsResolver {
         let Some(base) = cx.base_dir(&r.base) else {
             return unsupported_base(r);
         };
-        // Anchors: relative or absolute paths at the base; a bare prefix where the
-        // governing tsconfig's `paths` / `baseUrl` put it, and inside the
-        // package directory. Each is the pattern's first literal (`None`: as
-        // written) and the directory it starts in.
         let mut anchors: Vec<(Option<String>, PathBuf)> = vec![(None, base.into_owned())];
         if let Some(PatPart::Lit(first)) = parts.first() {
             match spec_kind(first) {
                 SpecKind::Relative | SpecKind::Absolute => {}
-                // `'node:' + name` names builtins only, a `data:` URL carries its source and
-                // an `http(s):` URL is not a file: nothing to expand, nothing open.
                 _ if ["node:", "data:", "http:", "https:"]
                     .iter()
                     .any(|s| first.starts_with(s)) =>
@@ -857,9 +693,6 @@ impl JsResolver {
                     let name = package_name(first).to_string();
                     let complete = first.len() > name.len() && first.as_bytes()[name.len()] == b'/';
                     if !complete {
-                        // The package name itself is partial (`'@img/sharp-' + platform`). nft
-                        // does not expand non-relative wildcard requires; neither do we, since
-                        // the glob would span all of node_modules.
                         let what = format!(
                             "pattern {}: package name not known statically; not expanded",
                             r.spec
@@ -867,10 +700,6 @@ impl JsResolver {
                         return Resolution::unresolved(not_expanded(r, what));
                     }
                     anchors.clear();
-                    // The prefix as an alias of the governing tsconfig (`@/guides/` under
-                    // `"@/*": ["./src/*"]`): the pattern continues below each mapped
-                    // directory. The module resolver tries those first and the package
-                    // after them, so both are expanded.
                     match self.governing(cx).map(|ts| paths_prefix(&ts, first)) {
                         Some(PathsPrefix::Ambiguous(key)) => {
                             return Resolution::unresolved(not_expanded(
@@ -913,14 +742,11 @@ impl JsResolver {
                 }
             }
         }
-        // Without a trailing wildcard, also try each extension (nft appends
-        // `?(.js|.json|.node)`).
         let exts = if is_ts_file(cx.from_path) {
             TS_EXTENSIONS
         } else {
             JS_EXTENSIONS
         };
-        // A glob import loads every file its pattern matches.
         let glob_import = parts.iter().any(
             |p| matches!(p, PatPart::Wild { reason } if **reason == *crate::extract::GLOB_IMPORT),
         );
@@ -963,7 +789,6 @@ impl JsResolver {
     ) -> Resolution {
         let fs = cx.fs;
         let oxc = self.oxc(system, cx.from_path);
-        // `new Worker('w.js')` / `fork('child.js')` name paths, not packages.
         let dotted;
         let spec = if matches!(r.kind, RefKind::Worker | RefKind::ChildProcess)
             && spec_kind(spec) == SpecKind::Bare
@@ -980,7 +805,6 @@ impl JsResolver {
             record::package(package_name(spec));
         }
         let result = match &r.base {
-            // Per-file resolution: applies the governing tsconfig's `paths`/`baseUrl`.
             Base::FileDir => {
                 // An absolute path is not a module name: `paths` and `baseUrl` do not apply
                 // to it (oxc would try `<baseUrl>/<absolute path>` and its extensions, probes
@@ -990,10 +814,6 @@ impl JsResolver {
                     _ => self.governing(cx),
                 };
                 let tsconfig = governing.as_deref();
-                // Where the checkout lies decides this resolution when the config gives
-                // aliases ([`record::aliased`]): the fact is on the reference's own record,
-                // so whatever takes the record (a runner's request resolved for a virtual
-                // file, a link resolved into a package) takes the fact with it.
                 if tsconfig.is_some_and(gives_aliases) {
                     record::aliased();
                 }
@@ -1015,15 +835,8 @@ impl JsResolver {
             Err(ResolveError::Builtin { resolved, .. }) => {
                 Resolution::target(Target::Builtin(resolved.into()))
             }
-            // A package that is installed (or linked) and does not answer (an `exports` map
-            // without the subpath, no entry file, no manifest) decides by its manifest: a
-            // config input of the reference although nothing resolved, or a probe where
-            // there is none. The walk records it (`record_node_modules_walk`).
             Err(e) => {
                 let mut res = self.unresolved(r, spec, &e, cx);
-                // Below a `node_modules` directory the config's `paths`, `baseUrl` and
-                // `rootDirs` were not applied: what the resolution probed does not bound
-                // the import (the file an alias names was not looked at).
                 if matches!(r.base, Base::FileDir)
                     && spec_kind(spec) != SpecKind::Absolute
                     && let Some(ts) = self.aliases_not_applied(cx)
@@ -1037,7 +850,6 @@ impl JsResolver {
                 res
             }
         };
-        // Legacy `main`/file resolution next to `exports` (nft without `exportsOnly`).
         if let Some(legacy) = &self.legacy
             && is_package_spec(spec)
             && res.targets.iter().any(|t| matches!(t, Target::File(_)))
@@ -1055,16 +867,11 @@ impl JsResolver {
                     res.manifests.push(cx.intern(&m));
                 }
             }
-            // `pkg/sub` resolved through the directory `pkg/sub/` and its own
-            // `package.json` `main` (`@swc/helpers/_/
-            // _interop_require_default`): Node reads that manifest
-            // too, even when the file is the one `exports` names.
             let sub = spec[package_name(spec).len()..].trim_start_matches('/');
             if !sub.is_empty()
                 && let Some(root) = pkg_json.parent()
             {
                 let sub_path = normalize(&root.join(sub));
-                // Not found as a file probe of the subpath itself (`pkg/sub.js`).
                 let via_dir = path.starts_with(&sub_path)
                     || !path
                         .as_os_str()
@@ -1079,9 +886,6 @@ impl JsResolver {
         if self.all_conditions && is_package_spec(spec) {
             self.other_conditions(spec, system, cx, &mut res);
         }
-        // The JSX automatic runtime picks `development` or `production` from the
-        // transform, which this resolution does not know. A package that publishes
-        // those conditions as different files is linked to both.
         if is_package_spec(spec) && is_jsx_runtime_subpath(spec) {
             self.jsx_runtime_variants(spec, system, cx, &mut res);
         }
@@ -1094,8 +898,6 @@ impl JsResolver {
         if self.browser {
             self.browser_remap(cx, &mut res);
         }
-        // The referencing file's own package scope (`type`, `imports`, self-reference).
-        // Its lookup chain is recorded once per file, by `file_edges`.
         if let Some(m) = record::pause(|| self.nearest_package_json(fs, cx.from_dir)) {
             res.manifests.insert(0, cx.intern(&m));
         }
@@ -1103,9 +905,6 @@ impl JsResolver {
         res
     }
 
-    /// `--all-conditions`: resolves `spec` under every condition its package's
-    /// `exports` defines (alone and in pairs, so nested condition objects
-    /// are reached) and adds each new result.
     fn other_conditions(
         &self,
         spec: &str,
@@ -1173,9 +972,6 @@ impl JsResolver {
         }
     }
 
-    /// Whether the manifest that maps `spec` (the package root's for a bare
-    /// specifier, the referencing file's scope for `#imports` and
-    /// self-references) has a `module-sync` condition.
     fn mentions_module_sync(&self, spec: &str, res: &Resolution, cx: &ResolveCx<'_>) -> bool {
         record::pause(|| {
             let mut cands: Vec<PathBuf> = Vec::new();
@@ -1229,9 +1025,6 @@ impl JsResolver {
         self.add_file_target(&normalize(found.path()), cx, res);
     }
 
-    /// Resolves a JSX runtime specifier once more with `development` and once
-    /// with `production`, keeping every file. The transform mode is not known
-    /// at trace time, and the two conditions name independent files.
     fn jsx_runtime_variants(
         &self,
         spec: &str,
@@ -1264,8 +1057,6 @@ impl JsResolver {
         }
     }
 
-    /// Adds `path` (and its package scope) to `res` unless present or a
-    /// declaration file.
     fn add_file_target(&self, path: &Path, cx: &ResolveCx<'_>, res: &mut Resolution) {
         if is_dts(path) && !self.include_types {
             return;
@@ -1284,9 +1075,6 @@ impl JsResolver {
         }
     }
 
-    /// With the `browser` condition, a package's `browser` field object remaps
-    /// its files (`"./lib/node.js": "./lib/browser.js"`). nft follows the
-    /// remapping and keeps the original file too; so do we.
     fn browser_remap(&self, cx: &ResolveCx<'_>, res: &mut Resolution) {
         let files: Vec<PathBuf> = res
             .targets
@@ -1336,7 +1124,6 @@ impl JsResolver {
         }
     }
 
-    /// The resolution for a successfully resolved module path.
     fn target_for(
         &self,
         r: &RawRef<'_>,
@@ -1365,7 +1152,6 @@ impl JsResolver {
         }
         let id = cx.intern(path);
         let mut res = Resolution::file(id);
-        // Package root manifest (`exports`, `main`), then the target's own scope.
         if is_package_spec(spec)
             && let Some(m) = package_root_json(cx.fs, spec, &res, cx)
         {
@@ -1402,7 +1188,6 @@ impl JsResolver {
             {
                 return probe;
             }
-            // `./types` with only `types.d.ts` on disk: nothing exists at runtime.
             let dts = normalize(&base.join(format!("{spec}.d.ts")));
             if !self.include_types && cx.fs.is_file(&dts) {
                 return Resolution::unresolved(Uncertainty::new(
@@ -1428,16 +1213,6 @@ impl JsResolver {
 }
 
 impl JsResolver {
-    /// A module load whose path lies outside the repository
-    /// (`require('/usr/lib/addon.node')`, `import('../../other-checkout/x.js')`
-    /// from a root file, a worker script in `/tmp`): the record of a host
-    /// path, without asking the file system about it (in a confined trace
-    /// only, see [`ResolveCx::is_host_path`]), and edges to what the path
-    /// names when the repository is seen from another place
-    /// ([`turborepo_trace_core::resolve_path::assets::AssetRules::host_reference_at`]): each reading is
-    /// resolved like a relative specifier from the repository root. Only for
-    /// specifiers written as paths: a package name, an alias or an
-    /// `imports` key is resolved as usual, wherever its package lives.
     fn host_module(
         &self,
         r: &RawRef<'_>,
@@ -1470,11 +1245,6 @@ impl JsResolver {
 impl Resolver for JsResolver {
     fn resolve(&self, r: &RawRef<'_>, _from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         let mut res = self.resolve_spec(r, &r.spec, cx);
-        // An optional load (inside a `try` whose `catch` swallows the error): a
-        // failure is tolerated by the code, so it is no uncertainty.
-        // The probes recorded while resolving stay (adding the module later
-        // changes the result), and so does an explicit unresolved edge, which
-        // the store can still resolve from the lockfile.
         if r.flags.contains(RefFlags::OPTIONAL)
             && matches!(
                 r.kind,
@@ -1493,8 +1263,6 @@ impl Resolver for JsResolver {
                 res.targets.push(Target::Unresolved);
             }
         }
-        // A path value emitted as an asset (the extractor's deep pass) that names a
-        // directory: including every file below it is a guess.
         if r.kind == RefKind::Asset
             && res.uncertainty.is_none()
             && let Specifier::Literal(s) = &r.spec
@@ -1509,8 +1277,6 @@ impl Resolver for JsResolver {
                 ),
             ));
         }
-        // Loader packages (`bindings`, `node-gyp-build`, ...): find the addon they
-        // load.
         if module_system(r).is_some() && !r.flags.contains(RefFlags::TYPE_ONLY) {
             let mut loaders = Vec::new();
             literal_package_specs(&r.spec, &mut loaders);
@@ -1532,24 +1298,17 @@ impl Resolver for JsResolver {
         if let Some(t) = &self.tsconfigs
             && is_js_or_ts_file(cx.from_path)
         {
-            // Discovery for the file, once: what it consulted is recorded, and reported
-            // where it failed to load.
             let walk = record::pause(|| {
                 let pkg = self.nearest_package_json_memo(cx.fs, cx.from_dir);
                 t.walk(cx.fs, cx.from_path, pkg.as_deref().and_then(Path::parent))
             });
             if recording {
                 self.record_tsconfig_chain(t, &walk, cx);
-                // Whether the place of the checkout decides the file's records: a fact of
-                // the file's record, at every place ([`record::aliased`]).
                 if walk.config.as_deref().is_some_and(gives_aliases) {
                     record::aliased();
                 }
             }
             self.config_errors(&walk, cx, &mut out);
-            // Every import of the file may resolve elsewhere than the resolver says (an
-            // alias that names a file of the repository where an installed package
-            // answered, or nothing): one open record for the file.
             if let Some(ts) = self.aliases_not_applied(cx) {
                 out.push(
                     ExtraEdge::new(
@@ -1568,11 +1327,6 @@ impl Resolver for JsResolver {
                 );
             }
         }
-        // (The same fact for a file of the language without a JS or TS extension, which
-        // a config governs as the nearest one in its package: a script with a
-        // `node` shebang. No graph build of the tests traces one as a file of a
-        // package, so no case shows this line; it keeps the fact complete for
-        // one that does.)
         if recording
             && self.tsconfigs.is_some()
             && !is_js_or_ts_file(cx.from_path)
@@ -1580,8 +1334,6 @@ impl Resolver for JsResolver {
         {
             record::aliased();
         }
-        // The file's own package scope, needed even without references (nft emits the
-        // `package.json` boundary of every module).
         if let Some(m) = self.nearest_package_json(cx.fs, cx.from_dir) {
             out.push(ExtraEdge::new(
                 RefKind::Manifest,
@@ -1596,7 +1348,6 @@ impl Resolver for JsResolver {
     }
 
     fn clear_cache(&self) {
-        // All variants share one oxc cache.
         self.oxc[0][0].clear_cache();
         self.nearest_pkg.clear();
         self.sharedlibs.clear_cache();
@@ -1608,20 +1359,12 @@ impl Resolver for JsResolver {
     }
 }
 
-/// Where an oxc resolution starts.
 #[derive(Copy, Clone)]
 enum At<'a> {
-    /// From a file's directory, with the tsconfig governing the file.
     File(&'a Path, Option<&'a TsConfig>),
-    /// From a directory, without tsconfig.
     Dir(&'a Path),
 }
 
-/// Runs oxc. While recording, uses `resolve_with_context` and records its
-/// missing paths (see the module docs); otherwise the plain, equivalent API.
-/// The path a module resolver looks up. A loader prefix (`raw-loader!./x`) and
-/// a query or fragment (`./x.ts?raw`) stay on the edge specifier. They are not
-/// part of the file name.
 fn module_lookup(spec: &str) -> &str {
     let path = spec.rsplit_once('!').map(|(_, rest)| rest).unwrap_or(spec);
     let path = path.split_once('?').map(|(path, _)| path).unwrap_or(path);
@@ -1637,12 +1380,9 @@ fn oxc_resolve(
 ) -> Result<oxc_resolver::Resolution, ResolveError> {
     if !cx.fs.records() || !record::is_recording() {
         return match at {
-            // Only `resolve_with_context` takes an explicit tsconfig.
             At::File(d, Some(t)) => {
                 oxc.resolve_with_context(d, spec, Some(t), &mut ResolveContext::default())
             }
-            // `resolve` uses only a manually configured tsconfig, which these resolvers
-            // never have.
             At::File(d, None) | At::Dir(d) => oxc.resolve(d, spec),
         };
     }
@@ -1670,33 +1410,17 @@ fn oxc_resolve(
     let base = match at {
         At::File(d, _) | At::Dir(d) => d,
     };
-    // The path a relative or absolute request names, as written.
     let asked = matches!(spec_kind(spec), SpecKind::Relative | SpecKind::Absolute)
         .then(|| normalize(&base.join(spec)));
     for m in &missing {
-        // A directory probed as a file, or a file probed as a directory, exists: adding
-        // files below it is covered by the probes made inside it.
         let Some(there) = record::pause(|| fs.stat(m)) else {
             record::missing(m);
             continue;
         };
-        // Not so for a directory with the name of a file the lookup tried next to the
-        // request (`x.ts/` for `./x`): it asked "is this a file?", got a no and went on
-        // to the next name, and nothing was asked inside. That no is an answer
-        // like any other, and a file that takes the directory's place is
-        // another: the name is recorded as not found, and what is there is part
-        // of the record's state. (The request as written is another matter: a
-        // directory of that name is entered, when no file answers first.)
         let tried_as_a_file = there.kind == turborepo_trace_core::fs::FileKind::Dir
             && asked
                 .as_ref()
                 .is_some_and(|a| m != a && m.parent() == a.parent());
-        // The same answer anywhere else the lookup tried a name with an extension: an
-        // index file of a directory it entered (`x/index.ts/`), a file next to the
-        // target of a mapping or of a package's entry (`src/x.ts/` for `@/x`). A
-        // directory is one of those when the lookup asked nothing inside it (it was not
-        // entered) and it is the name of a candidate: `index.<ext>`, or a path the
-        // lookup also tried without that extension.
         let tried_as_a_file = tried_as_a_file
             || (there.kind == turborepo_trace_core::fs::FileKind::Dir
                 && asked.as_ref() != Some(m)
@@ -1712,7 +1436,6 @@ fn oxc_resolve(
     if is_package_spec(spec) {
         let walked = match &result {
             Ok(found) => Walked::Found(found.path()),
-            // A builtin is no package of any level.
             Err(ResolveError::Builtin { .. }) => Walked::Elsewhere,
             Err(_) => Walked::Failed,
         };
@@ -1743,24 +1466,16 @@ fn oxc_resolve(
     result
 }
 
-/// Whether the path `m` reads as a file name that a lookup which also asked for
-/// `tried` made up: an index file (`index.<ext>`), or one of `tried` with an
-/// extension added.
 fn candidate_name(m: &Path, tried: &[PathBuf]) -> bool {
     let Some(name) = m.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // (An extension may have a dot of its own: `.d.ts`.)
     name.match_indices('.')
         .filter(|(at, _)| *at > 0 && *at + 1 < name.len())
         .map(|(at, _)| &name[..at])
         .any(|stem| stem == "index" || tried.binary_search(&m.with_file_name(stem)).is_ok())
 }
 
-/// Whether the manifest of a directory that a relative request names and that
-/// does not answer is recorded (`TURBO_TRACE_DEBUG_UNANSWERED_DIRECTORY=0`
-/// switches it off, for a comparison of selections: without it a refresh can
-/// keep records that a fresh build would not make).
 fn unanswered_directory() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1768,38 +1483,15 @@ fn unanswered_directory() -> bool {
     })
 }
 
-/// How the search for a package ended ([`record_node_modules_walk`]).
 #[derive(Clone, Copy)]
 enum Walked<'a> {
-    /// At this file (spelled through the package directory it was found in).
     Found(&'a Path),
-    /// Nowhere: every level was asked.
     Failed,
-    /// With an answer that no package directory gave (a builtin).
     Elsewhere,
 }
 
-/// Records Node's `node_modules` walk-up for package `name` from `start`: at
-/// each ancestor (not itself a `node_modules` directory), a missing
-/// `node_modules` directory or a missing `node_modules/<name>` directory, up to
-/// the level whose package directory answered.
-///
-/// A package directory that is there and does not answer (no manifest, or one
-/// that names no entry, and no index file) does not end the walk, in Node and
-/// in oxc alike: the next level is asked. What such a level says depends on its
-/// manifest, so the manifest is recorded: its resolution view when there is
-/// one, a probe when there is none (the files the lookup tried inside the
-/// directory are probes already). Without that record the state of a file's
-/// records would depend on the history of the tree: a manifest that was
-/// there at the last trace would be an input, one that came later would not.
-///
-/// What was found in none of the package directories on the way (a `paths`
-/// mapping of a tsconfig answered before any level was asked) ends the record
-/// at the first package directory, which no walk reached.
 fn record_node_modules_walk(fs: &DirCache, start: &Path, name: &str, walked: Walked<'_>) {
     let marker = std::ffi::OsStr::new("node_modules");
-    // Whether a package directory above the current level holds what was found:
-    // asked once, at the first package directory that does not hold it.
     let mut further: Option<bool> = None;
     let mut cur = Some(start);
     while let Some(d) = cur {
@@ -1823,7 +1515,6 @@ fn record_node_modules_walk(fs: &DirCache, start: &Path, name: &str, walked: Wal
                 if found.starts_with(&pkg) {
                     return;
                 }
-                // (The file is there, so a directory that holds it is one.)
                 let above = *further.get_or_insert_with(|| {
                     cur.into_iter().flat_map(Path::ancestors).any(|d| {
                         found
@@ -1839,12 +1530,9 @@ fn record_node_modules_walk(fs: &DirCache, start: &Path, name: &str, walked: Wal
             }
             Walked::Failed => {}
         }
-        // A package directory above the repository is the machine's: a graph does not
-        // depend on what it holds (like a probe there, which the store drops).
         if fs.is_above_base(d) {
             continue;
         }
-        // The walk went through this package directory.
         let manifest = pkg.join("package.json");
         if record::pause(|| fs.is_file(&manifest)) {
             record::view_read(&manifest);
@@ -1854,9 +1542,6 @@ fn record_node_modules_walk(fs: &DirCache, start: &Path, name: &str, walked: Wal
     }
 }
 
-/// `TURBO_TRACE_DEBUG_TSCONFIG_PROBED=0`: a tsconfig that names a missing
-/// config stays a `parse_incomplete` record on the files it governs, as before
-/// (for A/B measurements; graphs built either way are not interchangeable).
 fn tsconfig_probed() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("TSCONFIG_PROBED").is_none_or(|v| v != "0")
@@ -1864,14 +1549,6 @@ fn tsconfig_probed() -> bool {
     *ON
 }
 
-/// What the files that consult the directory `d` in their config discovery
-/// record of it, when the reference `governing` of its config governs them
-/// (`None`: none does): their inputs, and their key observations (see
-/// `JsResolver::record_tsconfig_chain`).
-///
-/// What a config's load depends on is what the load asked of the file system
-/// ([`tsconfig::DirConfig::observed`], [`tsconfig`] module docs), not a reading
-/// of the config's `extends` by a second set of rules.
 fn level_observations(
     d: &Path,
     dc: Option<&tsconfig::DirConfig>,
@@ -1884,22 +1561,16 @@ fn level_observations(
         .find(|cand| record::pause(|| cx.fs.is_file(cand)));
     let refs = dc.map(|dc| dc.ref_paths.as_slice()).unwrap_or(&[]);
     let loaded = |r: &Path| dc.is_none_or(|dc| dc.loaded(r));
-    // What the load of the level's config asked of the file system.
     let own = || {
         if let Some(dc) = dc {
             record::extend_from(&dc.observed);
         }
     };
-    // The same for the load of the reference `k`: the config it names with its
-    // `extends` chain, or the places it was looked for when it is missing.
     let reference = |k: usize| {
         if let Some(o) = dc.and_then(|dc| dc.ref_observed.get(k)) {
             record::extend_from(o);
         }
     };
-    // Of a reference that was checked and does not govern the file: the places its
-    // load looked at and found nothing (and the directories it found there
-    // without reading anything in them), no contents (P13).
     let probes = |k: usize| {
         let Some(o) = dc.and_then(|dc| dc.ref_observed.get(k)) else {
             return;
@@ -1919,19 +1590,13 @@ fn level_observations(
                 continue;
             }
             match governing {
-                // The listing config: its `references` decide; its own `extends` chain
-                // does not apply to the file.
                 Some(_) => record::read(&cand),
                 None => own(),
             }
             for (k, r) in refs.iter().enumerate() {
                 match governing {
                     Some(g) if k == g => reference(k),
-                    // Not consulted after the governing one.
                     Some(g) if k > g => break,
-                    // A broken reference is skipped (and reported on every file that
-                    // consults it): fixing it can change the choice, so it stays a
-                    // content input; such files are uncertain anyway.
                     _ if !loaded(r) => reference(k),
                     _ => probes(k),
                 }
@@ -1943,17 +1608,14 @@ fn level_observations(
         if config.is_none() {
             return;
         }
-        // Whether the listing config loads is reported on the file.
         if governing.is_some() {
             own();
         }
         for (k, r) in refs.iter().enumerate() {
             match governing {
                 Some(g) if k == g => {}
-                // Loaded with the others, and reported when it does not load.
                 Some(g) if k > g => reference(k),
                 _ if !loaded(r) => {}
-                // It loads and does not include the file: no input, and both can change.
                 _ => reference(k),
             }
         }
@@ -1964,13 +1626,6 @@ fn level_observations(
     )
 }
 
-/// The record of a module pattern that is not expanded: nothing stands for the
-/// files it can name, so the record is open.
-/// [`UncertaintyKind::PartialSpecifier`] means "a glob that was expanded; its
-/// directory memberships cover the rest" and `affected` does not count it. The
-/// extractor gives that kind to every pattern, so here it becomes
-/// [`UncertaintyKind::PatternTooBroad`]; any other record of the extractor (the
-/// working directory, the environment) keeps its kind.
 fn not_expanded(r: &RawRef<'_>, what: String) -> Uncertainty {
     match &r.uncertainty {
         Some(u) if u.kind != UncertaintyKind::PartialSpecifier => {
@@ -1985,22 +1640,12 @@ fn not_expanded(r: &RawRef<'_>, what: String) -> Uncertainty {
     }
 }
 
-/// Where the literal start of a bare module pattern lands under a tsconfig.
 enum PathsPrefix {
-    /// Neither `paths` nor `baseUrl` maps it.
     None,
-    /// The mapped starts, as absolute path text (not necessarily a whole
-    /// segment).
     Dirs(Vec<String>),
-    /// A `paths` key may apply or not, depending on the unknown rest.
     Ambiguous(String),
 }
 
-/// Maps the literal start of a bare module pattern (`@/guides/` of
-/// `@/guides/*.mdx`) through the tsconfig's `paths` and `baseUrl`. The unknown
-/// rest stands in for the key's `*`, so a key that only matches for some values
-/// of it (`@/guides/special/*`, an exact `@/guides/index`, a key with text
-/// after its `*`) makes the mapping ambiguous.
 fn paths_prefix(ts: &TsConfig, first: &str) -> PathsPrefix {
     if let Some(paths) = &ts.compiler_options.paths {
         for key in paths.keys() {
@@ -2025,9 +1670,6 @@ fn paths_prefix(ts: &TsConfig, first: &str) -> PathsPrefix {
     }
 }
 
-/// Joins the expansions of one pattern from two anchors: an anchor where
-/// nothing matched adds no unresolved target next to one that matched, and the
-/// record is that of an expansion that found something, if any did.
 fn merge_expansions(mut a: Resolution, b: Resolution) -> Resolution {
     let found = |r: &Resolution| r.targets.iter().any(|t| !matches!(t, Target::Unresolved));
     if found(&b) && !found(&a) {
@@ -2045,18 +1687,6 @@ fn merge_expansions(mut a: Resolution, b: Resolution) -> Resolution {
     a
 }
 
-/// Refines the listings a pattern resolution recorded (graph mode).
-///
-/// The glob expansion lists its static directory and every directory it enters,
-/// which the dir cache records as `(dir, "**")`: sound, and present even when
-/// nothing matched. When the resolution produced a [`Target::Glob`], its
-/// pattern is known, so the listings at or below the pattern's static directory
-/// are replaced by the pattern's memberships ([`membership_patterns`]).
-///
-/// Glob patterns are absolute with `*` for each wildcard; a wildcard may cross
-/// `/` ([`turborepo_trace_core::eval`]). Module patterns tried with each
-/// extension are displayed with a `?(ext)` suffix; each membership then also
-/// gets a `.*` variant.
 fn refine_glob_memberships(res: &Resolution, obs: &mut record::Observations) {
     let globs = res
         .targets
@@ -2082,7 +1712,6 @@ fn refine_glob_memberships(res: &Resolution, obs: &mut record::Observations) {
         obs.listings
             .retain(|(d, p)| !(d.starts_with(dir) && p == "**"));
         for p in membership_patterns(rest) {
-            // Extension variants append a literal `.ext`, which never contains `/`.
             if ext {
                 obs.listings.push((dir.to_path_buf(), format!("{p}.*")));
             }
@@ -2091,14 +1720,10 @@ fn refine_glob_memberships(res: &Resolution, obs: &mut record::Observations) {
     }
 }
 
-/// Native addons, whose packages' shared libraries are emitted (nft: `.node`
-/// only).
 fn is_node_file(p: &Path) -> bool {
     p.extension().is_some_and(|e| e == "node")
 }
 
-/// Package names of the literal bare specifiers in `spec` (including
-/// alternatives).
 fn literal_package_specs<'a>(spec: &'a Specifier<'_>, out: &mut Vec<&'a str>) {
     match spec {
         Specifier::Literal(s) if is_package_spec(s) => out.push(package_name(s)),
@@ -2111,8 +1736,6 @@ fn literal_package_specs<'a>(spec: &'a Specifier<'_>, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Condition names used anywhere in an `exports` value (object keys not
-/// starting with `.`).
 fn collect_conditions(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(m) => {
@@ -2128,26 +1751,19 @@ fn collect_conditions(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// The module system a reference resolves under, or `None` for plain path
-/// references.
 fn module_system(r: &RawRef<'_>) -> Option<System> {
     match r.kind {
         RefKind::Import | RefKind::DynamicImport | RefKind::ReExport => Some(System::Esm),
         RefKind::Require => Some(System::Cjs),
-        // `new Worker(path)` / `fork(path)` run the script through the CommonJS loader, so
-        // they resolve like `require` paths from their base (file dir or cwd).
         RefKind::Worker | RefKind::ChildProcess => Some(System::Cjs),
         _ => None,
     }
 }
 
-/// A membership pattern that matches exactly the entry `name` of a directory,
-/// whatever characters the name is made of ([`record::literal_pattern`]).
 fn literal_glob(name: &str) -> String {
     record::literal_pattern(name)
 }
 
-/// Whether `path` is a JS or TS source file (not a declaration file, not data).
 fn is_module_source(path: &Path) -> bool {
     !is_dts(path)
         && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -2165,7 +1781,6 @@ fn is_ts_file(path: &Path) -> bool {
     )
 }
 
-/// Whether `path` is a JS or TS module the resolver gets references from.
 fn is_js_or_ts_file(path: &Path) -> bool {
     matches!(
         path.extension().map(|e| e.as_bytes()),
@@ -2173,7 +1788,6 @@ fn is_js_or_ts_file(path: &Path) -> bool {
     )
 }
 
-/// Whether `path` is a TypeScript declaration file.
 fn is_dts(path: &Path) -> bool {
     let n = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
     [&b".d.ts"[..], b".d.mts", b".d.cts"]
@@ -2182,15 +1796,11 @@ fn is_dts(path: &Path) -> bool {
         || (n.ends_with(b".ts") && memchr::memmem::find(n, b".d.").is_some())
 }
 
-/// Whether `spec` is the automatic JSX runtime subpath (`pkg/jsx-runtime` or
-/// `pkg/jsx-dev-runtime`, including a scoped package).
 fn is_jsx_runtime_subpath(spec: &str) -> bool {
     let sub = spec[package_name(spec).len()..].trim_start_matches('/');
     matches!(sub, "jsx-runtime" | "jsx-dev-runtime")
 }
 
-/// Whether a specifier names a package (bare, not relative, absolute, `#import`
-/// or URL).
 fn is_package_spec(spec: &str) -> bool {
     spec_kind(spec) == SpecKind::Bare
         && !spec.starts_with('#')
@@ -2212,7 +1822,6 @@ pub fn package_name(spec: &str) -> &str {
     }
 }
 
-/// Whether `ts` gives `paths`, `baseUrl` or `rootDirs`.
 fn gives_aliases(ts: &TsConfig) -> bool {
     let o = &ts.compiler_options;
     o.paths.as_ref().is_some_and(|p| !p.is_empty())
@@ -2220,8 +1829,6 @@ fn gives_aliases(ts: &TsConfig) -> bool {
         || o.root_dirs.as_ref().is_some_and(|d| !d.is_empty())
 }
 
-/// Why the imports of a file that [`JsResolver::aliases_not_applied`] names are
-/// not bounded by what their resolution probed (one sentence, for `--explain`).
 fn aliases_not_applied_note(ts: &TsConfig, cx: &ResolveCx<'_>) -> String {
     turborepo_trace_core::fs::from_base(
         &cx.options.base,
@@ -2234,18 +1841,12 @@ fn aliases_not_applied_note(ts: &TsConfig, cx: &ResolveCx<'_>) -> String {
     )
 }
 
-/// Whether `path` goes through a `node_modules` directory, in the part the
-/// place of the checkout has no say in ([`DirCache::local`]): the files of a
-/// checkout below `/ci/node_modules/app` are not installed packages.
 fn in_node_modules(fs: &DirCache, path: &Path) -> bool {
     fs.local(path)
         .components()
         .any(|c| c.as_os_str() == "node_modules")
 }
 
-/// The `package.json` at the root of the package a bare `spec` resolved into:
-/// the last `node_modules/<name>` directory on the resolved path (pnpm and npm
-/// layouts alike, since paths are not canonicalized here).
 fn package_root_json(
     fs: &DirCache,
     spec: &str,
@@ -2261,8 +1862,6 @@ fn package_root_json(
     fs.is_file(&pj).then_some(pj)
 }
 
-/// The last `node_modules/<pkg>` directory prefix of `path`, matched by path
-/// components so it works with both Unix `/` and Windows `\` separators.
 fn package_root_dir(path: &Path, pkg: &str) -> Option<PathBuf> {
     let pkg_parts: Vec<&str> = pkg.split('/').filter(|p| !p.is_empty()).collect();
     if pkg_parts.is_empty() {

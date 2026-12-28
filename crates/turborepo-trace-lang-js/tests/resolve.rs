@@ -1,10 +1,3 @@
-//! Resolver tests for `fixtures/js/resolve/`.
-//!
-//! `resolver_*` tests call [`JsResolver`] directly with hand-built [`RawRef`]s,
-//! so they do not depend on the extractor. `snapshot_*` tests trace the
-//! fixtures end to end with [`JsLanguage`] and snapshot the JSON output.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -37,7 +30,6 @@ struct Env {
     resolver: JsResolver,
 }
 
-/// What one resolution produced, with paths relative to the fixture.
 #[derive(Debug, PartialEq, Eq)]
 struct Out {
     targets: Vec<String>,
@@ -59,7 +51,6 @@ impl Env {
         Self::at(fixtures().join(case), options, js, fs)
     }
 
-    /// An environment for the tree at `root`.
     fn at(root: PathBuf, mut options: TraceOptions, js: JsResolveOptions, fs: DirCache) -> Self {
         options.base = root.clone();
         options.cwd = root.clone();
@@ -127,7 +118,6 @@ impl Env {
         }
     }
 
-    /// Uncertainty details of the file-level edges of `from`.
     fn file_uncertainties(&self, from: &str) -> Vec<(UncertaintyKind, String)> {
         let from_path = self.root.join(from);
         let cx = ResolveCx {
@@ -182,12 +172,10 @@ fn resolver_package_main_and_main_fields() {
         e.targets("main.js", Require, "pkg-main"),
         ["node_modules/pkg-main/lib/entry.js"]
     );
-    // Node ignores `module`.
     assert_eq!(
         e.targets("esm.mjs", Import, "pkg-module"),
         ["node_modules/pkg-module/dist/cjs.js"]
     );
-    // Configurable main fields.
     let e = Env::with(
         "basic",
         TraceOptions::default(),
@@ -205,8 +193,6 @@ fn resolver_package_main_and_main_fields() {
 #[test]
 fn resolver_exports_conditions_follow_the_module_system() {
     let e = Env::from_fixture("basic");
-    // The `exports` target first, then the legacy `main` (nft without
-    // `exportsOnly`).
     assert_eq!(
         e.targets("main.js", Require, "pkg-exports"),
         [
@@ -224,21 +210,17 @@ fn resolver_exports_conditions_follow_the_module_system() {
             "{kind:?}"
         );
     }
-    // Subpath patterns.
     assert_eq!(
         e.targets("main.js", Require, "pkg-exports/features/a"),
         ["node_modules/pkg-exports/src/features/a.js"]
     );
-    // Not exported.
     let out = e.resolve("main.js", Require, "pkg-exports/legacy.js");
     assert_eq!(out.uncertainty, Some(UncertaintyKind::UnresolvedSpecifier));
-    // `exports` only, no `main`: no legacy target.
     assert_eq!(
         e.targets("main.js", Require, "pkg-exports-only"),
         ["node_modules/pkg-exports-only/only.js"]
     );
 
-    // exportsOnly: no legacy target.
     let e = Env::with(
         "basic",
         TraceOptions::default(),
@@ -255,8 +237,6 @@ fn resolver_exports_conditions_follow_the_module_system() {
 
 #[test]
 fn resolver_custom_conditions() {
-    // `--conditions` replaces the default set; with only `require` the ESM import
-    // has no matching condition.
     let opts = TraceOptions {
         conditions: vec!["require".into()],
         ..Default::default()
@@ -293,7 +273,6 @@ fn resolver_imports_self_reference_and_scoped() {
         e.targets("main.js", Require, "@scope/pkg"),
         ["node_modules/@scope/pkg/index.js"]
     );
-    // Nested resolution from inside node_modules.
     assert_eq!(
         e.targets("node_modules/@scope/pkg/index.js", Require, "pkg-main"),
         ["node_modules/pkg-main/lib/entry.js"]
@@ -322,8 +301,6 @@ fn resolver_builtins() {
 #[test]
 fn resolver_manifests() {
     let e = Env::from_fixture("basic");
-    // The referencing file's scope first, then the package root, then the target's
-    // scope.
     let out = e.resolve("esm.mjs", Import, "pkg-exports");
     assert_eq!(
         out.manifests,
@@ -337,7 +314,6 @@ fn resolver_manifests() {
     assert_eq!(out.manifests, ["package.json"]);
     let out = e.resolve("main.js", Require, "fs");
     assert_eq!(out.manifests, ["package.json"]);
-    // Unresolved references still record the referencing file's scope.
     let out = e.resolve("main.js", Require, "does-not-exist");
     assert_eq!(out.manifests, ["package.json"]);
 }
@@ -357,10 +333,6 @@ fn resolver_failures_keep_specifier_and_file() {
     assert_eq!(out.uncertainty, Some(UncertaintyKind::CaseMismatch));
 }
 
-/// P10: a load the code tolerates failing (inside a `try` whose `catch`
-/// swallows the error, flagged `OPTIONAL` by the extractor) keeps its
-/// unresolved edge (probes, lockfile fallback) but is no uncertainty. Computed
-/// optional specifiers stay uncertain.
 #[test]
 fn optional_failures_are_not_uncertain() {
     let e = Env::from_fixture("basic");
@@ -371,7 +343,6 @@ fn optional_failures_are_not_uncertain() {
         assert_eq!(out.targets, ["unresolved"], "{spec}");
         assert_eq!(out.uncertainty, None, "{spec}");
     }
-    // A resolvable optional load resolves as usual.
     let r = RawRef::new(Require, Specifier::literal("./src/rel"), Span::new(0, 1))
         .with_flags(RefFlags::OPTIONAL);
     assert_eq!(e.resolve_ref("main.js", r).targets, ["src/rel.js"]);
@@ -388,15 +359,11 @@ fn resolver_typescript() {
         e.targets("src/main.ts", Import, "./plain.js"),
         ["src/plain.js"]
     );
-    // JS files fall back from a missing `.js` to the `.ts` source.
     assert_eq!(e.targets("src/plain.js", Import, "./a.js"), ["src/a.ts"]);
-    // tsconfig `paths` apply to JS files too, as in bundlers: `plain.js` is not
-    // covered (no `allowJs`), so the package's nearest config applies.
     assert_eq!(
         e.targets("src/plain.js", Import, "@lib/b"),
         ["src/lib/b.ts"]
     );
-    // With TypeScript's ownership rules only, it is not.
     let strict = Env::with(
         "ts",
         TraceOptions::default(),
@@ -411,13 +378,11 @@ fn resolver_typescript() {
         strict.targets("src/main.ts", Import, "@lib/b"),
         ["src/lib/b.ts"]
     );
-    // Declaration-only targets are excluded by default...
     let out = e.resolve("src/main.ts", Import, "./decl");
     assert_eq!(out.uncertainty, Some(UncertaintyKind::UnresolvedSpecifier));
     assert!(out.detail.contains("decl.d.ts"), "{}", out.detail);
     let out = e.resolve("src/main.ts", Import, "./decl.d.ts");
     assert_eq!(out.uncertainty, Some(UncertaintyKind::UnresolvedSpecifier));
-    // ...and included with --include-types.
     let e = Env::with(
         "ts",
         TraceOptions {
@@ -435,7 +400,6 @@ fn resolver_typescript() {
 #[test]
 fn resolver_tsconfig_paths_for_js_files() {
     let e = Env::from_fixture("tsconfig-js");
-    // Covered by `include` with `allowJs` (TypeScript's rules).
     for from in ["src/page.js", "src/esm.mjs", "src/main.ts"] {
         assert_eq!(
             e.targets(from, Import, "#/lib/util"),
@@ -443,17 +407,14 @@ fn resolver_tsconfig_paths_for_js_files() {
             "{from}"
         );
     }
-    // `.jsx` is not in `include`: the package's config applies anyway (Next.js).
     assert_eq!(
         e.targets("src/widget.jsx", Import, "#/lib/util"),
         ["lib/util.ts"]
     );
-    // A JS-only app with `jsconfig.json`, from CommonJS.
     assert_eq!(
         e.targets("jsapp/src/index.js", Require, "@/components/button"),
         ["jsapp/components/button.js"]
     );
-    // TypeScript's rules only: `.jsx` is not covered and gets no `paths`.
     let strict = Env::with(
         "tsconfig-js",
         TraceOptions::default(),
@@ -468,7 +429,6 @@ fn resolver_tsconfig_paths_for_js_files() {
     );
     let out = strict.resolve("src/widget.jsx", Import, "#/lib/util");
     assert_eq!(out.uncertainty, Some(UncertaintyKind::UnresolvedSpecifier));
-    // Without tsconfig support, no `paths` at all.
     let off = Env::with(
         "tsconfig-js",
         TraceOptions::default(),
@@ -484,16 +444,12 @@ fn resolver_tsconfig_paths_for_js_files() {
 #[test]
 fn resolver_tsconfig_broken_references_degrade() {
     let e = Env::from_fixture("tsconfig-broken");
-    // The root config's `paths` and plain relative imports keep working.
     assert_eq!(e.targets("src/main.ts", Import, "@/util"), ["src/util.ts"]);
     assert_eq!(e.targets("src/main.ts", Import, "./rel"), ["src/rel.ts"]);
-    // A reference that loads governs its files.
     assert_eq!(
         e.targets("pkgs/good/src/main.ts", Import, "#good/x"),
         ["pkgs/good/src/x.ts"]
     );
-    // One uncertainty for the config, naming every skipped reference, reported
-    // once.
     let u = e.file_uncertainties("src/main.ts");
     assert_eq!(u.len(), 1, "{u:?}");
     assert_eq!(u[0].0, UncertaintyKind::ParseIncomplete);
@@ -508,9 +464,6 @@ fn resolver_tsconfig_broken_references_degrade() {
             "{skipped}: {d}"
         );
     }
-    // `pkgs/bad` extends a package that isn't installed: it loads without that base
-    // (a third-party base can't define first-party path mappings), so it is not
-    // skipped.
     assert!(!d.contains("@not-installed/tsconfig/base.json"), "{d}");
     assert!(!d.contains("pkgs/bad:"), "{d}");
     assert!(!d.contains("pkgs/good"), "{d}");
@@ -518,10 +471,6 @@ fn resolver_tsconfig_broken_references_degrade() {
     assert_eq!(e.file_uncertainties("pkgs/good/src/main.ts"), []);
 }
 
-/// A tsconfig whose `extends` names packages that aren't installed (a checkout
-/// without `node_modules`) still applies: its own `paths` and the `baseUrl` of
-/// a base that exists. No uncertainty: a third-party base can't define
-/// first-party path mappings.
 #[test]
 fn resolver_tsconfig_with_uninstalled_bases() {
     let e = Env::from_fixture("tsconfig-missing-base");
@@ -544,8 +493,6 @@ fn resolver_records_config_discovery_for_js_files() {
     let frame = turborepo_trace_core::record::start();
     let u = e.file_uncertainties("src/main.ts");
     let obs = frame.finish();
-    // In graph mode the load failures are reported on every file that consults the
-    // config.
     assert_eq!(u.len(), 1);
     assert_eq!(e.file_uncertainties("src/util.ts").len(), 1);
     let rel = |p: &PathBuf| p.strip_prefix(&e.root).map(|r| r.display().to_string());
@@ -558,11 +505,6 @@ fn resolver_records_config_discovery_for_js_files() {
     ] {
         assert!(reads.iter().any(|r| r == want), "{want} in {reads:?}");
     }
-    // P13: a reference that loads but doesn't govern the file is no content input.
-    // That includes `pkgs/bad`, which loads without its uninstalled base.
-    // It is a key observation: whether it loads and what it includes decide the
-    // file's records, so a change of it makes them stale, and no query selects
-    // through it.
     let key_reads: Vec<_> = obs
         .key
         .iter()
@@ -586,7 +528,6 @@ fn resolver_records_config_discovery_for_js_files() {
         assert!(missing.iter().any(|r| r == want), "{want} in {missing:?}");
     }
 
-    // JS files record their chain too.
     let e = Env::with_fs(
         "tsconfig-js",
         TraceOptions::default(),
@@ -601,14 +542,9 @@ fn resolver_records_config_discovery_for_js_files() {
         reads.iter().any(|r| r == "jsapp/jsconfig.json"),
         "{reads:?}"
     );
-    // P13: `jsapp/jsconfig.json` covers the file, so discovery never looks above
-    // it.
     assert!(!reads.iter().any(|r| r == "tsconfig.json"), "{reads:?}");
 }
 
-/// What a file's config discovery records, relative to `root`: the files it
-/// read (the manifests' views, the links it went through and the key
-/// observations included), and the places it looked at and found nothing.
 fn config_record(root: &Path, file: &str) -> (Vec<String>, Vec<String>) {
     let e = Env::at(
         root.to_path_buf(),
@@ -619,9 +555,6 @@ fn config_record(root: &Path, file: &str) -> (Vec<String>, Vec<String>) {
     let frame = turborepo_trace_core::record::start();
     e.file_uncertainties(file);
     let obs = frame.finish();
-    // A path through a package directory (`node_modules/<name>`, a link to a
-    // workspace package) is recorded as it was asked: the store records it
-    // where the directory leads. Here both.
     let through = |p: &PathBuf| -> Vec<PathBuf> {
         let mut out = vec![p.clone()];
         if let Some(there) = p.ancestors().find(|a| a.exists())
@@ -633,7 +566,6 @@ fn config_record(root: &Path, file: &str) -> (Vec<String>, Vec<String>) {
     };
     let (mut read, mut missing) = (Vec::new(), Vec::new());
     for o in std::iter::once(&obs).chain(obs.key.iter().map(|k| &**k)) {
-        // (A manifest: through the resolution view, or the view of a config loader.)
         let paths = (o.reads.iter().chain(&o.view_reads))
             .chain(&o.loader_reads)
             .chain(o.path_reads.iter().chain(&o.links));
@@ -652,10 +584,6 @@ fn config_record(root: &Path, file: &str) -> (Vec<String>, Vec<String>) {
     (read, missing)
 }
 
-/// The base config that two configs extend is in the record of the files of
-/// both: each load is observed by itself, whichever came first (a loader that
-/// answered the second load from what the first left behind would read nothing
-/// of the base again).
 #[test]
 fn resolver_records_a_shared_base_for_every_config_that_extends_it() {
     let t = tempfile::tempdir().unwrap();
@@ -701,20 +629,11 @@ fn resolver_records_a_shared_base_for_every_config_that_extends_it() {
     }
 }
 
-/// The record of a config's load against the loader itself, on layouts of every
-/// kind of `extends` and reference: whatever changes what the file's alias
-/// resolves to (or whether its config loads) is in the file's record. A file
-/// whose contents change or that goes is among the files read; a link that goes
-/// is recorded; a file that appears is at a place that was looked at, or below
-/// one. Nothing here knows how the loader finds a file: the layouts are only
-/// there to make it take every way it has.
 #[test]
 fn resolver_records_everything_a_config_load_depends_on() {
     const V1: &str = r#"{"compilerOptions":{"paths":{"@lib/*":["${configDir}/v1/*"]}}}"#;
     const V2: &str = r#"{"compilerOptions":{"paths":{"@lib/*":["${configDir}/v2/*"]}}}"#;
     const FILE: &str = "app/src/main.ts";
-    // (name, the app's manifest, the app's config, other files, links as (link,
-    // target)).
     type Layout = (
         &'static str,
         &'static str,
@@ -864,10 +783,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             )],
             &[("app/proj.json", "../shared/proj.json")],
         ),
-        // A directory at the name, without a config: the loader looks inside it and
-        // never at the name with `.json`, and the config (or the project) does not load.
-        // An answer is an observation, whichever answer it is: the directory that goes
-        // is found by what was looked for inside it.
         (
             "not loading: a directory without a config, next to the name with .json",
             APP,
@@ -888,7 +803,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             ],
             &[],
         ),
-        // The same behind a linked directory: the link above the looked-at place goes.
         (
             "a config behind a linked directory, by a name without .json",
             APP,
@@ -897,7 +811,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             &[("app/linked", "../shared")],
         ),
     ];
-    // What the file's alias resolves to and what is reported on the file.
     let outcome = |root: &Path| -> String {
         let e = Env::at(
             root.to_path_buf(),
@@ -913,7 +826,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             e.file_uncertainties(FILE)
         )
     };
-    // Every file, link and directory of the tree (links are not followed).
     fn walk(
         dir: &Path,
         files: &mut Vec<PathBuf>,
@@ -971,8 +883,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
         walk(&root, &mut files, &mut tree_links, &mut dirs);
         let rel = |p: &Path| rel2(&root, p).unwrap();
 
-        // A file that changes, or goes (the configs and manifests: what the alias names
-        // and the file itself are no part of a load).
         for f in &files {
             if ["app/src", "app/v1", "app/v2"]
                 .iter()
@@ -1001,14 +911,12 @@ fn resolver_records_everything_a_config_load_depends_on() {
                 );
             }
         }
-        // A link that goes.
         for l in &tree_links {
             let target = std::fs::read_link(l).unwrap();
             std::fs::remove_file(l).unwrap();
             let after = outcome(&root);
             turborepo_trace_core::os::symlink(&target, l).unwrap();
             checked += 1;
-            // A package directory is recorded by the store, as a place seen.
             assert!(
                 after == before || read.contains(&rel(l)) || rel(l).contains("node_modules"),
                 "{name}: without the link {} the outcome changes, and it is not in the record \
@@ -1016,9 +924,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
                 rel(l)
             );
         }
-        // A file that appears: a config or a manifest in a directory of the tree, the
-        // name of a file without its extension, a directory of that name, and a
-        // nearer place of what was found in a `node_modules` directory.
         let mut places: Vec<PathBuf> = Vec::new();
         for d in &dirs {
             places.extend(["tsconfig.json", "jsconfig.json", "package.json"].map(|n| d.join(n)));
@@ -1042,7 +947,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             }
         }
         for p in places {
-            // (Not where the alias leads: that is the resolution's, not the load's.)
             if p.exists()
                 || std::fs::symlink_metadata(&p).is_ok()
                 || ["app/v1", "app/v2"]
@@ -1051,7 +955,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
             {
                 continue;
             }
-            // The first directory that has to be made for it.
             let made = p
                 .ancestors()
                 .skip(1)
@@ -1059,7 +962,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
                 .last()
                 .map(Path::to_path_buf);
             if std::fs::create_dir_all(p.parent().unwrap()).is_err() {
-                // (Below a file.)
                 continue;
             }
             std::fs::write(&p, V2).unwrap();
@@ -1080,9 +982,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
                 rel(&p)
             );
         }
-        // A directory that appears, empty: at the name of a config without its
-        // extension (the loader asks whether that name is a directory before it
-        // tries the name with `.json`), and at every place that was looked at.
         let mut empty: Vec<PathBuf> = files
             .iter()
             .filter(|f| f.extension().is_some_and(|e| e == "json"))
@@ -1108,10 +1007,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
                 rel(&p)
             );
         }
-        // A directory that goes, with everything in it: what the load read in it, and
-        // what it looked for in it and did not find (it looked there because the
-        // directory was one). Not the directories the file and its alias targets lie
-        // in; a package directory is recorded by the store, as a place seen.
         let hold = root.join(".held");
         for d in dirs.iter().skip(1) {
             let at = rel(d);
@@ -1139,10 +1034,6 @@ fn resolver_records_everything_a_config_load_depends_on() {
     assert!(checked > 600, "{checked} changes checked");
 }
 
-/// A package directory that a lookup enters and that does not answer is
-/// recorded by its manifest: the resolution view when there is one, a probe
-/// when there is none. The search goes on to the levels above it, and a file
-/// found there says nothing of the directory passed, so the record does.
 #[test]
 fn resolver_records_the_manifest_of_a_package_directory_that_does_not_answer() {
     let t = tempfile::tempdir().unwrap();
@@ -1155,9 +1046,7 @@ fn resolver_records_the_manifest_of_a_package_directory_that_does_not_answer() {
     write("package.json", r#"{"name":"root"}"#);
     write("app/package.json", r#"{"name":"app"}"#);
     write("app/src/main.js", "require('dep');\n");
-    // The nearer directory of the name: no manifest, no index file.
     write("app/node_modules/dep/lib/x.js", "");
-    // What one resolution of `dep` from the app records, relative to the tree.
     let observe = || {
         let e = Env::at(
             root.clone(),
@@ -1174,8 +1063,6 @@ fn resolver_records_the_manifest_of_a_package_directory_that_does_not_answer() {
     };
     let manifest = "app/node_modules/dep/package.json".to_owned();
 
-    // Nothing answers: the manifest that is not there is a probe, and so is the
-    // name at the level above.
     let (out, missing, views) = observe();
     assert_eq!(out.targets, ["unresolved"]);
     assert!(missing.contains(&manifest), "{missing:?}");
@@ -1185,14 +1072,12 @@ fn resolver_records_the_manifest_of_a_package_directory_that_does_not_answer() {
         "the walk goes on: {missing:?}"
     );
 
-    // A manifest without an entry: a view read, although nothing resolved.
     write("app/node_modules/dep/package.json", r#"{"name":"dep"}"#);
     let (out, missing, views) = observe();
     assert_eq!(out.targets, ["unresolved"]);
     assert!(views.contains(&manifest), "{views:?}");
     assert!(!missing.contains(&manifest), "{missing:?}");
 
-    // The name answers a level above: the directory passed is still recorded.
     write(
         "node_modules/dep/package.json",
         r#"{"name":"dep","main":"index.js"}"#,
@@ -1206,8 +1091,6 @@ fn resolver_records_the_manifest_of_a_package_directory_that_does_not_answer() {
     assert_eq!(out.targets, ["node_modules/dep/index.js"]);
     assert!(missing.contains(&manifest), "{missing:?}");
 
-    // The nearer directory answers: its manifest is the resolution's own, and the
-    // level above is not asked.
     write(
         "app/node_modules/dep/package.json",
         r#"{"name":"dep","main":"lib/x.js"}"#,
@@ -1232,8 +1115,6 @@ fn resolver_externals_stop_workspace_packages() {
         },
         JsResolveOptions::default(),
     );
-    // Workspace packages linked into `node_modules` are first party (link paths;
-    // core canonicalizes them).
     assert_eq!(
         e.targets("index.js", Require, "@ws/lib"),
         ["node_modules/@ws/lib/index.js"]
@@ -1244,8 +1125,6 @@ fn resolver_externals_stop_workspace_packages() {
         hoisted[0].ends_with("/workspace/node_modules/@ws/hoisted/index.js"),
         "{hoisted:?}"
     );
-    // Real third-party packages: in `node_modules/.pnpm`, or linked from outside
-    // the workspace.
     assert_eq!(e.targets("index.js", Require, "dep"), ["external:dep"]);
     assert_eq!(
         e.targets("index.js", Require, "linked"),
@@ -1262,7 +1141,6 @@ fn resolver_pnpm_returns_link_paths_for_core_to_canonicalize() {
         out.manifests,
         ["package.json", "node_modules/foo/package.json"]
     );
-    // From foo's real location, `bar` is found in the `.pnpm` sibling directory.
     assert_eq!(
         e.targets(
             "node_modules/.pnpm/foo@1.0.0/node_modules/foo/index.js",
@@ -1291,7 +1169,6 @@ fn resolver_externals_stop() {
         e.targets("main.js", Require, "pkg-exports/features/a"),
         ["external:pkg-exports"]
     );
-    // Project files, self-references and builtins are not external.
     assert_eq!(
         e.targets("main.js", Require, "app/feature"),
         ["src/feature.js"]
@@ -1303,21 +1180,16 @@ fn resolver_externals_stop() {
 #[test]
 fn resolver_non_module_refs_and_specifier_forms() {
     let e = Env::from_fixture("basic");
-    // fs reads resolve as plain paths, without extension probing.
     assert_eq!(
         e.targets("main.js", RefKind::FsRead, "./data.json"),
         ["data.json"]
     );
-    // A missing path is a normal outcome for fs probes (`existsSync`): a quiet
-    // record.
     let out = e.resolve("main.js", RefKind::FsRead, "./src/rel");
     assert_eq!(out.targets, ["unresolved"]);
     assert_eq!(out.uncertainty, None);
-    // Directories expand to every file below them (nft's `emitAssetDirectory`).
     let dir = e.targets("main.js", RefKind::FsReadDir, "./src/dir");
     assert_eq!(dir.len(), 1);
     assert!(dir[0].starts_with("glob:") && dir[0].ends_with("/src/dir/**"));
-    // Alternatives resolve each branch.
     let r = RawRef::new(
         Require,
         Specifier::Alternatives(
@@ -1335,9 +1207,7 @@ fn resolver_non_module_refs_and_specifier_forms() {
         out.targets,
         ["src/rel.js", "node_modules/pkg-main/lib/entry.js"]
     );
-    // Both resolved: each is a target, nothing about the reference is unknown.
     assert_eq!(out.uncertainty, None);
-    // One that does not resolve keeps its own record.
     let r = RawRef::new(
         Require,
         Specifier::Alternatives(
@@ -1353,7 +1223,6 @@ fn resolver_non_module_refs_and_specifier_forms() {
     let out = e.resolve_ref("main.js", r);
     assert_eq!(out.targets, ["src/rel.js"]);
     assert_eq!(out.uncertainty, Some(UncertaintyKind::UnresolvedSpecifier));
-    // Unknown specifiers.
     let out = e.resolve_ref(
         "main.js",
         RawRef::new(Require, Specifier::Unknown, Span::new(0, 1)).with_flags(RefFlags::OPTIONAL),
@@ -1361,8 +1230,6 @@ fn resolver_non_module_refs_and_specifier_forms() {
     assert_eq!(out.targets, ["unresolved"]);
     assert_eq!(out.uncertainty, Some(UncertaintyKind::ComputedSpecifier));
 }
-
-// ---- End-to-end snapshots through the real extractor. ----
 
 fn case(name: &str) -> String {
     fixtures().join(name).to_string_lossy().into_owned()

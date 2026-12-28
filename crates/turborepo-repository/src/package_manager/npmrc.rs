@@ -52,7 +52,6 @@ impl NpmRc {
         Ok(Self::from_ini(ini))
     }
 
-    // Private to avoid leaking the underlying ini parsing library we use
     fn from_ini(ini: Ini) -> Self {
         let link_workspace_packages = ini
             .get_from::<&str>(None, "link-workspace-packages")

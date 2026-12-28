@@ -37,9 +37,6 @@ pub fn deserialize_from_json_str<Output: Deserializable>(
             .collect();
         return (None, diagnostics);
     }
-    // The tree is known to be error-free at this point, so deserializing it
-    // directly is safe. This is the one place allowed to call biome's
-    // deserialization entry points (see disallowed-methods in clippy.toml).
     #[allow(clippy::disallowed_methods)]
     let (deserialized, mut diagnostics) =
         deserialize_from_json_ast::<Output>(&parse.tree(), name).consume();

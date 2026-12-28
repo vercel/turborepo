@@ -184,8 +184,6 @@ impl StaticWorkspace {
                 seeds.extend(native);
             }
         }
-        // Keep native workspace invalidations scoped; ordinary paths still use
-        // the shared package mapper, including its co-located ownership rules.
         if !ordinary_files.is_empty() {
             seeds.extend(
                 self.workspace

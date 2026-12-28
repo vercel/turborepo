@@ -148,16 +148,10 @@ impl Source {
     }
 }
 
-/// Binding initializers and function results are followed this deep.
 const MAX_DEPTH: u32 = 6;
-/// Tokens looked at per expression.
 const MAX_STEPS: u32 = 20_000;
-/// Expression nesting the walk descends into. The token budget alone leaves a
-/// long conditional chain one stack frame per branch.
 const MAX_EXPR_DEPTH: u32 = 80;
 
-/// File names (without extension) whose exported functions Next.js calls with
-/// the request.
 const SEGMENT_FILES: &[&str] = &[
     "page",
     "layout",
@@ -174,21 +168,14 @@ const SEGMENT_FILES: &[&str] = &[
     "proxy",
 ];
 
-/// Whether Next.js calls the exported functions of `f` with request data: an
-/// App Router segment file, the middleware, or a file below a `pages`
-/// directory.
 fn is_route_file(fs: &turborepo_trace_core::Fsx, f: &JsFile) -> bool {
     let stem = f.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     SEGMENT_FILES.contains(&stem)
-        || f.path.parent().is_some_and(|p| {
-            // A `pages` directory of the repository, not one the checkout lives below.
-            fs.local(p).components().any(|c| c.as_os_str() == "pages")
-        })
+        || f.path
+            .parent()
+            .is_some_and(|p| fs.local(p).components().any(|c| c.as_os_str() == "pages"))
 }
 
-/// Whether `f.funcs[func]` is exported by name, or is a function expression of
-/// a module-level statement (`export const GET = withAuth(async (req) => ...)`,
-/// `export default auth((req) => ...)`).
 fn module_level_export(f: &JsFile, func: usize) -> bool {
     let fd = &f.funcs[func];
     if f.block_of(fd.start) != usize::MAX {
@@ -205,8 +192,6 @@ fn module_level_export(f: &JsFile, func: usize) -> bool {
 /// a request: no code calls the function.
 pub fn request_entry(fs: &turborepo_trace_core::Fsx, f: &JsFile, func: usize) -> bool {
     let fd = &f.funcs[func];
-    // A server action: an export of a `'use server'` module, or a function whose
-    // body starts with the directive.
     if f.directive.as_deref() == Some("use server") && module_level_export(f, func) {
         return true;
     }
@@ -219,9 +204,6 @@ pub fn request_entry(fs: &turborepo_trace_core::Fsx, f: &JsFile, func: usize) ->
     is_route_file(fs, f) && module_level_export(f, func)
 }
 
-/// Whether the function starting at token `start` is a JSX event handler
-/// (`onChange={(e) => ...}`) or a listener (`addEventListener('message', (e) =>
-/// ...)`).
 fn event_handler(f: &JsFile, start: usize) -> bool {
     if let Some(tok) = f.toks.get(start) {
         let before = &f.src[..tok.start as usize];
@@ -245,7 +227,6 @@ fn event_handler(f: &JsFile, start: usize) -> bool {
         .is_some_and(|c| matches!(f.text(c), "addEventListener" | "on" | "onmessage"))
 }
 
-/// The source of a global by its name and the member chain after it.
 fn global(name: &str, chain: &[&str]) -> Source {
     match name {
         "window" | "globalThis" | "self" | "top" | "parent" | "frames" => match chain.split_first()
@@ -271,7 +252,6 @@ fn global(name: &str, chain: &[&str]) -> Source {
     }
 }
 
-/// The source of an import from a package, if the package or the name says.
 fn package(module: &str, name: &str) -> Option<Source> {
     let by_module = match module {
         "next/navigation" => matches!(
@@ -314,18 +294,13 @@ fn package(module: &str, name: &str) -> Option<Source> {
 
 struct Walk<'a, 'r> {
     files: &'a Files<'r>,
-    /// For the expression helpers.
     ev: Eval<'a, 'r>,
-    /// Bindings and functions already followed: `(file id, token)`.
     seen: Vec<(u32, usize)>,
     steps: u32,
-    /// Current expression nesting.
     nest: u32,
-    /// A parameter no caller binds was read since this was last cleared.
     param_read: bool,
 }
 
-/// Functions whose result is their (first) argument in another form.
 const PASS_THROUGH: &[&str] = &[
     "String",
     "decodeURI",
@@ -349,9 +324,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         }
     }
 
-    /// The source of the call of `g.funcs[fi]` with the arguments `args` of
-    /// `f`: of what the function returns; where that includes a parameter
-    /// of the function, of the arguments.
     fn call(
         &mut self,
         f: &JsFile,
@@ -379,12 +351,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         }
     }
 
-    /// The source of the value of `[a, b)`: of what the whole value is taken
-    /// from. A value the code assembles (a template with text, a
-    /// concatenation with a literal, an object, an array, a function) is
-    /// the code's, whatever its parts are. With `field`, a member
-    /// of the value is read: an object or an array is then a container, and the
-    /// member can be any of its contents.
     fn value(&mut self, f: &JsFile, a: usize, b: usize, field: bool, depth: u32) -> Source {
         self.steps += 1;
         if self.steps > MAX_STEPS || self.nest >= MAX_EXPR_DEPTH || a >= b || b > f.toks.len() {
@@ -396,7 +362,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         s
     }
 
-    /// [`Self::value`] once the nesting check has passed.
     fn value_inner(&mut self, f: &JsFile, a: usize, b: usize, field: bool, depth: u32) -> Source {
         let (a, b) = self.ev.strip(f, a, b);
         if a >= b {
@@ -433,7 +398,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                 parts.push((s, o));
                 s = o + 1;
             }
-            // Known text in a concatenation: the code gives the value its shape.
             if parts.iter().any(|&(x, y)| {
                 y == x + 1
                     && matches!(f.kind(x), TokKind::Str | TokKind::Template)
@@ -448,7 +412,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                 .unwrap_or_default();
         }
         match f.kind(a) {
-            // `${x}` alone is `x`; text around substitutions is the code's.
             TokKind::TemplateHead if f.closer(a) == Some(b - 1) => {
                 let mut subs = Vec::new();
                 let mut text = !f.template_text(a).is_empty();
@@ -481,7 +444,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                     .max()
                     .unwrap_or_default()
             }
-            // A container a member is read from: any of its contents.
             TokKind::LBrace | TokKind::LBracket if field && f.closer(a) == Some(b - 1) => {
                 let object = f.kind(a) == TokKind::LBrace;
                 let mut out = Source::Code;
@@ -494,7 +456,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                     } else {
                         x
                     };
-                    // `key: value`; a shorthand property is its own value.
                     let colon = (x..y).find(|&k| {
                         f.kind(k) == TokKind::Colon && f.toks[k].depth == f.toks[x].depth
                     });
@@ -507,7 +468,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                 out
             }
             TokKind::Ident => self.chain(f, a, b, field, depth),
-            // `(a ?? b).x`, `(await res.json()).next`: a member of the parenthesized value.
             TokKind::LParen => match f.closer(a) {
                 Some(c) if c + 1 < b && f.kind(c + 1) != TokKind::Arrow => {
                     self.value(f, a + 1, c, true, depth)
@@ -518,7 +478,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         }
     }
 
-    /// A member / call chain starting at the identifier `a`.
     fn chain(&mut self, f: &JsFile, a: usize, b: usize, field: bool, depth: u32) -> Source {
         let is_new = f.text(a) == "new";
         let i = if is_new { a + 1 } else { a };
@@ -532,9 +491,7 @@ impl<'a, 'r> Walk<'a, 'r> {
             return Source::Code;
         }
         let mut members: Vec<&str> = Vec::new();
-        // The arguments of a call of the root itself.
         let mut call: Option<(usize, usize)> = None;
-        // The last `(` of the chain.
         let mut last = 0;
         let mut k = i + 1;
         while k < b {
@@ -567,16 +524,12 @@ impl<'a, 'r> Walk<'a, 'r> {
                     members.push("[]");
                     k = c + 1;
                 }
-                // Something this walk does not read (an operator, a tagged template).
                 _ => return Source::Code,
             }
         }
         let Some((x, y)) = call else {
-            // A value and what is read from it: `params.get('next')`, `location.href`,
-            // `res.json()`.
             return self.name(f, name, i, &members, field || !members.is_empty(), depth);
         };
-        // Something is read from the call's result (`build(x).url`).
         let field = field || last != x - 1 || f.closer(x - 1).is_some_and(|c| c + 1 < b);
         let args = f.split_commas(x, y);
         let of_args = |w: &mut Self| {
@@ -586,7 +539,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                 .unwrap_or_default()
         };
         if is_new {
-            // `new URL(x, base)`, `new URLSearchParams(x)`: what they are built from.
             return if matches!(name, "URL" | "URLSearchParams" | "Request") {
                 of_args(self)
             } else {
@@ -596,7 +548,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         if PASS_THROUGH.contains(&name) && f.lookup(name, i).is_none() {
             return of_args(self);
         }
-        // `useMemo(() => value, deps)`: the function's results.
         if matches!(name, "useMemo")
             && let Some(&(p, q)) = args.first()
             && let Some(fi) = f.fn_at(p, q)
@@ -628,7 +579,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                     Source::Call
                 }
             }
-            // A function held in a binding or a parameter: what it returns is its.
             Some(Decl::Binding(_) | Decl::Param { .. }) => {
                 self.name(f, name, i, &members, true, depth)
             }
@@ -636,8 +586,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         }
     }
 
-    /// The source of `name` as resolved at token `at`, read through the member
-    /// `chain`.
     fn name(
         &mut self,
         f: &JsFile,
@@ -702,7 +650,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         depth: u32,
     ) -> Source {
         let bnd = &f.bindings[name][bi];
-        // A destructured name is a member of the initializer's value.
         let of_init = field || !bnd.path.is_empty();
         let key = (f.id, bnd.at);
         if depth >= MAX_DEPTH || self.seen.contains(&key) {
@@ -714,7 +661,6 @@ impl<'a, 'r> Walk<'a, 'r> {
             && !(x <= at && at < y)
         {
             out = out.max(self.value(f, x, y, of_init, depth + 1));
-            // React state: the values given to the setter.
             if is_state(f, name, bi) {
                 let setter = f.bindings.iter().find_map(|(n, bs)| {
                     bs.iter()
@@ -752,7 +698,6 @@ impl<'a, 'r> Walk<'a, 'r> {
         out
     }
 
-    /// The source of what `f.funcs[fi]` returns.
     fn results(&mut self, f: &JsFile, fi: usize, field: bool, depth: u32) -> Source {
         let fd = &f.funcs[fi];
         let key = (f.id, fd.start);
@@ -787,8 +732,6 @@ pub fn param_source(
     if request_entry(fs, f, func) {
         return Source::Request;
     }
-    // An event: what the user entered, dropped or pasted, or what a message
-    // delivered.
     let first = p.field.as_deref().or(chain.first().copied());
     if matches!(
         first,
@@ -850,7 +793,6 @@ mod tests {
             std::path::Path::new(path),
             code.as_bytes().to_vec(),
         ));
-        // The argument of the call of `needle`.
         let k = (0..f.toks.len())
             .find(|&k| f.text(k) == needle && f.kind(k + 1) == TokKind::LParen)
             .expect("the call");
@@ -893,12 +835,10 @@ mod tests {
             s("let u = '/a'; u = prompt('where'); sink(u)"),
             Source::Input
         );
-        // A local of the same name as a global is not the global.
         assert_eq!(
             s("function f() { const location = make(); sink(location.href) }"),
             Source::Code
         );
-        // A member named like a source is not one.
         assert_eq!(
             s("function f(client) { sink(client.query) }"),
             Source::Param
@@ -909,7 +849,6 @@ mod tests {
     fn whole_values() {
         let s = |code: &str| src("/app/components/x.tsx", code, "sink");
         let nav = "import { useParams, useSearchParams } from 'next/navigation';\n";
-        // A request value that fills a segment of a URL the code writes is not the URL.
         assert_eq!(
             s(&format!(
                 "{nav}function C() {{ const {{ id }} = useParams(); \
@@ -936,7 +875,6 @@ mod tests {
             )),
             Source::Code
         );
-        // The whole value is the request's.
         assert_eq!(
             s(&format!(
                 "{nav}function C() {{ const q = useSearchParams(); sink(`${{q.get('u')}}`) }}"
@@ -968,7 +906,6 @@ mod tests {
             s("function C() { sink(new URL(localStorage.getItem('u')!).pathname) }"),
             Source::Storage
         );
-        // A member of an object the code assembles is one of the object's contents.
         assert_eq!(
             s(
                 "function parse(q) { return { client: { logo: q.logo }, ok: true }; }\nfunction \
@@ -980,7 +917,6 @@ mod tests {
             s("function C() { const { u } = { u: localStorage.getItem('u'), v: 1 }; sink(u) }"),
             Source::Storage
         );
-        // What a function returns can include its argument next to other things.
         assert_eq!(
             s(
                 "async function load(q) { const r = await fetch('/meta'); const meta = await \
@@ -1000,12 +936,10 @@ mod tests {
             ),
             Source::Request
         );
-        // A function is the code's, whatever its parameters are called.
         assert_eq!(
             s("function C() { sink((location, search) => '/a' + search) }"),
             Source::Code
         );
-        // A condition does not supply the value.
         assert_eq!(
             s("function C() { sink(location.hash ? '/a' : '/b') }"),
             Source::Code
@@ -1044,7 +978,6 @@ mod tests {
             s("import { make } from 'some-package';\nfunction C() { sink(make()) }"),
             Source::Call
         );
-        // React state: what the setter is given.
         assert_eq!(
             s(
                 "import { useState } from 'react';\nfunction C() { const [url, setUrl] = \
@@ -1087,16 +1020,12 @@ mod tests {
         );
     }
 
-    /// A conditional chain fits the token cap at bracket depth zero and used
-    /// to overflow the stack once the walk followed each branch.
     #[test]
     fn deep_conditional_chain_does_not_overflow() {
         let code = format!("sink(a ? b : {}c)", "a ? b : ".repeat(20_000));
         assert_eq!(src("/app/components/x.tsx", &code, "sink"), Source::Code);
     }
 
-    /// Nested call arguments reach the same recursion through `value` without
-    /// a conditional.
     #[test]
     fn deep_call_nesting_does_not_overflow() {
         let code = format!(

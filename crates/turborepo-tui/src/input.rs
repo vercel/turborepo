@@ -19,7 +19,6 @@ pub(crate) struct InputOptions<'a> {
 pub(crate) fn start_crossterm_stream(
     tx: mpsc::Sender<crossterm::event::Event>,
 ) -> Option<JoinHandle<()>> {
-    // quick check if stdin is tty
     if !std::io::stdin().is_terminal() {
         return None;
     }
@@ -67,8 +66,6 @@ impl InputOptions<'_> {
 fn translate_key_event(options: InputOptions, key_event: KeyEvent) -> Option<Event> {
     // On Windows events for releasing a key are produced
     // We skip these to avoid emitting 2 events per key press.
-    // There is still a `Repeat` event for when a key is held that will pass through
-    // this guard.
     if key_event.kind == KeyEventKind::Release {
         return None;
     }
@@ -91,7 +88,6 @@ pub(super) fn encode_key(key: KeyEvent) -> Vec<u8> {
 
     let code = normalize_shift_to_upper_case(code, &mods);
 
-    // Normalize Backspace and Delete
     let code = match code {
         Char('\x7f') => KeyCode::Backspace,
         Char('\x08') => KeyCode::Delete,
@@ -315,7 +311,7 @@ fn ctrl_mapping(c: char) -> Option<char> {
         ']' | '5' | '}' => '\x1d',
         '^' | '6' | '~' => '\x1e',
         '_' | '7' | '/' => '\x1f',
-        '8' | '?' => '\x7f', // `Delete`
+        '8' | '?' => '\x7f',
         _ => return None,
     })
 }
@@ -431,7 +427,6 @@ mod test {
     #[test_case(in_list(), H, Some(Event::ToggleStream { scope: StreamScope::SelectedTask }) ; "h streams selected task")]
     #[test_case(in_list(), S, Some(Event::ToggleStream { scope: StreamScope::All }) ; "s streams all tasks")]
     #[test_case(in_list(), SHIFT_H, Some(Event::ToggleSidebar) ; "shift+h toggles sidebar")]
-    // Note: This only checks event variants not any data contained in the variant
     fn test_translate_key_event_variant(
         opts: InputOptions,
         key_event: crossterm::event::KeyEvent,

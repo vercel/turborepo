@@ -141,8 +141,6 @@ fn norm_path(s: &str) -> String {
     }
 }
 
-/// A canonical rendering that ignores implementation-specific reasons and
-/// function identities while keeping keys, values and alternatives.
 fn canon(v: &ConfigVal) -> String {
     match v {
         ConfigVal::Null => "null".into(),
@@ -198,14 +196,6 @@ struct Outcome {
     declined: Vec<String>,
 }
 
-/// The shared fixture trees hold 70 test-runner config files (51
-/// `jest.config`, 10 `vitest.config`, 8 `playwright.config`, 1
-/// `vitest.workspace`) and 8 more config files the config evaluator reads (4
-/// `vite.config`, 4 `next.config`), 78 in all. Both evaluators agree on all 78
-/// (`same: 78, different: 0, declined: 0`), including the files with local
-/// helper imports (`jest-basic`, `jest-realpath-mapper`, `vitest-alias`,
-/// `tsconfig-paths`) and shadowed bindings (`vitest-config-values` binds its
-/// own `require`).
 #[test]
 fn compare_config_and_value_flow() {
     let root = fixture_root();

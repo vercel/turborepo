@@ -1,7 +1,3 @@
-//! Replaying a recorded binding run ([`trace`]): whenever a replay answers, its
-//! answer is what binding from nothing gives in that world; and it answers when
-//! no fact the run looked at changed.
-
 use super::{
     super::{
         bind::{Bound, World, bind},
@@ -36,8 +32,6 @@ fn ids(r: &Repo, roots: &[&str]) -> Vec<u32> {
     roots.iter().filter_map(|x| r.id(x)).collect()
 }
 
-/// Binds `r` behind a recorder: the result and the trace, which went through
-/// its stored form.
 fn record(r: &Repo, roots: &[&str]) -> (Bound, Trace) {
     let roots = ids(r, roots);
     let rec = Recorder::new(r);
@@ -49,8 +43,6 @@ fn record(r: &Repo, roots: &[&str]) -> (Bound, Trace) {
     (b, stored)
 }
 
-/// The replay of `t` in `r`, shown. A replay that answers must answer what
-/// binding gives.
 fn replayed(t: &Trace, r: &Repo, roots: &[&str]) -> Option<String> {
     let roots = ids(r, roots);
     let mut t = t.clone();
@@ -72,7 +64,6 @@ fn an_unchanged_world_replays() {
         replayed(&t, &r, &[HELPER]),
         Some(show::bound(&b, &|f| r.path(f)))
     );
-    // Nothing about the trace changed: there is nothing to store again.
     let mut again = t.clone();
     let out = replay(&mut again, &r, &ids(&r, &[HELPER])).expect("replays");
     assert!(!out.updated && again == t);
@@ -81,7 +72,6 @@ fn an_unchanged_world_replays() {
 #[test]
 fn a_file_the_run_never_looked_at_changes_nothing() {
     let (_, t) = record(&repo(&base()), &[HELPER]);
-    // Added at the end, and in front of everything (every id moves).
     let mut files = base();
     files.push(("docs/notes.ts", "export const n = 1;\n"));
     assert!(replayed(&t, &repo(&files), &[HELPER]).is_some());
@@ -111,7 +101,6 @@ fn a_changed_argument_of_a_caller_is_bound_again() {
 
 #[test]
 fn a_call_that_moved_to_another_line_is_bound_again() {
-    // The line is part of the result (where the supplier passes the value).
     let (_, t) = record(&repo(&base()), &[HELPER]);
     let mut files = base();
     files[1].1 = "import { startService } from '@scope/helpers';\n\nconst { client } = \
@@ -136,7 +125,6 @@ fn a_new_caller_and_a_deleted_caller_are_bound_again() {
     ));
     let more = repo(&files);
     assert_eq!(replayed(&t, &more, &[HELPER]), None);
-    // And back: the run recorded with three callers does not apply to two.
     let (_, t3) = record(&more, &[HELPER]);
     assert_eq!(replayed(&t3, &repo(&base()), &[HELPER]), None);
     let mut files = base();
@@ -159,8 +147,6 @@ fn other_roots_and_another_order_of_files_are_bound_again() {
     let (_, t) = record(&r, &[HELPER]);
     assert_eq!(replayed(&t, &r, &[HELPER, "pkg/a.test.ts"]), None);
     assert_eq!(replayed(&t, &r, &[]), None);
-    // The same files with other ids relative to each other: the run binds and sorts
-    // in the order of the ids.
     let mut files = base();
     files.swap(1, 2);
     assert_eq!(replayed(&t, &repo(&files), &[HELPER]), None);
@@ -204,9 +190,6 @@ fn facts_have_one_digest() {
     assert_eq!(trace::facts_digest(None), 0);
 }
 
-/// Edits applied one after the other in every order of a few steps: after each,
-/// either the last recorded run replays to what binding gives, or it is
-/// recorded again.
 #[test]
 fn sequences_of_edits_replay_or_rebind() {
     type Edit = fn(&mut Vec<(&'static str, &'static str)>);
@@ -257,7 +240,6 @@ fn sequences_of_edits_replay_or_rebind() {
         }),
     ];
     let (mut replays, mut rebinds) = (0, 0);
-    // Every ordered choice of three edits out of the eight.
     for a in 0..edits.len() {
         for b in 0..edits.len() {
             for c in 0..edits.len() {
@@ -269,7 +251,6 @@ fn sequences_of_edits_replay_or_rebind() {
                 for step in [a, b, c] {
                     (edits[step].1)(&mut files);
                     let r = repo(&files);
-                    // `replayed` checks the answer against binding from nothing.
                     match replayed(&t, &r, &[HELPER]) {
                         Some(_) => replays += 1,
                         None => {

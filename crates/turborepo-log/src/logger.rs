@@ -15,8 +15,6 @@ use crate::{
 
 static GLOBAL_LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
 
-// Compile-time proof that Logger is Send + Sync (required by
-// OnceLock<Arc<Logger>>).
 #[allow(dead_code)]
 const _: () = {
     fn assert_send_sync<T: Send + Sync>() {}

@@ -57,9 +57,6 @@ impl FromStr for Yarn1Lockfile {
     type Err = super::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Single-pass fast path for the machine-generated subset; the nom
-        // parser below is the parser of record and handles everything the
-        // fast path declines.
         if let Some(inner) = fast_parse::parse(s) {
             return Ok(Self { inner });
         }
@@ -153,8 +150,6 @@ impl Lockfile for Yarn1Lockfile {
 
     fn global_change(&self, other: &dyn Lockfile) -> bool {
         let any_other = other as &dyn Any;
-        // Downcast returns none if the concrete type doesn't match
-        // if the types don't match then we changed package managers
         any_other.downcast_ref::<Self>().is_none()
     }
 
@@ -197,11 +192,6 @@ impl Lockfile for Yarn1Lockfile {
     }
 }
 
-/// Proves per-edge workspace independence for the shared closure DP.
-///
-/// yarn1 resolution never consults the workspace: `resolve_package` ignores
-/// its workspace argument entirely and resolves purely from the lockfile's
-/// `name@specifier` keys, so every edge is globally uniform by construction.
 struct Yarn1EdgeResolver<'a> {
     lockfile: &'a Yarn1Lockfile,
 }
@@ -230,13 +220,7 @@ impl Entry {
 
 const PROTOCOLS: &[&str] = ["", "npm:", "file:", "workspace:", "yarn:"].as_slice();
 
-/// Extracts the file path from a yarn1 lockfile key like
-/// `@scope/pkg@file:./packages/foo`. Returns `None` if the key doesn't use
-/// the `file:` protocol.
 fn extract_file_path(key: &str) -> Option<&str> {
-    // Keys look like `name@file:path` or `name@npm:version`.
-    // The name may be scoped (`@scope/pkg@file:path`) so we find `@file:`
-    // anywhere after the first character.
     let idx = key[1..].find("@file:")? + 1;
     Some(&key[idx + "@file:".len()..])
 }
@@ -468,8 +452,6 @@ is-odd@^3.0.1:
 "#;
         let lockfile = Yarn1Lockfile::from_str(lockfile_content).unwrap();
 
-        // The transitive closure only contains the normal package — the file:
-        // dep was classified as internal so it won't be in `packages`.
         let packages = vec!["is-odd@^3.0.1".to_string()];
         let workspace_packages = vec!["packages/eslint-config".to_string()];
 
@@ -488,8 +470,6 @@ is-odd@^3.0.1:
 
     #[test]
     fn test_turbo_version_rejects_non_semver() {
-        // Malicious version strings that could be used for RCE via npx should be
-        // rejected
         let malicious_versions = [
             "file:./malicious.tgz",
             "https://evil.com/malicious.tgz",

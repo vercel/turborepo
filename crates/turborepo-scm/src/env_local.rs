@@ -3,17 +3,6 @@ use std::ops::Range;
 const TOKEN_KEY: &[u8] = b"VERCEL_OIDC_TOKEN";
 const TOKEN_PLACEHOLDER: &[u8] = b"__TURBOREPO_VERCEL_OIDC_TOKEN__";
 
-/// Normalize one unambiguous literal dotenv token assignment for hashing.
-///
-/// This deliberately accepts only a small dotenv subset: ASCII identifiers,
-/// optional `export`, horizontal whitespace, comments, and literal unquoted or
-/// single/double-quoted values. Quoted values on other keys may span lines.
-/// Quotes and escapes are scanned, not decoded; nothing is expanded or
-/// executed. Duplicate token keys, multiline token values, binary input, and
-/// unsupported syntax return `None`, so the caller must hash the original bytes
-/// instead. Only the token's value bytes are replaced; its delimiters and all
-/// surrounding bytes are retained. The entire input is validated before
-/// producing output.
 pub(crate) fn normalize_oidc_token(bytes: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     if text
@@ -70,8 +59,6 @@ pub(crate) fn normalize_oidc_token(bytes: &[u8]) -> Option<Vec<u8>> {
                     return None;
                 }
                 let value = unquoted_value(bytes, &mut cursor)?;
-                // For an empty value, insert before its trailing whitespace so
-                // an existing comment still has a separating space.
                 if value.is_empty() {
                     after_equals..after_equals
                 } else {
@@ -105,7 +92,6 @@ fn skip_horizontal(bytes: &[u8], cursor: &mut usize) {
     }
 }
 
-/// Consume only whitespace, an optional comment, and a line ending (or EOF).
 fn finish_line(bytes: &[u8], cursor: &mut usize) -> Option<()> {
     skip_horizontal(bytes, cursor);
     if bytes.get(*cursor) == Some(&b'#') {
@@ -134,11 +120,6 @@ fn quoted_value(bytes: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
     while let Some(&byte) = bytes.get(*cursor) {
         match byte {
             b'\\' => {
-                // A backslash shields the next byte for delimiter scanning.
-                // Line continuations have reader-dependent semantics.
-                // Readers disagree whether a doubled backslash escapes a
-                // subsequent quote. Do not risk interpreting an embedded line
-                // in another variable as a token assignment.
                 if matches!(bytes.get(*cursor + 1), None | Some(b'\r' | b'\n' | b'\\')) {
                     return None;
                 }
@@ -176,7 +157,6 @@ fn unquoted_value(bytes: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
                 }
                 return Some(start..end);
             }
-            // Reject concatenated quoting, escaping, expansion, and shell syntax.
             b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
             | b'{' | b'}' => return None,
             _ => *cursor += 1,
@@ -374,7 +354,6 @@ mod tests {
         ] {
             assert_fallback(format!("VERCEL_OIDC_TOKEN=one\n{second}\n").as_bytes());
         }
-        // Duplicate unrelated keys do not introduce token precedence ambiguity.
         assert_normalized(
             "OTHER=one\nOTHER=two\nVERCEL_OIDC_TOKEN=real",
             "OTHER=one\nOTHER=two\nVERCEL_OIDC_TOKEN=__TURBOREPO_VERCEL_OIDC_TOKEN__",
@@ -448,8 +427,6 @@ mod tests {
 
     #[test]
     fn scans_delimiter_combinations_without_panicking_or_unstable_output() {
-        // Exercise short combinations of parser-significant bytes, both before
-        // and after a valid token, including incomplete quote/escape sequences.
         let alphabet = b"a='\"\\# \t\r\n$;";
         for &a in alphabet {
             for &b in alphabet {

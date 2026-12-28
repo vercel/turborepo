@@ -531,7 +531,7 @@ impl Workspace {
     pub async fn affected_packages(
         &self,
         files: Vec<String>,
-        base: Option<String>, // this is required when optimize_global_invalidations is true
+        base: Option<String>,
         optimize_global_invalidations: Option<bool>,
     ) -> Result<Vec<Package>, Error> {
         let graph = self.graph()?;
@@ -555,7 +555,6 @@ impl Workspace {
             })
             .collect();
 
-        // Create a ChangeMapper with no ignore patterns
         let change_detector = if base.is_some() {
             RustEither::Left(DefaultPackageChangeMapperWithLockfile::new(graph))
         } else {
@@ -624,8 +623,6 @@ impl Workspace {
                 "iterated to the root of the workspace and found no package",
             )),
             turborepo_repository::change_mapper::PackageMapping::Packages(packages) => {
-                // Preserve this singular API's historical name-based tie-break.
-                // The mapper sorts co-located owners; affected_packages keeps all of them.
                 let (package, _reason) = packages.first().ok_or_else(|| {
                     Error::from_reason("iterated to the root of the workspace and found no package")
                 })?;

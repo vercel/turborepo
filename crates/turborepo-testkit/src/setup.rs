@@ -298,8 +298,6 @@ pub(crate) fn setup_corepack(
         ],
     )?;
 
-    // Pre-download the exact PM version so subsequent invocations resolve locally
-    // without triggering slow network fetches in CI.
     prepare_corepack_package_manager(target_dir, &corepack_home, package_manager)?;
 
     Ok(())

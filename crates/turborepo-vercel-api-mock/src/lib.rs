@@ -531,12 +531,10 @@ pub async fn start_test_server(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;
 
-    // Signal that the server is ready to accept connections
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
 
-    // We print the port so integration tests can use it
     turborepo_stdio::stdoutln!("{port}");
     axum::serve(listener, app).await?;
 
