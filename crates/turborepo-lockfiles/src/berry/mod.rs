@@ -1021,7 +1021,7 @@ impl crate::TransitiveEdgeResolver for BerryEdgeResolver<'_> {
 }
 
 impl Lockfile for BerryLockfile {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
@@ -1039,7 +1039,7 @@ impl Lockfile for BerryLockfile {
         self.resolve_package_from(workspace_locator, name, version)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,

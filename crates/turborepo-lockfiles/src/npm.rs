@@ -166,7 +166,7 @@ struct NpmPackage {
 }
 
 impl Lockfile for NpmLockfile {
-    #[tracing::instrument(skip(self, _version))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
@@ -203,7 +203,7 @@ impl Lockfile for NpmLockfile {
             .transpose()
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,
