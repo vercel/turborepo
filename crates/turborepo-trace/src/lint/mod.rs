@@ -175,7 +175,6 @@ pub(crate) fn rule_names() -> String {
     RULES.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
 }
 
-#[allow(dead_code)]
 pub(crate) struct Ctx<'a, 'g> {
     /// The repository root (absolute, canonical).
     pub root: &'a Path,

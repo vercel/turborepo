@@ -585,21 +585,6 @@ impl<'a> RunSummary<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn print_errors(errors: &[Error]) {
-        if errors.is_empty() {
-            return;
-        }
-
-        for error in errors {
-            turborepo_log::warn(
-                turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary),
-                format!("{error}"),
-            )
-            .emit();
-        }
-    }
-
     #[tracing::instrument(skip_all)]
     fn close_dry_run(
         &mut self,

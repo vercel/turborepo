@@ -1,5 +1,4 @@
 #![allow(non_upper_case_globals, dead_code)]
-#![allow(clippy::bad_bit_mask)]
 
 use std::{
     collections::HashMap,

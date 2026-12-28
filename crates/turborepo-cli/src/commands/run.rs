@@ -2,7 +2,6 @@ use std::{future::Future, sync::Arc};
 
 use tracing::{Instrument, error, warn};
 use turborepo_api_client::SharedHttpClient;
-use turborepo_query_api::QueryServer;
 use turborepo_run::{self as run, RunFrontend, builder::RunBuilder};
 use turborepo_shim::Handoff;
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
@@ -52,7 +51,6 @@ pub(crate) struct Run<'a> {
     pub execution_args: ExecutionArgs,
     pub args: &'a Args,
     pub http_client: SharedHttpClient,
-    pub query_server: Option<Arc<dyn QueryServer>>,
     pub logger: &'a TurboSubscriber,
     pub handoff: &'a Handoff,
 }
@@ -128,7 +126,6 @@ impl CliCommand for Run<'_> {
             base,
             event,
             self.http_client,
-            self.query_server.clone(),
             self.logger,
             verbosity,
             self.handoff.global_warning().map(str::to_owned),
@@ -171,7 +168,6 @@ pub(crate) async fn run(
     base: RunCtx,
     telemetry: CommandEventBuilder,
     http_client: SharedHttpClient,
-    query_server: Option<Arc<dyn QueryServer>>,
     subscriber: &TurboSubscriber,
     verbosity: u8,
     global_warning: Option<String>,
@@ -184,14 +180,11 @@ pub(crate) async fn run(
     input.managed_environment = managed;
     let frontend = RunFrontend::new(&input, subscriber, verbosity, global_warning);
 
-    let mut run_builder = {
+    let run_builder = {
         let _span = tracing::info_span!("run_builder_new").entered();
         RunBuilder::new(input, Some(http_client))?
-    };
-    if let Some(qs) = query_server {
-        run_builder = run_builder.with_query_server(qs);
     }
-    run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
+    .with_affected_tests(std::sync::Arc::new(
         crate::commands::affected_tests::CargoAffectedTests,
     ));
 

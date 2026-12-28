@@ -147,7 +147,6 @@ pub struct WatchClient {
     shutdown_guard: Option<SubscriberGuard>,
     frontend: RunFrontend,
     experimental_write_cache: bool,
-    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
 }
 
 fn watch_builder_input(
@@ -421,16 +420,11 @@ impl WatchClient {
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
     )]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the watch client wires its long-lived collaborators at construction"
-    )]
     pub async fn new(
         base: RunBuilderInput,
         select_managed: ManagedSelector,
         experimental_write_cache: bool,
         telemetry: CommandEventBuilder,
-        query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
         subscriber: &TurboSubscriber,
         verbosity: u8,
         global_warning: Option<String>,
@@ -493,12 +487,9 @@ impl WatchClient {
             experimental_write_cache,
             base.managed_environment.clone(),
         );
-        let mut run_builder = RunBuilder::new(new_base, None)?
+        let run_builder = RunBuilder::new(new_base, None)?
             .with_output_watcher(output_watcher.clone())
             .with_complete_graph();
-        if let Some(ref qs) = query_server {
-            run_builder = run_builder.with_query_server(qs.clone());
-        }
         let mut frontend = RunFrontend::new(&base, subscriber, verbosity, global_warning);
 
         let (run, _analytics) = run_builder.build(&handler, telemetry.clone()).await?;
@@ -528,7 +519,6 @@ impl WatchClient {
             experimental_write_cache,
             lifecycle: WatchRunLifecycle::new(),
             frontend,
-            query_server,
         })
     }
 
@@ -868,13 +858,10 @@ impl WatchClient {
                     self.workspace = workspace;
                 }
 
-                let mut run_builder = RunBuilder::new(new_base, None)?
+                let run_builder = RunBuilder::new(new_base, None)?
                     .with_output_watcher(self.output_watcher.clone())
                     .with_entrypoint_packages(packages)
                     .with_changed_files(changed_files);
-                if let Some(ref qs) = self.query_server {
-                    run_builder = run_builder.with_query_server(qs.clone());
-                }
                 let run = run_builder
                     .build_on_workspace(
                         &self.workspace,
@@ -916,11 +903,8 @@ impl WatchClient {
                     .await?;
                 self.workspace = workspace;
 
-                let mut run_builder = RunBuilder::new(new_base, None)?
+                let run_builder = RunBuilder::new(new_base, None)?
                     .with_output_watcher(self.output_watcher.clone());
-                if let Some(ref qs) = self.query_server {
-                    run_builder = run_builder.with_query_server(qs.clone());
-                }
                 let run = run_builder
                     .build_on_workspace(
                         &self.workspace,
