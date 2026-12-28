@@ -171,7 +171,8 @@ jobs:
             prepare: "sudo apt-get update && sudo apt-get install -y curl musl-tools"
             target: "x86_64-unknown-linux-musl"
             setup: "sudo apt-get install -y build-essential"
-          - host: ubuntu-latest
+          # Match the CLI build. On Ubuntu 26.04 clang misses the ARM64 headers for aws-lc-sys.
+          - host: ubuntu-24.04
             target: "aarch64-unknown-linux-musl"
             # clang sees glibc 2.39 headers when compiling aws-lc-sys C code,
             # but the final static link uses musl, which only exports the base symbols.
