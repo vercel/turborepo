@@ -1,7 +1,3 @@
-//! Check the features Cargo unifies across members on a manifest change.
-//! The base needs manifests, its lockfile and target names, not source code.
-//! Never copy Cargo configuration, links or executables from the base. Cargo
-//! runs in the current workspace with the same probe environment as the head.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -14,17 +10,12 @@ use turborepo_trace_graph::{Change, GraphView, Patch};
 
 use super::{TestPlan, UnitGraph, cargo_relative};
 
-/// Compare the features of each test's complete compilation graph, including
-/// build dependencies and third-party crates. The same source can appear in
-/// several modes, so keep one entry per unit and ignore Cargo's unit order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FeatureUnit<'a>(&'a Path, &'a str, &'a str, &'a BTreeSet<String>);
 
 impl UnitGraph {
     fn by_root<'a>(&'a self, root: &Path) -> Option<BTreeMap<String, Vec<FeatureUnit<'a>>>> {
         let mut out = BTreeMap::<String, Vec<_>>::new();
-        // A large workspace can have many roots over the same dependencies.
-        // If comparing them would take too much work, run all Cargo tests.
         let mut remaining = 1_000_000usize;
         let mut seen = vec![None; self.units.len()];
         let mut pending = Vec::new();
@@ -79,9 +70,6 @@ impl TestPlan {
         )
     }
 
-    /// A workspace member can change the feature flags of a different test
-    /// binary without changing its source, manifest or lockfile. If either
-    /// graph is unavailable, no root can be proved unchanged.
     pub(crate) fn feature_inputs(
         &self,
         root: &Path,
@@ -90,9 +78,6 @@ impl TestPlan {
         changes: &[Change],
         patch: &mut Patch,
     ) {
-        // The root manifest already reaches the workspace. Member manifests
-        // normally only reach their own crate and its dependents. Any one of
-        // the changed paths can carry the additional edges for this query.
         let Some(manifest) = changes
             .iter()
             .map(|c| c.path.as_str())
@@ -166,8 +151,6 @@ mod tests {
 
     #[test]
     fn mixed_windows_unit_paths_keep_the_same_feature_graph() {
-        // Cargo can discover lib-a through app's path dependency before
-        // visiting it as a workspace member, even within one unit graph.
         let graph: UnitGraph = serde_json::from_value(serde_json::json!({
             "version": 1,
             "roots": [0, 1],

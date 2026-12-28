@@ -1,6 +1,3 @@
-//! The implementation of [`RepoModel`] over Turborepo's loaders and ecosystem
-//! package declarations.
-
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -24,7 +21,6 @@ use turborepo_turbo_json::{
     RawTaskDefinition, TaskConfig, TurboJson, TurboJsonLoader, TurboJsonReader, Validator,
 };
 
-/// One package scope snapshot from Turbo's package graph.
 #[derive(Clone, Debug)]
 struct Scope {
     identity: PackageName,
@@ -277,8 +273,6 @@ impl DiskModel {
             });
         }
 
-        // The MFE dependency flag comes from the graph scope(s) at this
-        // directory, not from the fallback selectors.
         let has_mfe_dep = self.scopes.get(query.rel).map_or_else(
             || self.has_mfe_dep_on_disk(root, query.dir),
             |existing| existing.iter().any(|s| s.has_mfe_dep),
@@ -578,9 +572,6 @@ impl<'a> ChainLoader<'a> for LoaderChain<'a> {
     }
 }
 
-/// The keys of `task` in `config` that apply to a package with the given bare
-/// and qualified selectors, in the order Turborepo's task-definition resolver
-/// reads them.
 fn matching_task_defs<'a>(
     config: &'a TurboJson,
     bare: &str,
@@ -823,11 +814,6 @@ impl DiskModel {
             Ok(chain) => chain,
             Err(e) => {
                 let mut files = root_files;
-                // Chain resolution may have read or probed extended configs in
-                // other packages before failing; keep those packages' config
-                // probes as observations so creating or repairing one
-                // invalidates the cached error without retaining every
-                // workspace package for every failure.
                 let mut probe = |rel: &str| {
                     let dir = if rel == "." || rel.is_empty() {
                         root.to_path_buf()
@@ -1065,8 +1051,6 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, contents).unwrap();
         }
-        // Keep the directory alive for the caller by leaking it: these tests
-        // only need a unique path for the host to read.
         std::mem::forget(dir);
         root
     }

@@ -1,73 +1,3 @@
-//! Field-level changes of JSON config files for `affected --since`.
-//!
-//! A config file read during resolution is an input of every node whose
-//! resolution read it, and a `package.json` is also the target of a manifest
-//! edge from every file of its package and from every importer that resolved
-//! through it. As a whole-file change, a `version` bump therefore selects every
-//! test of the package and of its dependents. With the old
-//! contents (`--since`), the changed fields decide instead.
-//!
-//! # `package.json`
-//!
-//! [`manifest_delta`] sorts the changed top-level fields into four classes:
-//!
-//! | Class | Fields | Who is affected |
-//! |---|---|---|
-//! | inert | `version`, `description`, `keywords`, `author`, `contributors`, `maintainers`, `license`, `licenses`, `homepage`, `bugs`, `repository`, `funding`, `private`, `files` | nobody through resolution. `version` also reaches the scripts that name `$npm_package_version` and every first-party source file whose text names `npm_package_version` (a package manager exports the field to what it runs) |
-//! | scripts | `scripts.<name>` | the task `task:<pkg>#<name>` (and what depends on it); a removed script: every task that read the manifest |
-//! | dependencies | `dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies` | per changed name, its consumers in the package: the nodes that link a package of that name, that probed its `node_modules` location or that stand on the manifest for it, and the ones that use it without an import ([`implicit_consumers`]: the JSX runtime, a name in a source string or a test-runner config, a script, `@types`). A config that names it: the field decides ([`crate::confignames`]: a list of packages a tool treats specially when a module loads them adds no consumer; a field through which the tool loads the package is consumed by what reads the config); a config that imports it counts as changed for everything that reads it ([`config_imports`]). No consumer at all: nothing is seeded when the dependency was removed or when a lockfile diff says what the install changes ([`Report::unconsumed`]); otherwise, and when the config of a tool whose readers the graph does not know names it (Babel, SWC, PostCSS, ESLint, a file that is not a node), the consumers are not known and the file stays a whole-file change |
-//! | resolution | `exports`, `imports`, `main`, `module`, `browser` (a path), `types`, `typings`, `typesVersions` | entry by entry ([`crate::exportsdiff`]): the importers whose recorded requests (`.`, a subpath, a `#` import; resolved or refused) the manifest answers differently. A difference only in what type resolution finds reaches entries that type-check, not tests whose runner transpiles file by file. Shapes outside the model (`exports` at one revision only, a `browser` object, mixed keys) keep the whole-file treatment |
-//! | other | everything else (`type`, `name`, `jest`, `workspaces`, unknown fields, ...) | the file stays a whole-file change, as without a base |
-//!
-//! In every class, a node that reads the file as data keeps whole-file
-//! semantics: an `import`/`require` of the JSON, a read by a resolved path, a
-//! task's declared input. An import that a module mapper or an alias rewrites
-//! to a path (jest `moduleNameMapper`, vitest `resolve.alias`), a mock or a
-//! transform is not such a read: the framework edge lists the manifests its
-//! resolution consulted next to the module it loads, and those are resolution
-//! uses ([`classify_use`]).
-//!
-//! Either side not parsing as a JSON object, an added or deleted file, and a
-//! manifest that is not a workspace package root (with script or dependency
-//! changes) are whole-file changes.
-//!
-//! One reader is told apart in every class: the load of a `tsconfig.json`,
-//! which gets `name`, `exports`, `imports`, `main`, `tsconfig` and
-//! `typesVersions` of a manifest and nothing else ([`loader_readers`]). With
-//! those four the same at both revisions, a whole-file change is none for the
-//! nodes that have the manifest through a load alone; with one of them changed,
-//! the nodes below every config whose load read the manifest are seeded, also
-//! where the changed field is applied entry by entry for the package's
-//! importers.
-//!
-//! Why each class is sound:
-//!
-//! - *inert*: the package manager and registry read these fields; resolution,
-//!   test runners and build tools do not. What does read them does so through
-//!   the file (kept) or through `npm_package_version` (scanned). A `version`
-//!   that changes how a workspace range links is visible in the lockfile, whose
-//!   importer diff seeds the linking nodes
-//!   ([`crate::lockdiff::Effects::importer_deps`]).
-//! - *scripts*: a script is the definition of its own task only. The graph is
-//!   refreshed after the change, so a task that runs another script has an edge
-//!   to that script's task.
-//! - *dependencies*: resolution never reads the maps; the installed layout and
-//!   the lockfile decide, and the lockfile diff marks the packages whose
-//!   content or closure changed, per importer. What the manifest adds is the
-//!   set of names whose link can change for this package; their consumers are
-//!   the nodes that link them and the ones that use them without an import. A
-//!   dependency that nothing links, probes or names cannot be observed by the
-//!   package's own files: removed, it is gone with its last reference; added or
-//!   changed, it can only act through other packages (a peer it satisfies),
-//!   which the lockfile diff reports. The residual risk is a consumer that
-//!   refers to the package under a name the search does not derive (a binary
-//!   named differently from its package in a script that is not recognized).
-//!
-//! Membership hubs (a task whose input is the whole package directory) do not
-//! see a field-level change of the manifest: the task's own script, the readers
-//! of the file among the directory's files, and the linking files are seeded,
-//! and they reach the hub.
-
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
@@ -79,14 +9,8 @@ use turborepo_trace_store::Graph;
 
 use crate::exportsdiff::Json;
 
-/// The graph the CLI's engine runs on: the store graph with the derived layer
-/// (references resolved per test). Node ids are the store graph's; edges are
-/// read from the view.
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
-/// Top-level `package.json` fields that no resolution, test runner or build
-/// tool reads: registry and documentation metadata, and what goes into a
-/// published tarball.
 const INERT: &[&str] = &[
     "version",
     "description",
@@ -104,7 +28,6 @@ const INERT: &[&str] = &[
     "files",
 ];
 
-/// Dependency maps: their effect on resolution is the set of linked packages.
 const DEP_MAPS: &[&str] = &[
     "dependencies",
     "devDependencies",
@@ -112,7 +35,6 @@ const DEP_MAPS: &[&str] = &[
     "optionalDependencies",
 ];
 
-/// What changed between two versions of a `package.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ManifestDelta {
     /// Every changed field, for display: top-level names, `scripts.<name>`,
@@ -140,15 +62,11 @@ pub(crate) struct ManifestDelta {
 }
 
 impl ManifestDelta {
-    /// Whether the change needs no whole-file treatment (no field of class
-    /// "other").
     pub(crate) fn is_field_level(&self) -> bool {
         self.other.is_empty()
     }
 }
 
-/// The entries of an object-valued field as `name → value`; `None` if the field
-/// is present and not an object.
 fn entries<'a>(v: &'a Value, key: &str) -> Option<Vec<(&'a str, &'a Value)>> {
     match v.get(key) {
         None => Some(Vec::new()),
@@ -157,8 +75,6 @@ fn entries<'a>(v: &'a Value, key: &str) -> Option<Vec<(&'a str, &'a Value)>> {
     }
 }
 
-/// Names whose value differs between two entry lists: `(changed or added,
-/// removed)`.
 fn diff_entries<'a>(
     old: &[(&'a str, &'a Value)],
     new: &[(&'a str, &'a Value)],
@@ -179,15 +95,12 @@ fn diff_entries<'a>(
     (changed, removed)
 }
 
-/// The field-level difference of two `package.json` texts; `None` if either is
-/// not a JSON object.
 pub(crate) fn manifest_delta(old: &str, new: &str) -> Option<ManifestDelta> {
     let (old_doc, new_doc) = (Json::parse_object(old)?, Json::parse_object(new)?);
     let old: Value = serde_json::from_str(old).ok()?;
     let new: Value = serde_json::from_str(new).ok()?;
     let (o, n) = (old.as_object()?, new.as_object()?);
     let mut d = ManifestDelta::default();
-    // Resolution fields are compared as written: the order of conditions decides.
     for f in crate::exportsdiff::fields_differ(&old_doc, &new_doc) {
         d.fields.push(f.to_owned());
         d.resolution.push(f.to_owned());
@@ -251,8 +164,6 @@ pub(crate) fn manifest_delta(old: &str, new: &str) -> Option<ManifestDelta> {
     Some(d)
 }
 
-/// The package a module specifier names: `@scope/name/sub` → `@scope/name`,
-/// `name/sub` → `name`; `None` for relative, absolute and `#` specifiers.
 pub(crate) fn package_of_spec(spec: &str) -> Option<&str> {
     if spec.is_empty() || spec.starts_with(['.', '/', '#']) || spec.contains(':') {
         return None;
@@ -274,9 +185,6 @@ pub(crate) fn package_of_spec(spec: &str) -> Option<&str> {
     Some(&spec[..end])
 }
 
-/// A recorded specifier as `(label, target)`: framework edges are labelled
-/// `<framework>:<role> <target>` (`jest:moduleNameMapper`,
-/// `vitest:resolve.alias`).
 fn spec_target(spec: &str) -> (Option<&str>, &str) {
     match spec.split_once(' ') {
         Some((l, t))
@@ -294,42 +202,19 @@ fn spec_target(spec: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// How an edge into a config file uses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
-    /// Reads the file as data (an import of the JSON, a read by a resolved
-    /// path, a task's declared input): whole-file semantics.
     Data,
-    /// Resolution read it (a manifest edge).
     Resolution,
-    /// A test framework read its configuration from it (`jest:config <path>`).
     Framework,
-    /// The file stands for a package that did not resolve from it: the package
-    /// name.
     StandIn(String),
-    /// A membership hub lists it as a member of a directory.
     Hub,
 }
 
-/// The request a framework edge resolved: for a module mapper or an alias
-/// (`jest:moduleNameMapper <specifier> -> <request>`) what the import was
-/// rewritten to, else the recorded target.
 fn fw_request(target: &str) -> &str {
     target.rsplit_once(" -> ").map_or(target, |(_, r)| r.trim())
 }
 
-/// Classifies an edge into the config file named `file_name` from its kind, its
-/// specifier as recorded, and the language of its source (`task`,
-/// `task-members`, or a real one).
-///
-/// `loads_module`: the same reference of the same source also has a successor
-/// that is not a file of that name. A framework edge (a mapped import, a mock,
-/// a transform) lists everything the resolution of its request returned under
-/// one kind: the module it loads and the manifests consulted on the way (the
-/// module type of the requesting package, the `main` of a directory). With a
-/// module next to it, the config file is one of those: a resolution use, like
-/// the manifest edge of a plain import. Alone, it is what the request
-/// loaded, or it stands for a package that did not resolve.
 pub(crate) fn classify_use(
     kind: turborepo_trace_graph::RefKind,
     spec: Option<&str>,
@@ -348,9 +233,6 @@ pub(crate) fn classify_use(
         return Use::Data;
     };
     if src_lang == Some(turborepo_trace_store::tasks::TASK_LANG) {
-        // `input <path>` / `entry <path>`: the tool reads the file. Otherwise a
-        // toolchain package resolved from the package root (the manifest of an
-        // unresolved one).
         if spec.starts_with("input ") || spec.starts_with("entry ") {
             return Use::Data;
         }
@@ -363,7 +245,6 @@ pub(crate) fn classify_use(
     if label.is_some_and(|l| l.ends_with(":config")) {
         return Use::Framework;
     }
-    // What was resolved: for a mapper or alias edge, the rewritten request.
     let request = if label.is_some() {
         fw_request(target)
     } else {
@@ -385,8 +266,6 @@ pub(crate) fn classify_use(
     Use::Data
 }
 
-/// How one changed config file was applied, for `--stats`, `--explain` and
-/// JSON.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct Report {
     /// The file.
@@ -427,7 +306,6 @@ pub(crate) struct Report {
     pub named: Vec<String>,
 }
 
-/// Everything derived from field-level config changes.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
@@ -454,31 +332,11 @@ pub(crate) struct Effects {
     pub spared: Vec<(String, Vec<NodeId>)>,
 }
 
-/// The nodes that have the manifest at `path` as an input because the load of a
-/// `tsconfig.json` read it (`turborepo_trace_store::Graph::loader_readers`):
-/// all of them, and the ones for which that is the only reading of it.
-///
-/// A config loader gets four fields of a manifest
-/// (`turborepo_trace_core::manifest:: LOADER_FIELDS`: what the resolution of an
-/// `extends` entry can read), and the nearest manifest of a config is the
-/// root's for a base config at the repository's root. So:
-///
-/// - **The view is the same at both revisions**: the load read the same bytes.
-///   A node that has the manifest this way alone is not a reader of what
-///   changed, whatever the field (`packageManager`, `pnpm`, `engines`,
-///   `workspaces`, a tool's own key).
-/// - **The view differs**: every node below a config whose load read it may
-///   resolve its imports through other `paths` now. They are seeded whatever
-///   the fields say for the importers of the package.
-///
-/// A node that also has the manifest as an input of a derived layer (a read by
-/// a path relative to a runner's working directory) is no "only" reader.
 fn loader_readers(engine: &Engine<'_, View<'_>>, path: &str) -> (Vec<NodeId>, Vec<NodeId>) {
     let view = engine.graph();
     let (mut all, mut only) = (Vec::new(), Vec::new());
     for (n, alone) in view.base().loader_readers(path) {
         all.push(n);
-        // (The base's inputs name a path once; a second time is the layer's.)
         if alone && view.inputs(n).filter(|p| *p == path).count() <= 1 {
             only.push(n);
         }
@@ -486,54 +344,22 @@ fn loader_readers(engine: &Engine<'_, View<'_>>, path: &str) -> (Vec<NodeId>, Ve
     (all, only)
 }
 
-/// Whether a manifest change is told apart for the nodes that read the manifest
-/// through the load of a tsconfig ([`loader_readers`];
-/// `TURBO_TRACE_DEBUG_LOADER_VIEW=0` turns it off, for A/B measurements: every
-/// reader of a whole-file change is selected then, and a field-level change of
-/// `exports`, `imports` or `main` goes by the importers alone).
 fn loader_view_rule() -> bool {
     turborepo_trace_core::debug::var_os("LOADER_VIEW").is_none_or(|v| v != "0")
 }
 
-/// Whether the field-level treatment is on (`TURBO_TRACE_DEBUG_CONFIG_FIELDS=0`
-/// turns it off, for A/B measurements and as an escape hatch).
 pub(crate) fn enabled() -> bool {
     turborepo_trace_core::debug::var_os("CONFIG_FIELDS").is_none_or(|v| v != "0")
 }
 
-/// Whether dependency-map changes are applied per dependency
-/// (`TURBO_TRACE_DEBUG_CONFIG_FIELDS=nodeps` keeps them whole-file changes).
 fn dependency_fields() -> bool {
     turborepo_trace_core::debug::var_os("CONFIG_FIELDS").is_none_or(|v| v != "nodeps")
 }
 
-/// Whether a changed package that a config module imports also counts for the
-/// nodes that read that config's values without loading it as a module. On by
-/// default; `TURBO_TRACE_DEBUG_CONFIG_IMPORTS=0` assumes that it does not (for
-/// A/B measurements; `--strict` never assumes it).
-///
-/// The graph has two kinds of readers of a config module. The files and tasks
-/// that load it have an edge to it. The jest tests of a `next/jest` project
-/// have it as a content input: `next/jest` loads `next.config.*` in the jest
-/// process and hands its `transpilePackages`, `modularizeImports`, `compiler`
-/// and `experimental.swcPlugins` to the transform of every
-/// test file (`turborepo_trace_frameworks::inputs::GlobalInputs::reads`). A
-/// package the config imports runs when the config loads: a wrapper
-/// (`withPlugin(nextConfig)`) returns the object those fields are read from and
-/// can set `process.env` for the tests. So when such a package changes, the
-/// config counts as changed for both kinds of readers, as it does for an edit
-/// of the config file.
-///
-/// What stays as it was: an edit of a *file of the repository* that the config
-/// imports reaches the config through its edge and is not an input change for
-/// those tests (`crates/turborepo-trace-frameworks/src/jest.rs`: the config's
-/// own imports reach through the application).
 pub(crate) fn config_imports(strict: bool) -> bool {
     strict || turborepo_trace_core::debug::var_os("CONFIG_IMPORTS").is_none_or(|v| v != "0")
 }
 
-/// The nodes that read the values of the config module `n` without loading it
-/// (see [`config_imports`]): none unless `n` is a tool config.
 fn value_readers(engine: &Engine<'_, View<'_>>, n: NodeId) -> Vec<NodeId> {
     let path = engine.graph().base().path(n);
     let mut out = Vec::new();
@@ -545,9 +371,6 @@ fn value_readers(engine: &Engine<'_, View<'_>>, n: NodeId) -> Vec<NodeId> {
     out
 }
 
-/// Applies [`config_imports`] to the linkers `found` of the changed dependency
-/// `name`: returns the value readers to seed (when they count) and adds the
-/// sentence that says what was counted or assumed.
 fn config_linkers(
     engine: &Engine<'_, View<'_>>,
     found: &[NodeId],
@@ -587,12 +410,6 @@ fn config_linkers(
     seeds
 }
 
-/// The value readers of the configs that link a package of `packages` from one
-/// of its importers ([`config_imports`]): a lockfile diff that changes the
-/// package or its closure seeds the linking files as modified
-/// (`ChangeSet::scoped`), and a config among them counts for the nodes that
-/// read its values too. Returns the seeds; the sentences go to
-/// [`Effects::notes`].
 pub(crate) fn package_links(
     engine: &Engine<'_, View<'_>>,
     packages: &[(PackageId, &[PackageId], &str)],
@@ -609,7 +426,6 @@ pub(crate) fn package_links(
         .iter()
         .map(|&(p, importers, source)| (p, (importers, source)))
         .collect();
-    // (config, package, the file that says the package changed)
     let mut linkers: Vec<(NodeId, PackageId, &str)> = Vec::new();
     for i in 0..g.node_count() {
         let n = NodeId(i);
@@ -643,7 +459,6 @@ pub(crate) fn package_links(
     }
 }
 
-/// First-party packages by root.
 fn package_roots(g: &Graph) -> HashMap<&str, PackageId> {
     let mut roots = HashMap::new();
     for i in 0..g.package_count() {
@@ -655,11 +470,8 @@ fn package_roots(g: &Graph) -> HashMap<&str, PackageId> {
     roots
 }
 
-/// For some first-party packages: which of their nodes link which other
-/// packages.
 #[derive(Default)]
 struct Links {
-    /// Package → `(node, linked package)`.
     by_package: HashMap<u32, Vec<(NodeId, PackageId)>>,
 }
 
@@ -688,11 +500,6 @@ impl Links {
         out
     }
 
-    /// The nodes of `package` (rooted at `dir`) that depend on how the
-    /// dependency `name` resolves: those with an edge into a package of
-    /// that name (any version, first- or third-party), and those that
-    /// probed its location in the package's `node_modules` (they failed to
-    /// resolve it, or resolved it elsewhere).
     fn consumers(&self, g: &Graph, package: PackageId, dir: &str, name: &str) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = self
             .by_package
@@ -714,8 +521,6 @@ impl Links {
     }
 }
 
-/// Seeds the consumers of the direct dependencies that a lockfile diff
-/// re-resolved ([`crate::lockdiff::Effects::importer_deps`]).
 fn lock_links(
     engine: &Engine<'_, View<'_>>,
     importer_deps: &[crate::lockdiff::ImporterDep],
@@ -752,14 +557,10 @@ fn lock_links(
     }
 }
 
-/// The variable a package manager sets to the `version` of the package whose
-/// script runs.
 const VERSION_ENV: &[u8] = b"npm_package_version";
 
-/// Larger files are not scanned for [`VERSION_ENV`] (bundles, data).
 const ENV_SCAN_MAX_BYTES: u64 = 2 << 20;
 
-/// First-party source files whose text names `npm_package_version`.
 fn env_version_readers(g: &Graph) -> Vec<NodeId> {
     let root = std::path::Path::new(g.root());
     let files: Vec<NodeId> = (0..g.node_count())
@@ -797,34 +598,19 @@ fn env_version_readers(g: &Graph) -> Vec<NodeId> {
     out
 }
 
-/// A file's node (`None` for a well-known config file that is not in the
-/// graph), its root-relative path and its bytes.
 type Text = (Option<NodeId>, String, Vec<u8>);
 
-/// The text of a package's files, for dependencies that are used without an
-/// import. Config files are read at once (a handful); the other files only when
-/// a dependency has no linker ([`PackageTexts::sources`]): reading every file
-/// of a large package costs a few hundred milliseconds.
 struct PackageTexts {
-    /// Tool configs of the package, and the well-known ones of its ancestor
-    /// directories.
     configs: Vec<Text>,
-    /// The other files of the package: paths, and their texts once read.
     other: Vec<(NodeId, String)>,
     sources: Option<Vec<Text>>,
-    /// Task nodes of the package with their command lines.
     tasks: Vec<(NodeId, String)>,
-    /// JSX and TSX files of the package.
     jsx: Vec<NodeId>,
-    /// Source files of the package.
     code: Vec<NodeId>,
 }
 
-/// Files larger than this are not read for mentions (bundles, data).
 const MENTION_MAX_BYTES: u64 = 1 << 20;
 
-/// Config files that tools read by name and that are not source files of any
-/// language: looked for in the package directory and its ancestors.
 const DOT_CONFIGS: &[&str] = &[
     ".babelrc",
     ".babelrc.json",
@@ -893,8 +679,6 @@ impl PackageTexts {
                 out.configs.push((Some(n), path.to_owned(), bytes));
             }
         }
-        // Config files of the package directory and its ancestors (a root `.babelrc`
-        // applies to the package).
         let mut at = Some(dir);
         while let Some(d) = at {
             for name in DOT_CONFIGS {
@@ -917,8 +701,6 @@ impl PackageTexts {
         out
     }
 
-    /// The texts of the package's files that are not tool configs, read on
-    /// first use.
     fn sources(&mut self, g: &Graph) -> &[Text] {
         let root = std::path::Path::new(g.root());
         let other = &self.other;
@@ -931,8 +713,6 @@ impl PackageTexts {
     }
 }
 
-/// The bytes of a root-relative file, unless it is missing or too large to be
-/// source text.
 fn read_text(root: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
     let p = root.join(rel);
     let meta = std::fs::metadata(&p).ok()?;
@@ -942,9 +722,6 @@ fn read_text(root: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
     std::fs::read(&p).ok()
 }
 
-/// The first byte offset at or after `from` at which `text` names `needle` as a
-/// whole package name: not as part of a longer name (`react` in `react-dom`,
-/// `x` in `@scope/x`), a subpath after it is fine.
 pub(crate) fn mention_at(text: &[u8], needle: &str, from: usize) -> Option<usize> {
     let n = needle.as_bytes();
     if n.is_empty() || text.len() < n.len() {
@@ -969,16 +746,10 @@ pub(crate) fn mention_at(text: &[u8], needle: &str, from: usize) -> Option<usize
     None
 }
 
-/// Whether `text` names `needle` as a whole package name ([`mention_at`]).
 fn mentions(text: &[u8], needle: &str) -> bool {
     mention_at(text, needle, 0).is_some()
 }
 
-/// Other spellings under which tools accept the package `name`, each with the
-/// word a file's name must contain for the spelling to count there: eslint and
-/// babel load plugins and presets by short names (`eslint-plugin-react` as
-/// `react`, `@babel/preset-env` as `@babel/env`), jest an environment by its
-/// suffix.
 fn short_names(name: &str) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     let (scope, base) = match name.split_once('/') {
@@ -1014,52 +785,26 @@ fn short_names(name: &str) -> Vec<(String, &'static str)> {
     out
 }
 
-/// Consumers of a dependency that no import shows.
 #[derive(Default)]
 struct Implicit {
-    /// Nodes to seed.
     nodes: Vec<NodeId>,
-    /// Nodes for which only type checking can observe the dependency.
     types: Vec<NodeId>,
-    /// A file whose readers the graph does not know names the dependency: a
-    /// file that is not a node, or the config of a tool (babel, swc,
-    /// postcss, eslint, ...) that applies to files which have no edge to
-    /// it.
     outside_graph: bool,
-    /// Configs of tools whose readers the graph knows that name the dependency
-    /// where the tool itself loads it, or in a role that is not decided
-    /// here: their readers are the consumers, as for an edit of the
-    /// config ([`crate::confignames::Named::Readers`]). The node is in
-    /// `nodes`; the caller adds the nodes that have the file as an input.
     as_changed: Vec<NodeId>,
-    /// How the configs that name the dependency were counted, for display.
     named: Vec<String>,
 }
 
-/// Who consumes a package that a config names: the answer of
-/// [`crate::confignames`] for the config of a tool whose readers the graph
-/// knows, `None` for every other file (and
-/// with `TURBO_TRACE_DEBUG_CONFIG_NAMES=0`).
 fn named_by_field(file: &str, src: &[u8], needles: &[&str], links: bool) -> Option<Named> {
     let tool = crate::confignames::Tool::of(file).filter(|_| crate::confignames::enabled())?;
     Some(crate::confignames::named(tool, file, src, needles, links))
 }
 
-/// Who consumes a package that a config of a known tool names (see
-/// [`crate::confignames`], which decides it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Named {
-    /// Only the nodes that load the package. The fields that name it, for
-    /// display (empty: only comments, or imports of a config that is an
-    /// importer, name it).
     Importers(Vec<String>),
-    /// Everything an edit of the config would select. Where it is named, for
-    /// display.
     Readers(Vec<String>),
 }
 
-/// Whether `file` (a base name) is a tool's configuration: a dotfile, an `rc`
-/// file, `<tool>.config.<ext>`, a tsconfig.
 fn is_tool_config(file: &str) -> bool {
     file.starts_with('.')
         || file.contains(".config.")
@@ -1071,7 +816,6 @@ fn is_tool_config(file: &str) -> bool {
             .ends_with("rc")
 }
 
-/// Whether `file` is the config of a test runner: tests have an edge to it.
 fn is_runner_config(file: &str) -> bool {
     [
         "jest.config.",
@@ -1083,28 +827,6 @@ fn is_runner_config(file: &str) -> bool {
     .any(|p| file.starts_with(p))
 }
 
-/// The consumers of the dependency `name` in a package that reference it
-/// without an import edge:
-///
-/// - **named in text**: for a dependency that no node links (`linked` is
-///   false), any source file of the package that names the package as a word (a
-///   module string, a path under `node_modules/<name>`, a `@jsxImportSource`
-///   pragma): the file is seeded. A script whose command line names it (a
-///   binary run by name, also without its scope): the task is seeded. The
-///   config of a tool whose readers the graph knows (a test runner's config,
-///   `next.config.*`): the field that names the package decides
-///   ([`crate::confignames`]): either nothing beyond the importers, or
-///   everything that reads the config ([`Implicit::as_changed`]). Named by
-///   another tool's config (a babel preset, a postcss plugin, also under the
-///   short name the tool accepts, [`short_names`]) or by a file that is not a
-///   node: the tool applies to files that have no edge to its config, so the
-///   consumers are not known ([`Implicit::outside_graph`]);
-/// - **the JSX runtime**: `react` (the default import source of the automatic
-///   runtime), or a package a config of the package names as `jsxImportSource`:
-///   every JSX/TSX file of the package;
-/// - **`@types/<n>`**: type checking of the files that link `<n>` (every source
-///   file when nothing links it: global types such as `@types/node`). Tests
-///   whose runner transpiles file by file do not observe it.
 fn implicit_consumers(
     g: &Graph,
     links: &Links,
@@ -1117,7 +839,6 @@ fn implicit_consumers(
     let linked = !linkers.is_empty();
     let mut out = Implicit::default();
     if let Some(runtime) = name.strip_prefix("@types/") {
-        // `@types/babel__core` types `@babel/core`.
         let runtime = match runtime.split_once("__") {
             Some((scope, base)) => format!("@{scope}/{base}"),
             None => runtime.to_owned(),
@@ -1130,9 +851,6 @@ fn implicit_consumers(
     }
     let short = short_names(name);
     let mut jsx_source = name == "react";
-    // Configs always; the package's other files only for a dependency without a
-    // linker (a linked one is seeded through its linkers, as for any lockfile
-    // change).
     if !linked {
         texts.sources(g);
     }
@@ -1147,12 +865,9 @@ fn implicit_consumers(
             continue;
         }
         if mentions(bytes, "jsxImportSource") {
-            // The JSX files are the consumers (below).
             jsx_source = true;
             continue;
         }
-        // The config of a tool whose readers the graph knows: the field that names the
-        // package decides (crate::confignames).
         let links = (*node).is_some_and(|n| linkers.contains(&n));
         let needles: Vec<&str> = std::iter::once(name)
             .chain(
@@ -1179,7 +894,6 @@ fn implicit_consumers(
                     fields.join(", ")
                 ));
             }
-            // A config that imports the package is one of its linkers: seeded as such.
             (Some(n), _) if linkers.contains(n) => {}
             (Some(n), _) if !is_tool_config(file) || is_runner_config(file) => out.nodes.push(*n),
             _ => out.outside_graph = true,
@@ -1199,16 +913,11 @@ fn implicit_consumers(
     out
 }
 
-/// The importers a change of resolution fields affects.
 struct ResolutionSeeds {
-    /// What they load at run time changes.
     runtime: Vec<NodeId>,
-    /// Only what type resolution finds changes.
     types: Vec<NodeId>,
 }
 
-/// `spec` (relative, from the file `from`) as a root-relative path without `.`
-/// and `..`.
 fn join_relative(from: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir_of(from).split('/').filter(|p| !p.is_empty()).collect();
     for seg in spec.split('/') {
@@ -1223,23 +932,6 @@ fn join_relative(from: &str, spec: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// The importers whose requests the manifest at `path` answers differently in
-/// `new` than in `old` ([`crate::exportsdiff`]).
-///
-/// Candidates are the nodes that resolved through the manifest (a manifest edge
-/// or a config input); a request the manifest refused is a config input too
-/// (the resolver records the manifest of an installed package that did not
-/// answer). Each candidate's requests are read from its recorded specifiers,
-/// resolved or not: `<name>` and `<name>/<subpath>` for the package's name,
-/// `#...` for the package's own files, and a relative specifier that names the
-/// manifest's directory (the root request). For a module mapper or alias edge
-/// the request is what the import was rewritten to. A candidate outside the
-/// package without any such specifier reached the manifest some other way: it
-/// counts as a root request. That last rule does not apply to a task: its only
-/// manifest inputs are the configs its work reads, not requests of its own. A
-/// task whose specifier names the package is a toolchain consumer (a preload, a
-/// tool, a plugin): the specifier names the package as a whole, so any changed
-/// field that decides what a runtime loader of the package gets reaches it.
 fn resolution_seeds(
     engine: &Engine<'_, View<'_>>,
     path: &str,
@@ -1259,12 +951,9 @@ fn resolution_seeds(
     candidates.sort_unstable();
     candidates.dedup();
     let mut memo: HashMap<String, crate::exportsdiff::Outcome> = HashMap::new();
-    // Whether a field that can answer a request for a file of the package changed.
     let remaps_files = ["exports", "browser", "typesVersions"]
         .iter()
         .any(|f| old.get(f) != new.get(f));
-    // Whether a field that decides what a runtime loader of the package gets
-    // changed (`types` and its relatives reach only type resolution).
     let runtime_changed = ["exports", "imports", "main", "module", "browser"]
         .iter()
         .any(|f| old.get(f) != new.get(f));
@@ -1279,12 +968,10 @@ fn resolution_seeds(
             || from
                 .strip_prefix(dir)
                 .is_some_and(|rest| rest.starts_with('/'));
-        // (request, whether only type-only references make it)
         let mut requests: Vec<(String, bool)> = Vec::new();
         for e in view.out_edges(n) {
             let Some(spec) = e.specifier else { continue };
             let (label, target) = spec_target(spec);
-            // A mapper or alias edge asks for what the import was rewritten to.
             let mapped = label.is_some().then(|| fw_request(target));
             let target = mapped.unwrap_or(target);
             let request = if target.starts_with('#') {
@@ -1302,11 +989,6 @@ fn resolution_seeds(
             {
                 ".".to_owned()
             } else if let Some(r) = mapped.filter(|r| !r.starts_with(['.', '/'])) {
-                // A mapped request is usually a path, recorded relative to the repository
-                // root. The package directory is the root request. A file below it is
-                // answered by the manifest only where a `browser` object remaps files; it
-                // is checked like a subpath (also against `exports`, which errs on the
-                // side of a change).
                 let r = r.trim_end_matches('/');
                 let below = if dir.is_empty() {
                     Some(r)
@@ -1350,9 +1032,6 @@ fn resolution_seeds(
             }
         }
         if task {
-            // A task's edge names its toolchain package, not the entry of it the
-            // task loads: any runtime resolution change of the manifest can change
-            // what the task runs. Its work does not type-check through the package.
             if requested && runtime_changed && crate::exportsdiff::runtime_changed(old, new)? {
                 out.runtime.push(n);
             }
@@ -1375,8 +1054,6 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The nodes that read the config node `m` as data, and the `(node, package)`
-/// pairs for which it stands in for a package that did not resolve.
 fn uses_of(
     engine: &Engine<'_, View<'_>>,
     m: NodeId,
@@ -1387,9 +1064,6 @@ fn uses_of(
     let mut readers = Vec::new();
     let mut stand_ins = Vec::new();
     let mut prev = None;
-    // Per source: the labelled specifiers of its edges into `m`, and whether the
-    // same reference also has a successor that is not a file named `name` (the
-    // module it loads).
     let mut labelled: Vec<(&str, bool)> = Vec::new();
     for &s in srcs {
         if prev == Some(s) {
@@ -1438,9 +1112,6 @@ fn uses_of(
     (readers, stand_ins)
 }
 
-/// Applies the changed `package.json` files of `changes` field by field (see
-/// the module docs). `skip` names changes that are handled elsewhere (steering
-/// files).
 pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     changes: &[Change],
@@ -1466,9 +1137,6 @@ pub(crate) fn effects(
     if todo.is_empty() {
         return fx;
     }
-    // Old and new sides, read in parallel (one `git show` each). With each
-    // difference: whether what a config loader gets of the manifest is the same
-    // at both.
     let deltas: Vec<Option<(ManifestDelta, bool)>> = std::thread::scope(|s| {
         let hs: Vec<_> = todo
             .iter()
@@ -1490,7 +1158,6 @@ pub(crate) fn effects(
             .collect()
     });
     let roots = package_roots(g);
-    // The links of the packages whose dependency maps changed.
     let dep_pkgs: BTreeSet<PackageId> = todo
         .iter()
         .zip(&deltas)
@@ -1502,7 +1169,6 @@ pub(crate) fn effects(
         .collect();
     let links = Links::of(engine, &dep_pkgs);
     let mut tasks: Option<Vec<(NodeId, &turborepo_trace_store::shard::ArchivedTaskRec)>> = None;
-    // The first manifest whose `version` change is applied field by field.
     let mut version_bumps: Option<String> = None;
     for (c, delta) in todo.into_iter().zip(deltas) {
         let mut report = Report {
@@ -1525,14 +1191,11 @@ pub(crate) fn effects(
             continue;
         };
         report.fields = d.fields.clone();
-        // What the loads of tsconfig files got of the manifest ([`loader_readers`]).
         let (loads, only_loads) = if loader_view_rule() {
             loader_readers(engine, &c.path)
         } else {
             (Vec::new(), Vec::new())
         };
-        // The same at both revisions: wherever the file stays a whole-file change
-        // below, it is none for the nodes that have it through a load alone.
         let spared = if same_for_loads && !only_loads.is_empty() {
             fx.spared.push((c.path.clone(), only_loads.clone()));
             format!(
@@ -1565,13 +1228,9 @@ pub(crate) fn effects(
             path: c.path.clone(),
         };
         let mut seeds: Vec<NodeId> = Vec::new();
-        // The loads of tsconfig files that read another view of the manifest than at
-        // the base: the files below those configs, whatever follows for its
-        // importers.
         if !same_for_loads {
             seeds.extend(loads.iter().copied());
         }
-        // Readers of the file as data.
         let mut stand_ins = Vec::new();
         if let Some(m) = g.node_by_path(&c.path) {
             let (readers, s) = uses_of(engine, m, "package.json");
@@ -1579,8 +1238,6 @@ pub(crate) fn effects(
             seeds.extend(readers);
             stand_ins = s;
         }
-        // Resolution fields, entry by entry: the importers whose requests the manifest
-        // answers differently.
         let mut type_seeds: Vec<NodeId> = Vec::new();
         if let Some(docs) = &d.docs {
             match resolution_seeds(engine, &c.path, &docs.0, &docs.1) {
@@ -1597,9 +1254,6 @@ pub(crate) fn effects(
                 }
             }
         }
-        // Dependencies: per changed name, its consumers in the package: the nodes that
-        // link it, and the ones that use it without an import (see
-        // `implicit_consumers`).
         if !d.deps.is_empty() {
             if !dependency_fields() {
                 report.reason = "dependencies changed".to_owned();
@@ -1626,13 +1280,10 @@ pub(crate) fn effects(
                     && implicit.nodes.is_empty()
                     && implicit.types.is_empty()
                     && !implicit.outside_graph;
-                // A config that names the package where its tool loads it: the nodes that
-                // have the config as an input read it like the ones with an edge to it.
                 for &c in &implicit.as_changed {
                     engine.match_inputs(g.path(c), &mut |m| linked.push(m));
                 }
                 report.named.extend(implicit.named);
-                // A config that imports the package: see `config_imports`.
                 linked.extend(config_linkers(
                     engine,
                     &found,
@@ -1644,13 +1295,11 @@ pub(crate) fn effects(
                 linked.extend(implicit.nodes);
                 type_seeds.extend(implicit.types);
                 if implicit.outside_graph {
-                    // Named by a file that is not a node: its readers are not known.
                     unknown.push(name);
                 } else if none {
                     if d.deps_removed.contains(name) || lockfile_diffed {
                         report.unconsumed.push(name.clone());
                     } else {
-                        // No lockfile diff to say what the install changes.
                         unknown.push(name);
                     }
                 }
@@ -1670,8 +1319,6 @@ pub(crate) fn effects(
             report.links = linked.len();
             seeds.extend(linked);
         }
-        // Scripts: the task of each added or edited script; for a removed one, every
-        // task that read the manifest (its dependents no longer find it).
         let pkg = if dir.is_empty() { "." } else { dir };
         for s in &d.scripts_changed {
             if let Some(t) = g.node_by_path(&format!("task:{pkg}#{s}")) {
@@ -1687,8 +1334,6 @@ pub(crate) fn effects(
                 }
             });
         }
-        // `version` is `$npm_package_version` in the package's scripts (and in the
-        // environment of what they run, see below).
         if d.version {
             version_bumps.get_or_insert_with(|| c.path.clone());
             let prefix = format!("task:{pkg}#");
@@ -1730,9 +1375,6 @@ pub(crate) fn effects(
             .extend(type_seeds.into_iter().map(|n| (n, cause())));
         fx.reports.push(report);
     }
-    // A package manager exports the running package's version as
-    // `npm_package_version`: first-party code that names the variable reads the
-    // field without reading the file.
     if let Some(path) = version_bumps {
         for n in env_version_readers(g) {
             fx.env_readers += 1;
@@ -1762,7 +1404,6 @@ mod tests {
         assert!(d.version);
         assert_eq!(d.fields, ["description", "files", "license", "version"]);
         assert!(d.deps.is_empty() && d.scripts_changed.is_empty());
-        // Formatting only: no field changed.
         let d = delta("{\"name\":\"a\"}", "{\n  \"name\": \"a\"\n}\n");
         assert!(d.is_field_level() && d.fields.is_empty());
     }
@@ -1820,7 +1461,6 @@ mod tests {
                 r#"{"engines":{"node":"22"}}"#,
             ),
             ("somethingNew", r#"{}"#, r#"{"somethingNew":1}"#),
-            // Maps that are not objects are not understood.
             ("scripts", r#"{"scripts":{}}"#, r#"{"scripts":[]}"#),
             (
                 "dependencies",
@@ -1832,7 +1472,6 @@ mod tests {
             assert!(!d.is_field_level(), "{field}");
             assert_eq!(d.other, [field]);
         }
-        // Mixed with inert fields: still whole-file.
         let d = delta(
             r#"{"version":"1","type":"commonjs"}"#,
             r#"{"version":"2","type":"module"}"#,
@@ -1843,13 +1482,11 @@ mod tests {
 
     #[test]
     fn resolution_fields_are_kept_for_the_entry_diff() {
-        // Not whole-file by themselves: applied per request (crate::exportsdiff).
         let d = delta(
             r##"{"main":"a.js","exports":{".":{"import":"./a.mjs","default":"./a.js"}},"imports":{"#a":"./a.js"},"version":"1"}"##,
             r##"{"main":"b.js","exports":{".":{"default":"./a.js","import":"./a.mjs"}},"imports":{"#a":"./a.js"},"version":"2"}"##,
         );
         assert!(d.is_field_level());
-        // `exports` differs only in the order of its conditions.
         assert_eq!(d.resolution, ["exports", "main"]);
         assert_eq!(d.fields, ["exports", "main", "version"]);
         assert!(d.docs.is_some());
@@ -1889,7 +1526,6 @@ mod tests {
         assert!(mentions(b"cli-tool deploy --prod", "cli-tool"));
         assert!(mentions(b"npx cli-tool@2 deploy", "cli-tool"));
         assert!(mentions(b"./node_modules/pkg/bin.js", "pkg"));
-        // Part of a longer name is not a mention.
         assert!(!mentions(b"require('react-dom')", "react"));
         assert!(!mentions(b"require('preact')", "react"));
         assert!(!mentions(b"require('@scope/react')", "react"));
@@ -1940,7 +1576,6 @@ mod tests {
             |kind, spec: Option<&str>, lang: &str| classify_use(kind, spec, Some(lang), pj, false);
         assert_eq!(classify(K::Manifest, Some("./util"), "js"), Use::Resolution);
         assert_eq!(classify(K::FsRead, Some(""), "task-members"), Use::Hub);
-        // Reads of the file as data.
         assert_eq!(
             classify(K::Require, Some("../package.json"), "js"),
             Use::Data
@@ -1959,7 +1594,6 @@ mod tests {
             classify(K::FsRead, Some("input packages/a/package.json"), "task"),
             Use::Data
         );
-        // The manifest standing for a package that did not resolve.
         assert_eq!(
             classify(K::Require, Some("eslint"), "task"),
             Use::StandIn("eslint".into())
@@ -1976,7 +1610,6 @@ mod tests {
             classify(K::Import, Some("@acme/b/missing"), "js"),
             Use::StandIn("@acme/b".into())
         );
-        // A framework's configuration inside the manifest.
         assert_eq!(
             classify(K::FsRead, Some("jest:config packages/a/package.json"), "js"),
             Use::Framework
@@ -1989,19 +1622,14 @@ mod tests {
         let fw = |spec: &str, loads_module| {
             classify_use(K::Require, Some(spec), Some("js"), pj, loads_module)
         };
-        // An import a module mapper rewrites to a path: the edge lists the module and
-        // the manifest that says which module type the requesting package has.
         let mapped = "jest:moduleNameMapper #/swr/use-team -> apps/site/swr/use-team";
         assert_eq!(fw(mapped, true), Use::Resolution);
         assert_eq!(
             fw("vitest:resolve.alias @/lib/x -> apps/site/src/lib/x", true),
             Use::Resolution
         );
-        // Mocks and transforms resolve requests the same way.
         assert_eq!(fw("jest:automocked #/lib/flags", true), Use::Resolution);
         assert_eq!(fw("jest:require_actual ./store", true), Use::Resolution);
-        // A request rewritten to a package that did not resolve: the manifest stands
-        // for it (the edge has no other successor).
         assert_eq!(
             fw(
                 "jest:moduleNameMapper ./a.module.css -> identity-obj-proxy",
@@ -2013,18 +1641,13 @@ mod tests {
             fw("jest:moduleNameMapper flags -> @acme/flags/next", false),
             Use::StandIn("@acme/flags".into())
         );
-        // The manifest itself is what the request loads.
         assert_eq!(
             fw("jest:moduleNameMapper #pkg -> apps/site/package.json", true),
             Use::Data
         );
         assert_eq!(fw("jest:require_actual ../package.json", false), Use::Data);
-        // Nothing else was loaded: the request resolved to the manifest (an `imports`
-        // entry that names it), or nothing says otherwise.
         assert_eq!(fw("jest:automocked #manifest", false), Use::Data);
         assert_eq!(fw(mapped, false), Use::StandIn("apps".into()));
-        // An import of the plain graph has its own manifest edges: its module edge into
-        // a manifest is a read.
         assert_eq!(
             classify_use(K::Require, Some("#manifest"), Some("js"), pj, true),
             Use::Data

@@ -1,43 +1,10 @@
-//! The entry set of `--tasks <glob>`: which of the matching build tasks are
-//! reported.
-//!
-//! `affected --tasks` answers "what has to be built, checked and tested again".
-//! A package has scripts that are not part of that: a dev server, a watch mode,
-//! the `--fix` variant of a check. They depend on the same files as their
-//! counterparts (the fix variant runs the check), so every change that selects
-//! the check selected them too, and on a big repository they can be a large
-//! part of the report.
-//!
-//! By default a glob therefore leaves out the tasks that are **run by hand by
-//! their nature**: the name has a `dev`, `start`, `serve`, `preview`, `watch`
-//! or `fix` segment (`dev:types`, `spec-watch`, `unused:fix`). A task
-//! that the repository's automation runs stays: a CI job or an install
-//! lifecycle script reaches it through task dependencies or by naming it (`pnpm
-//! format:fix` in a workflow step). A pattern that names the task (no wildcard
-//! at all, or none in the name after `#`: `**#dev`) always gets it, and
-//! `--all-tasks` switches the rule off.
-//!
-//! Command-line flags are not read: `"lint": "eslint --fix ."` and
-//! `"format": "prettier --write ."` are often a package's only lint and format
-//! scripts.
-//!
-//! The rule goes by what a task is, not by whether something is seen to run it.
-//! The relation "the automation runs it" ([`turborepo_trace_store`]'s tracked
-//! outputs) was measured as the default and is wrong in both directions: one
-//! launcher with a computed task name reaches every script of a repository, and
-//! a repository whose checks run on a CI system that is not read has
-//! its lint and type-check tasks run by nothing.
-
 use std::collections::{HashMap, HashSet};
 
 use turborepo_trace_graph::{GraphView, NodeId, NodeSet};
 use turborepo_trace_store::Graph;
 
-/// Name segments of a task that is interactive, long-running or mutating by
-/// nature.
 const HAND_RUN: &[&str] = &["dev", "start", "serve", "preview", "watch", "fix"];
 
-/// Scripts the package manager runs by itself.
 const LIFECYCLE: &[&str] = &[
     "preinstall",
     "install",
@@ -49,16 +16,11 @@ const LIFECYCLE: &[&str] = &[
     "postpack",
 ];
 
-/// Whether a task with this name is run by hand by its nature.
 pub(crate) fn hand_run(name: &str) -> bool {
     name.split([':', '-', '_', '.', '/'])
         .any(|seg| HAND_RUN.contains(&seg))
 }
 
-/// The task nodes that a CI job or an install lifecycle script reaches through
-/// task dependencies and explicit launches (`id:` and `script:` entries of the
-/// runs relation; a script name counts in every package). A launch with a
-/// computed name reaches nothing.
 fn automated(g: &Graph) -> HashSet<u32> {
     let tasks = g.tasks();
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
@@ -103,11 +65,6 @@ fn automated(g: &Graph) -> HashSet<u32> {
     run
 }
 
-/// Task nodes matching any of `globs`: a glob matches the id without the kind
-/// prefix (`apps/*#build`; `**#test` crosses directories), or, when it contains
-/// a `:`, the full id as well (`make:*`; a script name may have a colon too:
-/// `apps/web#lint:fix`). Unless `all`, a wildcard pattern leaves out the tasks
-/// that are run by hand by their nature (see the module docs).
 pub(crate) fn collect(g: &Graph, globs: &[String], all: bool) -> NodeSet {
     let mut set = NodeSet::new(g.node_count());
     if globs.is_empty() {
@@ -121,7 +78,6 @@ pub(crate) fn collect(g: &Graph, globs: &[String], all: bool) -> NodeSet {
             turborepo_trace_core::glob::matches(p, short)
                 || (p.contains(':') && turborepo_trace_core::glob::matches(p, id))
         };
-        // A pattern whose task name is literal (`apps/web#dev`, `**#dev`) asks for it.
         let exact = globs.iter().any(|p| {
             let name = p.rsplit_once('#').map_or(p.as_str(), |x| x.1);
             (!turborepo_trace_core::glob::is_glob(p)

@@ -1,40 +1,3 @@
-//! Lockfile and manifest diffs → changed third-party packages (third-party
-//! packages are opaque: a change is seen by package, not by file).
-//!
-//! For every changed lockfile (pnpm, npm, yarn, bun, `Cargo.lock`,
-//! `go.mod`/`go.sum`, `uv.lock`, `poetry.lock`, `Pipfile.lock`,
-//! `requirements*.txt`):
-//!
-//! - the importers it governs are the first-party packages below its directory
-//!   that no deeper lockfile of the same ecosystem governs. Boundaries come
-//!   from the resolution model graph construction uses (a JS lockfile only at
-//!   the repository root; every `Cargo.lock` and `go.mod`/`go.sum`), not from
-//!   every lockfile-shaped path in the change set. A nested JS lockfile is
-//!   ignored and does not narrow the root lockfile. A change whose governance
-//!   is not that model is workspace-wide and stays a file change;
-//! - with the old contents (`--since <rev>`, through `git show`), the old and
-//!   new lockfiles are parsed and diffed; every package in
-//!   `affected_packages().closure_changed` (its own identity or anything in its
-//!   dependency closure changed) that is a node of the graph is changed for
-//!   those importers, and the lockfile path itself is dropped from the file
-//!   changes (its only effect on resolution is the package identities). A
-//!   Python lockfile is dropped only when nothing it locks changed: a Python
-//!   file that imports a module of a distribution that is not installed has the
-//!   lockfile itself as an input. `go.mod` stays a file change: it also carries
-//!   `replace` and toolchain directives, and nothing in the repository says
-//!   which module depends on which. For the same reason `go.sum` stays a file
-//!   change unless both sides list the same module hashes
-//!   ([`crate::gosumdiff`]);
-//! - without old contents (or when either side does not parse), every external
-//!   package of that ecosystem is changed for those importers (conservative),
-//!   and the lockfile stays a file change.
-//!
-//! A `package.json` whose dependency ranges changed while no JS lockfile
-//! changed counts as a manifest change of its importer: each dependency whose
-//! range was added, removed or edited is changed for that importer (the next
-//! install may resolve it differently). The file itself stays a change too
-//! (every resolution that read it depends on it).
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
@@ -52,16 +15,8 @@ use turborepo_trace_graph::{Change, ChangeKind, GraphView, PackageId, PackageVer
 use turborepo_trace_lockfile::{LockDiff, Lockfile};
 use turborepo_trace_store::Graph;
 
-/// The debug variable (`TURBO_TRACE_DEBUG_EXACT_BASE`) that makes `--since
-/// <rev>` mean exactly `<rev>`, like `--exact-base`. For tooling that passes a
-/// base it has resolved itself to binaries of any age, in clones that hold
-/// single commits without history. A binary
-/// from before the merge-base rule ignores the variable and compares
-/// with the revision anyway.
 pub(crate) const EXACT_BASE_ENV: &str = "EXACT_BASE";
 
-/// Whether `--since <rev>` is taken as it is ([`EXACT_BASE_ENV`],
-/// `--exact-base`).
 pub(crate) fn exact_base(flag: bool) -> bool {
     flag || turborepo_trace_core::debug::var_os(EXACT_BASE_ENV).is_some_and(|v| v == "1")
 }
@@ -72,7 +27,6 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// The engine's changes of SCM changed files.
 pub(crate) fn scm_changes(files: Vec<ChangedFile>) -> Vec<Change> {
     files
         .into_iter()
@@ -87,7 +41,6 @@ pub(crate) fn scm_changes(files: Vec<ChangedFile>) -> Vec<Change> {
         .collect()
 }
 
-/// A set of packages changed together for one scope by one file.
 #[derive(Debug)]
 pub(crate) struct PackageChange {
     /// Graph packages that changed together.
@@ -100,17 +53,13 @@ pub(crate) struct PackageChange {
     pub reason: &'static str,
 }
 
-/// Importers a [`PackageChange`] applies to.
 #[derive(Clone, Debug)]
 pub(crate) enum ChangeScope {
-    /// Every first-party importer.
     All,
-    /// Only these first-party packages.
     Only(Vec<PackageId>),
 }
 
 impl PackageChange {
-    /// Importers the change applies to, given every first-party package.
     pub(crate) fn importers<'a>(&'a self, all: &'a [PackageId]) -> &'a [PackageId] {
         match &self.scope {
             ChangeScope::All => all,
@@ -119,9 +68,6 @@ impl PackageChange {
     }
 }
 
-/// Records one lockfile or manifest change. A scope that covers every importer
-/// is kept as [`ChangeScope::All`] so a lockfile with many packages does not
-/// clone the importer list per package.
 fn push_package_change(
     fx: &mut Effects,
     packages: Vec<PackageId>,
@@ -146,7 +92,6 @@ fn push_package_change(
     });
 }
 
-/// Everything derived from lockfile and manifest changes.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     /// Changed package scopes.
@@ -164,8 +109,6 @@ pub(crate) struct Effects {
     pub importer_deps: Vec<ImporterDep>,
 }
 
-/// A direct dependency whose resolution changed for one importer
-/// ([`Effects::importer_deps`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImporterDep {
     /// Root of the importing first-party package (`""` for the repository
@@ -177,7 +120,6 @@ pub(crate) struct ImporterDep {
     pub source: String,
 }
 
-/// Ecosystem of a lockfile name, if it is one.
 fn ecosystem(name: &str) -> Option<&'static str> {
     Some(match name {
         "pnpm-lock.yaml"
@@ -202,11 +144,6 @@ fn under(dir: &str, root: &str) -> bool {
     dir.is_empty() || root == dir || root.starts_with(&format!("{dir}/"))
 }
 
-/// Whether `path` is a lockfile graph construction actually resolves.
-///
-/// JS lockfiles are read only at the repository root (`load_lockfile`). A
-/// nested `yarn.lock` (empty, comment-only, or otherwise) is ignored and must
-/// not become a boundary. Cargo and Go load every lockfile the walk finds.
 fn governing_boundary(path: &str) -> bool {
     let (dir, name) = split(path);
     match ecosystem(name) {
@@ -224,8 +161,6 @@ fn canon(eco: &str, name: &str) -> String {
     }
 }
 
-/// `(ecosystem, name)` of a graph package name (`pypi:requests` → `("pypi",
-/// "requests")`).
 fn eco_of(name: &str) -> (&str, &str) {
     match name.split_once(':') {
         Some((e, n)) if !e.contains('/') && !e.starts_with('@') => (e, n),
@@ -233,11 +168,8 @@ fn eco_of(name: &str) -> (&str, &str) {
     }
 }
 
-/// One parsed side of a changed lockfile.
 enum LockSide {
-    /// A Go or Cargo lockfile in the engine's neutral model.
     Engine(Box<Lockfile>),
-    /// A JavaScript lockfile in Turborepo's normalized package view.
     Js(JsLockfileView),
 }
 
@@ -254,8 +186,6 @@ impl LockSide {
     }
 }
 
-/// Parses one side of a lockfile change. For Go, `mod` and `sum` are the
-/// module's `go.mod` and `go.sum`.
 fn parse(name: &str, text: Option<&str>, go_sum: Option<&str>) -> Option<LockSide> {
     let text = text?;
     if name == "go.mod" {
@@ -275,14 +205,9 @@ fn parse(name: &str, text: Option<&str>, go_sum: Option<&str>) -> Option<LockSid
     Some(LockSide::Js(view))
 }
 
-/// Computes the package effects of `changes` (see the module docs).
-/// Old and new sides of changed non-Go lockfiles, parsed ahead of [`effects`]
-/// (they don't need the graph, so this overlaps with the graph refresh).
 #[derive(Default)]
 pub(crate) struct PreParsed(HashMap<String, (Option<LockSide>, Option<LockSide>)>);
 
-/// Parses the old (`git show`) and new sides of every changed non-Go lockfile
-/// in `changes`.
 pub(crate) fn preparse(root: &Path, changes: &[Change], git: Option<&GitBase>) -> PreParsed {
     let todo: Vec<&Change> = changes
         .iter()
@@ -318,7 +243,6 @@ pub(crate) fn preparse(root: &Path, changes: &[Change], git: Option<&GitBase>) -
     PreParsed(parsed)
 }
 
-// Invariant: `precise` holds only when `new` is Some.
 #[allow(clippy::expect_used)]
 pub(crate) fn effects(
     g: &Graph,
@@ -328,8 +252,6 @@ pub(crate) fn effects(
 ) -> Effects {
     let mut fx = Effects::default();
     let root = Path::new(g.root());
-    // First-party packages by root, external packages by (ecosystem, canonical
-    // name).
     let mut first: Vec<(String, PackageId)> = Vec::new();
     let mut ext: HashMap<(String, String), Vec<(String, PackageId)>> = HashMap::new();
     for i in 0..g.package_count() {
@@ -345,8 +267,6 @@ pub(crate) fn effects(
             }
         }
     }
-    // Lockfile directories per ecosystem (governance), from the graph and the
-    // change set.
     let mut lock_dirs: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     let lockfiles = g.manifest().lockfiles.iter().map(|l| l.path.as_str());
     for p in lockfiles.chain(changes.iter().map(|c| c.path.as_str())) {
@@ -382,10 +302,6 @@ pub(crate) fn effects(
         let (dir, name) = split(&c.path);
         let Some(eco) = ecosystem(name) else { continue };
         if !governing_boundary(&c.path) {
-            // Not a lockfile the package manager resolves. Do not narrow the
-            // root scope (already excluded from `lock_dirs`). Governance is
-            // uncertain, so every package of this ecosystem changes for every
-            // importer and the file stays a change.
             let mut n = 0usize;
             let mut packages = Vec::new();
             for ((e, _), list) in &ext {
@@ -418,8 +334,6 @@ pub(crate) fn effects(
         if importers.is_empty() {
             continue;
         }
-        // Old and new sides.
-        // For Go: whether `go.sum` lists the same module hashes on both sides.
         let mut go_sum_same = false;
         let (old, new, key_name) = if eco == "go" {
             if !go_done.insert(dir.to_owned()) {
@@ -444,7 +358,6 @@ pub(crate) fn effects(
             let new = read_new(&gm).and_then(|nm| parse("go.mod", Some(&nm), new_sum.as_deref()));
             (old, new, gs)
         } else {
-            // Old and new sides in parallel (lockfiles can be megabytes).
             let (old, new) = pre.0.remove(&c.path).unwrap_or_else(|| {
                 std::thread::scope(|s| {
                     let old =
@@ -468,9 +381,6 @@ pub(crate) fn effects(
                     ("", p) => p.to_owned(),
                     (d, p) => format!("{d}/{p}"),
                 };
-                // `changed`: another package, added or removed. `affected`: the same
-                // package with another closure, also when no package changed at all
-                // (the importer moved to another peer variant of its test runner).
                 let names: BTreeSet<&str> = changed
                     .iter()
                     .map(String::as_str)
@@ -511,7 +421,6 @@ pub(crate) fn effects(
                         .cloned()
                         .collect()
                 }
-                // A new lockfile: everything it locks is new.
                 (None, LockSide::Engine(n)) => n.packages().iter().map(|p| p.id.clone()).collect(),
                 (None, LockSide::Js(n)) => n.packages().iter().map(|p| p.id.clone()).collect(),
                 _ => Vec::new(),
@@ -550,8 +459,6 @@ pub(crate) fn effects(
             if eco != "go" {
                 fx.drop.insert(c.path.clone());
             } else if go_sum_same {
-                // `go.mod` always stays a file change. `go.sum` stays one whenever a module
-                // hash was added, removed or changed (see `gosumdiff`).
                 fx.drop.insert(key_name);
             }
         } else {
@@ -574,7 +481,6 @@ pub(crate) fn effects(
                 &c.path,
                 "lockfile changed, no base",
             );
-            // With a base revision, the cause is a side that is missing or does not parse.
             let why = match (git.is_some(), old.is_some(), new.is_some()) {
                 (false, _, _) => "changed without old contents (use --since)",
                 (true, _, false) => "the new contents are missing or do not parse",
@@ -646,7 +552,6 @@ pub(crate) fn effects(
         }
     }
 
-    // package.json dependency ranges.
     if let Some(git) = git
         && !js_lock_changed
     {
@@ -769,8 +674,6 @@ mod tests {
 
     #[test]
     fn nested_yarn_lock_does_not_narrow_root() {
-        // An empty or comment-only nested yarn.lock is not a boundary. A root
-        // Yarn dependency update still governs importers under that directory.
         let paths = [
             "yarn.lock",
             "apps/web/yarn.lock",
