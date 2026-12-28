@@ -1842,17 +1842,26 @@ fn package_metadata_bytes(info: &PackageSnapshot) -> usize {
     });
     for key in ["os", "cpu", "libc"] {
         bytes = bytes.saturating_add(match info.other.get(key) {
-            Some(serde_yaml_ng::Value::String(value)) => value.len(),
+            Some(serde_yaml_ng::Value::String(value)) => {
+                value.len().saturating_add(PLATFORM_VALUE_STORAGE)
+            }
             Some(serde_yaml_ng::Value::Sequence(values)) => values
                 .iter()
                 .filter_map(serde_yaml_ng::Value::as_str)
-                .map(str::len)
-                .fold(0, usize::saturating_add),
+                .fold(0, |bytes, value| {
+                    bytes
+                        .saturating_add(value.len())
+                        .saturating_add(PLATFORM_VALUE_STORAGE)
+                }),
             _ => 0,
         });
     }
     bytes
 }
+
+/// One owned platform string in the view: the `String` slot in its `Vec` plus
+/// any heap contents. Empty strings still retain their slot.
+const PLATFORM_VALUE_STORAGE: usize = std::mem::size_of::<String>();
 
 /// Metadata bytes the view may copy per byte of lockfile document it reads.
 const METADATA_EXPANSION_BUDGET_FACTOR: usize = 32;
@@ -5047,6 +5056,28 @@ snapshots:
     fn refuses_peer_variants_that_expand_shared_metadata_past_the_budget() {
         const VARIANTS: usize = 2_000;
         let yaml = peer_variant_lockfile(VARIANTS, 64 * 1024);
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let error = crate::view(&lockfile).unwrap_err();
+        let crate::Error::Pnpm(crate::pnpm::Error::SnapshotMetadataExpansion { spent, limit }) =
+            error
+        else {
+            panic!("{error}");
+        };
+        assert!(spent > limit, "{spent} metadata bytes within {limit}");
+    }
+
+    #[test]
+    fn refuses_peer_variants_that_expand_shared_platform_slots_past_the_budget() {
+        const VARIANTS: usize = 1_000;
+        const PLATFORM_VALUES: usize = 128;
+        let values = vec!["''"; PLATFORM_VALUES].join(", ");
+        let mut yaml = format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  foo@1.0.0:\n    \
+             resolution: {{integrity: sha512-a}}\n    os: [{values}]\nsnapshots:\n"
+        );
+        for variant in 0..VARIANTS {
+            yaml.push_str(&format!("  foo@1.0.0(peer{variant}@1.0.0): {{}}\n"));
+        }
         let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
         let error = crate::view(&lockfile).unwrap_err();
         let crate::Error::Pnpm(crate::pnpm::Error::SnapshotMetadataExpansion { spent, limit }) =
