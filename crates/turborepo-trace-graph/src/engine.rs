@@ -940,16 +940,14 @@ impl<'g, G: GraphView> Engine<'g, G> {
             // seeded only when it is traced (more than its opaque node); otherwise the
             // linking files of the listed importers are.
             let np = g.package_count() as usize;
-            let mut scope: Vec<Option<Vec<bool>>> = vec![None; np];
+            let mut scope: Vec<Option<std::collections::HashSet<u32>>> = vec![None; np];
             for s in &changes.scoped {
                 let Some(slot) = scope.get_mut(s.package.0 as usize) else {
                     continue;
                 };
-                let set = slot.get_or_insert_with(|| vec![false; np]);
+                let set = slot.get_or_insert_with(std::collections::HashSet::new);
                 for i in &s.importers {
-                    if let Some(b) = set.get_mut(i.0 as usize) {
-                        *b = true;
-                    }
+                    set.insert(i.0);
                 }
             }
             let mut members: Vec<Vec<NodeId>> = vec![Vec::new(); np];
@@ -972,7 +970,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     let (srcs, attrs) = rev.neighbors(n);
                     for (&s, &a) in srcs.iter().zip(attrs) {
                         let s = NodeId(s);
-                        if filter.accepts(a) && importers[g.package(s).0 as usize] {
+                        if filter.accepts(a) && importers.contains(&g.package(s).0) {
                             add(s, &|| Cause::Package { package }, &mut seeds);
                         }
                     }

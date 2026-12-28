@@ -1313,8 +1313,14 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 }
             }
             lockdiff::ChangeScope::Only(importers) => {
-                for &p in &change.packages {
-                    cs.push_scoped(p, importers.clone());
+                if change.packages.len().saturating_mul(importers.len()) <= 4096 {
+                    for &p in &change.packages {
+                        cs.push_scoped(p, importers.clone());
+                    }
+                } else {
+                    for &p in &change.packages {
+                        cs.push_package(p);
+                    }
                 }
             }
         }
