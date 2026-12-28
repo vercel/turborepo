@@ -16,7 +16,7 @@ use turborepo_trace_core::{
 };
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
-    NodeId, NodeSet, Policy, RefFlags, Verdict,
+    NodeId, NodeSet, Policy, RefFlags, Verdict, output::show,
 };
 use turborepo_trace_store::Graph;
 
@@ -501,21 +501,43 @@ fn config_note(r: &crate::configdiff::Report) -> String {
     let fields = if r.fields.is_empty() {
         String::new()
     } else {
-        format!(" ({})", r.fields.join(", "))
+        let fields = r
+            .fields
+            .iter()
+            .map(|f| show(f).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" ({fields})")
     };
     if r.field_level {
         let named = if r.named.is_empty() {
             String::new()
         } else {
-            format!("; {}", r.named.join("; "))
+            let named = r
+                .named
+                .iter()
+                .map(|n| show(n).to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("; {named}")
         };
         format!(
             "config {}{fields}: {}; seeded {} reader(s) of the file, {} task(s), {} dependency \
              link(s), {} importer(s) (+{} for type-checking entries only){named}",
-            r.path, r.reason, r.readers, r.tasks, r.links, r.importers, r.type_importers
+            show(&r.path),
+            show(&r.reason),
+            r.readers,
+            r.tasks,
+            r.links,
+            r.importers,
+            r.type_importers
         )
     } else {
-        format!("config {}{fields}: whole-file change: {}", r.path, r.reason)
+        format!(
+            "config {}{fields}: whole-file change: {}",
+            show(&r.path),
+            show(&r.reason)
+        )
     }
 }
 
@@ -656,8 +678,9 @@ fn write_cwd_assumed(
     for s in notes.iter().take(5) {
         writeln!(
             out,
-            "  assumed: {s} (a repository is not checked out below directories whose names repeat \
-             a path inside it; --strict does not assume it)"
+            "  assumed: {} (a repository is not checked out below directories whose names repeat \
+             a path inside it; --strict does not assume it)",
+            show(s)
         )?;
     }
     if notes.len() > 5 {
@@ -2138,13 +2161,13 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
             writeln!(out, "  note: {}", config_note(r))?;
         }
         for n in cfx.notes.iter().chain(&tsfx.notes) {
-            writeln!(out, "  note: {n}")?;
+            writeln!(out, "  note: {}", show(n))?;
         }
         if !steering_changes.is_empty() {
-            let shown: Vec<&str> = steering_changes
+            let shown: Vec<String> = steering_changes
                 .iter()
                 .take(3)
-                .map(|c| c.path.as_str())
+                .map(|c| show(&c.path).to_string())
                 .collect();
             writeln!(
                 out,
