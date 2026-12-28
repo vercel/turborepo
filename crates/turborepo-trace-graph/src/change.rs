@@ -165,6 +165,14 @@ pub struct ScopedPackage {
 }
 
 impl ChangeSet {
+    /// A modified source file with unchanged executable tokens.
+    pub fn text_edit(&self, g: &impl crate::GraphView, change: &Change) -> bool {
+        change.kind == ChangeKind::Modified
+            && !self.source_edits.is_empty()
+            && g.node_by_path(&change.path)
+                .is_some_and(|id| self.source_edits.get(&id) == Some(&SourceEdit::Text))
+    }
+
     /// An empty change set.
     pub fn new() -> Self {
         Self::default()

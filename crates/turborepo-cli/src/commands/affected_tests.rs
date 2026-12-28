@@ -227,6 +227,7 @@ mod tests {
 
     fn packages(names: &[&str]) -> CargoSelection {
         CargoSelection {
+            source_only: false,
             packages: names
                 .iter()
                 .map(|name| ((*name).to_owned(), CargoTests::Package))

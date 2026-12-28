@@ -130,6 +130,8 @@ pub(crate) struct Counts {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Document {
+    #[serde(skip)]
+    pub(crate) source_only: bool,
     pub(crate) schema: String,
     pub(crate) version: u32,
     #[serde(default)]
@@ -162,6 +164,7 @@ impl Document {
         frameworks: Vec<String>,
     ) -> Document {
         Document {
+            source_only: false,
             schema: SCHEMA.to_owned(),
             version: VERSION,
             turbotrace: env!("CARGO_PKG_VERSION").to_owned(),
@@ -212,6 +215,7 @@ impl Document {
 }
 
 pub(crate) struct Input<'a> {
+    pub(crate) source_only: bool,
     pub(crate) g: &'a Graph,
     pub(crate) report: &'a AffectedReport,
     pub(crate) entries: &'a NodeSet,
@@ -433,11 +437,15 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         crate::api::Framework::from_id(f).is_some()
             && i.frameworks.iter().any(|t| t == f || t == "all")
     };
-    for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
-        acc.entry(dir_of_node(n))
-            .or_default()
-            .unknown
-            .push(g.path(n).to_owned());
+    // An unconfigured test is a fallback for a possible executable change,
+    // not an additional reader of every source file in the repository.
+    if !i.source_only {
+        for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
+            acc.entry(dir_of_node(n))
+                .or_default()
+                .unknown
+                .push(g.path(n).to_owned());
+        }
     }
 
     let runs = crate::workflows::Runs::new(g);
@@ -578,7 +586,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             },
         ));
     }
-    if asked(turborepo_trace_frameworks::nodetest::ID) {
+    if !i.source_only && asked(turborepo_trace_frameworks::nodetest::ID) {
         let globs: Vec<crate::workflows::LaunchGlob> = tasks
             .iter()
             .flat_map(|(_, t)| &t.runs)
@@ -719,6 +727,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         });
     }
     Document {
+        source_only: i.source_only,
         schema: SCHEMA.to_owned(),
         version: VERSION,
         turbotrace: env!("CARGO_PKG_VERSION").to_owned(),

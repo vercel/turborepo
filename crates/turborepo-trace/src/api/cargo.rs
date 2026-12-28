@@ -43,6 +43,8 @@ impl CargoTests {
 /// workspace.
 #[derive(Debug, Default)]
 pub struct CargoSelection {
+    /// Every edit is source trivia with no selected byte reader.
+    pub source_only: bool,
     /// Tests selected by package name.
     pub packages: BTreeMap<String, CargoTests>,
     /// Non-default features, qualified by package for Cargo's `--features`.
@@ -119,6 +121,7 @@ pub fn affected_cargo_packages(
         })
         .collect();
     Ok(Some(CargoSelection {
+        source_only: doc.source_only,
         packages: selected,
         features,
     }))

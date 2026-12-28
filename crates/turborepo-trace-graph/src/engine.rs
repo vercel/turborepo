@@ -808,6 +808,24 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 );
             });
             self.match_scopes(&c.path, &mut |n, dir, pattern| {
+                // Reading a directory observes its listing. A truncated
+                // listing is not evidence of a byte read of every descendant.
+                if changes.text_edit(g, c)
+                    && g.uncertainties(n)
+                        .filter(|u| {
+                            u.scope.is_some_and(|scope| {
+                                crate::mem::normalize(scope.dir) == dir && scope.pattern == pattern
+                            })
+                        })
+                        .all(|u| {
+                            u.span.is_some()
+                                && g.out_edges(n).any(|edge| {
+                                    edge.span == u.span && edge.attr.kind() == RefKind::FsReadDir
+                                })
+                        })
+                {
+                    return;
+                }
                 matched = true;
                 add(
                     n,

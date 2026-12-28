@@ -311,6 +311,58 @@ fn changing_a_members_features_also_selects_other_consumers() {
 }
 
 #[test]
+fn caller_locations_in_another_module_keep_the_call_site_live() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "mod helper; pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/lib-a/src/helper.rs",
+        "#[track_caller] pub fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift the call\n{source}"),
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "lib-a"]
+    );
+}
+
+#[test]
+fn directory_names_and_test_membership_are_not_source_byte_reads() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let target = "crates/lib-a/tests/store/main.rs";
+    let test = "#[test] fn example() { assert_eq!(format!(\"{}\", 42), \"42\"); }\n";
+    write(&root, target, &format!("//! A store test.\n{test}"));
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let _ = std::fs::read_to_string(root.join(std::env::var("SETTINGS").unwrap()));
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, target, test);
+    assert_eq!(selected(&root), Some(BTreeMap::new()));
+    write(&root, target, &test.replace("42", "43"));
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
 fn source_text_edits_reach_byte_readers_but_not_linkers() {
     let (_tmp, root) = temp_repo();
     workspace(

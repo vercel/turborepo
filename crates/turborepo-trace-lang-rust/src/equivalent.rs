@@ -9,10 +9,121 @@ use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
 /// Compare compiler inputs, not raw file contents. Readers that consume bytes
 /// (including `include_str!`) must still be invalidated separately.
 pub fn runtime_equivalent(before: &str, after: &str) -> bool {
-    let Some(old) = analyze(before) else {
+    let Some(old) = analyze(before, false) else {
         return false;
     };
-    analyze(after).is_some_and(|new| old == new)
+    analyze(after, false).is_some_and(|new| old == new)
+}
+
+/// Compare the ordinary Cargo test build when the source graph has no
+/// observable caller locations. Diagnostic positions are not test inputs.
+pub fn test_equivalent(before: &str, after: &str) -> bool {
+    let Some(old) = analyze(before, true) else {
+        return false;
+    };
+    analyze(after, true).is_some_and(|new| old == new)
+}
+
+/// An imported macro or a track_caller helper can expose a caller's line
+/// even when the call site itself contains no position-related tokens.
+pub fn observes_position(src: &str) -> bool {
+    if !["line", "column", "caller"].iter().any(|s| src.contains(s)) {
+        return false;
+    }
+    let (mut tokens, mut issues) = (Vec::new(), Vec::new());
+    crate::lexer::tokenize(src.as_bytes(), &mut tokens, &mut issues);
+    let bytes = src.as_bytes();
+    let mut in_use = false;
+    !issues.is_empty()
+        || tokens.iter().enumerate().any(|(i, token)| {
+            if token.is_ident(bytes, "use") {
+                in_use = true;
+            }
+            if token.is_punct(b';') {
+                in_use = false;
+            }
+            let prev = i.checked_sub(1).and_then(|k| tokens.get(k));
+            let next = tokens.get(i + 1);
+            match ident_word(bytes, token) {
+                Some(b"line" | b"column") => {
+                    let invocation = next.is_some_and(|t| t.is_punct(b'!'))
+                        && tokens
+                            .get(i + 2)
+                            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'{' | b'[')));
+                    let alias = in_use && next.is_some_and(|t| t.is_ident(bytes, "as"));
+                    invocation || alias
+                }
+                Some(b"caller") => {
+                    prev.is_some_and(|t| t.is_punct(b':')) && next.is_some_and(|t| t.is_punct(b'('))
+                }
+                _ => false,
+            }
+        })
+}
+
+fn ordinary_attribute(src: &[u8], attr: &[Tok]) -> bool {
+    let Some(head) = attr.first().and_then(|tok| ident_word(src, tok)) else {
+        return false;
+    };
+    match head {
+        b"derive" => attr[1..]
+            .iter()
+            .filter_map(|tok| ident_word(src, tok))
+            .all(|name| {
+                matches!(
+                    name,
+                    b"Debug"
+                        | b"Default"
+                        | b"Clone"
+                        | b"Copy"
+                        | b"Hash"
+                        | b"PartialEq"
+                        | b"Eq"
+                        | b"PartialOrd"
+                        | b"Ord"
+                        | b"Serialize"
+                        | b"Deserialize"
+                )
+            }),
+        b"serde" | b"default" => true,
+        b"cfg_attr" => {
+            attr.get(4).is_some_and(|t| t.is_ident(src, "allow"))
+                && attr.iter().filter(|t| t.is_punct(b'(')).count() == 2
+        }
+        b"tracing" => attr.get(3).is_some_and(|t| t.is_ident(src, "instrument")),
+        _ => false,
+    }
+}
+
+fn has_examples(docs: &[(usize, &str)], test: bool) -> bool {
+    if !test {
+        return docs.iter().any(|(_, comment)| possible_code(comment));
+    }
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+    for group in docs.chunk_by(|a, b| a.0 == b.0) {
+        if !group.iter().any(|(_, c)| possible_code(c)) {
+            continue;
+        }
+        if group.iter().any(|(_, c)| c.starts_with("/*")) {
+            return true;
+        }
+        let mut markdown = String::new();
+        for &(_, comment) in group {
+            let line = &comment[3..];
+            markdown.push_str(line.strip_prefix(' ').unwrap_or(line));
+            markdown.push('\n');
+        }
+        for event in Parser::new(&markdown) {
+            if let Event::Start(Tag::CodeBlock(kind)) = event {
+                match kind {
+                    CodeBlockKind::Fenced(lang)
+                        if matches!(lang.as_ref(), "text" | "ignore" | "toml") => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(PartialEq)]
@@ -21,7 +132,7 @@ struct Source<'a> {
     docs: Vec<(usize, &'a str)>,
 }
 
-fn analyze(src: &str) -> Option<Source<'_>> {
+fn analyze(src: &str, test: bool) -> Option<Source<'_>> {
     let bytes = src.as_bytes();
     let (mut tokens, mut issues, mut docs) = (Vec::new(), Vec::new(), Vec::new());
     tokenize_with_comments(bytes, &mut tokens, &mut issues, |next, span| {
@@ -40,14 +151,12 @@ fn analyze(src: &str) -> Option<Source<'_>> {
     let mates = BRACKETS
         .mates(tokens.len(), |i| tokens[i].kind)
         .unwrap_or_else(|| vec![None; tokens.len()]);
-    if sensitive(bytes, &tokens, &mates) {
+    if !test && sensitive(bytes, &tokens, &mates) {
         return None;
     }
     // Rustdoc joins attributes across comments and other attributes. Avoid
     // guessing which item a derive, proc macro or code block belongs to.
-    if !docs.is_empty()
-        && !docs.iter().any(|(_, comment)| possible_code(comment))
-        && !macro_attrs(bytes, &tokens, &mates)
+    if !docs.is_empty() && !has_examples(&docs, test) && !macro_attrs(bytes, &tokens, &mates, test)
     {
         let calls = macro_calls(&tokens, &mates);
         // Comments arrive and macro calls are recorded in source order, and
@@ -293,7 +402,7 @@ fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, _mates: &Matche
     !(has_word(BUILTINS, n) || n.starts_with("rustc_"))
 }
 
-fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
+fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches, test: bool) -> bool {
     for i in 0..t.len() {
         if !t[i].is_punct(b'#') {
             continue;
@@ -304,6 +413,9 @@ fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
             continue;
         }
         let close = close_within(mates, open, t.len(), t.len().saturating_sub(1));
+        if test && ordinary_attribute(src, &t[open + 1..close]) {
+            continue;
+        }
         if attr_visible(src, t, open + 1, close, mates) {
             return true;
         }
@@ -313,7 +425,51 @@ fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::runtime_equivalent;
+    use super::{observes_position, runtime_equivalent, test_equivalent};
+
+    #[test]
+    fn test_build_keeps_runnable_examples_and_macro_inputs() {
+        let code = "#[derive(Debug)] struct Value; fn f() { assert_eq!(compute(), 1); }";
+        for prose in [
+            "//! 1. Example\n//!    continued\n",
+            "/// ```text\n/// sample\n/// ```\n",
+            "// header\n",
+        ] {
+            assert!(test_equivalent(&format!("{prose}{code}"), code));
+        }
+        for example in [
+            "/// ```rust\n/// panic!();\n/// ```\n",
+            "/// Example:\n///\n///     panic!();\n",
+            "/// ```no_run\n/// panic!();\n/// ```\n",
+        ] {
+            assert!(!test_equivalent(&format!("{example}{code}"), code));
+        }
+        assert!(!test_equivalent(
+            "/// old\n#[derive(Custom)] struct X;",
+            "#[derive(Custom)] struct X;"
+        ));
+        assert!(!test_equivalent("m!{/// test\nfn f(){}}", "m!{fn f(){}}"));
+        assert!(!test_equivalent(
+            "fn f(){assert_eq!(n(), 1);}",
+            "fn f(){assert_eq!(n(), 2);}"
+        ));
+    }
+
+    #[test]
+    fn observations_are_code_not_mentions() {
+        for code in [
+            "use std::{line as here};",
+            "let n = r#column!();",
+            "Location:: /* location */ caller()",
+            "macro_rules! m { () => { line!() } }",
+        ] {
+            assert!(observes_position(code), "{code}");
+        }
+        assert!(!observes_position(
+            r#"// column!()
+            let n = Point { line: line as u32 }; if line != 0 { print!("line!()"); }"#
+        ));
+    }
 
     #[test]
     fn comments_formatting_and_removed_prose_are_inert() {

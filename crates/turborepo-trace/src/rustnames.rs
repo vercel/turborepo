@@ -9,6 +9,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     engine: &Engine<'_, V>,
     base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
+    targets: &[NodeId],
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
     use turborepo_trace_graph::{ChangeKind, SourceEdit};
@@ -29,6 +30,20 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         let Some(n) = g.node_by_path(path) else {
             continue;
         };
+        // An arbitrary .rs fixture is data until Cargo or a module edge
+        // identifies it as a source input.
+        if g.lang(n) != Some("rust")
+            || (!production_target_root(g, n)
+                && !targets.contains(&n)
+                && !engine
+                    .reverse()
+                    .neighbors(n)
+                    .1
+                    .iter()
+                    .any(|edge| edge.kind() == RefKind::Mod))
+        {
+            continue;
+        }
         if links.iter().any(|link| link == path) {
             continue;
         }
@@ -45,7 +60,39 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     if !base.blobs_fit(&paths, MAX_CONFIG_FILE_BYTES) {
         return;
     }
+    if paths.is_empty() {
+        return;
+    }
     base.preload(&paths);
+    let packages = candidates
+        .iter()
+        .map(|(_, n, _)| g.package(*n))
+        .collect::<std::collections::HashSet<_>>();
+    // Ordinary calls can expose a caller location through another module.
+    // Only inspect packages with a candidate edit; never read task pseudo-paths.
+    let position_sensitive = std::cell::LazyCell::new(|| {
+        let mut sensitive = std::collections::HashSet::new();
+        let mut budget = MAX_CONFIG_FILE_BYTES;
+        for id in (0..g.node_count()).map(NodeId) {
+            let package = g.package(id);
+            if !packages.contains(&package)
+                || sensitive.contains(&package)
+                || g.lang(id) != Some("rust")
+                || g.is_external(id)
+            {
+                continue;
+            }
+            let Ok(source) = read_regular_file_bounded(root.join(g.path(id)), budget) else {
+                sensitive.insert(package);
+                continue;
+            };
+            budget -= source.len() as u64;
+            if turborepo_trace_lang_rust::names::observes_position(&source) {
+                sensitive.insert(package);
+            }
+        }
+        sensitive
+    });
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -58,7 +105,11 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             .iter()
             .zip(attrs)
             .any(|(_, attr)| attr.kind() == RefKind::Embed && attr.is_test());
-        let effect = if old != text && runtime_equivalent(&old, &text) {
+        let effect = if old != text
+            && (runtime_equivalent(&old, &text)
+                || (!position_sensitive.contains(&g.package(n))
+                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)))
+        {
             // A test-only reader observes the bytes in its test build; keep
             // that seed in test scope instead of promoting it to production.
             if test_reader {
@@ -75,6 +126,9 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         changes.spared.push((path.to_owned(), vec![n]));
         for (&reader, attr) in readers.iter().zip(attrs) {
             if effect == SourceEdit::Tests && attr.kind() == RefKind::Embed && attr.is_test() {
+                continue;
+            }
+            if effect == SourceEdit::Text && g.lang(NodeId(reader)) == Some("task-members") {
                 continue;
             }
             if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
