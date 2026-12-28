@@ -102,8 +102,6 @@ fn find_installed_uncached(
         return Some(classify(&shim_target(cx.fs, p), cx, ".bin"));
     }
     let dirs = search_dirs(cmd, cx);
-    // A `.bin` entry whose target is gone is a stale install: the manifests decide,
-    // and it is only used when nothing else matches.
     let mut stale = None;
     for d in &dirs {
         let p = d.join("node_modules/.bin").join(name);
@@ -123,8 +121,6 @@ fn find_installed_uncached(
     })
 }
 
-/// `p` with its longest existing prefix canonicalized (a missing file below a
-/// symlinked package directory).
 fn canonical_prefix(fs: &Fsx, p: &Path) -> PathBuf {
     for a in p.ancestors().skip(1) {
         if fs.exists(a) {
@@ -150,8 +146,6 @@ pub fn declared_dependency(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
     None
 }
 
-/// `cmd.cwd` and its ancestors up to the repo root (the package root's when the
-/// cwd is outside the repo).
 fn search_dirs(cmd: &Command, cx: &RecognizeCx<'_>) -> Vec<PathBuf> {
     let start: &Path = if cmd.cwd.starts_with(cx.repo_root) {
         &cmd.cwd
@@ -300,12 +294,8 @@ pub fn bin_map(m: &serde_json::Value) -> Vec<(String, String)> {
     }
 }
 
-/// Dependency names collected before an installed-bin lookup. Past this, the
-/// rest are not consulted: a miss falls through to the unknown-command
-/// fallback.
 const MAX_DEP_NAMES: usize = 400;
 
-/// Inserts `name` in first-seen order. `false` once [`MAX_DEP_NAMES`] is full.
 fn push_dep(out: &mut Vec<String>, seen: &mut BTreeSet<String>, name: &str) -> bool {
     if out.len() >= MAX_DEP_NAMES {
         return false;
@@ -316,8 +306,6 @@ fn push_dep(out: &mut Vec<String>, seen: &mut BTreeSet<String>, name: &str) -> b
     true
 }
 
-/// Dependency names of the task package and the root (all dependency fields),
-/// first-seen order, capped at [`MAX_DEP_NAMES`] while collecting.
 fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -347,7 +335,6 @@ fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
     out
 }
 
-/// Step 3: an installed dependency whose manifest `bin` has `name`.
 fn dependency_bin(name: &str, dirs: &[PathBuf], cx: &RecognizeCx<'_>) -> Option<Found> {
     for dep in manifest_deps(cx) {
         for d in dirs {
@@ -368,14 +355,12 @@ fn dependency_bin(name: &str, dirs: &[PathBuf], cx: &RecognizeCx<'_>) -> Option<
                     f => f,
                 });
             }
-            // The nearest installed copy decides.
             break;
         }
     }
     None
 }
 
-/// One workspace package's binary.
 #[derive(Clone, Debug)]
 struct WsBin {
     pkg_dir: PathBuf,
@@ -383,7 +368,6 @@ struct WsBin {
     file: PathBuf,
 }
 
-/// Every workspace package's `bin` entries, by binary name.
 #[derive(Debug, Default)]
 struct BinIndex {
     by_name: BTreeMap<String, Vec<WsBin>>,
@@ -391,9 +375,6 @@ struct BinIndex {
 
 impl BinIndex {
     fn build(fs: &Fsx, ws: &Workspace) -> BinIndex {
-        // Built once per shared cache and repo; what it reads is not attributed to the
-        // task that happens to build it (the matching manifest is re-read per
-        // lookup instead).
         let frame = turborepo_trace_core::record::start();
         let mut idx = BinIndex::default();
         for p in &ws.packages {
@@ -413,9 +394,6 @@ impl BinIndex {
     }
 }
 
-/// The workspace bin index of `root`, memoized per dir cache
-/// The workspace bin index of `ws`, memoized per dir cache
-/// (see `super::RecMemo`).
 fn index(fs: &Fsx, ws: &Workspace) -> Arc<BinIndex> {
     static M: OnceLock<Memo<Arc<BinIndex>>> = OnceLock::new();
     M.get_or_init(Memo::new)
@@ -433,8 +411,6 @@ pub fn prewarm_index(fs: &Fsx, ws: &Workspace) {
     let _ = index(fs, ws);
 }
 
-/// Step 2: a workspace package's `bin`. With several candidates, the one the
-/// task package depends on wins.
 fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
     let idx = index(cx.fs, cx.workspace);
     let cands = idx.by_name.get(name)?;
@@ -444,7 +420,6 @@ fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
         .find(|b| b.pkg_name.as_ref().is_some_and(|n| deps.contains(n)))
         .or_else(|| cands.iter().find(|b| b.pkg_dir == cx.package_root))
         .unwrap_or(&cands[0]);
-    // Record the manifest that defines the bin for this task.
     let _ = cx.fs.read(pick.pkg_dir.join("package.json"));
     Some(Found::FirstParty {
         file: pick.file.clone(),

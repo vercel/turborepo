@@ -1,26 +1,3 @@
-//! Registry-wide recognizer properties.
-//!
-//! Every test iterates `registry().recognizers()`: a newly registered
-//! recognizer, hand written or generated from a declarative tool spec, is
-//! covered without editing this file. Commands are generated per declared
-//! program with a seeded RNG (see `testkit` for the knobs) and run
-//! against a small synthetic repository in a temporary directory.
-//!
-//! | test | invariant |
-//! |---|---|
-//! | `random_argv_never_panics` | arbitrary flags, subcommands, paths, unicode, control characters and empty words never panic |
-//! | `regression_characters_never_panic` | vertical tab, form feed, NBSP and U+2028 inside any word never panic |
-//! | `huge_args_never_panic_and_stay_fast` | a 256 KiB word or 3000 words: no panic, within the per-call time budget |
-//! | `output_is_deterministic` | the same command twice gives an identical `TaskSpec` and report |
-//! | `paths_are_absolute_and_inside_the_repo` | every emitted path is absolute and normalized, and under the repo root unless flagged `outside_base` |
-//! | `outside_paths_are_absolute_and_normalized` | commands that name paths outside the repo still produce absolute normalized paths |
-//! | `full_never_has_unknown_command` | `Recognition::Full` never comes with an `unknown_command` uncertainty |
-//! | `recognizers_claim_only_declared_programs` | `matches` accepts only programs listed in `programs()` |
-//! | `calls_are_time_bounded` | no single call exceeds the time budget |
-//! | `every_recognizer_is_reachable` | each recognizer wins dispatch for at least one generated command (not shadowed) |
-//! | `specs_are_in_the_registry` | declarative tool specs are registered, so all of the above covers them |
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[macro_use]
@@ -60,8 +37,6 @@ fn registry_is_not_empty_and_ids_are_unique() {
     }
 }
 
-/// Declarative tool specs are recognizers in the registry, so every property
-/// covers them.
 #[test]
 fn specs_are_in_the_registry() {
     let registered: BTreeSet<&str> = registry().recognizers().iter().map(|r| r.id()).collect();
@@ -146,8 +121,6 @@ fn calls_are_time_bounded() {
     only(Prop::BoundedTime, Mode::Confined, iters(12));
 }
 
-/// A recognizer that never wins dispatch is dead weight (or shadowed by an
-/// earlier one).
 #[test]
 fn every_recognizer_is_reachable() {
     let repo = SyntheticRepo::new();
@@ -177,8 +150,6 @@ fn every_recognizer_is_reachable() {
     );
 }
 
-/// The regression characters, on their own and glued to flags, for every
-/// declared program.
 #[test]
 fn regression_characters_as_whole_words() {
     let repo = SyntheticRepo::new();
@@ -225,11 +196,6 @@ fn regression_characters_as_whole_words() {
     assert_no_failures("regression characters as whole words", &fails, n);
 }
 
-// ---- Known violations (found by the generator; owners outside this test)
-// -----------------------
-
-/// Found with `TURBO_TRACE_DEBUG_TESTKIT_SEED=3
-/// TURBO_TRACE_DEBUG_TESTKIT_ITERS=40`.
 #[test]
 #[ignore = "bug in recognizers/codegen/golang.rs: stringer/enumer build the default output with \
             `dir.join(format!(\"{t}{suffix}\"))` instead of `fsx::join`, so a `-type` with `..` or \
@@ -263,9 +229,6 @@ fn stringer_type_with_dotdot_gives_normalized_output() {
     }
 }
 
-// ---- The checks themselves catch broken recognizers
-// --------------------------------------------
-
 mod broken {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -275,7 +238,6 @@ mod broken {
         spec::{Command, TaskSpec},
     };
 
-    /// Violates every invariant, depending on its first argument.
     pub(crate) struct Broken;
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -350,12 +312,8 @@ fn checks_catch_a_broken_recognizer() {
                 .collect::<Vec<_>>()
         );
     }
-    // A well-behaved command passes.
     assert!(testkit::check_case(&broken::Broken, &case("broken", "fine"), &repo).is_empty());
 }
-
-// ---- Per-tool fixture macro, exercised on existing fixtures
-// ------------------------------------
 
 recognizer_fixture!(
     fixture_macro_inline,

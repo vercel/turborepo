@@ -84,7 +84,6 @@ impl Recognizer for OpenapiGenerator {
         .collect_all();
         let pos = positionals(&args);
         let sub = pos.first().copied().unwrap_or("");
-        // openapitools.json (the npm wrapper's version pin and generator presets).
         let tools_json = cmd.cwd.join("openapitools.json");
         if cmd.program_name() == Some("openapi-generator-cli") {
             out.config(tools_json.clone());
@@ -127,7 +126,6 @@ impl Recognizer for OpenapiGenerator {
                 return finish(out, before);
             }
         }
-        // Config file values are defaults for the flags.
         let cfg = opt(&args, &["-c", "--config"]).map(|c| cmd.path(c));
         let cv = cfg.as_ref().and_then(|c| config::load(cx.fs, c, out));
         let cfg_str = |k: &str| {
@@ -161,7 +159,6 @@ impl Recognizer for OpenapiGenerator {
                 out.output(o);
             }
             None => {
-                // openapitools.json generators.
                 let key = opt(&args, &["--generator-key"]);
                 let gens = config::load(cx.fs, &tools_json, out)
                     .and_then(|v| get(&v, "generator-cli"))

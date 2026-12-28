@@ -57,8 +57,6 @@ pub fn arg_pairs(args: &Args, escape: char) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// Splits shell-form `ARG` arguments on unquoted and unescaped whitespace,
-/// keeping quotes and escape sequences intact.
 fn arg_words(s: &str, escape: char) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
@@ -219,7 +217,6 @@ pub fn parse(src: &str) -> Dockerfile {
         .collect();
     let mut escape = '\\';
     let mut i = 0;
-    // Parser directives: `# key=value` lines at the very top.
     while i < lines.len() {
         let t = lines[i].trim();
         let Some(rest) = t.strip_prefix('#') else {
@@ -250,7 +247,6 @@ pub fn parse(src: &str) -> Dockerfile {
             continue;
         }
         let line_no = i;
-        // Join continuations (comment and empty lines inside are dropped).
         let mut logical = String::new();
         let mut cur = first.to_string();
         loop {
@@ -283,7 +279,6 @@ pub fn parse(src: &str) -> Dockerfile {
             None => (logical, ""),
         };
         let keyword = kw.to_ascii_uppercase();
-        // Flags.
         let mut flags = Vec::new();
         let mut rest = rest;
         while let Some(r) = rest.strip_prefix("--") {
@@ -295,7 +290,6 @@ pub fn parse(src: &str) -> Dockerfile {
             }
             rest = r[end..].trim_start();
         }
-        // Heredocs.
         let mut heredocs = Vec::new();
         if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
             for (name, strip_tabs) in heredoc_markers(rest) {
@@ -559,8 +553,6 @@ pub fn substitute_limited(s: &str, vars: &BuildVars, escape: char, limit: usize)
     }
 }
 
-/// The text an expansion appends to, holding at most `limit` bytes: a push
-/// past the cap fails instead of growing it.
 struct Capped {
     text: String,
     limit: usize,
@@ -591,9 +583,6 @@ impl Capped {
     }
 }
 
-/// Expands `s` into `out`, saying whether the whole of it fit. A nested
-/// default (`${A:-$B$B}`) appends to the same `out`, so the cap covers the
-/// whole expansion.
 #[allow(clippy::too_many_arguments)]
 fn subst_into(
     s: &str,
@@ -614,8 +603,6 @@ fn subst_into(
         return out.push(s);
     }
     if depth > 8 {
-        // Unevaluated syntax may expand to nothing; do not claim it is
-        // non-empty, and mark the substitution incomplete.
         *depth_limited = true;
         return out.push(s);
     }
@@ -702,7 +689,6 @@ fn subst_into(
         }
         match chars.get(i + 1) {
             Some('{') => {
-                // Matching `}` (nested `${` in defaults allowed).
                 let mut depth_b = 0;
                 let mut j = i + 2;
                 let mut end = None;
@@ -737,10 +723,6 @@ fn subst_into(
                 );
                 let value_nonempty = matches!(declared, Some(VarValue::UnknownNonEmpty))
                     || val.is_some_and(|v| !v.is_empty());
-                // A variable held unknown may be any text, so any expansion of
-                // it is unknown. An overflowing variable is known non-empty, so
-                // its `:+`/`+` result is the default. Unset variables fall
-                // through to the operator rules, which apply their default.
                 let fit = if matches!(declared, Some(VarValue::UnknownNonEmpty)) {
                     if let Some(w) = modifier.strip_prefix(":+") {
                         subst_into(
@@ -769,8 +751,6 @@ fn subst_into(
                             quote,
                         )
                     } else {
-                        // Pattern removal (`#`, `%`, `/`) can empty a
-                        // non-empty value; other unknown reads stay non-empty.
                         if !modifier.starts_with(['#', '%', '/']) {
                             *nonempty = true;
                         }
@@ -871,7 +851,6 @@ fn subst_into(
                         }
                     }
                 } else {
-                    // `#`, `%`, `/` pattern operators: not modelled.
                     unknown.push(name.to_string());
                     out.push(&format!("${{{inner}}}"))
                 };
@@ -953,7 +932,6 @@ pub fn env_pairs(s: &str) -> Vec<(String, String)> {
     let s = s.trim();
     let first_ws = s.find(char::is_whitespace).unwrap_or(s.len());
     if !s[..first_ws].contains('=') {
-        // Legacy form.
         return vec![(s[..first_ws].to_string(), s[first_ws..].trim().to_string())];
     }
     let mut out = Vec::new();
@@ -1078,7 +1056,6 @@ mod tests {
             "web-d-u-alt"
         );
         assert_eq!(s("\\$APP").text, "$APP");
-        // An unset variable resolves its default.
         assert_eq!(s("${NOVAL:-d}").text, "d");
         assert_eq!(s("${NOVAL-d}").text, "d");
         assert_eq!(s("${NOVAL:+a}").text, "");
@@ -1120,7 +1097,6 @@ mod tests {
             assert!(!e.known(), "{src}");
             assert_eq!(e.unknown, ["HIDDEN"], "{src}");
         }
-        // A variable nowhere declared is empty in Docker: its default applies.
         let e = substitute("${UNSET:-d}", &v, '\\');
         assert!(e.known());
         assert_eq!(e.text, "d");
@@ -1171,7 +1147,6 @@ mod tests {
         assert_eq!(ev("\"$EMPTY\"", '\\').text, "");
         assert_eq!(ev("\"two words\"", '\\').text, "two words");
         assert_eq!(ev("'x'", '\\').text, "x");
-        // Escaped and single-quoted dollars stay literal, with their full text.
         for (raw, escape) in [
             ("\\$EMPTY", '\\'),
             ("'$EMPTY'", '\\'),
@@ -1183,9 +1158,7 @@ mod tests {
             assert_eq!(e.text, "$EMPTY", "{raw}");
             assert!(e.nonempty, "{raw}");
         }
-        // A literal backslash before an active variable does not escape the `$`.
         assert_eq!(ev("\\\\$APP", '\\').text, "\\web");
-        // Escaped whitespace stays one value.
         assert_eq!(ev("a\\ b", '\\').text, "a b");
     }
 
@@ -1196,11 +1169,9 @@ mod tests {
         let e = ev("\"a\\b\"", '\\');
         assert!(e.known(), "{e:?}");
         assert_eq!(e.text, "a\\b");
-        // Escaped quote, backslash and dollar still unescape normally.
         let e = ev("\"a\\\"b\\\\c\\$D\"", '\\');
         assert!(e.known(), "{e:?}");
         assert_eq!(e.text, "a\"b\\c$D");
-        // Under a backtick escape directive, a backslash is ordinary.
         let e = ev("\"C:\\temp\"", '`');
         assert!(e.known(), "{e:?}");
         assert_eq!(e.text, "C:\\temp");
@@ -1221,7 +1192,6 @@ mod tests {
         assert!(e.nonempty);
         assert_eq!(ev("${UNSET:-\"$APP\"}").text, "web");
         assert_eq!(ev("${UNSET:-'$APP'}").text, "$APP");
-        // Outer double quotes carry into the fallback: single quotes are literal.
         assert_eq!(ev("\"${UNSET:-'x'}\"").text, "'x'");
     }
 
@@ -1240,8 +1210,6 @@ mod tests {
         );
     }
 
-    /// Unevaluated syntax at the nesting limit is not a known value and does
-    /// not by itself guarantee a non-empty result.
     #[test]
     fn a_depth_limited_expansion_is_unknown_and_not_nonempty() {
         let mut v = BuildVars::new();
@@ -1254,7 +1222,6 @@ mod tests {
         assert!(e.depth_limited);
         assert!(!e.known());
         assert!(!e.nonempty);
-        // Independently evaluated text still guarantees non-emptiness.
         let e = substitute(&format!("prefix{inner}"), &v, '\\');
         assert!(e.depth_limited);
         assert!(!e.known());

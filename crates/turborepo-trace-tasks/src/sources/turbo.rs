@@ -48,9 +48,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 /// `turbo.json` files.
 pub struct Turbo;
 
-// ---------------------------------------------------------------------------------------
-// Sections: what of a turbo config one task depends on
-
 /// File names of turbo configs.
 pub const CONFIG_NAMES: &[&str] = &["turbo.json", "turbo.jsonc"];
 
@@ -88,8 +85,6 @@ pub fn split_section(path: &str) -> Option<(&str, &str)> {
         })
 }
 
-/// Adds one resolved task definition to `spec`. `nested`: the directories of
-/// the workspace packages strictly inside `pkg_dir`.
 fn apply_task(fs: &Fsx, def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spec: &mut TaskSpec) {
     for d in &def.topological_dependencies {
         spec.dep(TaskRef::Upstream { name: d.clone() }, "turbo dependsOn ^");
@@ -128,8 +123,6 @@ fn apply_task(fs: &Fsx, def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spe
             }
         };
         apply_inputs(&def.inputs, def.default_inputs, &mut declared);
-        // Turbo hashes startup inputs and JIT inputs independently and unions
-        // the files they select, so a JIT exclusion cannot narrow startup inputs.
         let mut jit = TaskSpec::default();
         apply_inputs(&def.jit_inputs, def.default_jit_inputs, &mut jit);
         declared.merge(jit);
@@ -137,8 +130,6 @@ fn apply_task(fs: &Fsx, def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spe
             m.reason = "turbo inputs".into();
             m.data = true;
         }
-        // The files turbo hashes for the task: read, whatever the commands run or
-        // compile (their recognizers add that).
         declared.data_inputs = std::mem::take(&mut declared.inputs);
         spec.merge(declared);
     }
@@ -171,8 +162,6 @@ fn apply_task(fs: &Fsx, def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spe
     spec.env.extend(def.pass_through_env.iter().cloned());
 }
 
-/// Adds a glob the host resolved relative to the package directory (`..`
-/// segments reach `$TURBO_ROOT$`; a leading `!` excludes).
 fn add_resolved_glob(fs: &Fsx, pkg_dir: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
     let (negated, raw) = match pattern.strip_prefix('!') {
         Some(raw) => (true, raw),
@@ -188,20 +177,14 @@ fn add_resolved_glob(fs: &Fsx, pkg_dir: &Path, pattern: &str, reason: &str, out:
     add_glob(fs, Path::new(""), &pattern, reason, out);
 }
 
-/// The part of glob `pattern` (relative to a directory `D`) below `D/<segs…>`,
-/// relative to that subdirectory: `None` when no match can lie at or below it.
-/// Exact for literal and single-segment wildcard segments; a `**` keeps the
-/// rest (a superset).
 fn narrow_pattern(pattern: Option<&str>, segs: &[&str]) -> Option<Option<String>> {
     let Some(pattern) = pattern else {
-        // The whole directory `D` is the output.
         return Some(None);
     };
     let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
     let mut j = 0;
     for s in segs {
         match parts.get(j) {
-            // Matches end above the subdirectory.
             None => return None,
             Some(&"**") => return Some(Some(parts[j..].join("/"))),
             Some(p) if crate::glob::matches(p, s) => j += 1,
@@ -209,7 +192,6 @@ fn narrow_pattern(pattern: Option<&str>, segs: &[&str]) -> Option<Option<String>
         }
     }
     if j == parts.len() {
-        // The subdirectory itself matches: all of it is the output.
         Some(None)
     } else {
         Some(Some(parts[j..].join("/")))
@@ -224,7 +206,6 @@ fn narrow_pattern(pattern: Option<&str>, segs: &[&str]) -> Option<Option<String>
 pub fn scope_outputs(outputs: Vec<Output>, pkg_dir: &Path, nested: &[PathBuf]) -> Vec<Output> {
     let mut out = Vec::new();
     for o in outputs {
-        // The in-package part: (base, pattern, excludes relative to base).
         let part: Option<(PathBuf, Option<String>, Vec<String>)> = if o.path.starts_with(pkg_dir) {
             Some((o.path.clone(), o.pattern.clone(), o.exclude.clone()))
         } else if let Ok(rel) = pkg_dir.strip_prefix(&o.path) {
@@ -233,7 +214,6 @@ pub fn scope_outputs(outputs: Vec<Output>, pkg_dir: &Path, nested: &[PathBuf]) -
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect();
             let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
-            // Excludes relative to the outer directory are dropped (a superset).
             narrow_pattern(o.pattern.as_deref(), &segs).map(|p| (pkg_dir.to_path_buf(), p, vec![]))
         } else {
             None
@@ -271,9 +251,7 @@ pub fn scope_outputs(outputs: Vec<Output>, pkg_dir: &Path, nested: &[PathBuf]) -
     out
 }
 
-/// Adds root-level `globalDependencies`/`globalEnv` to `spec`.
 fn apply_globals(fs: &Fsx, globals: &TurboGlobals, repo_root: &Path, spec: &mut TaskSpec) {
-    // Hash inputs of every task, like `inputs`: read, not run or compiled.
     let mut declared = TaskSpec::default();
     for g in &globals.dependencies {
         add_glob(fs, repo_root, g, "turbo globalDependencies", &mut declared);
@@ -353,8 +331,6 @@ impl TaskSource for Turbo {
     }
 }
 
-/// An unreadable turbo config: every script of the package gets an uncertainty
-/// and the whole package as a membership (the config may declare anything).
 fn unreadable(cx: &SourceCx<'_>, files: &[PathBuf], error: &str) -> Vec<DiscoveredTask> {
     let scripts = crate::sources::read_json(cx.fs, &cx.package.dir.join("package.json"))
         .and_then(|m| {
@@ -568,8 +544,6 @@ mod tests {
 
     #[test]
     fn declared_outputs_link_only_inside_their_package() {
-        // A test server's build: `$TURBO_ROOT$/**/dist/**/*` collects every
-        // dependency's dist/ for the cache. Only its own dist/ links.
         let v = scope_outputs(
             vec![o("/r", Some("**/dist/**/*"))],
             Path::new("/r/t/s"),
@@ -582,7 +556,6 @@ mod tests {
                 "declared /r/t/s **/dist/**/* true"
             ]
         );
-        // A root task `//#keep-buildinfo`: outputs in other packages only.
         let nested = [PathBuf::from("/r/apps/a"), PathBuf::from("/r/apps/b")];
         let v = scope_outputs(
             vec![
@@ -600,10 +573,8 @@ mod tests {
                 "cache_only /r/apps/a/dist false",
             ]
         );
-        // Ordinary outputs are unchanged.
         let v = scope_outputs(vec![o("/r/p/dist", Some("**"))], Path::new("/r/p"), &[]);
         assert_eq!(show(&v), ["declared /r/p/dist ** true"]);
-        // A sibling package's directory: not produced here.
         let v = scope_outputs(vec![o("/r/q/gen", None)], Path::new("/r/p"), &[]);
         assert_eq!(show(&v), ["cache_only /r/q/gen false"]);
     }

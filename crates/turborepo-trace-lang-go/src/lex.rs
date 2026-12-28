@@ -161,7 +161,6 @@ impl Iterator for Lexer<'_> {
     }
 }
 
-/// Never reached in practice (the byte was checked); keeps the lexer total.
 fn unreachable_punct(c: &mut Cursor<'_>, start: usize) -> Result<Tok, LexError> {
     if c.pos() == start {
         c.advance(1);
@@ -172,8 +171,6 @@ fn unreachable_punct(c: &mut Cursor<'_>, start: usize) -> Result<Tok, LexError> 
     })
 }
 
-/// Skips the rest of a number literal: digits, letters, `_`, `.`, and a sign
-/// right after an exponent marker (`1e+9`, `0x1p-2`).
 fn skip_number(c: &mut Cursor<'_>) {
     loop {
         let Some(b) = c.peek() else { return };

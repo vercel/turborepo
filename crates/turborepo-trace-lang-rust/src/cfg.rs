@@ -36,7 +36,6 @@ pub enum Tri {
 impl std::ops::Not for Tri {
     type Output = Tri;
 
-    /// Negation (unknown stays unknown).
     fn not(self) -> Tri {
         match self {
             Tri::True => Tri::False,
@@ -228,7 +227,6 @@ impl std::fmt::Display for Pred {
     }
 }
 
-/// Maximum predicate nesting; deeper input is [`Pred::Invalid`].
 const MAX_DEPTH: usize = 32;
 
 /// Parses one predicate from `toks[*i..end]`, advancing `*i` past it.
@@ -240,8 +238,6 @@ fn parse_depth(toks: &[Tok], src: &[u8], i: &mut usize, end: usize, depth: usize
     let Some(t) = toks.get(*i).filter(|_| *i < end) else {
         return Pred::Invalid;
     };
-    // A rejected predicate is one balanced unit. Skipping only its first token
-    // lets the rest be read as operands of the enclosing `all`/`any`/`not`.
     if depth > MAX_DEPTH {
         skip_predicate_unit(toks, i, end);
         return Pred::Invalid;
@@ -302,9 +298,6 @@ fn parse_depth(toks: &[Tok], src: &[u8], i: &mut usize, end: usize, depth: usize
     }
 }
 
-/// Skips one predicate (`ident`, `ident = "…"`, or `name(...)`) without parsing
-/// it. Parentheses are balanced so a rejected subtree cannot close an outer
-/// combinator early.
 fn skip_predicate_unit(toks: &[Tok], i: &mut usize, end: usize) {
     let Some(t) = toks.get(*i).filter(|_| *i < end) else {
         return;
@@ -372,7 +365,6 @@ pub fn target_key_matches(key: &str, env: &CfgEnv<'_>) -> Tri {
     }
 }
 
-/// Whether a cfg key depends on the compilation target.
 fn is_target_key(key: &str) -> bool {
     matches!(key, "unix" | "windows") || key.starts_with("target_")
 }
@@ -489,8 +481,6 @@ mod tests {
         let l = linux();
         let nested = format!("{}unix{}", "all(".repeat(20), ")".repeat(20));
         assert_eq!(ev(&nested, &l), Tri::True);
-        // A rejected inner `all(...)` must not leak `windows` into the enclosing
-        // `all`, which would drop a module that the predicate does not falsify.
         let leaked = format!(
             "{}all(unix, not(all(feature) windows)){}",
             "all(".repeat(31),

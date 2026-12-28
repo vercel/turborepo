@@ -1,9 +1,3 @@
-//! Package binaries (`recognizers::bins`): workspaces under
-//! `fixtures/tasks/bins/` whose scripts run internal, wrapper, third-party and
-//! Python console-script binaries, with (`linked`) and without (`unlinked`)
-//! `node_modules`. Paths are shown relative to the fixture root.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -30,9 +24,6 @@ fn rel(s: String, root: &Path) -> String {
         .replace(&root.display().to_string(), ".")
 }
 
-/// Package-script tasks only: other task sources (Python packaging, go
-/// generate, ...) may find tasks in the same fixtures, which are not what this
-/// test is about.
 fn dump(root: &Path, set: &TaskSet) -> String {
     let mut out = String::new();
     for t in set.tasks.iter().filter(|t| t.id.kind() == "task") {
@@ -71,8 +62,6 @@ fn linked() {
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("linked", dump(&root, &set));
 
-    // An internal bin through a pnpm shim: its source is an entry, the schema an
-    // input, the redirect an output; the bin's package is not a membership.
     let t = get(&set, "task:packages/app#codegen");
     assert_eq!(t.commands[0].recognizer, Some("bin"));
     assert_eq!(t.commands[0].recognition, Recognition::Full);
@@ -84,8 +73,6 @@ fn linked() {
     );
     assert!(!has_membership_in(t, &root, "tools/gen"));
     assert!(!has_membership_in(t, &root, "packages/app"));
-    // The same through `pnpm exec`, `npx`, `yarn` and an explicit
-    // `node_modules/.bin` path.
     for s in [
         "codegen:pnpm",
         "codegen:npx",
@@ -96,8 +83,6 @@ fn linked() {
         assert_eq!(t.commands[0].recognizer, Some("bin"), "{s}");
         assert!(has_entry(t, &root, "tools/gen/bin/gen-client.js"), "{s}");
     }
-    // A wrapper (symlinked `.bin`, weak evidence): jest with the config from the
-    // argv.
     let t = get(&set, "task:packages/app#test");
     assert_eq!(t.commands[0].recognizer, Some("bin-wrapper"));
     assert_eq!(t.commands[0].recognition, Recognition::Partial);
@@ -108,8 +93,6 @@ fn linked() {
     );
     assert!(has_entry(t, &root, "tools/ci-runners/bin/jest-ci.js"));
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "jest"));
-    // Only through the workspace `bin` field (no `.bin` entry): vitest; strong
-    // evidence: tsc.
     let t = get(&set, "task:packages/app#test:vitest");
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "vitest"));
     assert!(
@@ -120,7 +103,6 @@ fn linked() {
     let t = get(&set, "task:packages/app#build");
     assert_eq!(t.commands[0].recognizer, Some("bin-wrapper"));
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "typescript"));
-    // Shebang-detected Python bin.
     let t = get(&set, "task:packages/app#py");
     assert!(
         t.spec
@@ -128,22 +110,17 @@ fn linked() {
             .iter()
             .any(|e| e.path == root.join("tools/gen/bin/gen-py") && e.lang == EntryLang::Python)
     );
-    // Third-party bins: a toolchain package, conservatively partial.
     let t = get(&set, "task:packages/app#tp");
     assert_eq!(t.commands[0].recognizer, Some("bin-package"));
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "tp-tool"));
     let t = get(&set, "task:packages/app#od");
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "other-dep"));
-    // A bin that reads relative to the cwd covers the cwd.
     let t = get(&set, "task:packages/app#cwd");
     assert_eq!(t.commands[0].recognition, Recognition::Partial);
     assert!(has_membership_in(t, &root, "packages/app"));
-    // A stale `.bin` shim (target gone) falls back to the workspace `bin` field.
     let t = get(&set, "task:packages/app#test:vitest");
     assert_eq!(t.commands[0].recognizer, Some("bin-wrapper"));
     assert!(has_entry(t, &root, "tools/ci-runners/bin/vitest-ci.js"));
-    // A known tool package under another bin name: forwarded to the tool's
-    // recognizer.
     let t = get(&set, "task:packages/app#typecheck");
     assert_eq!(t.commands[0].recognizer, Some("bin-package"));
     assert_eq!(t.commands[0].recognition, Recognition::Full);
@@ -158,10 +135,8 @@ fn linked() {
             .iter()
             .any(|tc| tc.name == "@typescript/typescript6")
     );
-    // Unknown stays unknown.
     let t = get(&set, "task:packages/app#unknown");
     assert_eq!(t.commands[0].recognition, Recognition::Unknown);
-    // go tool: the tool declared in go.mod.
     let t = get(&set, "task:packages/gosvc#lint");
     assert_eq!(t.commands[0].recognizer, Some("go-tool"));
     assert!(t.spec.toolchain.iter().any(|tc| tc.ecosystem == "go"
@@ -176,12 +151,10 @@ fn unlinked() {
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("unlinked", dump(&root, &set));
 
-    // Workspace `bin` (string form) without node_modules.
     let t = get(&set, "task:packages/web#codegen");
     assert_eq!(t.commands[0].recognizer, Some("bin"));
     assert_eq!(t.commands[0].recognition, Recognition::Full);
     assert!(has_entry(t, &root, "tools/gen/bin/gen.js"));
-    // Strong evidence (`require('jest').run`) with the config from the argv.
     let t = get(&set, "task:packages/web#test");
     assert_eq!(t.commands[0].recognizer, Some("bin-wrapper"));
     assert!(
@@ -189,14 +162,11 @@ fn unlinked() {
             .configs
             .contains(&root.join("packages/web/jest.unit.config.js"))
     );
-    // A bin whose target is a build output: probe plus the bin package.
     let t = get(&set, "task:packages/web#built");
     assert!(has_entry(t, &root, "tools/built/dist/cli.js"));
     assert!(has_membership_in(t, &root, "tools/built"));
-    // A declared, uninstalled third-party dependency.
     let t = get(&set, "task:packages/web#tp");
     assert!(t.spec.toolchain.iter().any(|tc| tc.name == "tp-only"));
-    // Python console scripts.
     let t = get(&set, "task:packages/web#py");
     assert_eq!(t.commands[0].recognizer, Some("console-script"));
     assert_eq!(t.commands[0].recognition, Recognition::Full);

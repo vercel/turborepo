@@ -57,7 +57,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v
 }
 
-/// `Full` unless uncertainties were added since `before` (then `Partial`).
 pub(crate) fn finish(out: &TaskSpec, before: usize) -> Recognition {
     if out.uncertainties.len() > before {
         Recognition::Partial

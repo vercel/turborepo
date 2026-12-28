@@ -20,7 +20,6 @@ pub const HEAD_BYTES: usize = 1024;
 /// The marker in the first [`HEAD_BYTES`] of `src`, if any.
 pub fn generated_marker(src: &[u8]) -> Option<&'static str> {
     let head = &src[..src.len().min(HEAD_BYTES)];
-    // Cheap reject: every marker contains `generated` (any case).
     if memchr::memmem::find(head, b"enerated").is_none()
         && memchr::memmem::find(head, b"ENERATED").is_none()
     {
@@ -57,8 +56,6 @@ pub fn generated_marker(src: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// `// Code generated <anything> DO NOT EDIT.` (Go's rule, also with `#`
-/// comments).
 fn go_marker(line: &[u8]) -> bool {
     let body = line
         .strip_prefix(b"//")

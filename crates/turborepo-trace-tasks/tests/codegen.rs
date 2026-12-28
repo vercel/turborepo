@@ -1,9 +1,3 @@
-//! Code generator recognizer fixtures
-//! (`fixtures/tasks/codegen/<family>/commands.txt`: one command per line → the
-//! recognized `TaskSpec`), the `//go:generate` task source, and generated-file
-//! linking over discovered tasks. Paths are shown relative to the fixture root.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -114,9 +108,6 @@ family_test!(sqlc);
 family_test!(golang);
 family_test!(python);
 
-/// Every `//go:generate` directive of the Go module fixture becomes a task
-/// (`testdata/` is skipped), and generated files link back to the directive
-/// that writes them.
 #[test]
 fn gogenerate_source() {
     let root = fixtures().join("golang");
@@ -172,7 +163,6 @@ fn gogenerate_source() {
         producers("ej/model_easyjson.go"),
         ["gogenerate:ej/model.go:3"]
     );
-    // The stringer task reads its package, not its own output.
     let stringer = set
         .get(&"gogenerate:color/color.go:3".parse().unwrap())
         .unwrap();
@@ -185,8 +175,6 @@ fn gogenerate_source() {
     assert_eq!(m.exclude, ["color_string.go"]);
 }
 
-/// The end-to-end fixtures' tasks, as discovered (the graph-level checks are in
-/// the CLI's `codegen_e2e` test).
 #[test]
 fn e2e_tasks() {
     let mut out = String::new();
@@ -194,7 +182,6 @@ fn e2e_tasks() {
         let root = fixtures().join(name);
         let ws = common::workspace(&root);
         let set = discover(&ws, &Options::default());
-        // Only script and directive tasks: other task sources are not under test here.
         for t in set
             .tasks
             .iter()

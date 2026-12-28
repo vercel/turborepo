@@ -1,10 +1,3 @@
-//! The "runs" relation (`turborepo_trace_tasks::runs`) and job definitions
-//! (`sources::gha::def`) over `fixtures/tasks/gha-runs`: a monorepo whose unit
-//! tests run in a reusable workflow called once per computed slice (`turbo
-//! <pipeline task> $SCOPE`), with an e2e job, a lint job, deploy jobs and a
-//! job whose script starts tests itself.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -31,8 +24,6 @@ fn set() -> (PathBuf, TaskSet) {
     (root, set)
 }
 
-/// The runs of task `id`, rendered: `tests:<fw>:<dir>`, `task:<ref>`,
-/// `unknown`.
 fn runs(set: &TaskSet, root: &Path, id: &str) -> Vec<String> {
     let t = set
         .get(&id.parse().unwrap())
@@ -81,47 +72,35 @@ fn package_scripts_run_their_tests() {
 fn jobs_run_what_their_steps_start() {
     let (root, set) = set();
     let q = "gha:.github/workflows/review.yml";
-    // `pnpm --filter @acme/e2e test`.
     assert_eq!(runs(&set, &root, &format!("{q}#e2e")), ["@acme/e2e#test"]);
-    // `pnpm check-format`: a script that starts no tests.
     assert_eq!(
         runs(&set, &root, &format!("{q}#lint")),
         ["local#check-format"]
     );
-    // A reusable workflow call runs the called jobs; `needs:` runs nothing.
     assert_eq!(
         runs(&set, &root, &format!("{q}#test-packages")),
         ["gha:.github/workflows/batch.yml#run"]
     );
     assert!(runs(&set, &root, &format!("{q}#summary")).is_empty());
-    // A script without launch words.
     assert!(runs(&set, &root, &format!("{q}#plan")).is_empty());
-    // `turbo ci:verify $SCOPE`: the pipeline task, what it depends on in
-    // turbo.json, and the computed word (which could name any task).
     let checks = runs(&set, &root, "gha:.github/workflows/batch.yml#run");
     for want in ["*#ci:verify", "*#test", "*#typecheck", "computed"] {
         assert!(checks.iter().any(|r| r == want), "{want} in {checks:?}");
     }
     assert!(!checks.iter().any(|r| r == "unknown"), "{checks:?}");
-    // Deploy jobs: unknown system tools, and a turbo build whose computed word
-    // after `--` is an argument of the task, not a task name. No tests.
     let d = "gha:.github/workflows/deploy.yml";
     assert_eq!(runs(&set, &root, &format!("{d}#deploy")), ["@acme/a#build"]);
     assert!(runs(&set, &root, &format!("{d}#notify")).is_empty());
-    // A script that spawns `pnpm run … test:…` itself.
     assert_eq!(
         runs(&set, &root, "gha:.github/workflows/nightly.yml#smoke"),
         ["unknown"]
     );
-    // A script that calls `turbo run build`, and a computed task name: no evidence
-    // of a test launch.
     assert_eq!(
         runs(&set, &root, "gha:.github/workflows/scoring.yml#score"),
         ["computed"]
     );
 }
 
-/// The definition files of task `id`, relative to the fixture root.
 fn definition(set: &TaskSet, root: &Path, id: &str) -> Vec<String> {
     set.get(&id.parse().unwrap())
         .unwrap_or_else(|| panic!("no task {id}"))
@@ -135,19 +114,14 @@ fn definition(set: &TaskSet, root: &Path, id: &str) -> Vec<String> {
 #[test]
 fn definition_files_are_what_a_command_is_not_what_it_reads() {
     let (root, set) = set();
-    // The script the step runs; not the application module or the helper it imports
-    // (the helper counts at query time, inside the script's directory).
     assert_eq!(
         definition(&set, &root, "gha:.github/workflows/scoring.yml#score"),
         [".nvmrc", "scripts/scoring/index.mjs"]
     );
-    // A shell script, and the file named by `node-version-file` in the nested
-    // action.
     assert_eq!(
         definition(&set, &root, "gha:.github/workflows/deploy.yml#deploy"),
         [".github/scripts/deploy.sh", ".nvmrc"]
     );
-    // A test runner's config, named or discovered.
     assert_eq!(
         definition(&set, &root, "task:packages/b#test"),
         ["packages/b/jest.ci.config.js"]
@@ -156,7 +130,6 @@ fn definition_files_are_what_a_command_is_not_what_it_reads() {
         definition(&set, &root, "task:packages/a#test"),
         ["packages/a/jest.config.js"]
     );
-    // A type check reads sources: inputs, no definition file.
     assert!(definition(&set, &root, "task:packages/a#typecheck").is_empty());
 }
 
@@ -177,7 +150,6 @@ fn definitions_follow_local_actions() {
     );
     assert_eq!(files("plan"), [".github/workflows/review.yml"]);
 
-    // Editing the nested action changes the jobs that install, in every workflow.
     let nested = ".github/actions/setup-node/action.yml";
     let read_new = |p: &str| {
         let s = std::fs::read_to_string(root.join(p)).ok()?;

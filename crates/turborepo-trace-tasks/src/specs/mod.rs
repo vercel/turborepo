@@ -168,8 +168,6 @@ mod tests {
         }
     }
 
-    /// The worked examples in the crate's `README.md` ("Adding a tool to the
-    /// task recognizers").
     #[test]
     fn documented_examples_parse() {
         let doc = include_str!("../../README.md");

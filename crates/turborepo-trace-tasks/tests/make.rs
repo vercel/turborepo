@@ -1,10 +1,3 @@
-//! Makefile task source fixtures (`fixtures/tasks/make/<case>`): every `make:`
-//! task (and every task whose commands the make recognizers handled) with
-//! resolved deps, expanded recipe lines, recognition and spec. Paths are shown
-//! relative to the fixture root. Also a no-panic test of the parser over random
-//! input.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -81,19 +74,15 @@ fn deps(set: &TaskSet, id: &str) -> Vec<String> {
 fn go_project() {
     let (set, s) = run("go-project");
     insta::assert_snapshot!("go_project", s);
-    // Phony aggregation and the default goal's chain.
     assert_eq!(
         deps(&set, "make:.:all"),
         ["make:.:build", "make:.:generate", "make:.:test"]
     );
     assert_eq!(deps(&set, "make:.:build"), ["make:.:bin/server"]);
     assert_eq!(deps(&set, "make:.:test"), ["make:.:generate"]);
-    // Recipe commands linked to other task sources.
     assert_eq!(deps(&set, "make:.:assets"), ["task:.#build"]);
     assert!(deps(&set, "make:.:image").contains(&"docker:Dockerfile".to_string()));
     let bin = set.get(&"make:.:bin/server".parse().unwrap()).unwrap();
-    // `$(wildcard)` became memberships, and the version from `$(shell)` did not
-    // make the build uncertain.
     assert!(bin.spec.memberships.iter().any(|m| m.pattern == "*/*.go"));
     assert!(
         bin.spec.uncertainties.is_empty(),
@@ -109,7 +98,6 @@ fn go_project() {
             .iter()
             .any(|o| o.path.ends_with("internal/api/gen.go"))
     );
-    // The lint flags depend on an unknown conditional.
     let lint = set.get(&"make:.:lint".parse().unwrap()).unwrap();
     assert!(!lint.spec.uncertainties.is_empty());
 }
@@ -118,7 +106,6 @@ fn go_project() {
 fn c_project() {
     let (set, s) = run("c-project");
     insta::assert_snapshot!("c_project", s);
-    // Pattern rule applied to the objects `$(wildcard)` + `patsubst` produced.
     assert_eq!(
         deps(&set, "make:.:app"),
         ["make:.:build/main.o", "make:.:build/util.o"]
@@ -131,11 +118,9 @@ fn c_project() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    // The #include closure through -Iinclude and the source directory.
     for h in ["util.c", "util.h", "config.h", "local.h"] {
         assert!(ins.contains(&h.to_string()), "{h}: {ins:?}");
     }
-    // Old-style suffix rule.
     assert_eq!(deps(&set, "make:.:docs"), ["make:.:notes.html"]);
 }
 
@@ -151,7 +136,6 @@ fn recursive() {
     assert!(lib.spec.configs.iter().any(|f| f.ends_with("lib/local.mk")));
 }
 
-/// Deterministic xorshift.
 struct Rng(u64);
 
 impl Rng {
@@ -229,7 +213,6 @@ fn parser_never_panics() {
         let n = rng.below(60);
         for _ in 0..n {
             if round % 3 == 0 {
-                // Raw bytes, lossily decoded.
                 let b: Vec<u8> = (0..rng.below(8)).map(|_| rng.next() as u8).collect();
                 s.push_str(&String::from_utf8_lossy(&b));
             } else {

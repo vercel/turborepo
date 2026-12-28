@@ -88,7 +88,6 @@ pub fn scan_go_header(src: &[u8]) -> GoHeader {
             State::Block if t.is_punct(src, b')') => State::Decls,
             State::Block if semi => State::Block,
             State::Block if t.kind == Kind::Ident || t.is_punct(src, b'.') => State::BlockName,
-            // Malformed import section: stop.
             _ => {
                 h.complete = true;
                 return h;

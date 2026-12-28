@@ -88,7 +88,6 @@ impl Recognizer for SpecRecognizer {
             cfg_failed: false,
             values: HashMap::new(),
         };
-        // Select the rules.
         let (rules, load_config) = if !s.sub.is_empty() {
             let w0 = pos.first().map_or("", String::as_str);
             let w0 = match &s.subcommand_split {
@@ -151,7 +150,6 @@ impl SpecRecognizer {
     }
 }
 
-/// `Full` unless uncertainties were added since `before`.
 fn finish(out: &TaskSpec, before: usize) -> Recognition {
     if out.uncertainties.len() > before {
         Recognition::Partial
@@ -160,13 +158,6 @@ fn finish(out: &TaskSpec, before: usize) -> Recognition {
     }
 }
 
-/// A value item: a string, the directory it is relative to, and the config
-/// objects that enclose it (outermost first), for `${key}` templates and
-/// `base_field`.
-///
-/// The enclosing objects are shared with the walked config, so an item costs
-/// one pointer per enclosing object however large the config is, rather than a
-/// copy of it per value.
 #[derive(Clone, Debug)]
 struct Item {
     text: String,
@@ -179,7 +170,6 @@ impl Item {
         fsx::join(&self.base, &self.text)
     }
 
-    /// The string `key` of the nearest enclosing object that has it.
     fn lookup(&self, key: &str) -> Option<String> {
         self.scope
             .iter()
@@ -188,37 +178,27 @@ impl Item {
     }
 }
 
-/// The located config.
 struct Cfg {
     dir: PathBuf,
     value: Option<Rc<ConfigVal>>,
 }
 
-/// One command being interpreted.
 struct Run<'a> {
     spec: &'a ToolSpec,
     cmd: &'a Command,
     cx: &'a RecognizeCx<'a>,
-    /// Flags (canonical name, value).
     flags: Vec<(String, Option<String>)>,
-    /// Positionals after the subcommand.
     args: Vec<String>,
-    /// The subcommand.
     sub: String,
     cfg: Option<Cfg>,
-    /// A config-level uncertainty was reported (no further "missing field"
-    /// reports).
     cfg_failed: bool,
     values: HashMap<String, Rc<Vec<Item>>>,
 }
 
-/// What walking a key path found.
 #[derive(Default)]
 struct Walk {
     items: Vec<Item>,
-    /// Non-static parts: (concrete path, reason).
     unknown: Vec<(String, String)>,
-    /// Missing keys of iterated elements (concrete paths).
     missing: Vec<String>,
 }
 
@@ -230,8 +210,6 @@ impl Run<'_> {
             .map_or(self.spec.id.as_str(), |c| c.label.as_str())
     }
 
-    /// The directory that becomes a membership when something is not statically
-    /// known.
     fn ctx_dir(&self) -> PathBuf {
         self.cfg
             .as_ref()
@@ -386,7 +364,6 @@ impl Run<'_> {
         });
     }
 
-    /// The items of value `name` (evaluated once).
     fn value(&mut self, name: &str, out: &mut TaskSpec) -> Rc<Vec<Item>> {
         if let Some(v) = self.values.get(name) {
             return v.clone();
@@ -415,8 +392,6 @@ impl Run<'_> {
         v
     }
 
-    /// Renders `${value}` placeholders from other values; `None` when a
-    /// placeholder has no items and no `:-default`.
     fn render_value(&mut self, text: &str, out: &mut TaskSpec) -> Option<String> {
         let mut rendered = String::new();
         let mut rest = text;
@@ -525,7 +500,6 @@ impl Run<'_> {
                 scope: Vec::new(),
             });
         }
-        // `package.json` is read (and recorded) even when an earlier source wins.
         if let Some(k) = &vs.pkg
             && let Some(pj) = find_up(self.cx.fs, &cwd, "package.json", Some(self.cx.repo_root))
         {
@@ -574,7 +548,6 @@ impl Run<'_> {
                             .fs
                             .exists(&fsx::join(&base, c.trim_end_matches('/')))
                     });
-                    // Missing candidates before the one used are probes.
                     for c in &cs[..found.unwrap_or(cs.len())] {
                         let p = fsx::join(&base, c.trim_end_matches('/'));
                         if c.ends_with('/') {
@@ -633,7 +606,6 @@ impl Run<'_> {
         items
     }
 
-    /// Walks key path `path` of `v`; strings are relative to `base`.
     fn walk(&self, v: &Rc<ConfigVal>, path: &str, base: &Path, vs: &ValueSpec) -> Walk {
         let mut w = Walk::default();
         let segs = parse_path(path).unwrap_or_default();
@@ -867,8 +839,6 @@ impl Run<'_> {
         }
     }
 
-    /// A value item's path, resolving a relative path written in the command
-    /// like [`Command::path`].
     fn path_of(&self, it: &Item) -> PathBuf {
         if it.base == self.cmd.cwd {
             self.cmd.path(&it.text)
@@ -1012,8 +982,6 @@ impl Run<'_> {
     }
 }
 
-/// Expands `${key}` / `${key:-default}` with the item's enclosing config
-/// objects.
 fn render(t: &str, it: &Item) -> String {
     let mut out = String::new();
     let mut rest = t;
@@ -1073,7 +1041,6 @@ mod tests {
         );
     }
 
-    /// Engine features the fixture snapshots do not reach.
     #[test]
     fn interprets_a_spec() {
         let spec = SpecRecognizer::parse(
@@ -1135,7 +1102,6 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
         };
         let (r, out, outputs) = run("gen build");
         assert_eq!(r, Recognition::Full);
-        // No default candidate exists: both are probes, the directory as a membership.
         assert_eq!(out.inputs, [dir.join("schema.x")]);
         assert_eq!(out.memberships[0].dir, dir.join("schema"));
         assert_eq!(out.memberships[0].pattern, "**/*.x");

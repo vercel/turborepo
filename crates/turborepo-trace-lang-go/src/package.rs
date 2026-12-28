@@ -28,7 +28,6 @@ pub const OTHER_EXTS: &[&str] = &[
     "swig", "swigcxx", "syso",
 ];
 
-/// How many bytes of a file are read for its header first.
 const HEAD_LEN: usize = 16 * 1024;
 
 /// What kind of package file.

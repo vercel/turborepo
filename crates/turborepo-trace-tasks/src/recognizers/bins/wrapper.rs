@@ -37,7 +37,6 @@ use crate::{
 
 /// Files scanned per bin.
 pub const MAX_FILES: usize = 12;
-/// Bytes scanned per file.
 const MAX_BYTES: usize = 512 * 1024;
 
 /// What the scan found.
@@ -141,7 +140,6 @@ pub fn lex(src: &str) -> Lexed {
             i = end + 1;
             continue;
         }
-        // Copy one UTF-8 char.
         let len = utf8_len(c);
         let e = (i + len).min(b.len());
         out.code.push_str(&src[i..e]);
@@ -204,8 +202,6 @@ pub fn tool_of_package(pkg: &str) -> Option<&'static str> {
     tools().get(mapped).copied()
 }
 
-/// The tool a command string runs (`'jest'`, `'npx tsc -p x'`, `'pnpm exec
-/// vitest run'`).
 fn tool_of_command(s: &str) -> Option<&'static str> {
     let prog = s.split_whitespace().find(|w| {
         !matches!(
@@ -235,7 +231,6 @@ const SPAWN_FNS: &[&str] = &[
     "$(",
 ];
 
-/// Programmatic CLI entry points of tool packages.
 const CLI_APIS: &[&str] = &["runCLI(", "startVitest(", "createVitest("];
 
 const LOADERS: &[&str] = &[
@@ -247,8 +242,6 @@ const LOADERS: &[&str] = &[
     "import",
 ];
 
-/// Whether `ctx` (code before a literal) ends with one of `words`, at a token
-/// boundary.
 fn ends_with_any(ctx: &str, words: &[&str]) -> bool {
     words.iter().any(|w| {
         ctx.strip_suffix(w).is_some_and(|before| {
@@ -262,7 +255,6 @@ fn ends_with_any(ctx: &str, words: &[&str]) -> bool {
     })
 }
 
-/// Tools found in one lexed file: (strong, weak).
 fn file_tools(lx: &Lexed) -> (Vec<&'static str>, Vec<&'static str>) {
     let mut strong = Vec::new();
     let mut weak = Vec::new();
@@ -281,7 +273,6 @@ fn file_tools(lx: &Lexed) -> (Vec<&'static str>, Vec<&'static str>) {
             let Some(t) = tool_of_package(pkg) else {
                 continue;
             };
-            // Only a CLI entry counts, not library use (`require('esbuild').build(…)`).
             let resolve = l.ctx.ends_with("resolve(");
             let sub = &l.value[pkg.len()..];
             let cli_path = sub.contains("/bin")
@@ -299,7 +290,6 @@ fn file_tools(lx: &Lexed) -> (Vec<&'static str>, Vec<&'static str>) {
     (strong, weak)
 }
 
-/// Whether a lexed file launches processes.
 fn launches(lx: &Lexed) -> bool {
     lx.lits.iter().any(|l| {
         ends_with_any(&l.ctx, LOADERS)
@@ -319,7 +309,6 @@ fn launches(lx: &Lexed) -> bool {
     .any(|s| lx.code.contains(s))
 }
 
-/// Whether a lexed file reads relative to the cwd.
 fn reads_cwd(lx: &Lexed) -> bool {
     lx.code.contains("process.cwd")
         || lx.code.contains("INIT_CWD")
@@ -330,7 +319,6 @@ fn reads_cwd(lx: &Lexed) -> bool {
         })
 }
 
-/// Relative imports of a lexed file, resolved against `dir`.
 fn relative_imports(fs: &turborepo_trace_core::Fsx, lx: &Lexed, dir: &Path) -> Vec<PathBuf> {
     lx.lits
         .iter()
@@ -440,7 +428,6 @@ mod tests {
              require.resolve('@playwright/test/cli')",
         );
         assert_eq!(file_tools(&lx).0, ["jest", "vitest", "playwright"]);
-        // Library use is not a CLI wrapper.
         let lx = lex("const esbuild = require('esbuild'); esbuild.build({}); import('typescript')");
         assert_eq!(file_tools(&lx), (vec![], vec![]));
         let lx = lex("import { startVitest } from 'vitest/node'; await startVitest('test', argv)");
@@ -450,7 +437,6 @@ mod tests {
         assert!(!launches(&lx));
         let lx = lex("execSync('pnpm exec vitest run')");
         assert_eq!(file_tools(&lx).0, ["vitest"]);
-        // Script runners and package managers are not tools.
         let lx = lex("spawn('node', [x]); spawn('pnpm', ['exec', r]); x.exec('tsx')");
         assert_eq!(file_tools(&lx).0, Vec::<&str>::new());
     }

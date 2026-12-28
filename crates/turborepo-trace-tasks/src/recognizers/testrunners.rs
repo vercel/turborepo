@@ -53,8 +53,6 @@ pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) 
     let mut complete = true;
     if let Some(c) = &fi.config_file {
         add_code_config(c, out);
-        // The runner's config defines how the task runs its tests ([`crate::runs`]): a
-        // config named with `-c` is not the one the tests' own discovery finds.
         out.defines(c.clone());
     }
     for u in &fi.uncertainties {
@@ -64,12 +62,8 @@ pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) 
     if fi.projects.is_empty()
         && let Some(dir) = fi.config_file.as_deref().and_then(Path::parent)
     {
-        // An unreadable config: its directory at least.
         out.test_run(fi.framework, dir);
     }
-    // Inputs stop at this many projects. The rest still run: a change to the
-    // job that invokes the runner has to select those tests, and an uncertainty
-    // is only an input.
     const MAX_PROJECTS: usize = 256;
     if fi.projects.len() > MAX_PROJECTS {
         out.uncertain(
@@ -120,8 +114,6 @@ pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) 
             out.membership(m.dir.clone(), m.pattern.clone(), m.reason.clone());
         }
         let exts = &p.discovery.extensions;
-        // Globs relative to a base (vitest): one membership per include, when our glob
-        // syntax covers them (no extglobs).
         if let Some(base) = &p.discovery.glob_base
             && !p.discovery.include.is_empty()
             && p.discovery.include.iter().all(
@@ -164,7 +156,6 @@ pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) 
     complete
 }
 
-/// Whether a glob uses extglob syntax (`?(x)`, `+(x)`, `@(x)`, `!(x)`, `*(x)`).
 fn is_extglob(g: &str) -> bool {
     g.contains("?(") || g.contains("+(") || g.contains("@(") || g.contains("!(") || g.contains("*(")
 }
@@ -248,7 +239,6 @@ impl Recognizer for Jest {
                 }
             }
             None => {
-                // Defaults: rootDir is the cwd.
                 let root = opt(&args, &["--rootDir"])
                     .map(|r| cmd.path(r))
                     .unwrap_or_else(|| cmd.cwd.clone());
@@ -434,7 +424,6 @@ impl Recognizer for Pytest {
                 &cmd.cwd.join("__turbotrace_probe__.py"),
             ),
         };
-        // Without the pytest adapter (feature `python`), what the run reads is unknown.
         let mut complete = turborepo_trace_frameworks::PYTHON;
         if let Some(c) = &config
             && let Some(fi) = turborepo_trace_frameworks::pytest_inputs(cx.fs, c)
@@ -526,7 +515,6 @@ impl Recognizer for Playwright {
         .collect_all();
         let pos = positionals(&args);
         if pos.first() != Some(&"test") {
-            // `playwright install`, `show-report`, `codegen`.
             return Recognition::Ignored;
         }
         let config = match opt(&args, &["-c", "--config"]) {
@@ -548,7 +536,6 @@ impl Recognizer for Playwright {
                 );
             }
         }
-        // End-to-end tests exercise the app through URLs, not imports.
         out.uncertain(
             UncertaintyKind::UnknownCommand,
             "playwright tests reach the app over HTTP",
@@ -562,42 +549,19 @@ impl Recognizer for Playwright {
 /// `go test`, also through `gotestsum`.
 pub struct GoTest;
 
-/// A command that starts `go test`.
 enum GoLaunch {
-    /// Written as `go test [-C <dir>] <arguments>`.
     Test(Vec<crate::spec::Word>),
-    /// `gotestsum --raw-command -- <program>`: the tests are started by a
-    /// program of the repository's own.
     Raw,
 }
 
-/// `-args`, `--args`: the rest of a `go test` command line goes to the test
-/// binary, and names no packages.
 fn is_test_binary_args(word: &str) -> bool {
     matches!(word, "-args" | "--args")
 }
 
-/// What `cmd` starts when it is a form of `go test`:
-///
-/// | Command | As |
-/// |---|---|
-/// | `go test <args>`, `go -C <dir> test <args>` | itself |
-/// | `gotestsum [options]` | `go test ./...` (gotestsum's default), or the packages of `--packages` |
-/// | `gotestsum [options] -- <args>` | `go test <args>`, with the packages of `--packages` |
-/// | `go tool gotestsum …`, `go run gotest.tools/gotestsum[@version] …` | `gotestsum …` |
-/// | `gotestsum --raw-command -- go test <args>` | `go test <args>` |
-/// | `gotestsum --raw-command -- <another program>` | [`GoLaunch::Raw`] |
-///
-/// gotestsum puts the packages of `--packages` before `-args`: what follows
-/// `-args` belongs to the test binary.
 fn go_launch(cmd: &Command) -> Option<GoLaunch> {
     go_launch_of(cmd, false)
 }
 
-/// [`go_launch`]; `raw` for the command of `--raw-command`, which is read as
-/// `go test` only when it is written as `go test`: a gotestsum that starts
-/// another gotestsum is a program of its own, so the reading ends after one
-/// step however long the command line is.
 fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
     use crate::spec::Word;
     let lit = |words: &[&str]| words.iter().map(|w| Word::lit(*w)).collect::<Vec<_>>();
@@ -610,7 +574,6 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
     let argv = &cmd.argv;
     let (chdir, words): (&[Word], &[Word]) = match cmd.program_name()? {
         "go" => {
-            // `go -C <dir> <command>`: the directory the command runs in.
             let at = match argv.get(1).map(|w| w.text.as_str()) {
                 Some("-C") if argv.len() > 3 => 3,
                 Some(w) if w.starts_with("-C=") => 2,
@@ -632,14 +595,12 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
         "gotestsum" if !raw => (&[], &argv[1..]),
         _ => return None,
     };
-    // `gotestsum [options] [-- <go test arguments>]`.
     let split = words.iter().position(|w| w.text == "--");
     let (options, args) = match split {
         Some(i) => (&words[..i], Some(&words[i + 1..])),
         None => (words, None),
     };
     if options.iter().any(|w| w.text == "--raw-command") {
-        // Only a command that starts with `go` can be `go test`: no copy of another.
         let is_go = args
             .and_then(<[Word]>::first)
             .is_some_and(|w| !w.dynamic && w.text.rsplit('/').next() == Some("go"));
@@ -652,7 +613,6 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
             _ => Some(GoLaunch::Raw),
         };
     }
-    // `--packages <list>`, `--packages=<list>`: space-separated.
     let mut packages: Vec<Word> = Vec::new();
     for (i, w) in options.iter().enumerate() {
         let list = match w.text.strip_prefix("--packages=") {
@@ -699,7 +659,6 @@ impl Recognizer for GoTest {
                 ..cmd.clone()
             },
             Some(GoLaunch::Raw) | None => {
-                // Which tests start is up to the program: the task runs whole.
                 let why = "`gotestsum --raw-command` starts tests with a program of its own";
                 out.runs_unknown(why);
                 cx.whole_package(out, why);
@@ -742,9 +701,6 @@ impl Recognizer for GoTest {
             ],
         )
         .collect_all();
-        // What follows `-args` belongs to the test binary, so only a package the words
-        // before it name counts. Indexed once: a lookup per positional, not a scan of
-        // the words for each one of them.
         let package_words: HashSet<&str> = words[..stop].iter().copied().collect();
         let mut pos: Vec<&str> = positionals(&args)
             .into_iter()
@@ -764,8 +720,6 @@ impl Recognizer for GoTest {
         let base = opt(&args, &["-C"])
             .map(|d| cmd.path(d))
             .unwrap_or_else(|| cmd.cwd.clone());
-        // A computed package argument (`go test "$1" "$@"`) names packages the command
-        // line does not say: the one of the working directory or any below it.
         let computed_values: HashSet<&str> = cmd
             .argv
             .iter()
@@ -783,13 +737,10 @@ impl Recognizer for GoTest {
         if pos.is_empty() {
             pos.push(".");
         }
-        // A `..` path is only known to stay inside when no word computes anything.
         let computes_a_word = words.iter().any(|w| w.contains('$'));
         let mut partial = false;
         for p in pos {
             partial |= go_package_arg(&base, p, out);
-            // The tests this run executes ([`crate::runs`]): the package directories; an
-            // import path could be any package of the repository.
             let run_dir = p.strip_suffix("...").unwrap_or(p).trim_end_matches('/');
             let relative = run_dir.is_empty()
                 || run_dir == "."
@@ -950,7 +901,6 @@ impl Recognizer for Cargo {
         out.membership(root.clone(), "**/*.rs", "cargo workspace sources");
         out.membership(root.clone(), "**/Cargo.toml", "cargo workspace manifests");
         if sub != "fmt" {
-            // Build scripts and tests read arbitrary files (include_str!, fixtures).
             out.membership(
                 root.clone(),
                 "**/{build.rs,*.proto,*.c,*.h}",
@@ -960,9 +910,6 @@ impl Recognizer for Cargo {
                 sub,
                 "test" | "t" | "nextest" | "bench" | "insta" | "llvm-cov"
             ) {
-                // `-p <crate>` naming the crate of the manifest the command finds (a
-                // task of the crate: turbo's `cargo test --package=<crate>`) starts
-                // that crate's tests only.
                 let packages = opts(&args, &["-p", "--package"]);
                 let own = packages.len() == 1
                     && !flag(&args, &["--workspace", "--all"])
@@ -1159,19 +1106,13 @@ impl Recognizer for GenericTest {
 /// command.
 pub struct Coverage;
 
-/// The base name of the program at `index` in `cmd`'s arguments (`c8` for
-/// `./node_modules/.bin/c8`), empty when there is no word there.
 fn program_at(cmd: &Command, index: usize) -> &str {
     cmd.argv
         .get(index)
         .map_or("", |w| w.text.rsplit('/').next().unwrap_or_default())
 }
 
-/// Where the command a coverage wrapper wraps starts, relative to the wrapper
-/// at `start`, or `None` when it runs none (`c8 report`, `nyc
-/// check-coverage`).
 fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
-    // Skip options (values attached with `=` or known value options).
     const VALUE: &[&str] = &[
         "-r",
         "--reporter",
@@ -1226,12 +1167,6 @@ impl Recognizer for Coverage {
         &["c8", "nyc", "istanbul"]
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
-        // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
-        // by moving along `cmd`'s own words, so one wrapper costs nothing and no
-        // level keeps a copy of the remaining arguments. [`MAX_DEPTH`] already
-        // holds this recognizer's own level, which is the first wrapper's, so each
-        // further wrapper consumed is one more level; past the bound the chain is
-        // an uncertainty.
         let mut start = 0;
         let mut wrappers = 0;
         loop {
@@ -1278,10 +1213,6 @@ mod tests {
     use super::add_framework_inputs;
     use crate::spec::{TaskSpec, TestRun};
 
-    /// A Jest config the adapter accepts (its project budget is 1,024) still
-    /// runs the project past this slice. That project must stay a run: a
-    /// change to the invoking job selects the tests the job runs, and an
-    /// uncertainty alone does not.
     #[test]
     fn a_project_past_the_expansion_cap_stays_a_run() {
         let mut projects = Vec::new();

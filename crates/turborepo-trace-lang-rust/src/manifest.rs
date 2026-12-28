@@ -419,7 +419,6 @@ impl Manifest {
             let p = dir.join(rel);
             fs.is_file(&p).then_some(p)
         };
-        // lib
         let lib_path = match self.lib.as_ref().and_then(|l| l.path.as_deref()) {
             Some(p) => Some(normalize(&dir.join(p))),
             None => file("src/lib.rs"),
@@ -444,14 +443,11 @@ impl Manifest {
                     .unwrap_or_else(|| crate_name.clone())
                     .replace('-', "_"),
                 root,
-                // `test` and `doctest` both default to true for a library:
-                // either makes `cargo test` run tests from its crate root.
                 tested: decl.test.unwrap_or(true) || (decl.doctest.unwrap_or(true) && doctestable),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
         }
-        // bins
         let mut bins = Vec::new();
         for d in &self.bins {
             let name = d.name.clone().unwrap_or_else(|| pkg.clone());
@@ -613,7 +609,6 @@ fn target_list(t: &Table, key: &str) -> Vec<TargetDecl> {
         .unwrap_or_default()
 }
 
-/// A dependency entry; returns it and whether it says `workspace = true`.
 fn dep_from(
     key: &str,
     v: &Value,
@@ -665,7 +660,6 @@ fn dep_from(
     (d, inherited)
 }
 
-/// `<dir>/*.rs` and `<dir>/*/main.rs`, as `(name, root)`, sorted by name.
 fn discover(fs: &DirCache, dir: &Path) -> Vec<(String, PathBuf)> {
     let Some(listing) = fs.list(dir) else {
         return Vec::new();
@@ -709,13 +703,8 @@ pub fn member_glob_matches(pat: &str, rel: &str) -> bool {
             .all(|(a, b)| seg_matches(a.as_bytes(), b.as_bytes()))
 }
 
-/// Cells filled while matching one segment. Past this, the segment is treated
-/// as a match so a member is not dropped because matching stopped.
 const MAX_GLOB_CELLS: usize = 100_000;
 
-/// `*` / `?` match of one path segment. Dynamic programming, so a run of stars
-/// cannot backtrack exponentially. A segment that would exceed
-/// [`MAX_GLOB_CELLS`] matches: excluding it would hide a workspace member.
 fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
     if pat.len().saturating_mul(text.len().saturating_add(1)) > MAX_GLOB_CELLS {
         return true;

@@ -1,4 +1,3 @@
-// API-READY
 //! The task data model: [`TaskId`], [`TaskSpec`] and [`Command`].
 //!
 //! Every path in a [`TaskSpec`] is absolute (lexically normalized, see
@@ -817,8 +816,6 @@ fn is_url_scheme(scheme: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
 }
 
-/// Scheme, host, and path of a remote location. Userinfo, query, and fragment
-/// are omitted. Text that is not a remote location becomes `remote location`.
 pub(crate) fn redact_location(raw: &str) -> String {
     let s = raw.trim();
     if let Some(rest) = s.strip_prefix("git@") {
@@ -853,7 +850,6 @@ fn needs_secret_redact(detail: &str) -> bool {
     (detail.contains("://") || detail.contains("git@")) && detail.contains(['@', '?', '#'])
 }
 
-/// Rewrites remote locations in `detail` with [`redact_location`].
 pub(crate) fn redact_diagnostics(detail: &str) -> String {
     if !needs_secret_redact(detail) {
         return detail.to_string();
@@ -1277,10 +1273,6 @@ impl TaskSpec {
         }
         sd(&mut self.inputs);
         sd(&mut self.data_inputs);
-        // The same output recorded with several kinds keeps the one that links most
-        // (the union is never less sound): kinds sort from most to least linking.
-        // (A part's output and the same path written by the task as a whole are both
-        // kept.)
         self.outputs.sort_by(|a, b| {
             (&a.path, &a.pattern, &a.exclude, &a.part, a.kind)
                 .cmp(&(&b.path, &b.pattern, &b.exclude, &b.part, b.kind))
@@ -1288,7 +1280,6 @@ impl TaskSpec {
         self.outputs.dedup_by(|b, a| {
             a.path == b.path && a.pattern == b.pattern && a.exclude == b.exclude && a.part == b.part
         });
-        // One part per path: the same project read twice gives the same part.
         self.parts
             .sort_by(|a, b| (&a.kind, &a.path).cmp(&(&b.kind, &b.path)));
         self.parts
@@ -1377,10 +1368,6 @@ impl PartialEq for Word {
         {
             return false;
         }
-        // An array element's recovery reads the assignment environment only for
-        // variables its dynamic source still references. Bindings it never
-        // reads (a loop counter, an unrelated command) do not make otherwise
-        // identical literals distinct.
         let ea = self.assignment_env.as_deref();
         let eb = other.assignment_env.as_deref();
         let ua = self.assignment_unknown.as_deref();
@@ -1617,7 +1604,6 @@ mod output_kind_tests {
         let k = |p: &str| write_kind(crate::test_fs(), &root.join(p), &root);
         assert_eq!(k("package.json"), OutputKind::InPlace);
         assert_eq!(k("src/a.ts"), OutputKind::InPlace);
-        // Missing, below a build dir, a directory, or outside the repo: an artifact.
         assert_eq!(k("package.json.tmp"), OutputKind::Artifact);
         assert_eq!(k("dist/a.js"), OutputKind::Artifact);
         assert_eq!(k("src"), OutputKind::Artifact);
@@ -1629,7 +1615,6 @@ mod output_kind_tests {
             ),
             OutputKind::Artifact
         );
-        // The repo itself may live below a directory named like an output dir.
         let nested = root.join("build/repo");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("package.json"), "{}").unwrap();
