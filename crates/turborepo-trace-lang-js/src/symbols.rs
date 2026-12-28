@@ -2827,7 +2827,12 @@ impl Module {
                 if let Some(i) = &self.bindings[b as usize].import
                     && !oracle.esm(Self::callee(i))
                 {
-                    out.insert(format!("{:?} of {:?}", i.imported, i.spec));
+                    let imported = match &i.imported {
+                        Imported::Name(n) => n.as_str(),
+                        Imported::Default => "default",
+                        Imported::Namespace => "*",
+                    };
+                    out.insert(format!("{imported} of {:?}", i.spec));
                 }
             }
         }

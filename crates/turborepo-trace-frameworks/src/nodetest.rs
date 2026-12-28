@@ -103,7 +103,10 @@
 //! run out. Whether the task really starts the run is the task recognizer's
 //! question; this adapter only says which files such a run would take.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
@@ -234,7 +237,7 @@ const MOVES: &[&str] = &[
 const MAX_FILE_ARGUMENT: usize = 1024;
 
 /// An env file a run reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvFile {
     /// As written, relative to the working directory.
     pub path: String,
@@ -242,8 +245,20 @@ pub struct EnvFile {
     pub optional: bool,
 }
 
+// `Run` and `EnvFile` are read as text by [`crate::nodetest::manifest_runs`]'
+// callers, who key a package on the runs of its manifests; the full output is
+// written by hand so the release profile's `-Zfmt-debug=shallow` leaves it alone.
+impl fmt::Debug for EnvFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvFile")
+            .field("path", &self.path)
+            .field("optional", &self.optional)
+            .finish()
+    }
+}
+
 /// One run of the test runner, as its command line says it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Run {
     /// The working directory (absolute).
     pub cwd: PathBuf,
@@ -259,6 +274,19 @@ pub struct Run {
     pub global_setup: Vec<String>,
     /// Env files.
     pub env_files: Vec<EnvFile>,
+}
+
+impl fmt::Debug for Run {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Run")
+            .field("cwd", &self.cwd)
+            .field("patterns", &self.patterns)
+            .field("defaults", &self.defaults)
+            .field("preloads", &self.preloads)
+            .field("global_setup", &self.global_setup)
+            .field("env_files", &self.env_files)
+            .finish()
+    }
 }
 
 impl Run {

@@ -53,6 +53,9 @@ rustflags = [
   "-Zthreads=8",
   "-Csymbol-mangling-version=v0",
   "-Zlocation-detail=none",
+  # Derived `Debug` prints type and variant names only, dropping each impl's
+  # field-formatting code and field-name strings. Manual impls keep their output.
+  "-Zfmt-debug=shallow",
   "-Cforce-unwind-tables=no",
   "-Clinker=rust-lld",
   "-Clink-arg=--icf=all",

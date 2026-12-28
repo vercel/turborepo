@@ -203,7 +203,7 @@ pub fn options_digest_for(opts: &GraphOptions, tracer: &Tracer, build_id: &str) 
     put(crate::tasks::TASKS_VERSION);
     put("generated-headers-1");
     put(&o.platform().os_arch());
-    put(&format!("{:?}", o.platform()));
+    put(&o.platform().rust_triple());
     let mut langs: Vec<String> = tracer
         .languages()
         .iter()

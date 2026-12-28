@@ -1453,7 +1453,15 @@ fn links(s: &ex::Shape<'_>, exports: Vec<String>) -> Links {
         }
     }
     for r in s.reexports.iter().filter(|r| !r.type_only) {
-        asked.push(format!("{} {:?}", r.spec, r.kind));
+        match &r.kind {
+            ex::ReExportKind::Star => asked.push(format!("{} *", r.spec)),
+            ex::ReExportKind::Namespace(name) => asked.push(format!("{} * as {name}", r.spec)),
+            ex::ReExportKind::Named(names) => asked.extend(
+                names
+                    .iter()
+                    .map(|(from, to)| format!("{} {from} as {to}", r.spec)),
+            ),
+        }
     }
     asked.sort_unstable();
     (exports, asked)

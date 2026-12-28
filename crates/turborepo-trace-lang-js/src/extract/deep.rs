@@ -579,7 +579,7 @@ impl<'s> Recognizer<'s, '_> {
             .filter(|(_, (v, _))| anchored(v))
             .map(|(k, _)| *k)
             .collect();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: Vec<JsVal> = Vec::new();
         let mut last = Span::default();
         let mut emitted = 0;
         // Function-local `const|let|var NAME = <anchored>` bindings, live until their
@@ -679,9 +679,10 @@ impl<'s> Recognizer<'s, '_> {
             }
             last = span;
             let val = evaluator::alts(leaves);
-            if !seen.insert(format!("{val:?}")) {
+            if seen.contains(&val) {
                 continue;
             }
+            seen.push(val.clone());
             let detail = evaluator::reason_text(src, &toks[a..=b]);
             self.emit_outcome(
                 Site {
