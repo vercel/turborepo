@@ -39,7 +39,6 @@ const DIST: &str = "https://static.rust-lang.org/dist/";
 const PROXY: &str = "proxy/rustup.exe";
 const MAX_PROXY_BYTES: u64 = 64 * 1024 * 1024;
 /// Bump when this adapter stages different bytes for the same staging inputs.
-// Never reuse trees sealed before component verification moved ahead of rustup.
 const STAGING_REVISION: u32 = 2;
 
 /// What the private rustup installs and this adapter moves into the tree:
@@ -200,8 +199,6 @@ impl RustPlan {
         }
         let toolchain = format!("toolchains/{}-{host}", rust.version);
         let mut digest = serde_json::to_vec(parts).map_err(|_| Error::InvalidLock)?;
-        // A Windows tree also holds the proxy, so its identity follows the
-        // locked rustup installer as well.
         let proxy_sha256 = if rustup::windows(platform) {
             let installer = RustupPlan::from_lock(lock, platform).map_err(|e| match e {
                 rustup_provision::Error::MissingTarget => Error::MissingTarget,
@@ -461,8 +458,6 @@ impl RustPlan {
         // Split components: `/` is not a separator under a `\\?\` root.
         let toolchain = home.join("toolchains").join(self.toolchain());
         let rustlib = toolchain.join("lib").join("rustlib");
-        // Proxies run the locked binaries by path, so they must be installed;
-        // Unix exports link them and the Store checks them instead.
         if self.proxy_sha256.is_some() {
             let paths = self
                 .parts
@@ -572,7 +567,6 @@ fn stage_proxy(rustup: &Path, home: &Path, sha256: &str) -> Result<(), Error> {
             operation: "stage_proxy",
             source,
         })?;
-    // Store flushes the complete staged tree before publication.
     io::Write::write_all(&mut proxy, &bytes).map_err(|source| {
         crate::rust_provision::Error::Io {
             operation: "stage_proxy",
@@ -652,7 +646,6 @@ fn component_server(
         let body = if corrupt && name == "rustc" {
             b"wrong archive".to_vec()
         } else {
-            // The Windows fixture rewrites Linux URLs but retains their digests.
             url.replace("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
                 .into_bytes()
         };

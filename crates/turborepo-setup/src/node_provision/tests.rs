@@ -157,7 +157,6 @@ fn unix_archive_with_package(
     gzip.finish().unwrap()
 }
 
-// Stored ZIP32 fixture, including CRCs and both metadata copies; no ZIP tool.
 fn zip_archive(arch: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut central = Vec::new();
@@ -287,7 +286,6 @@ async fn locked_unix_matrix_full_resources_shims_repair_and_network_free_repeat(
         assert_eq!(store.bin(), current.bin);
         recovery::assert_scoped_resource(&store);
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
-        // Setup trusts the seal it wrote; only --check and --force re-hash.
         crate::source_policy::test_support::damage(&root.join("bin/node"), "damaged");
         assert_eq!(
             install(&store, &plan, &transport).await.unwrap(),
@@ -397,7 +395,6 @@ async fn zip_matrix_prepares_full_windows_trees_and_promotes_only_native_x64() {
             .unwrap(),
             b"fixture"
         );
-        // Unqualified targets fail before any further download.
         let repo = tempfile::tempdir().unwrap();
         let store = TestStore::open(repo.path());
         let prepared = plan

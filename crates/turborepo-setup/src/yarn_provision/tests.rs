@@ -116,7 +116,6 @@ fn plan(lock: &Value, request: &str) -> Result<(NodePlan, YarnPlan), Error> {
 fn desired(node: &NodePlan, yarn: &YarnPlan) -> [Tool; 2] {
     [node.inventory_tool().clone(), yarn.inventory_tool().clone()]
 }
-// Builtins only: prints the launched entrypoint's first line and arguments.
 fn node_stage(_: &Tool, destination: &Path) -> Result<(), turborepo_tool_install::Error> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir(destination.join("bin")).map_err(|source| {
@@ -227,7 +226,6 @@ async fn modern_pins_cover_the_bundle_not_the_registry_archive() {
     let repo = tempfile::tempdir().unwrap();
     let store = TestStore::open(repo.path());
     for (digest, matches) in [(sha256(&bundle), true), (sha256(&bytes), false)] {
-        // The lock cannot prove bundle pins; verified bundle bytes decide.
         let (value, request) = pinned(digest);
         let (node, yarn) = plan(&value, &request).unwrap();
         let hits = server.hits();
@@ -274,7 +272,6 @@ async fn classic_pins_cover_the_registry_archive() {
         .prepare_if_needed(&store, &desired(&node, &yarn), &transport)
         .await;
     assert!(prepared.unwrap().is_some());
-    // Legacy Corepack SHA-224 pins also cover the verified archive bytes.
     let (value, request) = pinned(format!("sha224.{}", hex::encode(Sha224::digest(&bytes))));
     let (node, yarn) = plan(&value, &request).unwrap();
     assert!(
@@ -301,8 +298,6 @@ async fn classic_pins_cover_the_registry_archive() {
         assert!(result.is_err());
         assert_eq!(server.hits(), before + requests);
     }
-    // SHA-256 conflicts fail before traffic; SHA-512 conflicts need only
-    // metadata. SHA-224 is verified against the downloaded archive bytes.
     assert_eq!(server.hits(), hits + 3);
     assert!(store.current().unwrap().is_none());
 }
@@ -331,7 +326,6 @@ fn url_managers_mismatched_locks_and_hosts_fail_clearly() {
         "/installation/artifacts/any/package/executables",
     );
     for (pointer, value) in [
-        // Each line keeps its own registry package; no cross-line substitution.
         ("/version", json!("4.5.0")),
         ("/version", json!("1.22.21")),
         (

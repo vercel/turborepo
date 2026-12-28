@@ -85,12 +85,9 @@ struct NativeStaged<'a> {
 pub struct RegistryTransport {
     client: DownloadClient,
     origin: String,
-    // Mirrors may serve metadata whose tarball points at the mirror itself.
     mirrored: bool,
 }
 impl RegistryTransport {
-    // A configured mirror uses `mirrored` instead; neither falls back to
-    // public npm or forwards credentials across origins.
     pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
             client: DownloadClient::new([ApprovedOrigin::https(policy.registry())?])?,
@@ -123,11 +120,9 @@ impl RegistryTransport {
         exact_version: &str,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<crate::registry_resolution::ResolvedRegistry, Error> {
-        // A selected version must also fit the portable lock's identity bound.
         if exact_version.len() > 128 {
             return Err(registry_metadata::RegistryMetadataError::InvalidVersion.into());
         }
-        // Select the published layout before any traffic.
         let (_, version) = registry_metadata::validate_selection(manager, exact_version)?;
         let bundled = registry_metadata::is_modern_yarn(manager, &version);
         let (release, bytes) = self
@@ -138,9 +133,6 @@ impl RegistryTransport {
         let sha256 = bytes.sha256_hex();
         let package = if native_release(manager, &version) {
             drop(extract_wrapper(&bytes, exact_version)?);
-            // Every platform Node locks, so a new host never mutates the lock.
-            // Only metadata: each platform package is ~25 MB, and the host
-            // that provisions it verifies and extracts its binary.
             let version = &version;
             let platforms = crate::node_resolution::PLATFORMS.map(|platform| async move {
                 let (name, _) = native_package(platform).ok_or(Error::UnsupportedTarget)?;
@@ -200,7 +192,6 @@ impl RegistryTransport {
         version: &str,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<registry_metadata::RegistryArtifact, Error> {
-        // Validate before interpolating any request path or making traffic.
         registry_metadata::validate_selection(manager, version)?;
         let metadata = self
             .client
@@ -718,9 +709,6 @@ impl RegistryPlan {
                 })
                 .collect(),
         };
-        // Reuse identity binds every verified part, and a changed authored
-        // constraint must re-verify even when archive SHA-256 is unchanged.
-        // Each native digest form has its own prefix, so they never collide.
         let mut artifact_sha256 = match &native {
             None => package_sha256.to_owned(),
             Some(native) => {
@@ -832,7 +820,6 @@ impl RegistryPlan {
             Some((name, native)) => {
                 let tree = extract_wrapper(&bytes, &self.tool.version)?;
                 let binary = native.executables.get("pnpm").ok_or(Error::InvalidLock)?;
-                // Locks written before SHA-512 native parts keep their SHA-256.
                 let bytes = match native.digest().ok_or(Error::InvalidLock)? {
                     ArtifactDigest::Sha256(sha256) => {
                         let version = &self.tool.version;

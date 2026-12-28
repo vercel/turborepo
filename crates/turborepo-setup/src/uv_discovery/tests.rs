@@ -28,7 +28,6 @@ fn uv_toml_replaces_pyproject_settings_like_uv() {
     );
     assert!(found.matches(&Version::new(0, 6, 1)));
     assert!(!found.matches(&Version::new(0, 6, 2)));
-    // A uv.toml without a request still shadows [tool.uv].
     assert!(
         discover(&[
             ("uv.toml", "native-tls = true\n"),

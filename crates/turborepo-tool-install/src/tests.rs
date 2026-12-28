@@ -77,10 +77,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let home = tempfile::tempdir().unwrap();
-    // Locating checks containment against one repository; every test
-    // repository is a separate temporary directory outside the store.
     let outside = tempfile::tempdir().unwrap();
-    // Quotes and spaces in the store path must reach launchers intact.
     let store = UserStore::at(&home.path().join("it's a store"), outside.path()).unwrap();
     Fixture { _home: home, store }
 }
@@ -118,7 +115,6 @@ fn a_second_repository_with_the_same_selection_stages_nothing_and_shares_the_env
     assert_eq!(staged.get(), 2, "the second repository staged a tree");
     assert_eq!(one.env, two.env);
     assert!(two.installed.is_empty());
-    // A different selection reuses the shared trees it has in common.
     let three = ensure(&f.store, second.path(), &tools[..1], &staged);
     assert_eq!(staged.get(), 2);
     assert_ne!(three.env, one.env);
@@ -182,7 +178,6 @@ fn tools_that_stage_the_same_artifact_differently_never_share_a_tree() {
     let tree = |tool: &Tool| f.store.sealed_tree(tool).unwrap().unwrap();
     assert_ne!(tree(&plain), tree(&nested));
 
-    // A tree sealed for other staging is never reused under this tool's key.
     let seal = |tool: &Tool| tree(tool).with_file_name("seal.json");
     fs::copy(seal(&nested), seal(&plain)).unwrap();
     assert!(f.store.sealed_tree(&plain).unwrap().is_none());
@@ -217,7 +212,6 @@ fn the_repository_holds_only_an_editor_link_to_its_stable_bin() {
     let output = Command::new(editor.join("node")).output().unwrap();
     assert!(output.status.success());
 
-    // Switching environments moves the stable link, not the editor link.
     let mut other = tool("node");
     other.version = "2.0.0".into();
     let switched = ensure(&f.store, repo.path(), &[other], &Cell::new(0));
@@ -322,7 +316,6 @@ fn trees_are_read_only_and_check_finds_a_modified_file() {
     fs::write(&file, "#!/bin/sh\necho tampered\n").unwrap();
     assert!(matches!(f.store.check(&selection), Err(Error::Damaged(tool)) if tool == "node 1.2.3"));
 
-    // Forced setup re-verifies, restages only the damaged tree, and heals it.
     let staged = Cell::new(0);
     f.store
         .begin_setup(repo.path(), Reuse::Verified)
@@ -442,7 +435,6 @@ fn setups_racing_on_the_same_missing_tree_both_succeed_and_leave_one_tree() {
                         &selection,
                         |tool, root| {
                             populate(tool, root)?;
-                            // Both have staged before either publishes.
                             barrier.wait();
                             Ok(())
                         },
@@ -510,14 +502,10 @@ fn a_launcher_puts_its_fallback_directory_before_the_dyld_defaults() {
         .join(TreeSpecKey::of(&runner))
         .join("root/lib");
     let lib = lib.display();
-    // dyld uses its default directories only while the variable is unset, so
-    // the launcher names them after its own.
     assert_eq!(
         dyld_fallback(&launcher, "/home/me"),
         format!("{lib}:/home/me/lib:/usr/local/lib:/usr/lib")
     );
-    // The value is a `:`-separated list. A home or a store with a colon would
-    // name directories that neither is.
     assert_eq!(
         dyld_fallback(&launcher, "/home/a:b"),
         format!("{lib}:/usr/local/lib:/usr/lib")
@@ -528,14 +516,11 @@ fn a_launcher_puts_its_fallback_directory_before_the_dyld_defaults() {
     fs::copy(&launcher, bin.join("run")).unwrap();
     assert_eq!(dyld_fallback(&bin.join("run"), "/home/me"), "unset");
 
-    // A launcher without one serializes as before, so its environment keeps
-    // its key and needs no new setup.
     assert!(
         !serde_json::to_string(&launch(None))
             .unwrap()
             .contains("dyld_fallback")
     );
-    // The directory goes into a script, so it needs the script-safe spelling.
     runner.executables = BTreeMap::from([("run".into(), launch(Some("li'b")))]);
     assert!(matches!(
         Selection::new(vec![runner]),
@@ -568,7 +553,6 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
             VarValue::Tree(TreeRef::new("python", "")),
         ),
     ]);
-    // A launcher may only name selected trees.
     assert!(matches!(
         Selection::new(vec![runner.clone()]),
         Err(Error::InvalidInventory)
@@ -579,7 +563,6 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
         &[tool("node"), runner.clone()],
         &Cell::new(0),
     );
-    // Run through the editor link, as an editor would.
     let output = Command::new(repo.path().join(".turbo/bin/run"))
         .arg("x y")
         .env_clear()
@@ -599,7 +582,6 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
         String::from_utf8(output.stdout).unwrap(),
         format!("local||{} --flag x y\n", resource.display())
     );
-    // Activation resolves every variable, including the per-repository ones.
     let vars = activation.vars();
     assert_eq!(
         vars["CARGO_HOME"],
@@ -618,21 +600,17 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
     assert!(unselected.starts_with(f.store.root().join("envs")));
     assert!(!unselected.exists());
     assert_eq!(activation.targets(), ["node", "run"]);
-    // Never a Cargo home that is not a plain directory.
     fs::write(f.store.cargo_home(&root), "").unwrap();
     assert!(matches!(
         f.store.activate(&root, selection.key()),
         Err(Error::UnsafePath)
     ));
-    // Never a Cargo home whose private parent setup has not created: Cargo
-    // would create both for every user to read.
     fs::remove_file(f.store.cargo_home(&root)).unwrap();
     fs::remove_dir(f.store.cargo_homes()).unwrap();
     assert!(matches!(
         f.store.activate(&root, selection.key()),
         Err(Error::NotInstalled(_))
     ));
-    // Nor one whose parent other users can read.
     fs::create_dir(f.store.cargo_homes()).unwrap();
     fs::set_permissions(f.store.cargo_homes(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
@@ -688,21 +666,18 @@ fn setup_moves_a_cargo_home_out_of_the_repository_directory() {
     let setup = || drop(f.store.begin_setup(repo.path(), Reuse::Sealed).unwrap());
     let config = |home: &Path| fs::read_to_string(home.join("config.toml")).ok();
 
-    // Its configuration, such as an offline policy, stays in use.
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("config.toml"), "[net]\noffline = true\n").unwrap();
     setup();
     assert_eq!(config(&new).as_deref(), Some("[net]\noffline = true\n"));
     assert!(!old.exists());
 
-    // A Cargo home that is already in place wins.
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("config.toml"), "").unwrap();
     setup();
     assert_eq!(config(&new).as_deref(), Some("[net]\noffline = true\n"));
     assert_eq!(config(&old).as_deref(), Some(""));
 
-    // A link is never followed.
     let elsewhere = tempfile::tempdir().unwrap();
     fs::remove_dir_all(&old).unwrap();
     fs::remove_dir_all(&new).unwrap();
@@ -754,7 +729,6 @@ fn host_tools_skip_store_trees_wire_managed_launchers_and_fail_closed_if_removed
     let staged = Cell::new(0);
     let selection = Selection::new(vec![node, pnpm]).unwrap();
     let ensured = ensure(&f.store, repo.path(), selection.tools(), &staged);
-    // Only managed pnpm staged a tree; host node never staged a tree.
     assert_eq!(staged.get(), 1);
     assert_eq!(ensured.installed, BTreeSet::from(["pnpm".to_owned()]));
 
@@ -770,7 +744,6 @@ fn host_tools_skip_store_trees_wire_managed_launchers_and_fail_closed_if_removed
     );
     f.store.check(&selection).unwrap();
 
-    // Executing both the host shim and the managed shim through `.turbo/bin` works.
     let node_out = Command::new(activation.bin().join("node"))
         .arg("--version")
         .output()
@@ -789,7 +762,6 @@ fn host_tools_skip_store_trees_wire_managed_launchers_and_fail_closed_if_removed
     assert!(pnpm_stdout.contains("host-node "), "{pnpm_stdout}");
     assert!(pnpm_stdout.contains("bin/tool install"), "{pnpm_stdout}");
 
-    // Removing the host binary fails closed on activate() and check().
     fs::remove_file(&host_node).unwrap();
     assert!(matches!(
         f.store.activate(&root, &ensured.env),

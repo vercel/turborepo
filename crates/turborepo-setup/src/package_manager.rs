@@ -121,7 +121,6 @@ fn manager(family: Manager, source: &str) -> Result<Manager, Error> {
     }
 }
 
-// Reserve checksum-like prefixes; retain genuine metadata like shared.42.
 fn checksum_like(suffix: &str) -> bool {
     let algorithm = suffix.split_once('.').map_or(suffix, |(name, _)| name);
     ["sha", "shake", "md", "blake", "ripemd"].iter().any(|p| {
@@ -161,7 +160,6 @@ fn request(
     if version.len() > MAX_VERSION_FIELD_BYTES {
         return Err(bad("version request exceeds setup's byte limit".into()));
     }
-    // VersionRequest bounds the body; integrity has its own exact hex limit.
     if version.contains([':', '/', '\\']) {
         return Err(bad("URLs, paths and aliases are unsupported".into()));
     }
@@ -235,7 +233,6 @@ fn dev_request(value: &Value, source: &str) -> Result<Request, Error> {
         invalid(&pointer, message)
     };
     let entry = parse_entry(value).map_err(structural_error)?;
-    // Capabilities precede version types, which precede onFail and version grammar.
     let manager = manager(entry.family, &format!("{source}/name"))?;
     let version = entry.version().map_err(structural_error)?;
     let on_fail = match entry.on_fail.map(Value::as_str) {

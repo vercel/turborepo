@@ -73,8 +73,6 @@ impl UserStore {
             operation: "open",
             source,
         })?;
-        // Resolve the existing ancestor, so the containment check runs before
-        // anything is created. A dangling link is never a new component.
         let mut existing = path;
         let mut missing: Vec<OsString> = Vec::new();
         while fs::symlink_metadata(existing).is_err() {

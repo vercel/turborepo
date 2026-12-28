@@ -1,9 +1,5 @@
 use super::{resolution::*, tasks::*, *};
 
-// ---------------------------------------------------------------------------
-// Prune
-// ---------------------------------------------------------------------------
-
 /// Rewrite the workspace root manifest for a pruned repository.
 pub fn prune_root_manifest(
     contents: &str,

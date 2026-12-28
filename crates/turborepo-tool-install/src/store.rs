@@ -211,7 +211,6 @@ pub struct SetupSession<'s> {
     store: &'s UserStore,
     repo: PathBuf,
     reuse: Reuse,
-    // Verified reuse hashes each tree once per session.
     verified: RefCell<BTreeMap<String, bool>>,
 }
 
@@ -289,7 +288,6 @@ impl UserStore {
         for dir in ["tmp", "trees", "envs", "repos"] {
             directory(&self.root.join(dir))?;
         }
-        // Setup creates each Cargo home without its parents.
         create_directory(&self.cargo_homes(), owner_only_directory)?;
         self.move_cargo_home(&repo)?;
         Ok(SetupSession {
@@ -325,8 +323,6 @@ impl UserStore {
         let (selection, launcher) = self
             .env_seal(&dir, env)?
             .ok_or_else(|| Error::NotInstalled(format!("environment {env}")))?;
-        // A missing shim must fail closed, never fall through to a host tool
-        // later on PATH. Shims and seals only: O(exports), no tree contents.
         if !self.env_bin_matches(&selection, &dir.join("bin"), launcher.as_deref())? {
             return Err(Error::Damaged(format!("environment {env}")));
         }
@@ -636,7 +632,6 @@ impl UserStore {
                     let target = target.to_str().ok_or(Error::InvalidInventory)?;
                     Shim::Launcher(target.to_owned())
                 }
-                // A forwarder runs its `.cmd` by its tree path, so in place.
                 Export::File(path) | Export::InPlace { in_place: path } => {
                     Shim::Script(selection::windows_forwarder(
                         &crate::Launch {
@@ -655,8 +650,6 @@ impl UserStore {
         }
         #[cfg(not(windows))]
         {
-            // Relative to the store, so a store restored at another path
-            // keeps working.
             let tree = |id: &str| match selection.tree_key(id) {
                 Some(key) => format!("trees/{key}/root"),
                 None => format!("envs/{}/unselected/{id}", selection.key()),
@@ -761,8 +754,6 @@ impl SetupSession<'_> {
             }
         }
         let dir = self.store.env_dir(selection.key());
-        // Shims are checked every time, as activation checks them: a damaged
-        // env that run/exec reject must be one plain setup repairs.
         if !self.store.env_usable(selection, &dir)? {
             self.install_env(selection, &dir)?;
         }
@@ -781,7 +772,6 @@ impl SetupSession<'_> {
     ) -> Result<(), Error> {
         let id = TreeId::of(tool)?;
         let target = self.store.tree_dir(&id.key);
-        // Setup stages only what it found unusable.
         let replace = fs::symlink_metadata(&target).is_ok();
         let staged = staging(&self.store.tmp(), "tree-")?;
         let root = staged.path().join("root");
@@ -926,7 +916,6 @@ fn publish(
     }
     match fs::rename(staged.path(), target) {
         Ok(()) => {
-            // The renamed directory is no longer the TempDir's to remove.
             let _ = staged.keep();
             sync_directory(target.parent().ok_or(Error::UnsafePath)?)
         }
@@ -1059,7 +1048,6 @@ fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, E
                     source,
                 })?
         }
-        // Any program the seal vouches for, then exactly this trailer.
         Shim::Launcher(target) => {
             let file = fs::read(path).map_err(|source| crate::Error::Io {
                 operation: "check_shim",

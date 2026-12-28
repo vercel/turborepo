@@ -164,9 +164,6 @@ pub fn resolve(
     Ok(ToolResolution { tool, native })
 }
 
-// Provisioning accepts only this exact adapter-owned option shape, not opaque
-// options or guessed artifactVersion identities. Legacy empty options remain
-// accepted; newly resolved bundled ownership always carries an exact identity.
 pub(crate) fn valid_bundled_npm_option(options: &BTreeMap<String, Vec<String>>) -> bool {
     if options.is_empty() {
         return true;

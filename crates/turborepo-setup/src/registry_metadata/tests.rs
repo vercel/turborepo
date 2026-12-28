@@ -356,7 +356,6 @@ fn mirror_tarballs_are_accepted_only_for_their_mirror_and_never_recorded() {
     ] {
         assert_eq!(mirrored(base).unwrap_err(), InvalidTarball);
     }
-    // Canonical metadata stays valid through a mirror.
     let canonical = serde_json::to_vec(&document("pnpm", "10.0.0")).unwrap();
     let mirror = Some("https://mirror.example/npm");
     assert!(parse_release_from(&canonical, Manager::Pnpm, "10.0.0", None, mirror).is_ok());
