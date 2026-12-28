@@ -1,20 +1,16 @@
 #![allow(clippy::disallowed_methods)]
 
-/// Configuration for telemetry.
-///
-/// This module is responsible for reading and writing the telemetry
-/// configuration file.
-///
-/// NOTE: There is a port of this crate that is used to instrument node
-/// projects. Any changes made here should be reflected there as well.
-///
-/// https://github.com/vercel/turborepo/blob/main/packages/turbo-telemetry/src/config.ts
+//! Configuration for telemetry.
+//!
+//! This module is responsible for reading and writing the telemetry
+//! configuration file.
 use std::env;
 
 pub use config::{Config, ConfigError, File, FileFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::trace;
+use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::config_dir;
 use uuid::Uuid;
@@ -23,7 +19,11 @@ static DEBUG_ENV_VAR: &str = "TURBO_TELEMETRY_DEBUG";
 static DISABLED_ENV_VAR: &str = "TURBO_TELEMETRY_DISABLED";
 static DO_NOT_TRACK_ENV_VAR: &str = "DO_NOT_TRACK";
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/turbo-telemetry/src/generated/telemetry-config.ts"
+)]
 pub struct TelemetryConfigContents {
     telemetry_enabled: bool,
     telemetry_id: String,
