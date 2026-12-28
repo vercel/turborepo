@@ -2549,6 +2549,57 @@ mod test {
         );
     }
 
+    #[test]
+    fn scoped_package_with_node_modules_suffix_in_scope_resolves() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"dependencies": {"@acme-node_modules/utils": "1.0.0"}},
+                "node_modules/@acme-node_modules/utils": {"version": "1.0.0"},
+                "packages/app": {"dependencies": {"@acme-node_modules/utils": "1.0.0"}},
+                "packages/app/node_modules/@acme-node_modules/utils": {"version": "2.0.0"}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let root = lockfile.all_dependencies("").unwrap().unwrap();
+        assert_eq!(
+            root.get("node_modules/@acme-node_modules/utils")
+                .map(String::as_str),
+            Some("1.0.0")
+        );
+        let app = lockfile.all_dependencies("packages/app").unwrap().unwrap();
+        assert_eq!(
+            app.get("packages/app/node_modules/@acme-node_modules/utils")
+                .map(String::as_str),
+            Some("2.0.0")
+        );
+
+        let view = crate::view(&lockfile).unwrap();
+        let root = view
+            .importers()
+            .iter()
+            .find(|importer| importer.path == ".")
+            .unwrap();
+        assert_eq!(root.dependencies.len(), 1);
+        assert_eq!(
+            root.dependencies[0].target,
+            crate::diff::ViewTarget::Package("node_modules/@acme-node_modules/utils".into())
+        );
+        let app = view
+            .importers()
+            .iter()
+            .find(|importer| importer.path == "packages/app")
+            .unwrap();
+        assert_eq!(app.dependencies.len(), 1);
+        assert_eq!(
+            app.dependencies[0].target,
+            crate::diff::ViewTarget::Package(
+                "packages/app/node_modules/@acme-node_modules/utils".into()
+            )
+        );
+    }
+
     // Regression test for security finding 512.
     #[test]
     fn install_path_beyond_depth_limit_is_rejected() {
