@@ -146,6 +146,14 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
       ...options()
     },
     {
+      code: "const { TASK_ENV_KEY } = process.env ?? {};",
+      ...options()
+    },
+    {
+      code: "const value = process.env[`TASK_ENV_KEY`];",
+      ...options()
+    },
+    {
       code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log(process.env[x]); }",
       ...options()
     },
@@ -172,6 +180,19 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     },
     {
       code: "let { X } = process.env;",
+      ...options(),
+      errors: [{ message: "X is not listed as a dependency in turbo.json" }]
+    },
+    {
+      code: "const { X, Y } = process.env ?? {};",
+      ...options(),
+      errors: [
+        { message: "X is not listed as a dependency in turbo.json" },
+        { message: "Y is not listed as a dependency in turbo.json" }
+      ]
+    },
+    {
+      code: "const value = process.env[`X`];",
       ...options(),
       errors: [{ message: "X is not listed as a dependency in turbo.json" }]
     },

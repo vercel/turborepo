@@ -146,6 +146,14 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
       ...options()
     },
     {
+      code: "const { TASK_ENV_KEY } = import.meta.env ?? {};",
+      ...options()
+    },
+    {
+      code: "const value = import.meta.env[`TASK_ENV_KEY`];",
+      ...options()
+    },
+    {
       code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log(import.meta.env[x]); }",
       ...options()
     },
@@ -162,6 +170,19 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
   invalid: [
     {
       code: "let { X } = import.meta.env;",
+      ...options(),
+      errors: [{ message: "X is not listed as a dependency in turbo.json" }]
+    },
+    {
+      code: "const { X, Y } = import.meta.env ?? {};",
+      ...options(),
+      errors: [
+        { message: "X is not listed as a dependency in turbo.json" },
+        { message: "Y is not listed as a dependency in turbo.json" }
+      ]
+    },
+    {
+      code: "const value = import.meta.env[`X`];",
       ...options(),
       errors: [{ message: "X is not listed as a dependency in turbo.json" }]
     },
