@@ -34,12 +34,15 @@ fn analyze(src: &str) -> Option<Source<'_>> {
             docs.push((next, comment));
         }
     });
-    if !issues.is_empty() || !balanced(&tokens) || sensitive(bytes, &tokens) {
+    if !issues.is_empty() || !balanced(&tokens) {
         return None;
     }
     let mates = BRACKETS
         .mates(tokens.len(), |i| tokens[i].kind)
         .unwrap_or_else(|| vec![None; tokens.len()]);
+    if sensitive(bytes, &tokens, &mates) {
+        return None;
+    }
     // Rustdoc joins attributes across comments and other attributes. Avoid
     // guessing which item a derive, proc macro or code block belongs to.
     if !docs.is_empty()
@@ -128,39 +131,62 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
     matches!(tok.kind, TokKind::Ident | TokKind::RawIdent).then(|| tok.bytes(src))
 }
 
-fn sensitive(src: &[u8], t: &[Tok]) -> bool {
+fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
-    t.iter().enumerate().any(|(i, token)| {
+    let mut i = 0;
+    let mut skip = 0usize;
+    while i < t.len() {
+        if i < skip {
+            i += 1;
+            continue;
+        }
+        let token = t[i];
+        if token.is_punct(b'#') {
+            let inner = t.get(i + 1).is_some_and(|x| x.is_punct(b'!'));
+            let open = i + 1 + usize::from(inner);
+            if t.get(open).is_some_and(|x| x.is_punct(b'[')) {
+                let close = close_within(mates, open, t.len(), t.len().saturating_sub(1));
+                if attr_visible(src, t, open + 1, close, mates) {
+                    return true;
+                }
+                skip = skip.max(close + 1);
+                i += 1;
+                continue;
+            }
+        }
         let name = word(i);
         if name == Some(b"track_caller") {
             return true;
         }
-        if token.is_punct(b'!') {
-            return matches!(
+        if token.is_punct(b'!')
+            && i > 0
+            && word(i - 1).is_some()
+            && matches!(
                 t.get(i + 1).map(|next| next.kind),
                 Some(TokKind::Punct(b'(' | b'[' | b'{'))
-            );
+            )
+        {
+            return true;
         }
         if token.is_punct(b'(') {
             let prev_word = i.checked_sub(1).and_then(word);
-            if prev_word.is_some_and(|word| {
-                word == b"derive"
-                    || std::str::from_utf8(word).is_ok_and(|word| has_word(BUILTINS, word))
-            }) {
-                return false;
-            }
             let fn_definition = prev_word.is_some() && i >= 2 && word(i - 2) == Some(b"fn");
             if fn_definition {
-                return false;
+                i += 1;
+                continue;
             }
             let previous = i.checked_sub(1).and_then(|j| t.get(j));
-            return prev_word.is_some()
+            if prev_word.is_some()
                 || previous.is_some_and(|prev| {
                     prev.is_punct(b')') || prev.is_punct(b']') || prev.is_punct(b'>')
-                });
+                })
+            {
+                return true;
+            }
         }
-        false
-    })
+        i += 1;
+    }
+    false
 }
 
 fn close_within(mates: &Matches, open: usize, limit: usize, fallback: usize) -> usize {
@@ -204,13 +230,11 @@ const BUILTINS: &str = concat!(
     "crate_type windows_subsystem target_feature automatically_derived coverage naked optimize ",
     "start lang unsafe",
 );
-const DERIVES: &str = "Clone Copy Debug Default Eq Hash Ord PartialEq PartialOrd std core alloc";
-
 fn has_word(s: &str, w: &str) -> bool {
     s.split_whitespace().any(|x| x == w)
 }
 
-fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, mates: &Matches) -> bool {
+fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, _mates: &Matches) -> bool {
     let mut i = start;
     if t.get(i).is_some_and(|x| x.is_punct(b':')) {
         i += 2;
@@ -225,17 +249,7 @@ fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, mates: &Matches
     if matches!(n, "clippy" | "rustfmt" | "diagnostic" | "rustdoc") {
         return false;
     }
-    if n == "derive" {
-        if !t.get(i + 1).is_some_and(|x| x.is_punct(b'(')) {
-            return false;
-        }
-        let close = close_within(mates, i + 1, end, end);
-        return (i + 2..close).any(|k| {
-            matches!(t[k].kind, TokKind::Ident | TokKind::RawIdent)
-                && !has_word(DERIVES, std::str::from_utf8(t[k].bytes(src)).unwrap_or(""))
-        });
-    }
-    if n == "cfg_attr" {
+    if matches!(n, "derive" | "cfg_attr" | "track_caller") {
         return true;
     }
     !(has_word(BUILTINS, n) || n.starts_with("rustc_"))
@@ -330,7 +344,7 @@ mod tests {
             "#[my_attr]\n/// old\nfn f() {}\n",
             "#[my_attr]\n/// new\nfn f() {}\n"
         ));
-        assert!(runtime_equivalent(
+        assert!(!runtime_equivalent(
             "#[derive(Debug)]\n/// old\nstruct S;\n",
             "#[derive(Debug)]\n/// new\nstruct S;\n"
         ));
