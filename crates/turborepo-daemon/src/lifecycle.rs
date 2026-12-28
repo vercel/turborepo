@@ -2,7 +2,6 @@ use std::{future::Future, path::PathBuf, time::Duration};
 
 use pidlock::PidlockError::AlreadyOwned;
 use serde::Serialize;
-use time::{OffsetDateTime, format_description};
 use tracing::{trace, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use which::which;
@@ -93,7 +92,7 @@ pub async fn run_lifecycle_command(
             let paths = client.paths();
             Ok(DaemonLifecycleOutput::Status(Some(DaemonStatus {
                 uptime_ms: status.uptime_msec,
-                log_file: daemon_log_filename(&status.log_file)?,
+                log_file: daemon_log_filename(&status.log_file),
                 pid_file: paths.pid_file.clone(),
                 sock_file: paths.sock_file.clone(),
             })))
@@ -234,19 +233,33 @@ where
     Ok(())
 }
 
-#[allow(clippy::result_large_err)]
-pub fn daemon_log_filename(base_filename: &str) -> Result<String, time::Error> {
-    let now = OffsetDateTime::now_utc();
-    let format = format_description::parse("[year]-[month]-[day]")?;
-    let date = now.format(&format)?;
-    Ok(format!("{base_filename}.{date}"))
+pub fn daemon_log_filename(base_filename: &str) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let (year, month, day) = utc_date(seconds);
+    format!("{base_filename}.{year:04}-{month:02}-{day:02}")
+}
+
+fn utc_date(seconds: u64) -> (u64, u64, u64) {
+    let days = seconds / 86_400;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
 }
 
 #[allow(clippy::result_large_err)]
 async fn get_log_file_from_daemon(connector: DaemonConnector) -> Result<PathBuf, DaemonError> {
     let mut client = connector.connect().await?;
     let status = client.status().await?;
-    Ok(PathBuf::from(daemon_log_filename(&status.log_file)?))
+    Ok(PathBuf::from(daemon_log_filename(&status.log_file)))
 }
 
 #[allow(clippy::result_large_err)]
@@ -279,6 +292,12 @@ fn clean_daemon_logs(log_folder: &AbsoluteSystemPath) -> Result<(), DaemonError>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn utc_date_formats_dates() {
+        assert_eq!(super::utc_date(0), (1970, 1, 1));
+        assert_eq!(super::utc_date(1_704_067_200), (2024, 1, 1));
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn latest_log_file_from_dir_returns_non_utf8_path() {

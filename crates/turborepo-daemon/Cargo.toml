@@ -20,7 +20,6 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
-time = { version = "0.3.20", features = ["formatting"] }
 tokio = { workspace = true, features = ["full", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["compat"] }

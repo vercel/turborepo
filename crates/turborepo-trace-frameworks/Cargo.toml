@@ -49,10 +49,16 @@ turborepo-trace-lang-js = { workspace = true }
 turborepo-trace-lang-rust = { workspace = true, optional = true }
 turborepo-trace-lockfile = { workspace = true }
 # The automaton of a test pattern: whether it can tell two roots apart (`location`).
-regex-automata = "0.4"
+regex-automata = { version = "0.4", default-features = false, features = [
+  "std",
+  "syntax",
+  "dfa-build",
+  "dfa-search",
+  "hybrid",
+] }
 # JS regexes with lookaround or backreferences (patterns in runner configs), which `regex`
 # leaves out.
-fancy-regex = "0.20"
+fancy-regex = { version = "0.20", default-features = false, features = ["std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
