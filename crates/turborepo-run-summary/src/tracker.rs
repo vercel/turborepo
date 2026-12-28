@@ -13,7 +13,6 @@ use std::{
 use chrono::{DateTime, Local};
 use itertools::Itertools;
 use serde::Serialize;
-use svix_ksuid::{Ksuid, KsuidLike};
 use tabwriter::TabWriter;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
@@ -28,6 +27,7 @@ use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
 use crate::{
     GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,
     execution::{ExecutionSummary, SummaryState, TaskState},
+    ksuid::Ksuid,
     observability::Handle as ObservabilityHandle,
     task::{SinglePackageTaskSummary, TaskSummary},
     task_factory::TaskSummaryFactory,
@@ -383,7 +383,7 @@ impl RunTracker {
         );
 
         Ok(RunSummary {
-            id: Ksuid::new(None, None),
+            id: Ksuid::generate(),
             version: RUN_SUMMARY_SCHEMA_VERSION.to_string(),
             turbo_version: self.version,
             packages: packages.iter().sorted().collect(),
@@ -1322,7 +1322,7 @@ mod tests {
 
     fn single_package_summary(package: &PackageName) -> RunSummary<'_> {
         RunSummary {
-            id: Ksuid::new(None, None),
+            id: Ksuid::generate(),
             version: RUN_SUMMARY_SCHEMA_VERSION.to_string(),
             turbo_version: "2.0.0",
             monorepo: false,
@@ -1524,7 +1524,7 @@ mod tests {
         )])));
         let package = PackageName::from("pkg");
         let mut summary = single_package_summary(&package);
-        summary.id = Ksuid::new(None, None);
+        summary.id = Ksuid::generate();
         let start = Local::now();
         let end = start + chrono::Duration::milliseconds(1500);
         summary.execution = Some(ExecutionSummary::new(

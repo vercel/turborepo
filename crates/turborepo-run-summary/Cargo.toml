@@ -10,10 +10,10 @@ concept = "The record of a run: tracked while tasks execute, then printed, saved
 [dependencies]
 chrono = { workspace = true }
 itertools = { workspace = true }
+rand = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
-svix-ksuid = { version = "0.7.0", features = ["serde"] }
 tabwriter = "1.3.0"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt"] }

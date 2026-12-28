@@ -10,7 +10,7 @@ use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher
 use turborepo_signals::Interrupts;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_tracing::TurboSubscriber;
+use turborepo_tracing::{DailyFileAppender, TurboSubscriber};
 
 use super::ConfigCtx;
 use crate::cli::{CliCommand, DaemonCommand, Error as CliError};
@@ -200,12 +200,14 @@ pub(crate) async fn daemon_server(
     let paths = Paths::from_repo_root(&base.repo_root)?;
 
     tracing::trace!("logging to file: {:?}", paths.log_file);
-    if let Err(e) = logging.set_daemon_logger(tracing_appender::rolling::daily(
-        &paths.log_folder,
-        &paths.log_file,
-    )) {
-        // error here is not fatal, just log it
-        tracing::error!("failed to set file logger: {}", e);
+    match DailyFileAppender::new(&paths.log_file) {
+        Ok(appender) => {
+            if let Err(e) = logging.set_daemon_logger(appender) {
+                // error here is not fatal, just log it
+                tracing::error!("failed to set file logger: {}", e);
+            }
+        }
+        Err(e) => tracing::error!("failed to set file logger: {}", e),
     }
 
     let timeout = go_parse_duration::parse_duration(idle_time)

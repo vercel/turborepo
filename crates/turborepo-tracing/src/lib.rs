@@ -14,7 +14,6 @@ use owo_colors::{
     colors::{Black, Default, Red, Yellow},
 };
 use tracing::{Event, Level, Subscriber, field::Visit, metadata::LevelFilter, trace};
-use tracing_appender::{non_blocking::NonBlocking, rolling::RollingFileAppender};
 pub use tracing_subscriber::reload::Error;
 use tracing_subscriber::{
     Layer, Registry,
@@ -31,7 +30,10 @@ use tracing_subscriber::{
 use turborepo_style::ColorConfig;
 
 mod chrome;
+mod log_file;
 use chrome::{ChromeGuard, ChromeLayer};
+pub use log_file::DailyFileAppender;
+use log_file::{NonBlockingWriter, WorkerGuard, non_blocking};
 
 // a lot of types to make sure we record the right relationships
 
@@ -180,7 +182,8 @@ type StdErrLogLayered = layer::Layered<StdErrLogFiltered, Registry>;
 
 /// A logger that spits lines into a file, using the standard formatter.
 /// It is applied on top of the `StdErrLogLayered` layer.
-type DaemonLog = fmt::Layer<StdErrLogLayered, DefaultFields, fmt::format::Format, NonBlocking>;
+type DaemonLog =
+    fmt::Layer<StdErrLogLayered, DefaultFields, fmt::format::Format, NonBlockingWriter>;
 /// This layer can be reloaded. `None` means the layer is disabled.
 type DaemonReload = reload::Layer<Option<DaemonLog>, StdErrLogLayered>;
 /// The daemon log's `Targets` filter is itself reloadable. It starts as `off`
@@ -273,7 +276,7 @@ pub struct TurboSubscriber {
 
     /// The non-blocking file logger only continues to log while this guard is
     /// held. We keep it here so that it doesn't get dropped.
-    daemon_guard: Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>,
+    daemon_guard: Mutex<Option<WorkerGuard>>,
 
     chrome_update: Handle<Option<ChromeLog>, DaemonLogLayered>,
     chrome_guard: Mutex<Option<ChromeGuard>>,
@@ -403,8 +406,8 @@ impl TurboSubscriber {
     ///
     /// Daemon logging uses the standard tracing formatter.
     #[tracing::instrument(skip(self, appender))]
-    pub fn set_daemon_logger(&self, appender: RollingFileAppender) -> Result<(), Error> {
-        let (file_writer, guard) = tracing_appender::non_blocking(appender);
+    pub fn set_daemon_logger(&self, appender: DailyFileAppender) -> Result<(), Error> {
+        let (file_writer, guard) = non_blocking(appender);
         trace!("created non-blocking file writer");
 
         let layer: DaemonLog = tracing_subscriber::fmt::layer()

@@ -94,7 +94,15 @@ async fn execute_daemon_command(args: DaemonCli) -> Result<(), turborepo_daemon:
                 .map_err(|_| turborepo_daemon::DaemonError::InvalidTimeout(idle_time.clone()))?;
             let timeout = Duration::from_nanos(timeout as u64);
             let paths = Paths::from_repo_root(&repo_root)?;
-            let appender = tracing_appender::rolling::daily(&paths.log_folder, &paths.log_file);
+            let appender = match turborepo_tracing::DailyFileAppender::new(&paths.log_file) {
+                Ok(appender) => appender,
+                Err(error) => {
+                    turborepo_stdio::stderrln!("failed to create daemon log: {error}");
+                    return Err(turborepo_daemon::DaemonError::Unavailable(
+                        error.to_string(),
+                    ));
+                }
+            };
             let level = match verbosity {
                 0 | 1 => tracing::level_filters::LevelFilter::INFO,
                 2 => tracing::level_filters::LevelFilter::DEBUG,

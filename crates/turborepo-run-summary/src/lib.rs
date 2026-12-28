@@ -7,6 +7,7 @@
 mod duration;
 mod execution;
 mod global_hash;
+mod ksuid;
 pub mod observability;
 mod scm;
 mod summary_config;
