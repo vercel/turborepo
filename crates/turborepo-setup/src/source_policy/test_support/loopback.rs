@@ -1,6 +1,6 @@
 //! Literal-loopback, owned-lifetime HTTP fixture. No proxies, environment,
 //! production endpoint override, or background process survives the fixture.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used)] // Failures in this explicit fixture seam fail the test.
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
@@ -72,6 +72,8 @@ impl LoopbackServer {
                 socket
                     .set_write_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
+                // Setup cancels sibling downloads when one fails, so a client
+                // may hang up before sending or while reading its response.
                 let hung_up = |e: &std::io::Error| {
                     matches!(
                         e.kind(),

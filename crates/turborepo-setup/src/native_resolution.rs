@@ -210,6 +210,9 @@ async fn uv_and_python(
                     ));
                 }
                 None => {
+                    // Verified scratch copy, dropped after listing; never
+                    // activated. Its archive is retained so provisioning does
+                    // not download it again.
                     let prepared = plan.download_retained(sources.uv).await?;
                     python_resolution::list(&prepared.binary())?
                 }

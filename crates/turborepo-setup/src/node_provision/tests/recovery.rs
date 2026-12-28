@@ -222,6 +222,8 @@ async fn a_missing_tree_restages_and_failed_staging_never_publishes_partial_stat
     );
     assert!(ready.store.tree(&desired[0]).unwrap().is_none());
     assert_nothing_staged(&ready.store);
+    // Staging moved the extracted tree, so the spent preparation cannot stage
+    // an empty one.
     assert!(
         ready
             .store

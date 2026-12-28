@@ -37,6 +37,7 @@
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalPythonWorkspaces`.
 #![allow(clippy::disallowed_macros)]
+// uv resolution and contributor APIs return shared structured errors.
 #![allow(clippy::result_large_err)]
 #![allow(clippy::disallowed_methods)]
 
@@ -112,14 +113,20 @@ pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("python");
 /// Variables needed for task-I/O derivation or strict-mode execution whose raw
 /// values are represented semantically elsewhere rather than in the task hash.
 pub(crate) const PROJECTED_ONLY_ENV_VARS: &[&str] = &[
+    // Config roots locate uv configuration. Frozen verification tasks classify
+    // its fields, while builds conservatively disable implicit caching.
     "APPDATA",
     "HOME",
     "XDG_CONFIG_HOME",
+    // Interpreter policy and selectors are represented by the exact resolved
+    // Python executable, version, and host compatibility identity.
     "UV_MANAGED_PYTHON",
     "UV_NO_MANAGED_PYTHON",
     "UV_PYTHON",
     "UV_PYTHON_DOWNLOADS",
     "UV_PYTHON_PREFERENCE",
+    // Frozen resolution is represented by the lockfile closure. Keep download
+    // policy available to uv without hashing URLs that may embed credentials.
     "UV_DEFAULT_INDEX",
     "UV_EXCLUDE_NEWER",
     "UV_INDEX",

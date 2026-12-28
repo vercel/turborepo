@@ -299,6 +299,7 @@ fn malformed_manifests_never_fall_back_to_version_files() -> TestResult {
         assert!(root.error()?.contains("package.json"), "{json}");
     }
     root.put("package.json", "{}")?;
+    // Newlines are AND whitespace, not an excuse to discard another request.
     root.put(".node-version", "24\n22")?;
     root.conflict()?;
     for input in [

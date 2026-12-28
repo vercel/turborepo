@@ -286,6 +286,7 @@ impl UvPlan {
         let sha256 = self.artifact.sha256_or(Error::InvalidLock)?;
         let expected = || ExpectedSha256::from_hex(sha256);
         let retained = transport.retained.lock().ok().and_then(|mut r| r.take());
+        // Bytes kept for another selection fail verification and are dropped.
         if let Some(bytes) = retained
             && let Ok(verified) = VerifiedArtifact::verify_bytes(bytes, expected()?)
         {
@@ -332,6 +333,8 @@ impl UvPlan {
         Ok(PreparedUv {
             tree,
             tool: self.tool.clone(),
+            // Archive bytes retained from resolution were still transferred
+            // during this setup run.
             downloaded_bytes: bytes.as_bytes().len() as u64,
             windows: self.windows,
             entrypoints: self.artifact.executables.clone(),

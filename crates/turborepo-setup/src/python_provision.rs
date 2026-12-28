@@ -138,6 +138,7 @@ impl PythonPlan {
             .ok_or(Error::InvalidLock)?;
         let minor = format!("{}.{}", version.major, version.minor);
         let (executables, interpreter, stdlib, launch_directory) = if windows {
+            // Launcher semantics are part of reuse identity, as for uv.
             let launch = format!(
                 ".launch-{}",
                 &hex::encode(Sha256::digest(WINDOWS_LAUNCHER))[..16]
@@ -173,6 +174,7 @@ impl PythonPlan {
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
                 executables,
+                // Activation only: Python's own exports need none of them.
                 vars: crate::uv_provision::interpreter_vars(Some(key.clone())),
                 staging,
             },

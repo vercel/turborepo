@@ -57,6 +57,8 @@ pub enum Error {
 
 pub struct RustupTransport {
     client: DownloadClient,
+    // Mirror and test transports change only the origin; lock provenance
+    // remains official.
     origin: String,
     /// Fixture-only stand-in runner and its leading arguments.
     #[cfg(any(test, feature = "test-support"))]
@@ -230,6 +232,7 @@ impl RustupPlan {
                 version: version.to_string(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
+                // The one binary, written at its executable path.
                 staging: Staging::new("rustup", STAGING_REVISION, &executables)?,
                 executables: Export::files(&executables),
                 vars: BTreeMap::new(),
@@ -361,6 +364,7 @@ impl PreparedRustup {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+        // Store flushes the complete staged tree before publication.
         io::Write::write_all(
             &mut options
                 .open(path)

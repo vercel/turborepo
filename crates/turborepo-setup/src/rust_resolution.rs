@@ -83,6 +83,7 @@ pub async fn resolve_request(
         };
         let locked = previous.and_then(|tools| tools.get(id));
         if !request.version_ids().contains(id) {
+            // Reconcile requires these bytes unchanged; absence is its drift.
             tools.extend(locked.map(|tool| (id.to_owned(), tool.clone())));
             continue;
         }

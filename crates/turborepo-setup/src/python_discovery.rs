@@ -71,6 +71,7 @@ impl PythonRequirement {
                 }
                 (None, request.to_owned())
             } else {
+                // Do not echo parser diagnostics; they can quote unrelated values.
                 let table: toml::Table =
                     text.parse().map_err(|_| invalid("expected valid TOML"))?;
                 let project = match table.get("project") {
@@ -188,6 +189,7 @@ fn parse(request: &str) -> Option<Specifiers> {
             Specifiers::parse(&format!("=={version}.*")).ok()
         }
         Some(_) => None,
+        // Ranges are not combined with an implementation prefix.
         None if version == request => Specifiers::parse(request).ok(),
         None => None,
     }

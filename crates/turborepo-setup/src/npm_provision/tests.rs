@@ -136,6 +136,8 @@ fn plans(value: &Value, pin: Option<&CorepackIntegrity>) -> (NodePlan, NpmPlan) 
     let npm = NpmPlan::from_lock(&lock, TARGET, &node, pin).unwrap();
     (node, npm)
 }
+// Deliberately a fake interpreter: these tests qualify binding/argv/resources,
+// not real Node/npm runtime compatibility. No ambient Node prerequisite.
 fn node_stage(_: &Tool, path: &Path) -> Result<(), turborepo_tool_install::Error> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir(path.join("bin")).map_err(|source| turborepo_tool_install::Error::Io {
@@ -273,6 +275,8 @@ async fn fresh_cohort_resources_bound_launchers_reuse_and_repair() {
             .is_none()
     );
     assert_eq!(registry.requests.lock().unwrap().len(), 2);
+    // Setup trusts the seals it wrote: `--check` finds damage and `--force`
+    // restages only the damaged tree.
     store.reconcile(&desired, node_stage).unwrap();
     crate::source_policy::test_support::damage(
         &root.join("node_modules/resource/data.json"),
@@ -406,6 +410,7 @@ async fn authored_constraints_and_node_identity_prevent_unverified_reuse() {
     changed["tools"]["node"]["installation"]["artifacts"]["macos-arm64"]["distribution"]
         ["sha256"] = json!("22".repeat(32));
     let (_, new_npm) = plans(&changed, None);
+    // npm's tree and identity never depend on Node; only the plan binds it.
     assert_eq!(npm.inventory_tool(), new_npm.inventory_tool());
     assert!(matches!(
         NpmPlan::from_lock(&lock(&changed), TARGET, &node, None),
@@ -502,6 +507,8 @@ fn lock_ownership_mappings_and_unqualified_targets_fail_closed() {
     collision["tools"]["node"]["options"] = json!({"bundled-npm":["11.0.0"]});
     collision["tools"]["node"]["installation"]["artifacts"]["macos-arm64"]["distribution"]
         ["executables"] = json!({"node":"bin/node","npm":"bin/npm","npx":"bin/npx"});
+    // Even an equal pin cannot invent duplicate ownership. TURBO-6326 owns
+    // the bundled alternative; this independent registry plan never selects it.
     assert!(Lock::parse(&serde_json::to_vec(&collision).unwrap()).is_err());
     let mut unsafe_path = value.clone();
     *unsafe_path

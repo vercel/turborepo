@@ -1,6 +1,8 @@
 use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+// Every filesystem input is owned; never inspect or mutate host
+// home/env/system.
 struct Fixture {
     directory: tempfile::TempDir,
     boundary: PathBuf,
@@ -44,6 +46,7 @@ impl Fixture {
 
 #[test]
 fn public_inspection_requires_only_an_invocation() {
+    // Check the public signature without scanning the contributor's ancestors.
     let _: fn(&Path) -> Result<ToolDownloadPolicy, Error> = ToolDownloadPolicy::inspect;
 }
 
@@ -78,6 +81,7 @@ fn ambient_files_are_ignored_even_when_empty_invalid_or_nonfiles() -> TestResult
         assert!(fixture.check().is_ok(), "{}", path.display());
         fs::remove_dir(&path)?;
     }
+    // Ambient registry configuration cannot override or invalidate applied mirrors.
     fs::write(
         fixture.root.join("turbo.json"),
         r#"{"setup":{"mirrors":{"npmRegistry":"https://mirror.invalid/npm"}}}"#,
@@ -110,6 +114,7 @@ fn ambient_symlinks_and_unreadable_files_are_ignored() -> TestResult {
         assert!(result.is_ok());
         fs::remove_file(path)?;
     }
+    // Even intermediate ambient directory links must not trigger inspection.
     fs::remove_dir_all(fixture.boundary.join("home"))?;
     symlink(outside.path(), fixture.boundary.join("home"))?;
     assert!(fixture.check().is_ok());
@@ -128,6 +133,7 @@ fn root_json_and_jsonc_applied_policy_shapes_pass() -> TestResult {
             r#"{"setup":{"python":{"dependencies":"skip"},"go":{"tools":"managed"}}}"#,
             r#"{"setup":{"additionalTools":{},"tools":"skip"}}"#,
             r#"{"setup":{"additionalTools":{}}}"#,
+            // Preserve applied_policy's shape validation, not value validation.
             r#"{"setup":{"tools":"future-value","additionalTools":null}}"#,
             r#"{"setup":{"mirrors":{}}}"#,
             r#"{"setup":{"registries":[{"name":"acme","path":"tools/registry.yaml"},"aqua"]}}"#,
@@ -164,6 +170,7 @@ fn unsupported_root_policy_shapes_are_configured_without_echoing_secrets() -> Te
             r#"{"setup":{"mirrors":{"node":{"url":"private-secret"}}}}"#,
             r#"{"setup":{"dependencyInstallOrder":"private-secret"}}"#,
             r#"{"setup":{"dependencyInstallOrder":[{"url":"private-secret"}]}}"#,
+            // An applied duplicate does not hide an unapplied setup property.
             r#"{"setup":{"tools":"skip"},"setup":{"registry":"private-secret"}}"#,
         ] {
             fs::write(&path, contents)?;
@@ -196,6 +203,7 @@ fn invalid_nonobject_oversized_and_nonfile_root_configs_fail_inspection() -> Tes
             b"true".to_vec(),
             b"42".to_vec(),
             b"\xffprivate-secret".to_vec(),
+            // A valid object beyond the read limit must not pass.
             format!("{{\"private-secret\":\"{}\"}}", "x".repeat(1_048_576)).into_bytes(),
         ] {
             fs::write(&path, contents)?;
@@ -272,6 +280,7 @@ fn every_ancestor_and_both_root_config_names_are_checked() -> TestResult {
         fixture.check().err(),
         Some(Error::Configured(ConfigOwner::RootPolicy))
     );
+    // The boundary itself is a valid invocation and terminates the scan.
     assert!(inspect_inputs(&fixture.boundary, Some(&fixture.boundary)).is_ok());
     assert!(fixture.directory.path().exists());
     Ok(())
@@ -285,6 +294,7 @@ fn owned_boundary_stops_before_configs_in_its_parent() -> TestResult {
         fs::write(fixture.boundary.join(name), r#"{"setup":{}}"#)?;
     }
     assert!(inspect_inputs(&fixture.root, Some(&boundary)).is_ok());
+    // Moving the boundary outward includes those same files.
     assert_eq!(
         fixture.check().err(),
         Some(Error::Configured(ConfigOwner::RootPolicy))

@@ -4,10 +4,11 @@ use super::*;
 use crate::git::fake_repository;
 
 #[cfg(unix)]
+mod inherited_lock;
+// Test-only owned child coordination; no production fork registration.
+#[cfg(unix)]
 #[path = "inherited_child.rs"]
 mod inherited_child;
-#[cfg(unix)]
-mod inherited_lock;
 
 fn repository() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -38,6 +39,8 @@ fn ignored_storage_keeps_root_clean_and_recovers_only_owned_stage() {
     storage.replace(b"complete lock\n").unwrap();
     assert_eq!(storage.read_lock().unwrap().unwrap(), b"complete lock\n");
     let writer = fs::metadata(state(root.path(), WRITER)).unwrap();
+    // Model a process dying after its stage was created; it cannot be promoted
+    // or reclaimed by another writer until this guard is released.
     fs::write(state(root.path(), STAGED), "partial crash bytes").unwrap();
     fs::write(state(root.path(), "unowned"), "retain").unwrap();
     drop(storage);

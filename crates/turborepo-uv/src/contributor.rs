@@ -1,5 +1,9 @@
 use super::{discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
 
+// ---------------------------------------------------------------------------
+// The contributor
+// ---------------------------------------------------------------------------
+
 /// The uv repository contributor. Registered during graph construction when
 /// `futureFlags.experimentalPythonWorkspaces` is enabled.
 pub struct UvContributor {
@@ -43,6 +47,8 @@ pub(super) fn package_scope_inventory(
     if workspace.packages.is_empty() {
         return Ok(None);
     }
+    // Mirrors full discovery: a workspace with members must be named so the
+    // aggregate scope has an identity.
     let aggregate = workspace.name.ok_or(Error::MissingWorkspaceName)?;
     let members = workspace
         .packages
@@ -293,6 +299,10 @@ impl RepositoryContributor for UvContributor {
         turborepo_repository::toolchain::Error,
     > {
         {
+            // Try uv's authoritative view first. Manifest discovery is a
+            // fallback, not a prerequisite: differences between uv's workspace
+            // semantics and our conservative parser must not reject a workspace
+            // whose metadata resolved successfully.
             let exact = (|| {
                 let metadata = workspace_metadata(&self.repo_root, &self.probe_env)?;
                 let workspace = discover_workspace_from_metadata(&self.repo_root, &metadata)?;
@@ -306,11 +316,16 @@ impl RepositoryContributor for UvContributor {
                 Err(error) => {
                     let can_prune_without_metadata = matches!(&error, Error::MetadataSpawn(source) if source.kind() == io::ErrorKind::NotFound);
                     let message = error.to_string();
+                    // Warn before manifest discovery so that, if the fallback
+                    // fails too, the user still learns why exact discovery
+                    // was skipped.
                     tracing::warn!(
                         "Unable to resolve uv.lock; using conservative Python task hashing. Run \
                          `uv lock` and commit uv.lock to restore dependency-aware caching: {}",
                         message
                     );
+                    // The fallback fails closed on local path sources it
+                    // cannot hash, exactly as exact discovery would.
                     let manifest_workspace = (|| {
                         let workspace = discover_workspace_from_manifests(&self.repo_root, true)?;
                         reject_unsupported_local_sources(&self.repo_root, &workspace)?;
@@ -375,6 +390,11 @@ pub(super) fn assemble_uv_contribution(
         return Ok(DiscoveredPackages::new(Vec::new(), workspace_roots));
     }
 
+    // Using Turborepo with Python requires naming the workspace: the
+    // synthetic workspace package is a real package (task keys,
+    // filters), and every package must have a name. Only enforced
+    // when there are members to host — a memberless manifest doesn't
+    // demand a name for nothing.
     let workspace_name = workspace
         .name
         .ok_or_else(|| toolchain::Error::Failed(Box::new(Error::MissingWorkspaceName)))?;
@@ -409,6 +429,13 @@ pub(super) fn assemble_uv_contribution(
     )
     .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
 
+    // Each package contributes its already-classified native
+    // internal relationships directly. External dependencies (locked
+    // registry/git/URL distributions) participate in each package
+    // task's hash through the same external-dependency mechanism JS
+    // packages use, scoped to the package's transitive closure — a
+    // dependency bump only invalidates packages that actually depend
+    // on it.
     let mut closure_members: Vec<String> = packages
         .iter()
         .map(|package| package.name.clone())
@@ -436,6 +463,8 @@ pub(super) fn assemble_uv_contribution(
         .map(|identity| identity.packages.as_slice())
         .unwrap_or_default();
 
+    // The workspace-scoped closure covers every member plus the root
+    // project's own dependencies (when the root is a package).
     let workspace_externals: HashSet<turborepo_lockfiles::Package> = closures
         .values()
         .flatten()
@@ -489,6 +518,7 @@ pub(super) fn assemble_uv_contribution(
         let task_contract = UvTaskContract::new(kind, &package.name);
         let mut external_dependencies = closures.remove(&package.name).unwrap_or_default();
         if package.quality_plan.uses_root_tools() {
+            // Root-owned tools execute against the root environment.
             external_dependencies.extend(workspace_externals.iter().cloned());
         }
         external_dependencies.extend(toolchain_packages.iter().cloned());
@@ -505,6 +535,10 @@ pub(super) fn assemble_uv_contribution(
         );
     }
 
+    // The workspace aggregate, anchored at the root pyproject.toml
+    // and named by the user via `[tool.turbo] name`. It depends on
+    // every package so `--affected` and dependent-filters propagate
+    // package changes to it.
     let workspace_native_tasks = python_tasks_for_package(
         PythonTaskContext {
             kind: UvPackageKind::Workspace,

@@ -93,6 +93,8 @@ fn push(
         });
         return;
     };
+    // A file without tool requests (only settings or comments) has nothing
+    // for setup to ignore.
     if entries.is_empty() {
         return;
     }
@@ -162,6 +164,7 @@ fn version_text(value: &Value) -> String {
     value.as_str().unwrap_or("?").to_owned()
 }
 
+// Repository text reaches the terminal: printable ASCII only, bounded.
 fn printable(text: &str) -> String {
     if text.len() <= MAX_TOKEN_BYTES && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
         text.to_owned()

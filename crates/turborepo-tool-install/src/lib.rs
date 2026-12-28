@@ -147,6 +147,8 @@ impl Tool {
 const RECORD_LIMIT: u64 = 1024 * 1024;
 
 fn component(value: &str) -> Result<(), Error> {
+    // Conservative cross-filesystem spelling: no traversal, ADS, DOS devices or
+    // case aliases. Version labels are opaque; only IDs/names become components.
     let stem = value.split('.').next().unwrap_or("");
     if value.is_empty()
         || value.len() > 128
@@ -167,6 +169,8 @@ fn component(value: &str) -> Result<(), Error> {
 }
 
 fn artifact_component(value: &str) -> Result<(), Error> {
+    // Preserve artifact spelling (scopes, case and dotfiles), not bookkeeping
+    // identity rules. Keep the archive boundary's conservative portable subset.
     if value.is_empty()
         || value.len() > 255
         || matches!(value, "." | "..")
@@ -380,6 +384,7 @@ fn create_directory(path: &Path, existing: fn(&Path) -> Result<(), Error>) -> Re
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match create_private_directory(path) {
                 Ok(()) => {}
+                // A concurrent setup created it first.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return existing(path),
                 Err(e) => {
                     return Err(crate::Error::Io {
@@ -471,6 +476,8 @@ fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Res
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                // Installer-owned files need owner execute; group/other execute
+                // alone does not make the exported binary runnable by its owner.
                 if executed
                     && fs::metadata(resolved)
                         .map_err(|source| crate::Error::Io {
@@ -527,6 +534,9 @@ fn check_host_executable(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+// Walk without following directory links. Accept only relative, existing
+// symlinks confined to this tool's full tree, preserving adjacent
+// libraries/resources.
 fn tree_hash(root: &Path) -> Result<String, Error> {
     real_directory(root)?;
     let mut hash = Sha256::new();
@@ -561,6 +571,8 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
             hash.update((target.len() as u64).to_le_bytes());
             hash.update(target.as_bytes());
         } else if m.is_file() {
+            // Unix never hard-links into trees. Windows `.exe` exports are hard
+            // links to tree files, so its link count is not checked.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};

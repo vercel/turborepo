@@ -53,6 +53,8 @@ const STAGING_REVISION: u32 = 1;
 
 pub struct NodeTransport {
     client: DownloadClient,
+    // Mirrors and fixtures change only this `/dist` base; lock provenance
+    // remains official.
     dist: String,
 }
 impl NodeTransport {
@@ -252,6 +254,7 @@ impl NodePlan {
         if !desired.iter().any(|tool| tool == &self.tool) {
             return Err(Error::InventoryMismatch);
         }
+        // Validate the full cohort's IDs/ownership before any download.
         if let Some(tree) = store.reusable_tree(&self.tool, desired)?
             && preparation == crate::Preparation::IfNeeded
         {
@@ -460,6 +463,8 @@ pub(crate) fn move_tree(source: &Path, destination: &Path) -> io::Result<()> {
     if cfg!(windows) {
         return copy_tree(source, destination);
     }
+    // Renaming the whole root over the empty destination leaves nothing to
+    // stage twice, so a second stage fails instead of publishing an empty tree.
     match fs::rename(source, destination) {
         // The system temp directory and the store can be on different
         // filesystems.

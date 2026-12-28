@@ -98,6 +98,7 @@ fn names(directory: &Path) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn verified_build_runs_in_place_through_the_batch_launcher() {
+    // A real PE image stands in for python.exe so the launcher chain runs.
     let bytes = archive("cmd.exe");
     let upstream =
         LoopbackServer::new([(format!("{RELEASES}{PATH}"), bytes.clone())], |_| {}).unwrap();
@@ -126,6 +127,8 @@ async fn verified_build_runs_in_place_through_the_batch_launcher() {
         fs::read_to_string(tree.join(&launch).join("python.cmd")).unwrap(),
         format!("@\"%~dp0..\\{KEY}\\python.exe\" %*\r\n")
     );
+    // The bin forwarder and the launcher reach the in-place interpreter and
+    // preserve its arguments and exit status.
     let status = Command::new(system32().join("cmd.exe"))
         .args(["/d", "/c", "python /d /c exit 4"])
         .env("PATH", dunce::simplified(&current.bin))

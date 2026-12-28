@@ -1,5 +1,9 @@
 use super::{discovery::*, manifest::*, *};
 
+// ---------------------------------------------------------------------------
+// External dependency hashing
+// ---------------------------------------------------------------------------
+
 pub(super) struct UvToolchainIdentity {
     pub(super) packages: [turborepo_lockfiles::Package; 2],
     pub(super) uv_version: node_semver::Version,
@@ -468,6 +472,8 @@ impl ResolutionDiff for UvResolutionDiff {
         let domain = context
             .domain()
             .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A conservative domain resolved no closures, so it cannot attribute a
+        // changed entry to any package.
         if !matches!(
             domain.data(),
             ExternalResolutionData::Resolved {

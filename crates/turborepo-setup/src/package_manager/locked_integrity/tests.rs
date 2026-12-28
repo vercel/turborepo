@@ -51,6 +51,7 @@ fn top_and_dev_pins_are_preflighted_and_combined_without_losing_strong_integrity
         assert_eq!(selected.algorithm, "sha512");
         assert_eq!(selected.digest, sha512);
     }
+    // Only one pin reaches byte verification, so SHA-224 is never displaced.
     for (top, alternative) in [
         (
             format!("pnpm@10.0.0+sha224.{sha224}"),

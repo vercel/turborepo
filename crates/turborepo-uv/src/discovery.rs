@@ -1,5 +1,9 @@
 use super::{manifest::*, resolution::*, *};
 
+// ---------------------------------------------------------------------------
+// Workspace discovery
+// ---------------------------------------------------------------------------
+
 /// A single Python package discovered within a uv workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UvPackage {
@@ -262,6 +266,8 @@ pub(super) fn reject_unsupported_local_sources(
                 }
                 continue;
             }
+            // Without a source override, a direct reference to a local file
+            // (`name @ file:///...`) is just as unhashable as a path source.
             if let Some((_, reference)) = requirement.split_once('@')
                 && let Some(url) = reference.split(';').next().map(str::trim)
                 && url

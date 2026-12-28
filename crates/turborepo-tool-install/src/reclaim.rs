@@ -48,8 +48,10 @@ impl UserStore {
             if live.0.contains(&env) {
                 continue;
             }
+            // An environment whose age cannot be read survives this round.
             unreferenced.push((age(&path, now).unwrap_or_default(), env, path));
         }
+        // Newest first, so the generation replaced last survives one upgrade.
         unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
         let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
 

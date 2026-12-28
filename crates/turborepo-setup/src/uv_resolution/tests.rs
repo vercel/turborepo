@@ -150,11 +150,13 @@ async fn transport_reads_only_the_index_and_selected_checksums() {
     let Installation::Managed { artifacts } = &tool.installation else {
         panic!("expected managed uv");
     };
+    // Lock provenance stays official; the fixture origin is transport only.
     assert!(
         artifacts
             .values()
             .all(|parts| parts["distribution"].url.starts_with(uv::ORIGIN))
     );
+    // A release missing its checksum file fails instead of trusting the index.
     assert!(transport.resolve(&requirement(">=0.13")).await.is_err());
 }
 

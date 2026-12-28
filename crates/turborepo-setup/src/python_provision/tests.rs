@@ -141,6 +141,7 @@ async fn verified_build_is_staged_at_the_uv_key_with_python_shims() {
         Outcome::Unchanged
     );
     assert_eq!(upstream.hits(), 1);
+    // Bytecode is hashed like every other managed byte.
     crate::source_policy::test_support::damage(&tree.join(PYC), b"stale");
     assert!(store.check(&[plan.inventory_tool().clone()]).is_err());
 }

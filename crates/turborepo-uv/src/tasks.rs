@@ -1,5 +1,9 @@
 use super::{manifest::*, *};
 
+// ---------------------------------------------------------------------------
+// Native tasks
+// ---------------------------------------------------------------------------
+
 /// How a Python-toolchain package participates in task execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UvPackageKind {
@@ -443,6 +447,10 @@ pub(super) fn python_tasks_for_package(
     tasks
 }
 
+// ---------------------------------------------------------------------------
+// Task contract
+// ---------------------------------------------------------------------------
+
 /// Standard uv environment variables that can change what an invocation
 /// executes or builds. Download locations are deliberately excluded because
 /// frozen tasks are identified by their lockfile closure and URLs can contain
@@ -555,6 +563,8 @@ pub(super) fn environment_flag(environment: &toolchain::TaskIOEnvironment, name:
 }
 
 pub(super) const FROZEN_VERIFICATION_CONFIG_KEYS: &[&str] = &[
+    // Resolution and download policy cannot change an already-locked frozen
+    // invocation. Credentials are deliberately neither inspected nor hashed.
     "allow-insecure-host",
     "default-index",
     "exclude-newer",
@@ -571,6 +581,7 @@ pub(super) const FROZEN_VERIFICATION_CONFIG_KEYS: &[&str] = &[
     "prerelease",
     "resolution",
     "system-certs",
+    // These only control local storage or environment materialization.
     "cache-dir",
     "compile-bytecode",
     "link-mode",
@@ -843,11 +854,16 @@ impl TaskContract for UvTaskContract {
             io.input_globs.push(format!("!{venv}/**"));
             io.forbidden_output_prefixes.push(venv);
         }
+        // These variables point at files whose contents affect uv. Until the
+        // paths can be resolved against the repository safely, fail closed
+        // instead of restoring an artifact hashed only by the path string.
         if let Some(reason) = untracked_uv_configuration_reason(task_class, context.environment) {
             io.input_safety = toolchain::DerivedInputSafety::Untracked;
             io.cache_reason = Some(reason);
         }
         if context.task_args.is_some_and(|args| !args.is_empty()) {
+            // Native tools accept path-valued and mutating options that cannot
+            // be inferred uniformly. Explicit cache configuration can opt in.
             io.input_safety = toolchain::DerivedInputSafety::Untracked;
             io.cache_reason =
                 Some("pass-through arguments can select inputs Turborepo cannot hash".to_string());
@@ -917,6 +933,8 @@ impl TaskContract for UvTaskContract {
                         // repository rather than guessing collection roots.
                         io.package_default_inputs = Some(true);
                     } else {
+                        // Quality aggregates target only discovered members;
+                        // default-hashing the entire repository would be wrong.
                         io.package_default_inputs = Some(false);
                         let mut globs: Vec<String> = self
                             .workspace_directories

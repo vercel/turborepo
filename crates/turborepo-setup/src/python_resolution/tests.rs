@@ -84,6 +84,7 @@ fn listing_selects_the_highest_supported_cpython_release() {
             expected
         );
     }
+    // Free-threaded, PyPy, prereleases and unsupported targets are ignored.
     assert!(matches!(
         listing.select(&requirement(">=3.14")),
         Err(Error::NoMatchingRelease {
@@ -118,6 +119,8 @@ fn inconsistent_listings_fail_closed() {
         filename("3.12.11", TARGETS[0].3).replace('+', "%2B")
     ));
     assert!(Listing::parse(&serde_json::to_vec(&github).unwrap()).is_ok());
+    // Real uv listings include older full `.tar.zst` builds; only that
+    // uninstallable target is skipped.
     let mut zstd = listing_json();
     zstd[0]["url"] = json!(format!(
         "{ORIGIN}{RELEASES}20211017/cpython-3.12.11-aarch64-apple-darwin-pgo%2Blto-20211017T1616.\
@@ -187,6 +190,7 @@ async fn transport_binds_published_checksums_and_uv_keys() {
     let Installation::Managed { artifacts } = &tool.installation else {
         panic!("expected managed Python");
     };
+    // Exactly the lock's platforms, never another architecture or CPU variant.
     assert_eq!(
         artifacts.keys().copied().collect::<Vec<_>>(),
         super::TARGETS.map(|target| target.0)
@@ -218,6 +222,7 @@ async fn transport_binds_published_checksums_and_uv_keys() {
     assert_eq!(mac.executables["python3"], "bin/python3");
     let windows = &artifacts[&Platform::WindowsX64]["distribution"];
     assert_eq!(windows.executables.keys().collect::<Vec<_>>(), ["python"]);
+    // A listed build without a published checksum is never trusted.
     assert!(matches!(
         transport.resolve(&requirement("3.13"), &listing()).await,
         Err(Error::MissingChecksum(name)) if name.starts_with("cpython-3.13.1+")

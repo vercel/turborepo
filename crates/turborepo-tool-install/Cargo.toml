@@ -12,6 +12,7 @@ concept = "The per-user store of installed tool trees and their shim environment
 workspace = true
 
 [features]
+# Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
 test-support = []
 
 [dependencies]

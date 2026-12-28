@@ -135,6 +135,8 @@ async fn windows_toolchains_install_privately_and_export_rustup_proxies() {
     );
     assert_eq!(dist, url::Url::from_file_path(cargo_home).unwrap().as_str());
     assert_eq!(update, format!("{dist}/rustup"));
+    // Both homes are fresh and private in the store's staging, in their
+    // ordinary spelling.
     let staging = store.store().root().join("tmp");
     for home in [rustup_home, cargo_home] {
         assert!(Path::new(home).starts_with(&staging), "{home}");
@@ -160,6 +162,7 @@ async fn windows_toolchains_install_privately_and_export_rustup_proxies() {
             "rustdoc.exe"
         ]
     );
+    // Every export is the verified proxy, never a toolchain binary.
     let tree = store.tree_of(tool);
     let proxy = tree.join("proxy").join("rustup.exe");
     assert_eq!(fs::read(&proxy).unwrap(), fs::read(&binary).unwrap());
@@ -172,6 +175,7 @@ async fn windows_toolchains_install_privately_and_export_rustup_proxies() {
         b"rustc\r\n"
     );
     assert!(tree.join("settings.toml").is_file());
+    // Scratch homes are gone once the prepared toolchain is dropped.
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 
     assert!(
@@ -201,7 +205,9 @@ async fn failed_mismatched_or_unverified_installs_publish_nothing() {
         (BINARIES, &COMPONENTS[..], &locked, 1, true),
         (BINARIES, &COMPONENTS[..4], &locked, 0, true),
         (BINARIES, &COMPONENTS[..], &newer, 0, true),
+        // A locked proxy target that rustup did not install.
         (missing, &COMPONENTS[..], &locked, 0, true),
+        // The proxy must copy exactly the locked rustup.
         (BINARIES, &COMPONENTS[..], &locked, 0, false),
     ] {
         let fixtures = tempfile::tempdir().unwrap();

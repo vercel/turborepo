@@ -1,3 +1,6 @@
+// Development-only reference generator; Rust tests consume the checked-in TSV.
+// From the repository root: node crates/turborepo-setup/tests/generate-version-fixtures.cjs
+// If this worktree has no node_modules, supply NODE_PATH to an installed one.
 const fs = require('node:fs')
 const path = require('node:path')
 const semver = require('semver')

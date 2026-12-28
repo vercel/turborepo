@@ -184,6 +184,7 @@ fn snapshot_reads_root_files_and_the_captured_manifest() -> Result<(), Box<dyn s
     let found = snapshot.ignored_declarations();
     let mut expected = vec![(".tool-versions", false)];
     if cfg!(unix) {
+        // Root-only and never through a link: reported, not followed.
         expected.push(("mise.toml", true));
     }
     expected.push(("package.json#volta", false));

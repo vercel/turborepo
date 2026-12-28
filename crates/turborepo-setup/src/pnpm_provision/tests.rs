@@ -247,7 +247,7 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
         .await
         .unwrap()
         .unwrap();
-    assert!(store.current().unwrap().is_none());
+    assert!(store.current().unwrap().is_none()); // Preparation never publishes.
     store
         .reconcile(&desired, |tool, path| {
             if tool == node.inventory_tool() {
@@ -257,6 +257,7 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
             }
         })
         .unwrap();
+    // Two trees and the environment that shares them.
     assert_eq!(store.published().len(), 3);
     let current = store.current().unwrap().unwrap();
     let root = store.tree_of(pnpm.inventory_tool());
@@ -435,6 +436,7 @@ async fn desired_node_binding_and_damaged_generation_repair() {
     }
     install(&store, &node, &pnpm, &registry).await.unwrap();
     registry.requests.lock().unwrap().clear();
+    // A missing environment is rebuilt from the sealed trees, offline.
     let old = store.bin();
     fs::remove_dir_all(old.parent().unwrap()).unwrap();
     let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
@@ -453,6 +455,7 @@ async fn desired_node_binding_and_damaged_generation_repair() {
     changed["tools"]["node"]["installation"]["artifacts"]["macos-arm64"]["distribution"]
         ["sha256"] = json!("22".repeat(32));
     let (_, new_pnpm) = plans(&changed);
+    // pnpm's tree and identity never depend on Node; only the plan binds it.
     assert_eq!(pnpm.inventory_tool(), new_pnpm.inventory_tool());
     let desired = [
         node.inventory_tool().clone(),
@@ -604,11 +607,13 @@ async fn corepack_sha224_pins_check_downloaded_bytes_in_addition_to_sha512() {
     };
     let good = pin(format!("{:x}", Sha224::digest(&bytes)));
     for (authored, document, expected) in [
+        // The pin is checked against the bytes the registry SHA-512 accepted.
         (
             pin("00".repeat(28)),
             metadata(&bytes),
             DownloadError::DigestMismatch,
         ),
+        // A matching pin never replaces the mandatory registry SHA-512.
         (
             good.clone(),
             metadata(b"other bytes"),
@@ -636,6 +641,7 @@ async fn pnpm_11_module_entry_points_and_aliases_run_on_managed_node() {
     let bins = json!({"pn":"bin/pnpm.mjs","pnpm":"bin/pnpm.mjs","pnpx":"bin/pnpx.mjs",
         "pnx":"bin/pnpx.mjs"});
     let package = json!({"name":"pnpm","version":version,"type":"module","bin":bins}).to_string();
+    // Mirrors the published tarball: `.cjs` Corepack shims beside the entries.
     let shim = "#!/usr/bin/env node\nimport('./pnpm.mjs')\n";
     let bytes = archive_files(&[
         ("package.json", &package, 0o644),
@@ -683,6 +689,8 @@ async fn pnpm_11_module_entry_points_and_aliases_run_on_managed_node() {
             "{stdout}"
         );
     }
+    // pnpm 10's entry points are not this release's layout, and pnpm 12 is
+    // never provisioned from a JS package shape.
     for (version, legacy) in [("11.28.2", true), ("12.11.2", false)] {
         let mut changed = value.clone();
         let tool = &mut changed["tools"]["pnpm"];
@@ -750,6 +758,7 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
     let value = native_lock(&transport, &wrapper).await;
     let (node, pnpm) = plans(&value);
     let lock = Lock::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    // The native part locks the registry SHA-512 of this host's package.
     let parts = value["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"].clone();
     let host = &natives.iter().find(|(p, _)| *p == TARGET).unwrap().1;
     let native_sha512 = format!("{:x}", Sha512::digest(host));
@@ -761,6 +770,7 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
         pnpm.inventory_tool().artifact_sha256,
         format!("{:x}", Sha256::digest(identity))
     );
+    // Authored pins describe the wrapper, never the platform package.
     let native_sha256 = format!("{:x}", Sha256::digest(host));
     for (digest, valid) in [
         (wrapper_sha256.as_str(), true),
@@ -779,6 +789,7 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
     let hits = server.hits();
     let (_repo, store, prepared) = prepare_native(&node, &pnpm, &transport).await;
     prepared.unwrap();
+    // The wrapper's metadata and bytes, then only this host's locked package.
     let native_path = format!(
         "/@pnpm/exe.darwin-arm64/-/exe.darwin-arm64-{}.tgz",
         fx::VERSION
@@ -810,6 +821,7 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
         );
         assert_eq!(output.status.code(), Some(0));
     }
+    // The wrapper's placeholders stay as published; its hooks never run.
     let root = store.tree_of(pnpm.inventory_tool());
     assert_eq!(
         fs::read_to_string(root.join("pnpm")).unwrap(),
@@ -823,6 +835,8 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
             .is_none()
     );
     assert_eq!(server.hits(), hits);
+    // The native part is verified against its locked SHA-512 before staging:
+    // a different locked digest or different served bytes both fail.
     let mut tampered = value.clone();
     tampered["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["native"]["sha512"] =
         json!("00".repeat(64));
@@ -849,12 +863,14 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
         result,
         Err(Error::Download(DownloadError::Sha512DigestMismatch))
     ));
+    // Only native pnpm parts may pin SHA-512.
     let mut package = value.clone();
     let wrapper_sha512 = format!("{:x}", Sha512::digest(&wrapper));
     let part = &mut package["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["package"];
     part.as_object_mut().unwrap().remove("sha256");
     part["sha512"] = json!(wrapper_sha512);
     assert!(Lock::parse(&serde_json::to_vec(&package).unwrap()).is_err());
+    // Only qualified hosts provision.
     for platform in [Platform::WindowsX64, Platform::LinuxX64Musl] {
         assert!(matches!(
             PnpmPlan::from_lock(&lock, platform, &node, None),

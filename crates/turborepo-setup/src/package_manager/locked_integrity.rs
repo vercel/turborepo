@@ -48,7 +48,7 @@ impl Declaration {
             r.manager == self.manager && r.request.as_ref().is_none_or(|v| v.matches(release))
         });
         let dev = match applicable.next() {
-            None => None,
+            None => None, // Only possible with an authoritative advisory override.
             Some(first) => {
                 let pin = checked(first, locked_sha256)?;
                 for alternative in applicable {
@@ -67,6 +67,8 @@ impl Declaration {
                 DEV,
                 "conflicting authoritative and devEngines integrity",
             )),
+            // Only one pin is carried to byte verification. SHA-224 cannot be
+            // checked here, so never let another algorithm displace it.
             (Some(a), Some(b))
                 if a.algorithm != b.algorithm && [a.algorithm, b.algorithm].contains(&"sha224") =>
             {
