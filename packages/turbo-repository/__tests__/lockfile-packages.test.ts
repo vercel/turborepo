@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs";
-import { Workspace } from "../js/dist/index.js";
+import { Workspace, LockfileErrorKind } from "../js/dist/index.js";
 
 const PNPM_MONOREPO_PATH = path.resolve(__dirname, "./fixtures/monorepo");
 const NPM_MONOREPO_PATH = path.resolve(__dirname, "./fixtures/npm-monorepo");
@@ -16,14 +16,9 @@ const LOCKFILE_FIXTURES_PATH = path.resolve(
   "../../../lockfile-tests/fixtures"
 );
 
-const LOCKFILE_ERROR_KINDS = [
-  "NoLockfile",
-  "LockfileUnreadable",
-  "ResolutionFailed",
-  "UnparseableEntry",
-  "UnsupportedNpmLockfileVersion",
-  "UnsupportedBunLockfile"
-];
+const LOCKFILE_ERROR_KINDS: ReadonlyArray<string> = Object.getOwnPropertyNames(
+  LockfileErrorKind
+).map((key) => LockfileErrorKind[key as keyof typeof LockfileErrorKind]);
 
 describe("packagesFromLockfile", () => {
   it("returns external packages from a pnpm lockfile", async () => {
