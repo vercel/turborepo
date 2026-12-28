@@ -503,8 +503,7 @@ impl PackageResolution {
                 .iter()
                 .zip(&resolutions)
                 .map(|(identity, resolution)| (identity.key(), resolution.as_ref())),
-        )
-        .map_err(ExternalResolutionError::Fingerprint)?;
+        );
         let Some(files) = &self.file_inputs else {
             return Ok(ResolutionFingerprint::new(base));
         };
@@ -936,8 +935,6 @@ impl ExternalResolutionGeneration {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExternalResolutionError {
-    #[error("failed to fingerprint normalized package resolution")]
-    Fingerprint(#[source] turborepo_lockfile_hash::Error),
     #[error("external resolution domain {id} was contributed more than once")]
     DuplicateDomain { id: ExternalResolutionDomainId },
     #[error("external resolution domain {id} has unknown root {root}")]
@@ -1614,8 +1611,7 @@ mod tests {
                     .identities()
                     .iter()
                     .map(|identity| (identity.key(), identity.version())),
-            )
-            .unwrap();
+            );
             let with_empty_files = package
                 .clone()
                 .with_file_inputs(Arc::new(ExternalFileHashes::new()));

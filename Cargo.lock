@@ -417,15 +417,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "capnp"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fe67a3f89b693d2163cf3d94129125463ac5913e1c4322f2db905aa631d3c67"
-dependencies = [
- "embedded-io",
-]
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1194,12 +1185,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "embedded-io"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
 
 [[package]]
 name = "encode_unicode"
@@ -6366,7 +6351,6 @@ dependencies = [
 name = "turborepo-hash"
 version = "0.1.0"
 dependencies = [
- "capnp",
  "hex",
  "serde_json",
  "test-case",
@@ -6425,9 +6409,8 @@ dependencies = [
 name = "turborepo-lockfile-hash"
 version = "0.1.0"
 dependencies = [
- "capnp",
  "hex",
- "thiserror 2.0.18",
+ "turborepo-hash",
  "xxhash-rust",
 ]
 

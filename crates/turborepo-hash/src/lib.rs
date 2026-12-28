@@ -1,49 +1,20 @@
 //! Turborepo Hash
 //!
-//! This crate provides hashing utilities for turborepo. It uses Cap'n Proto for
-//! deterministic serialization across languages and platforms, then applies
-//! xxHash64 for fast hashing.
+//! This crate provides hashing utilities for turborepo. It encodes each
+//! cache-key input in canonical Cap'n Proto form, so the same inputs produce
+//! the same bytes on every platform, then applies xxHash64 for fast hashing.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod canonical;
 mod traits;
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use capnp::{
-    message::{Builder, HeapAllocator},
-    traits::{Owned, SetterInput},
-};
 pub use traits::TurboHash;
 use turborepo_types::{EnvMode, TaskOutputs};
 
-// `scripts/generate-capnp.sh` writes `proto_capnp.rs` from `proto.capnp`.
-// Generated Cap'n Proto setters use infallible unwraps and mark every item pub
-// in a private module.
-#[allow(dead_code, clippy::unwrap_used, unreachable_pub)]
-mod proto_capnp {
-    use turborepo_types::EnvMode;
-
-    include!("proto_capnp.rs");
-
-    impl From<EnvMode> for global_hashable::EnvMode {
-        fn from(value: EnvMode) -> Self {
-            match value {
-                EnvMode::Loose => global_hashable::EnvMode::Loose,
-                EnvMode::Strict => global_hashable::EnvMode::Strict,
-            }
-        }
-    }
-
-    impl From<EnvMode> for task_hashable::EnvMode {
-        fn from(value: EnvMode) -> Self {
-            match value {
-                EnvMode::Loose => task_hashable::EnvMode::Loose,
-                EnvMode::Strict => task_hashable::EnvMode::Strict,
-            }
-        }
-    }
-}
+use crate::canonical::Message;
 
 /// Type alias for environment variable pairs used in hashing.
 pub type EnvVarPairs = Vec<String>;
@@ -124,33 +95,14 @@ pub struct GlobalHashable<'a> {
 #[derive(Debug, Clone)]
 pub struct FileHashes<T>(pub Vec<(turbopath::RelativeUnixPathBuf, T)>);
 
-/// Wrapper type for TaskOutputs to enable capnp serialization.
-/// This is needed due to Rust's orphan rule - we can't implement From
-/// for two foreign types (TaskOutputs and Builder).
-pub struct HashableTaskOutputs(pub TaskOutputs);
-
 #[derive(Debug)]
 pub enum Error {
-    MessageSize(capnp::Error),
-    Canonicalize(capnp::Error),
-    ReadTaskOutputs(capnp::Error),
-    SetTaskOutputs(capnp::Error),
     SerializeExperimentalCi(serde_json::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MessageSize(err) => {
-                write!(f, "unable to calculate Cap'n Proto message size: {err}")
-            }
-            Self::Canonicalize(err) => {
-                write!(f, "unable to canonicalize Cap'n Proto message: {err}")
-            }
-            Self::ReadTaskOutputs(err) => {
-                write!(f, "unable to read Cap'n Proto task outputs: {err}")
-            }
-            Self::SetTaskOutputs(err) => write!(f, "unable to set Cap'n Proto task outputs: {err}"),
             Self::SerializeExperimentalCi(err) => {
                 write!(f, "unable to serialize experimentalCI configuration: {err}")
             }
@@ -161,317 +113,221 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MessageSize(err)
-            | Self::Canonicalize(err)
-            | Self::ReadTaskOutputs(err)
-            | Self::SetTaskOutputs(err) => Some(err),
             Self::SerializeExperimentalCi(err) => Some(err),
         }
     }
 }
 
 pub trait HashableMessage {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error>;
-}
-
-fn canonical_builder<T: Owned>(
-    size: capnp::Result<capnp::MessageSize>,
-    value: impl SetterInput<T>,
-) -> Result<Builder<HeapAllocator>, Error> {
-    let size = size.map_err(Error::MessageSize)?.word_count + 1;
-
-    let mut canon_builder = Builder::new(HeapAllocator::default().first_segment_words(size as u32));
-    canon_builder
-        .set_root_canonical::<T>(value)
-        .map_err(Error::Canonicalize)?;
-
-    Ok(canon_builder)
-}
-
-impl From<TaskOutputs> for HashableTaskOutputs {
-    fn from(value: TaskOutputs) -> Self {
-        HashableTaskOutputs(value)
-    }
-}
-
-impl From<HashableTaskOutputs> for Builder<HeapAllocator> {
-    fn from(HashableTaskOutputs(value): HashableTaskOutputs) -> Self {
-        let mut message = ::capnp::message::TypedBuilder::<
-            proto_capnp::task_outputs::Owned,
-            HeapAllocator,
-        >::new_default();
-        let mut builder = message.init_root();
-
-        {
-            let mut inclusions = builder
-                .reborrow()
-                .init_inclusions(value.inclusions.len() as u32);
-            for (i, inclusion) in value.inclusions.iter().enumerate() {
-                inclusions.set(i as u32, inclusion);
-            }
-        }
-
-        {
-            let mut exclusions = builder
-                .reborrow()
-                .init_exclusions(value.exclusions.len() as u32);
-            for (i, exclusion) in value.exclusions.iter().enumerate() {
-                exclusions.set(i as u32, exclusion);
-            }
-        }
-
-        message.into_inner()
-    }
+    /// The message's canonical Cap'n Proto encoding, which is what gets hashed.
+    fn canonical_bytes(self) -> Result<Vec<u8>, Error>;
 }
 
 impl<T: AsRef<str>> HashableMessage for FileHashes<T> {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
+    fn canonical_bytes(self) -> Result<Vec<u8>, Error> {
         let FileHashes(file_hashes) = self;
-        file_hashes_builder(&file_hashes)
+        Ok(file_hashes_bytes(&file_hashes))
     }
 }
 
 impl<T: AsRef<str>> HashableMessage for &FileHashes<T> {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
+    fn canonical_bytes(self) -> Result<Vec<u8>, Error> {
         let FileHashes(file_hashes) = self;
-        file_hashes_builder(file_hashes)
+        Ok(file_hashes_bytes(file_hashes))
     }
 }
 
-fn file_hashes_builder<T: AsRef<str>>(
+/// Env mode is the first enum value of the schema's `EnvMode`, which shares a
+/// struct with the flags that follow it in the data section.
+fn env_mode_code(env_mode: EnvMode) -> u16 {
+    match env_mode {
+        EnvMode::Loose => 0,
+        EnvMode::Strict => 1,
+    }
+}
+
+/// Writes a `List` of `{key, value}` structs: no data words, two text pointers.
+fn set_entries<'a>(
+    message: &mut Message,
+    at: u32,
+    entries: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) {
+    let count = entries.len() as u32;
+    let first = message.init_struct_list(at, count, 0, 2);
+    for (index, (key, value)) in entries.enumerate() {
+        let entry = first + index as u32 * 2;
+        message.set_text(entry, key);
+        message.set_text(entry + 1, value);
+    }
+}
+
+fn file_hashes_bytes<T: AsRef<str>>(
     file_hashes: &[(turbopath::RelativeUnixPathBuf, T)],
-) -> Result<Builder<HeapAllocator>, Error> {
+) -> Vec<u8> {
     debug_assert!(
         file_hashes.windows(2).all(|w| w[0].0 <= w[1].0),
         "FileHashes inner Vec must be sorted by key"
     );
 
-    let mut message = ::capnp::message::TypedBuilder::<
-        proto_capnp::file_hashes::Owned,
-        HeapAllocator,
-    >::new_default();
-    let mut builder = message.init_root();
-
-    {
-        let mut entries = builder
-            .reborrow()
-            .init_file_hashes(file_hashes.len() as u32);
-
-        for (i, (key, value)) in file_hashes.iter().enumerate() {
-            let mut entry = entries.reborrow().get(i as u32);
-            entry.set_key(key.as_str());
-            entry.set_value(value.as_ref());
-        }
-    }
-
-    canonical_builder::<proto_capnp::file_hashes::Owned>(
-        builder.total_size(),
-        builder.reborrow_as_reader(),
-    )
+    let mut message = Message::new();
+    let root = message.init_struct(0, 0, 1);
+    set_entries(
+        &mut message,
+        root,
+        file_hashes
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_ref())),
+    );
+    message.into_bytes()
 }
 
 impl HashableMessage for TaskHashable<'_> {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let task_hashable = self;
-        let mut message =
-            ::capnp::message::TypedBuilder::<proto_capnp::task_hashable::Owned>::new_default();
-        let mut builder = message.init_root();
-
-        builder.set_global_hash(task_hashable.global_hash);
-        if let Some(package_dir) = task_hashable.package_dir {
-            builder.set_package_dir(package_dir.to_string());
-        }
-
-        builder.set_hash_of_files(task_hashable.hash_of_files);
-        if let Some(external_deps_hash) = task_hashable.external_deps_hash {
-            builder.set_external_deps_hash(external_deps_hash);
-        }
-
-        builder.set_task(task_hashable.task);
-        builder.set_env_mode(task_hashable.env_mode.into());
-
-        {
-            let output_builder: Builder<_> = HashableTaskOutputs(task_hashable.outputs).into();
-            let output_reader = output_builder
-                .get_root_as_reader()
-                .map_err(Error::ReadTaskOutputs)?;
-            builder
-                .set_outputs(output_reader)
-                .map_err(Error::SetTaskOutputs)?;
-        }
-
-        {
-            let mut task_dependency_hashes_builder = builder
-                .reborrow()
-                .init_task_dependency_hashes(task_hashable.task_dependency_hashes.len() as u32);
-            for (i, hash) in task_hashable.task_dependency_hashes.iter().enumerate() {
-                task_dependency_hashes_builder.set(i as u32, &**hash);
+    fn canonical_bytes(self) -> Result<Vec<u8>, Error> {
+        let experimental_ci = match self.experimental_ci {
+            Some(config) => {
+                Some(serde_json::to_string(config).map_err(Error::SerializeExperimentalCi)?)
             }
-        }
+            None => None,
+        };
 
-        {
-            let mut pass_through_args_builder = builder
-                .reborrow()
-                .init_pass_thru_args(task_hashable.pass_through_args.len() as u32);
-            for (i, arg) in task_hashable.pass_through_args.iter().enumerate() {
-                pass_through_args_builder.set(i as u32, arg);
-            }
-        }
+        // The data word holds the env mode and the opt-out flag; a task with
+        // neither keeps no data words at all.
+        let data =
+            u64::from(env_mode_code(self.env_mode)) | (u64::from(self.command_opt_out) << 16);
+        let data_words = u16::from(data != 0);
 
-        {
-            let mut env_builder = builder.reborrow().init_env(task_hashable.env.len() as u32);
-            for (i, env) in task_hashable.env.iter().enumerate() {
-                env_builder.set(i as u32, env);
-            }
-        }
+        // Trailing null pointers are not part of the canonical form, so the
+        // struct ends at the last field it actually sets.
+        let pointer_count = if !self.added_args.is_empty() {
+            14
+        } else if experimental_ci.is_some() {
+            13
+        } else if !self.command_override.is_empty() {
+            12
+        } else {
+            11
+        };
 
-        {
-            let mut pass_through_env_builder = builder
-                .reborrow()
-                .init_pass_thru_env(task_hashable.pass_through_env.len() as u32);
-            for (i, env) in task_hashable.pass_through_env.iter().enumerate() {
-                pass_through_env_builder.set(i as u32, env);
-            }
+        let mut message = Message::new();
+        let root = message.init_struct(0, data_words, pointer_count);
+        if data_words == 1 {
+            message.write_word(root, data);
         }
+        let pointers = root + u32::from(data_words);
 
-        {
-            let mut resolved_env_vars_builder = builder
-                .reborrow()
-                .init_resolved_env_vars(task_hashable.resolved_env_vars.len() as u32);
-            for (i, env) in task_hashable.resolved_env_vars.iter().enumerate() {
-                resolved_env_vars_builder.set(i as u32, env);
-            }
+        message.set_text(pointers, self.global_hash);
+        message.set_text_list(
+            pointers + 1,
+            self.task_dependency_hashes.iter().map(|hash| &**hash),
+        );
+        if let Some(package_dir) = &self.package_dir {
+            message.set_text(pointers + 2, &package_dir.to_string());
         }
+        message.set_text(pointers + 3, self.hash_of_files);
+        if let Some(external_deps_hash) = self.external_deps_hash {
+            message.set_text(pointers + 4, external_deps_hash);
+        }
+        message.set_text(pointers + 5, self.task);
+
+        // `TaskOutputs` has no data words and both of its lists are always set.
+        let outputs = message.init_struct(pointers + 6, 0, 2);
+        message.set_text_list(outputs, self.outputs.inclusions.iter().map(String::as_str));
+        message.set_text_list(
+            outputs + 1,
+            self.outputs.exclusions.iter().map(String::as_str),
+        );
+
+        message.set_text_list(
+            pointers + 7,
+            self.pass_through_args.iter().map(String::as_str),
+        );
+        message.set_text_list(pointers + 8, self.env.iter().map(String::as_str));
+        message.set_text_list(
+            pointers + 9,
+            self.resolved_env_vars.iter().map(String::as_str),
+        );
+        message.set_text_list(
+            pointers + 10,
+            self.pass_through_env.iter().map(String::as_str),
+        );
 
         // Only written when set: an explicitly initialized empty list is a
-        // non-null pointer in capnp, encoded differently from the default
-        // null pointer. Canonical form truncates trailing default-valued
-        // fields, so guarding here keeps every existing task hash stable —
-        // only tasks that actually use a `command` override hash
-        // differently.
-        if !task_hashable.command_override.is_empty() {
-            let mut command_override_builder = builder
-                .reborrow()
-                .init_command_override(task_hashable.command_override.len() as u32);
-            for (i, arg) in task_hashable.command_override.iter().enumerate() {
-                command_override_builder.set(i as u32, arg);
-            }
+        // non-null pointer, encoded differently from the default null pointer,
+        // and canonical form keeps trailing fields only when they are set. That
+        // keeps every existing task hash stable — only tasks that actually use
+        // a `command` override hash differently.
+        if !self.command_override.is_empty() {
+            message.set_text_list(
+                pointers + 11,
+                self.command_override.iter().map(String::as_str),
+            );
         }
-        if task_hashable.command_opt_out {
-            builder.set_command_opt_out(true);
+        if let Some(experimental_ci) = experimental_ci.as_deref() {
+            message.set_text(pointers + 12, experimental_ci);
         }
-        if let Some(experimental_ci) = task_hashable.experimental_ci {
-            let experimental_ci =
-                serde_json::to_string(experimental_ci).map_err(Error::SerializeExperimentalCi)?;
-            builder.set_experimental_ci(experimental_ci);
-        }
-        if !task_hashable.added_args.is_empty() {
-            let mut added_args_builder = builder
-                .reborrow()
-                .init_added_args(task_hashable.added_args.len() as u32);
-            for (i, arg) in task_hashable.added_args.iter().enumerate() {
-                added_args_builder.set(i as u32, arg);
-            }
+        if !self.added_args.is_empty() {
+            message.set_text_list(pointers + 13, self.added_args.iter().map(String::as_str));
         }
 
-        canonical_builder::<proto_capnp::task_hashable::Owned>(
-            builder.total_size(),
-            builder.reborrow_as_reader(),
-        )
+        Ok(message.into_bytes())
     }
 }
 
 impl HashableMessage for GlobalHashable<'_> {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let hashable = self;
-        let mut message =
-            ::capnp::message::TypedBuilder::<proto_capnp::global_hashable::Owned>::new_default();
+    fn canonical_bytes(self) -> Result<Vec<u8>, Error> {
+        let data = u64::from(env_mode_code(self.env_mode))
+            | (u64::from(self.framework_inference) << 16)
+            | (u64::from(self.global_configuration) << 17);
+        let data_words = u16::from(data != 0);
+        // The engines list is set unconditionally, so every pointer slot is
+        // occupied and none of them truncate.
+        const POINTER_COUNT: u16 = 8;
 
-        let mut builder = message.init_root();
+        let mut message = Message::new();
+        let root = message.init_struct(0, data_words, POINTER_COUNT);
+        if data_words == 1 {
+            message.write_word(root, data);
+        }
+        let pointers = root + u32::from(data_words);
 
-        builder.set_global_cache_key(hashable.global_cache_key);
+        message.set_text(pointers, self.global_cache_key);
 
-        {
-            let mut entries = builder
-                .reborrow()
-                .init_global_file_hash_map(hashable.global_file_hash_map.len() as u32);
+        let mut file_hashes: Vec<_> = self.global_file_hash_map.iter().collect();
+        file_hashes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        set_entries(
+            &mut message,
+            pointers + 1,
+            file_hashes
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
 
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
-
-            let mut hashable: Vec<_> = hashable.global_file_hash_map.iter().collect();
-            hashable.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-            for (i, (key, value)) in hashable.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key.as_str());
-                entry.set_value(value);
-            }
+        if let Some(root_external_dependencies_hash) = self.root_external_dependencies_hash {
+            message.set_text(pointers + 2, root_external_dependencies_hash);
+        }
+        if let Some(root_internal_dependencies_hash) = self.root_internal_dependencies_hash {
+            message.set_text(pointers + 3, root_internal_dependencies_hash);
         }
 
-        {
-            let mut entries = builder
-                .reborrow()
-                .init_engines(hashable.engines.len() as u32);
+        message.set_text_list(pointers + 4, self.env.iter().map(String::as_str));
+        message.set_text_list(
+            pointers + 5,
+            self.resolved_env_vars.iter().map(String::as_str),
+        );
+        message.set_text_list(
+            pointers + 6,
+            self.pass_through_env.iter().map(String::as_str),
+        );
 
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
+        let mut engines: Vec<_> = self.engines.iter().collect();
+        engines.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        set_entries(
+            &mut message,
+            pointers + 7,
+            engines.into_iter().map(|(key, value)| (*key, *value)),
+        );
 
-            let mut hashable: Vec<_> = hashable.engines.iter().collect();
-            hashable.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-            for (i, (key, value)) in hashable.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key);
-                entry.set_value(value);
-            }
-        }
-
-        if let Some(root_external_dependencies_hash) = hashable.root_external_dependencies_hash {
-            builder.set_root_external_deps_hash(root_external_dependencies_hash);
-        }
-
-        if let Some(root_internal_dependencies_hash) = hashable.root_internal_dependencies_hash {
-            builder.set_root_internal_deps_hash(root_internal_dependencies_hash);
-        }
-
-        {
-            let mut entries = builder.reborrow().init_env(hashable.env.len() as u32);
-            for (i, env) in hashable.env.iter().enumerate() {
-                entries.set(i as u32, env);
-            }
-        }
-
-        {
-            let mut resolved_env_vars = builder
-                .reborrow()
-                .init_resolved_env_vars(hashable.resolved_env_vars.len() as u32);
-            for (i, env) in hashable.resolved_env_vars.iter().enumerate() {
-                resolved_env_vars.set(i as u32, env);
-            }
-        }
-
-        {
-            let mut pass_through_env = builder
-                .reborrow()
-                .init_pass_through_env(hashable.pass_through_env.len() as u32);
-            for (i, env) in hashable.pass_through_env.iter().enumerate() {
-                pass_through_env.set(i as u32, env);
-            }
-        }
-
-        builder.set_env_mode(match hashable.env_mode {
-            EnvMode::Loose => proto_capnp::global_hashable::EnvMode::Loose,
-            EnvMode::Strict => proto_capnp::global_hashable::EnvMode::Strict,
-        });
-
-        builder.set_framework_inference(hashable.framework_inference);
-        builder.set_global_configuration(hashable.global_configuration);
-
-        canonical_builder::<proto_capnp::global_hashable::Owned>(
-            builder.total_size(),
-            builder.reborrow_as_reader(),
-        )
+        Ok(message.into_bytes())
     }
 }
 

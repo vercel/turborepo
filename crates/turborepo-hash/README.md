@@ -24,6 +24,6 @@ Key types:
 
 ## Notes
 
-Cap'n Proto ensures identical inputs produce identical hashes across platforms and Rust/Go implementations (historical). xxHash64 provides fast, high-quality hashing for the serialized data.
+Cap'n Proto's canonical form ensures identical inputs produce identical hashes across platforms and Rust/Go implementations (historical). xxHash64 provides fast, high-quality hashing for the serialized data.
 
-`src/proto_capnp.rs` is generated from `src/proto.capnp` and committed, so a build does not need the `capnp` compiler. After you edit the schema, run `scripts/generate-capnp.sh`, which needs `capnp` on your `PATH`.
+`src/canonical.rs` writes that canonical form directly for the cache-key structs, so the crate carries neither the `capnp` runtime nor generated bindings. The bytes it produces are the cache format: a change to an offset, an element size or a truncation rule changes every existing task hash.
