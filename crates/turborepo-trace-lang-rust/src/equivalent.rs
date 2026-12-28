@@ -134,8 +134,8 @@ fn sensitive(src: &[u8], t: &[Tok]) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
     let mut aliases: HashSet<&[u8]> = HashSet::new();
     let mut in_use = false;
-    for i in 0..t.len() {
-        if t[i].is_punct(b';') || t[i].is_punct(b'}') {
+    for (i, token) in t.iter().enumerate() {
+        if token.is_punct(b';') || token.is_punct(b'}') {
             in_use = false;
             continue;
         }
