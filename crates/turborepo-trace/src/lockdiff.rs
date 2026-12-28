@@ -476,12 +476,7 @@ pub(crate) fn effects(
                     if *v == version || v.trim_start_matches('v') == version.trim_start_matches('v')
                     {
                         n += 1;
-                        fx.packages.push(PackageChange {
-                            package: *p,
-                            importers: importers.clone(),
-                            source: c.path.clone(),
-                            reason: "lockfile diff",
-                        });
+                        fx.unscoped_packages.push(*p);
                     }
                 }
             }
