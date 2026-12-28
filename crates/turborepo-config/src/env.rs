@@ -110,17 +110,15 @@ impl ConfigLayerSource for EnvVars<'_> {
 
         if remote_only.is_some_and(|t| t)
             && let Some(cache) = cache
+            && cache == CacheConfig::remote_only()
         {
-            if cache == CacheConfig::remote_only() {
-                remote_only = None;
-            }
+            remote_only = None;
         }
         if remote_cache_read_only.is_some_and(|t| t)
             && let Some(cache) = cache
+            && cache == CacheConfig::remote_read_only()
         {
-            if cache == CacheConfig::remote_read_only() {
-                remote_cache_read_only = None;
-            }
+            remote_cache_read_only = None;
         }
 
         if force.is_some_and(|t| t) {
