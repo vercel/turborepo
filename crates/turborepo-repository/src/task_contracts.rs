@@ -87,12 +87,30 @@ impl<T: PartialEq + Eq + 'static> TaskContractEq for T {
     }
 }
 
+/// Compatibility of a compiler cache is independent of the exact task hash.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompilerCachePlan {
+    pub key: String,
+    pub offline: bool,
+}
+
 /// Ecosystem-owned dynamic task-contract logic attached to a scope.
 ///
 /// Implementations hold immutable observations captured at repository
 /// construction and derive per-task hash wiring without core naming any
 /// ecosystem.
 pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
+    /// An optional key for a compatible compiler cache, separate from the
+    /// task result. Only inferred commands that must run are eligible.
+    fn compiler_cache(
+        &self,
+        _task: &str,
+        _command: &std::process::Command,
+        _version: &str,
+    ) -> Option<CompilerCachePlan> {
+        None
+    }
+
     /// Classifies whether this scope's source directory participates in
     /// dependent automatic input derivation. Defaults to fail-closed
     /// [`DependencySourceInputs::Unknown`].
@@ -239,6 +257,12 @@ impl ScopeTaskContract {
             static_io: BTreeMap::new(),
             static_entrypoints: BTreeMap::new(),
         }
+    }
+
+    /// Retain the toolchain contract until the executor knows whether the
+    /// exact task cache missed, without retaining the package graph.
+    pub fn execution_contract(&self) -> Option<Arc<dyn TaskContract>> {
+        self.dynamic.clone()
     }
 
     /// Returns the underlying dynamic contract when it has concrete type `T`.

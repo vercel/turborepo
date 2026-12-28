@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 globwalk = { workspace = true }
 itertools = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 
@@ -25,14 +26,15 @@ turborepo-hash = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
+turborepo-setup = { workspace = true }
 turborepo-style = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-telemetry = { workspace = true }
 turborepo-types = { workspace = true }
+walkdir = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 turborepo-ecosystems = { workspace = true }
 turborepo-javascript = { workspace = true }

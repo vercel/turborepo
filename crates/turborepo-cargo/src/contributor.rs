@@ -368,7 +368,7 @@ impl RepositoryContributor for CargoContributor {
                     target_directory,
                     host_target,
                     supported_targets,
-                    compiler_identified,
+                    compiler: rustc.map(|identity| Arc::from(identity.version.as_str())),
                     repository_config_alters_output_layout: config.repository_alters_output_layout,
                     repository_config_untracked: config.repository_config_untracked,
                     external_config_present: config.external_present,

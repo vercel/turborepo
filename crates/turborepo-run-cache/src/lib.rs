@@ -8,6 +8,8 @@
 //! - Task definition-aware output glob handling
 #![allow(clippy::disallowed_macros)]
 
+mod build_state;
+pub use build_state::CompilerCache;
 mod logs;
 
 use std::{
@@ -230,6 +232,16 @@ impl RunCache {
         let caching_disabled = !task_definition.cache;
 
         Ok(TaskCache {
+            build_contract: if !caching_disabled
+                && !self.is_dry_run
+                && task_definition.command.is_none()
+                && package_context.native_tasks().defines(task_id.task())
+            {
+                package_context.task_contract().execution_contract()
+            } else {
+                None
+            },
+            pending_state: None,
             expanded_outputs: Vec::new(),
             run_cache: self.clone(),
             user_output_globs,
@@ -454,6 +466,8 @@ fn exclusions_for_symlinked_prefix(
 /// - Checking and restoring cached outputs
 /// - Saving outputs after task execution
 pub struct TaskCache {
+    build_contract: Option<Arc<dyn turborepo_repository::task_contracts::TaskContract>>,
+    pending_state: Option<build_state::Seed>,
     expanded_outputs: Vec<AnchoredSystemPathBuf>,
     run_cache: Arc<RunCache>,
     user_output_globs: TaskOutputs,
@@ -1458,7 +1472,7 @@ mod test {
         ));
     }
 
-    fn task_cache_for_outputs(
+    pub(super) fn task_cache_for_outputs(
         repo_root: &AbsoluteSystemPathBuf,
         outputs: Vec<String>,
     ) -> TaskCache {
@@ -1531,6 +1545,8 @@ mod test {
         .unwrap();
 
         TaskCache {
+            build_contract: None,
+            pending_state: None,
             expanded_outputs: Vec::new(),
             run_cache,
             user_output_globs: TaskOutputs {
@@ -2228,6 +2244,64 @@ mod test {
             task_cache.on_error(&mut handle).unwrap();
             assert_eq!(sink.output_string(), expected, "{ui:?} replay");
         }
+    }
+
+    #[tokio::test]
+    async fn compiler_seed_refreshes_only_when_new_entries_appear() {
+        let temp = tempdir().unwrap();
+        let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let mut task = task_cache_for_outputs(&repo, vec![]);
+        let file = "a".repeat(64);
+        let key = "compiler-key".to_owned();
+        let first = task.load_seed(key.clone()).await.unwrap().unwrap();
+        std::fs::write(first.directory.path().join("CACHEDIR.TAG"), b"marker").unwrap();
+        std::fs::write(first.directory.path().join(&file), b"original").unwrap();
+        task.pending_state = Some(first);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let next = task.load_seed(key.clone()).await.unwrap().unwrap();
+        assert!(!next.directory.path().join("CACHEDIR.TAG").exists());
+        let path = next.directory.path().join(&file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::write(&path, b"changed").unwrap();
+        task.pending_state = Some(next);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let again = task.load_seed(key.clone()).await.unwrap().unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(again.directory.path().join(&file)).unwrap(),
+            b"original"
+        );
+
+        let added = "b".repeat(64);
+        std::fs::write(again.directory.path().join(&added), b"new").unwrap();
+        task.pending_state = Some(again);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let updated = task.load_seed(key.clone()).await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(updated.directory.path().join(&file)).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(updated.directory.path().join(&added)).unwrap(),
+            b"new"
+        );
+
+        // A new entry can replace an evicted entry without growing the cache.
+        let replacement = "c".repeat(64);
+        std::fs::remove_file(updated.directory.path().join(&file)).unwrap();
+        std::fs::write(updated.directory.path().join(&replacement), b"replacement").unwrap();
+        task.pending_state = Some(updated);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let latest = task.load_seed(key).await.unwrap().unwrap();
+        assert!(!latest.directory.path().join(file).exists());
+        assert_eq!(
+            std::fs::read(latest.directory.path().join(replacement)).unwrap(),
+            b"replacement"
+        );
     }
 
     #[tokio::test]

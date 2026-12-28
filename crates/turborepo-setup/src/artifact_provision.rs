@@ -5,6 +5,8 @@
 //! source would add its own plan type. No resolution, hooks, tool-provided
 //! scripts, privileged installers, source builds, or PATH changes.
 
+pub mod sccache;
+
 use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
 
 use serde::Serialize;
