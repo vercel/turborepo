@@ -41,7 +41,9 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
-use turborepo_lockfiles::diff::{LockDiff as JsLockDiff, LockfileView as JsLockfileView};
+use turborepo_lockfiles::diff::{
+    LockDiff as JsLockDiff, LockfileView as JsLockfileView, ViewTarget,
+};
 use turborepo_scm::{
     GitBase,
     git::{ChangedFile, ChangedFileStatus},
@@ -523,9 +525,32 @@ pub(crate) fn effects(
                 (true, false, true) => "the old contents do not parse",
                 (true, true, true) => "changed",
             };
-            if eco == "npm" && (new.is_none() || (git.is_some() && old.is_none())) {
-                n += all_first.len();
-                fx.unscoped_packages.extend_from_slice(&all_first);
+            if eco == "npm" {
+                if new.is_none() || (git.is_some() && old.is_none()) {
+                    n += all_first.len();
+                    fx.unscoped_packages.extend_from_slice(&all_first);
+                } else if let Some(LockSide::Js(view)) = &new {
+                    let mut linked = std::collections::BTreeSet::new();
+                    for importer in view.importers() {
+                        if !importer
+                            .dependencies
+                            .iter()
+                            .any(|dep| matches!(dep.target, ViewTarget::Importer(_)))
+                        {
+                            continue;
+                        }
+                        let root = match (dir, importer.path.as_str()) {
+                            (d, "." | "") => d.to_owned(),
+                            ("", p) => p.to_owned(),
+                            (d, p) => format!("{d}/{p}"),
+                        };
+                        if let Some((_, id)) = first.iter().find(|(r, _)| *r == root) {
+                            linked.insert(*id);
+                        }
+                    }
+                    n += linked.len();
+                    fx.unscoped_packages.extend(linked);
+                }
             }
             fx.notes.push(format!(
                 "{}: {why}: all {n} {eco} package(s) changed for {} importer(s)",
