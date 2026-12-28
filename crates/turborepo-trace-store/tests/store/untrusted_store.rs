@@ -1,10 +1,3 @@
-//! A graph directory inside the repository (`.turbo/trace`) is
-//! checkout-controlled, and it travels through caches: a commit can add a
-//! `graph.json` and store files of its choosing. Names read from them stay
-//! inside the store, and archives that pass their checksum but not rkyv's
-//! checks are never read: a build traces their packages again.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -28,8 +21,6 @@ fn write(root: &Path, rel: &str, contents: &str) {
     std::fs::write(p, contents).unwrap();
 }
 
-/// A two-package repository at `<tmp>/repo`, its graph directory the default
-/// `<repo>/.turbo/trace`.
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let r =
@@ -69,7 +60,6 @@ fn out(root: &Path) -> PathBuf {
     root.join(turborepo_trace_store::DEFAULT_GRAPH_PATH)
 }
 
-/// Rewrites `<out>/graph.json` as `edit` says, as a commit could.
 fn tamper(out: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
     let p = out.join("graph.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
@@ -89,8 +79,6 @@ fn a_crafted_walked_file_list_name_deletes_nothing_outside_the_store() {
     let fresh = build(&opts(&r), &langs()).unwrap();
     let out = out(&r);
     let base = turborepo_trace_core::fs::normalize(&std::fs::canonicalize(t.path()).unwrap());
-    // `<tmp>/victim` seen from `<tmp>/repo/.turbo/trace/store`, and by its absolute
-    // path.
     let relative = base.join("victim");
     let absolute = base.join("victim-abs");
     std::fs::write(&relative, "keep").unwrap();
@@ -106,7 +94,6 @@ fn a_crafted_walked_file_list_name_deletes_nothing_outside_the_store() {
         let again = build(&opts(&r), &langs()).unwrap();
         assert!(relative.exists() && absolute.exists(), "{name}: deleted");
         assert_eq!(rejected, (true, true), "{name}: not a graph");
-        // The refresh writes a graph of its own, with the same shards.
         let m = Manifest::read(&out).unwrap();
         assert!(m.names_are_canonical());
         assert_eq!(keys(&m), keys(&fresh.manifest));
@@ -121,8 +108,6 @@ fn a_crafted_shard_key_reaches_nothing_outside_the_store() {
     let out = out(&r);
     let store = out.join("store");
     let base = turborepo_trace_core::fs::normalize(&std::fs::canonicalize(t.path()).unwrap());
-    // A file outside the store that is a valid shard: `gc` and compaction delete
-    // the loose files of the shards they keep.
     let real = &fresh.manifest.shards[0].key;
     let bytes = Pack::open(&store).unwrap().get(real).unwrap().file_bytes();
     let victim = base.join("victim-shard");
@@ -144,8 +129,6 @@ fn a_crafted_shard_key_reaches_nothing_outside_the_store() {
     }
 }
 
-/// Shard file bytes with a valid header and checksum around an archive that is
-/// not one.
 fn forged(len: usize) -> Vec<u8> {
     let archive = vec![0xff; len];
     let mut out = Vec::with_capacity(32 + len);
@@ -160,8 +143,6 @@ fn forged(len: usize) -> Vec<u8> {
 
 #[test]
 fn forged_shards_with_valid_checksums_are_traced_again() {
-    // Release builds used to check only the checksum, then read the archive
-    // unchecked.
     let (_t, r) = repo();
     let fresh = build(&opts(&r), &langs()).unwrap();
     let out = out(&r);
@@ -173,8 +154,6 @@ fn forged_shards_with_valid_checksums_are_traced_again() {
         .file_bytes();
     assert_eq!(&good[..8], b"DTSHARD\0", "the header this test forges");
     drop(real);
-    // Every shard of the snapshot as a loose file under its own key, and a pack
-    // whose log holds the same forgeries.
     for f in ["pack", "pack.log"] {
         let _ = std::fs::remove_file(store.join(f));
     }
@@ -195,7 +174,6 @@ fn forged_shards_with_valid_checksums_are_traced_again() {
         ));
     }
     assert!(Graph::open(&out).is_err());
-    // A build traces every package again and leaves shards that load.
     let again = build(&opts(&r), &langs()).unwrap();
     assert_eq!(keys(&again.manifest), keys(&fresh.manifest));
     let pack = Pack::open(&store);
@@ -205,9 +183,6 @@ fn forged_shards_with_valid_checksums_are_traced_again() {
     Graph::open(&out).unwrap();
 }
 
-/// A commit can add `.turbo/trace`, or its store, as a link to anywhere. Now
-/// that a command cleans the graph directory up, following one would delete
-/// files outside the repository.
 #[test]
 fn a_symlinked_store_is_refused() {
     let (_t, r) = repo();
@@ -235,8 +210,6 @@ fn a_symlinked_store_is_refused() {
     );
 }
 
-/// The caches below the graph directory are checkout-controlled too: eviction
-/// refuses a link there, and deletes only the files a build writes.
 #[test]
 fn a_symlinked_cache_is_refused() {
     let (_t, r) = repo();
@@ -255,8 +228,6 @@ fn a_symlinked_cache_is_refused() {
     );
 }
 
-/// `gc` deletes only what a build writes in the store: a file of the user's, a
-/// directory, and a link that points outside the store all stay.
 #[test]
 fn gc_leaves_what_a_build_does_not_write_alone() {
     let (_t, r) = repo();
@@ -269,7 +240,6 @@ fn gc_leaves_what_a_build_does_not_write_alone() {
     std::fs::write(store.join("notes.txt"), "keep").unwrap();
     std::fs::create_dir(store.join("sub")).unwrap();
     turborepo_trace_core::os::symlink(&target, store.join("link")).unwrap();
-    // A superseded shard version, by its name: that is the cleanup's to delete.
     let stale = "0123456789abcdef0123456789abcdef";
     std::fs::write(store.join(stale), "x").unwrap();
 
@@ -282,9 +252,6 @@ fn gc_leaves_what_a_build_does_not_write_alone() {
     assert!(target.exists(), "deleted through a link");
 }
 
-/// The graph directory itself is checkout-controlled: a commit can add
-/// `.turbo/trace` as a link to anywhere, and nothing there is written or
-/// deleted through it.
 #[test]
 fn a_symlinked_graph_directory_is_refused() {
     let (_t, r) = repo();
@@ -350,10 +317,6 @@ fn crafted_cached_specifier_counts_are_reextracted() {
     }
 }
 
-/// A shard's tables address each other by index, and neither the checksum nor
-/// rkyv's structural access says whether a `u32` in it addresses an entry: a
-/// commit can write one that points past the table it names. Reuse planning
-/// indexes those tables directly, so one crafted index used to panic the build.
 #[test]
 fn crafted_cross_table_indexes_are_traced_again() {
     let (_t, r) = repo();

@@ -1,11 +1,3 @@
-//! Incremental equals cold for build tasks: after each kind of edit to
-//! task-defining files (workflows, local actions, package scripts, Makefiles,
-//! turbo config), the graph of a refreshed store is byte-identical (JSON export
-//! and shard keys) to a fresh build of the same tree. Regression tests for the
-//! first workflow file of a repository, which a refresh did not pick up when
-//! the root package had no task before.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -41,7 +33,6 @@ fn opts(root: &Path, out: &Path) -> GraphOptions {
     }
 }
 
-/// The JSON export, the shard keys and the task ids of the store at `out`.
 fn export(out: &Path) -> (String, Vec<String>, Vec<String>) {
     let g = Graph::open(out).unwrap();
     let mut buf = Vec::new();
@@ -61,7 +52,6 @@ fn export(out: &Path) -> (String, Vec<String>, Vec<String>) {
     (String::from_utf8(buf).unwrap(), keys, tasks)
 }
 
-/// A repository under test: its root and the incrementally refreshed store.
 struct Repo {
     _t: tempfile::TempDir,
     root: PathBuf,
@@ -82,7 +72,6 @@ impl Repo {
         r
     }
 
-    /// A copy of `fixtures/tasks/<name>`.
     fn fixture(name: &str) -> Repo {
         fn copy(from: &Path, to: &Path) {
             std::fs::create_dir_all(to).unwrap();
@@ -109,13 +98,10 @@ impl Repo {
         r
     }
 
-    /// Refreshes the store and compares it with a fresh build of the same tree.
-    /// Returns the task ids.
     fn refreshed_equals_cold(&self, what: &str) -> Vec<String> {
         self.compare(what).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// [`Repo::refreshed_equals_cold`], with the difference as an error.
     fn compare(&self, what: &str) -> Result<Vec<String>, String> {
         build(&opts(&self.root, &self.out), &langs()).unwrap();
         let fresh = tempfile::tempdir().unwrap();
@@ -129,7 +115,6 @@ impl Repo {
             ));
         }
         if inc_json != fresh_json {
-            // Lines only one side has (the export is one record per line group).
             let inc: std::collections::BTreeSet<&str> = inc_json.lines().collect();
             let fr: std::collections::BTreeSet<&str> = fresh_json.lines().collect();
             let only = |a: &std::collections::BTreeSet<&str>,
@@ -144,7 +129,6 @@ impl Repo {
             let mut diff = only(&inc, &fr, "refreshed");
             diff.extend(only(&fr, &inc, "fresh"));
             if diff.is_empty() {
-                // The same lines in another order.
                 diff.extend(
                     inc_json
                         .lines()
@@ -170,8 +154,6 @@ impl Repo {
         Ok(inc_tasks)
     }
 
-    /// Starts the incremental store over from a fresh build (after a reported
-    /// difference).
     fn rebuild(&self) {
         std::fs::remove_dir_all(&self.out).unwrap();
         build(&opts(&self.root, &self.out), &langs()).unwrap();
@@ -197,14 +179,11 @@ fn gha(tasks: &[String]) -> Vec<&str> {
 
 #[test]
 fn the_first_workflow_of_a_repository_is_picked_up() {
-    // No task at all before: the root package has no script and there is no
-    // workflow.
     let r = Repo::new(SOURCES);
     assert!(r.refreshed_equals_cold("no change").is_empty());
     write(&r.root, ".github/workflows/ci.yml", WORKFLOW);
     let tasks = r.refreshed_equals_cold("first workflow added");
     assert_eq!(gha(&tasks), ["gha:.github/workflows/ci.yml#test"]);
-    // A second one, an edit, and the removal of each.
     write(
         &r.root,
         ".github/workflows/deploy.yaml",
@@ -224,7 +203,6 @@ fn the_first_workflow_of_a_repository_is_picked_up() {
     remove(&r.root, ".github/workflows/ci.yml");
     let tasks = r.refreshed_equals_cold("last workflow deleted");
     assert!(gha(&tasks).is_empty(), "{tasks:?}");
-    // And the first one again, now that the directory exists and is empty.
     write(&r.root, ".github/workflows/ci.yml", WORKFLOW);
     let tasks = r.refreshed_equals_cold("first workflow added to an empty directory");
     assert_eq!(gha(&tasks), ["gha:.github/workflows/ci.yml#test"]);
@@ -257,7 +235,6 @@ fn the_first_local_action_and_reusable_workflow() {
     ));
     let r = Repo::new(&files);
     r.refreshed_equals_cold("no change");
-    // The action a step names appears.
     write(
         &r.root,
         ".github/actions/setup/action.yml",
@@ -270,7 +247,6 @@ fn the_first_local_action_and_reusable_workflow() {
         "runs:\n  using: composite\n  steps:\n    - run: node src/index.js\n      shell: bash\n",
     );
     r.refreshed_equals_cold("local action edited");
-    // The reusable workflow a job calls appears.
     write(
         &r.root,
         ".github/workflows/reuse.yml",
@@ -288,8 +264,6 @@ fn the_first_local_action_and_reusable_workflow() {
 
 #[test]
 fn the_first_task_file_of_each_kind() {
-    // A package without any task gets its first Makefile, script, turbo config and
-    // Dockerfile, one after the other.
     let mut files = SOURCES.to_vec();
     files.push(("packages/a/package.json", r#"{"name":"a"}"#));
     files.push(("packages/a/src/a.js", "module.exports = 2;\n"));
@@ -332,9 +306,6 @@ fn the_first_task_file_of_each_kind() {
     assert_eq!(tasks, ["task:packages/a#build"]);
 }
 
-/// Whether a file of a task fixture defines tasks or is run or read by one as a
-/// task file: manifests, task-runner configs, workflows and actions,
-/// Dockerfiles, shell scripts.
 fn is_task_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     matches!(
@@ -385,19 +356,8 @@ fn files_below(dir: &Path, base: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// Fixtures left out of the general check, with the reason. Remove an entry
-/// when its cause is fixed.
-///
-/// None now. `codegen` was skipped: its JS config files name YAML and JSON
-/// files in strings that the JS plugin resolves like module strings (`input:
-/// './openapi.yaml'`), and while such a file existed nothing was recorded for
-/// the string, so deleting it or adding it back did not re-trace the config.
-/// The lookup now records the file's membership of its directory.
 const SKIPPED_FIXTURES: &[&str] = &[];
 
-/// The general check: in every task fixture, deleting a task-defining file and
-/// putting it back each leave a refreshed store equal to a fresh build. The
-/// first and the last file of a kind in a package are among these edits.
 #[test]
 fn every_task_fixture_refreshes_like_a_cold_build() {
     let fixtures =
@@ -479,7 +439,6 @@ fn edits_of_the_workflow_fixture() {
     r.refreshed_equals_cold("nested action edited");
     edit(".github/scripts/weights.mjs", "a: 2", "a: 3");
     r.refreshed_equals_cold("script module edited");
-    // A script starts launching tests: what the job runs changes.
     edit(
         "scripts/scoring/index.mjs",
         "turbo run build",
