@@ -22,11 +22,6 @@ pub const LOCKFILE: &str = "pnpm-lock.yaml";
 pub const WORKSPACE_CONFIGURATION_PATH: &str = "pnpm-workspace.yaml";
 
 /// A representation of the pnpm versions have different treatment by turbo.
-///
-/// Not all behaviors are gated by this enum, lockfile interpretations are
-/// decided by `lockfileVersion` in `pnpm-lock.yaml`. In the future, this would
-/// be better represented by the semver to allow better gating of behavior
-/// based on when it changed in pnpm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmVersion {
     Pnpm6,
@@ -229,8 +224,6 @@ pub fn link_workspace_packages_from_path(
     link_workspace_packages_resolved(pnpm_version, repo_root, workspace.as_ref())
 }
 
-/// Whether pnpm links workspace packages, using a `pnpm-workspace.yaml`
-/// already read by resolution instead of reading it again.
 pub(crate) fn link_workspace_packages_resolved(
     pnpm_version: PnpmVersion,
     repo_root: &AbsoluteSystemPath,
@@ -287,8 +280,6 @@ pub(crate) struct PnpmWorkspace {
     pub catalogs: HashMap<String, HashMap<String, String>>,
 }
 
-/// Read the `catalog` field of `pnpm-workspace.yaml`.
-///
 /// pnpm 12 lets the default catalog carry its settings beside its entries, as
 /// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
 /// every key is a package, `unused` included, which is how pnpm reads it.
@@ -353,10 +344,6 @@ enum LinkWorkspacePackages {
 }
 
 /// A parsed `pnpm-workspace.yaml` and the file it came from.
-///
-/// A resolution reads this file once and passes the parsed settings on, so
-/// workspace globs, `linkWorkspacePackages`, and catalogs all come from the
-/// same read.
 #[derive(Debug, Clone)]
 pub struct PnpmWorkspaceFile {
     path: &'static str,
@@ -549,8 +536,6 @@ mod test {
             .unwrap();
         let patches = vec![RelativeUnixPathBuf::new("patches/foo@1.0.0.patch").unwrap()];
         let pruned = prune_patches(&package_json, &patches, repo_root);
-        // prune_patches should NOT migrate workspace yaml patches into
-        // package.json — that would change its content and invalidate caches.
         assert_eq!(
             pruned
                 .pnpm
@@ -631,7 +616,6 @@ mod test {
 
     #[test_case(PnpmVersion::Pnpm6, None, true)]
     #[test_case(PnpmVersion::Pnpm7And8, None, true)]
-    // Pnpm <9 doesn't use workspace config
     #[test_case(PnpmVersion::Pnpm7And8, Some(false), true)]
     #[test_case(PnpmVersion::Pnpm7And8, Some(true), true)]
     #[test_case(PnpmVersion::Pnpm9, None, false)]
@@ -825,8 +809,6 @@ catalogs:
         assert!(read_catalogs(repo_root, &RepoFiles::new()).is_none());
     }
 
-    /// pnpm 12 moved the default catalog's entries under `catalog.entries` so
-    /// that `catalog.unused` can sit beside them.
     const PNPM_12_WORKSPACE: &str =
         "packages:\n  - \"apps/*\"\ncatalog:\n  unused: prune\n  entries:\n    zod: \"^4.0.0\"\n";
 
@@ -854,7 +836,6 @@ catalogs:
             .unwrap();
         let catalogs = read_catalogs(repo_root, &RepoFiles::new()).expect("should read catalogs");
         assert_eq!(catalogs.resolve("zod", "catalog:"), Some("^4.0.0"));
-        // `unused` configures the catalog, it is not an entry in it.
         assert_eq!(catalogs.resolve("unused", "catalog:"), None);
     }
 

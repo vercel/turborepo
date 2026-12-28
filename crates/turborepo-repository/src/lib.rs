@@ -1,16 +1,6 @@
-//! Repository detection and package discovery for Turborepo.
-//! Handles monorepo structure, package graph construction, and dependency
-//! analysis.
-//!
-//! Primarily in a separate crate from the rest of the logic so the
-//! `@turbo/repository` NPM package can avoid depending on the entire Turborepo
-//! binary.
 #![allow(clippy::disallowed_macros)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
-// Repository and package-manager APIs return shared structured errors across
-// 54 production functions. Keep this crate-wide exemption until error layouts
-// are reviewed separately from lint suppression cleanup.
 #![allow(clippy::result_large_err)]
 
 pub mod bootstrap;

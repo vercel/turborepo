@@ -1,13 +1,3 @@
-//! Foundational task-contract knowledge.
-//!
-//! Ecosystems contribute immutable observations about derived I/O defaults,
-//! environment patterns, and whether a scope participates in contract-derived
-//! hash wiring. Core composes these with turbo.json into effective contracts.
-//!
-//! JavaScript packages contribute empty contract observations: turbo.json is
-//! the whole story. Native ecosystems contribute immutable [`TaskContract`]
-//! implementations.
-
 use std::{any::Any, borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
 
 pub use crate::native_tasks::TaskEntrypoint;
@@ -163,24 +153,11 @@ impl Eq for dyn TaskContract {}
 /// Per-scope task-contract observation produced at repository construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeTaskContract {
-    /// Whether this scope participates in derived task I/O composition.
-    ///
-    /// JavaScript is always `false`; native ecosystems contribute immutable
-    /// derivation contracts.
     derives_io: bool,
     defaults: TaskDefaults,
-    /// Startup environment patterns this scope needs for derived I/O.
     environment: Option<TaskEnvironmentRequirement>,
-    /// Ecosystem provenance when the observation came from a known producer.
     toolchain: Option<ToolchainId>,
-    /// Whether this scope is a JavaScript package defined by an authoritative
-    /// `package.json` manifest.
     package_json: bool,
-    /// The `command` map key this scope's tasks resolve, if any.
-    ///
-    /// A key is a canonical toolchain id, stored as a string so a new
-    /// ecosystem adds no core variant. Scope provenance and this key stay
-    /// independent, so setting it is an explicit part of a scope's contract.
     command_map_key: Option<Cow<'static, str>>,
     entrypoint_domain: Option<TaskEntrypointDomain>,
     prune_package_mode: Option<PrunePackageMode>,
@@ -363,8 +340,6 @@ impl ScopeTaskContract {
         self
     }
 
-    /// Clears the package.json-scope declaration when the scope is an
-    /// execution-only aggregate rather than a real package.
     pub(crate) fn without_package_json_scope(mut self) -> Self {
         self.package_json = false;
         self
@@ -459,8 +434,6 @@ impl ScopeTaskContract {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskContractKnowledge {
     by_scope: BTreeMap<String, ScopeTaskContract>,
-    /// Root `package.json` `engines` captured at observation time for global
-    /// hashing. Empty when there is no root JavaScript package.json.
     root_engines: BTreeMap<String, String>,
 }
 
@@ -611,16 +584,12 @@ mod tests {
             ("rust".to_string(), vec!["cargo".to_string()]),
         ];
 
-        // Provenance does not imply a key: a scope that names no key resolves
-        // no per-toolchain command, whichever toolchain it came from.
         assert_eq!(
             ScopeTaskContract::derived(ToolchainId::RUST, None, BTreeMap::new(), BTreeMap::new(),)
                 .command_map_argv(&entries),
             None
         );
 
-        // turbo.json canonicalizes `command` map keys before a contract sees
-        // them, so an alias the contract stores itself matches nothing.
         assert_eq!(
             ScopeTaskContract::empty()
                 .with_command_map_key("cargo")

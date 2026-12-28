@@ -178,39 +178,18 @@ pub struct PackageGraph {
     node_lookup: HashMap<PackageNode, petgraph::graph::NodeIndex>,
     javascript: JavaScriptFacts,
     knowledge: Arc<RepositoryKnowledge>,
-    /// The exact normalized relationship generation projected into `graph` and
-    /// unresolved external declaration maps.
     relationship_knowledge: Arc<RelationshipKnowledge>,
     external_declarations: OnceLock<ExternalDeclarations>,
     relationship_projections: OnceLock<projections::RelationshipProjections>,
-    /// The sole owner of external-resolution terminal knowledge across
-    /// toolchains. Resolution is complete when the package graph is returned
-    /// from construction.
     external_resolution: ExternalResolutionKnowledge,
-    /// Unique external identities from the resolution generation, collected
-    /// without the reverse dependents index.
     external_package_identities: OnceLock<Vec<ExternalPackageIdentity>>,
-    /// Lazy reverse index from exact external identities to internal
-    /// dependents.
     external_dep_to_internal_dependents: OnceLock<ExternalDependencyIndex>,
-    /// Lazily computed internal dependencies of the root package. They are
-    /// implied dependencies of every package, so per-package operations like
-    /// `dependencies` and `ancestors` consult them on every call; the set is
-    /// invariant once the graph is built.
     root_internal_dependencies: OnceLock<HashSet<PackageNode>>,
-    /// Immutable native-task catalog produced during repository construction.
     native_task_knowledge: Arc<crate::native_tasks::NativeTaskKnowledge>,
-    /// Immutable task-contract catalog produced during repository construction.
     task_contract_knowledge: Arc<crate::task_contracts::TaskContractKnowledge>,
-    /// Immutable change knowledge for watch/affectedness classification.
     change_knowledge: Arc<crate::change_knowledge::ChangeKnowledge>,
-    /// Immutable native prune domains from the same discovery generation.
     prune_knowledge: Arc<crate::prune_knowledge::PruneKnowledge>,
     resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// Scopes this graph carries as inventory-only metadata, keyed by scope
-    /// identity and mapped to the owning, not-yet-loaded toolchain. The set
-    /// is fixed at construction: loading a toolchain produces a new graph.
-    /// Generic knowledge — no toolchain is named by core.
     unloaded_scopes: BTreeMap<PackageName, crate::toolchain::ToolchainId>,
 }
 
@@ -504,15 +483,10 @@ pub struct ExternalDependencyChange {
     pub removed: Vec<turborepo_lockfiles::Package>,
 }
 
-/// Lazy reverse index from exact external identities to internal dependents.
 #[derive(Debug, Default)]
 struct ExternalDependencyIndex {
-    /// Exact identity -> the nodes that declare it.
     declarations: HashMap<ExternalPackageIdentity, Declarations>,
-    /// Dependents computed so far, one entry per identity asked for.
     dependents: Mutex<HashMap<ExternalPackageIdentity, Arc<HashSet<PackageNode>>>>,
-    /// The whole graph, shared by every identity whose dependents are all
-    /// nodes.
     every_node: OnceLock<Arc<HashSet<PackageNode>>>,
 }
 
@@ -540,13 +514,9 @@ impl ExternalDependencyIndex {
     }
 }
 
-/// The nodes that declare one external identity.
 #[derive(Debug, Default)]
 struct Declarations {
-    /// The root package declares it, so every node that inherits root
-    /// dependency inputs depends on it.
     root: bool,
-    /// Nodes that declare it directly.
     nodes: HashSet<PackageNode>,
 }
 
@@ -564,9 +534,6 @@ impl PackageGraph {
             .for_package(package.as_str())
     }
 
-    /// Whether a package declared a dependency under this exact manifest key.
-    /// This includes internal and unresolved-external relationships and does
-    /// not treat an alias target as a declaration under the target's name.
     fn has_dependency_declaration_inner(
         &self,
         package: &PackageName,
@@ -578,9 +545,6 @@ impl PackageGraph {
             .any(|relationship| relationship.declaration_name() == declaration_name)
     }
 
-    /// Required peer declarations that remain external after relationship
-    /// classification. Declaration keys are preserved for lockfile traversal,
-    /// including npm aliases and peers shadowed in other dependency tables.
     fn required_external_peer_declarations_inner(
         &self,
         package: &PackageName,
@@ -618,34 +582,22 @@ impl PackageGraph {
         })
     }
 
-    /// Returns direct graph-forming relationships for task ordering.
-    ///
-    /// The view shares this graph generation's immutable relationship index and
-    /// never exposes the structural [`PackageNode::Root`] sentinel.
     fn ordering_relationships_inner(&self) -> &OrderingRelationships {
         self.relationship_projections().ordering()
     }
 
-    /// Returns transitive relationships with root-implied filtering semantics.
     fn filtering_relationships_inner(&self) -> &FilteringRelationships {
         self.relationship_projections().filtering()
     }
 
-    /// Returns reverse input relationships for affectedness propagation.
     fn affected_relationships_inner(&self) -> &AffectedRelationships {
         self.relationship_projections().affected()
     }
 
-    /// Returns full transitive internal dependency inputs for hashing.
     fn hash_relationships_inner(&self) -> &HashRelationships {
         self.relationship_projections().hash()
     }
 
-    /// Returns install-oriented package relationships for pruning.
-    ///
-    /// Required peers whose declaration names match authoritative workspaces
-    /// are included independently of classification and graph declaration
-    /// precedence; optional peers are excluded.
     fn prune_relationships_inner(&self) -> &PruneRelationships {
         self.relationship_projections().prune()
     }
@@ -666,20 +618,6 @@ impl PackageGraph {
         PackageGraphBuilder::new_optional(repo_root, root_package_json)
     }
 
-    /// Validates that every non-root package has a `name` field in its
-    /// package.json.
-    ///
-    /// Structural invariants (cycles, self-dependencies) are intentionally not
-    /// checked here — those are caught at the task graph level by the engine
-    /// builder, since package-level cycles don't necessarily produce invalid
-    /// task execution orders. A warning is logged when cycles or
-    /// self-dependencies are detected so users have visibility into the graph
-    /// structure.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::PackageJsonMissingName` if any non-root package is
-    /// missing a `name` field in its package.json.
     #[tracing::instrument(skip(self))]
     fn validate_inner(&self) -> Result<(), Error> {
         for package in self.knowledge.packages() {
@@ -732,11 +670,6 @@ impl PackageGraph {
         Ok(())
     }
 
-    /// Returns strongly connected components with more than one member,
-    /// representing circular dependency chains in the package graph.
-    /// Each inner Vec is ordered to trace a representative cycle path
-    /// through the SCC, rotated so the lexicographically smallest name
-    /// comes first.
     fn find_cycles_inner(&self) -> Vec<Vec<PackageName>> {
         if !petgraph::algo::is_cyclic_directed(&self.graph) {
             return Vec::new();
@@ -752,15 +685,10 @@ impl PackageGraph {
             })
             .collect();
 
-        // Sort for deterministic output
         cycles.sort();
         cycles
     }
 
-    /// Trace a representative cycle path through an SCC by following edges
-    /// deterministically. Starts from the smallest NodeIndex and always
-    /// picks the smallest NodeIndex neighbor to ensure consistent results
-    /// across runs and platforms.
     fn trace_cycle_path(&self, scc: &HashSet<NodeIndex>) -> Option<Vec<PackageName>> {
         let start = *scc.iter().min()?;
         let mut path: Vec<NodeIndex> = Vec::new();
@@ -784,7 +712,6 @@ impl PackageGraph {
                     return None;
                 }
 
-                // Rotate so the lexicographically smallest name comes first
                 if let Some(min_pos) = names
                     .iter()
                     .enumerate()
@@ -800,8 +727,6 @@ impl PackageGraph {
             visited.insert(current, path.len());
             path.push(current);
 
-            // Pick the smallest NodeIndex neighbor within the SCC for
-            // deterministic traversal
             current = self
                 .graph
                 .neighbors_directed(current, petgraph::Outgoing)
@@ -810,8 +735,6 @@ impl PackageGraph {
         }
     }
 
-    /// Returns the number of packages in the repo
-    /// *including* the root package.
     fn len_inner(&self) -> usize {
         self.package_task_contexts().count()
     }
@@ -820,7 +743,6 @@ impl PackageGraph {
         false
     }
 
-    /// The JavaScript-only facts this graph retained at construction.
     fn javascript_inner(&self) -> &JavaScriptFacts {
         &self.javascript
     }
@@ -919,8 +841,6 @@ impl PackageGraph {
             .collect()
     }
 
-    /// Immutable, parser-neutral discovery facts suitable for sharing with
-    /// repository consumers such as the daemon.
     fn repository_discovery_snapshot_inner(&self) -> RepositoryDiscoverySnapshot {
         let scopes = self
             .package_task_contexts()
@@ -955,7 +875,6 @@ impl PackageGraph {
         }
     }
 
-    /// Root `engines` captured into task-contract knowledge at construction.
     fn root_engines_inner(&self) -> &std::collections::BTreeMap<String, String> {
         self.task_contract_knowledge.root_engines()
     }
@@ -1052,27 +971,20 @@ impl PackageGraph {
             .collect()
     }
 
-    /// Foundational change knowledge for watch classification.
     fn change_knowledge_inner(&self) -> &crate::change_knowledge::ChangeKnowledge {
         &self.change_knowledge
     }
 
-    /// Every repository-root-relative resolution file known to this graph,
-    /// paired with the external-resolution domain that owns it.
     fn resolution_files_inner(&self) -> &[ResolutionFile] {
         self.change_knowledge.resolution_files()
     }
 
-    /// The resolution file this graph knows at `path`, paired with its owning
-    /// external-resolution domain.
     fn resolution_file(&self, path: &AnchoredSystemPath) -> Option<&ResolutionFile> {
         self.resolution_files()
             .iter()
             .find(|file| file.path() == path)
     }
 
-    /// The comparison adapter registered for `file`, matched by both the
-    /// file's owning domain and its resolution path.
     fn resolution_diff_for(
         &self,
         file: &ResolutionFile,
@@ -1083,13 +995,10 @@ impl PackageGraph {
         })
     }
 
-    /// Whether this graph has a comparison adapter that diffs `file` when it
-    /// changes, matched by the file's owning domain and path.
     pub(crate) fn compares_resolution_file(&self, file: &ResolutionFile) -> bool {
         self.resolution_diff_for(file).is_some()
     }
 
-    /// Watch classification facts retained by this graph generation.
     fn active_watch_spec_inner(&self) -> crate::toolchain::WatchSpec {
         self.change_knowledge.to_watch_spec()
     }
@@ -1119,24 +1028,16 @@ impl PackageGraph {
         self.knowledge.repository_root()
     }
 
-    /// Whether a root `package.json` contributed a JavaScript execution scope.
     fn has_root_javascript_scope_inner(&self) -> bool {
         self.knowledge.root_javascript_scope().is_some()
     }
 
-    /// The root JavaScript scope's user-facing package name. The outer option
-    /// distinguishes no JavaScript scope (pure Cargo) from an unnamed root
-    /// JavaScript scope.
     fn root_javascript_scope_name_inner(&self) -> Option<Option<&str>> {
         self.knowledge
             .root_javascript_scope()
             .map(|scope| scope.user_facing_name())
     }
 
-    /// Looks up manifest-independent facts for an identity-bearing scope or
-    /// the structural graph sentinel. In a pure Cargo repository,
-    /// `Workspace(Root)` has no corresponding scope and therefore returns
-    /// `None`; `Root` still returns the graph sentinel view.
     fn node_view_inner(&self, node: &PackageNode) -> Option<PackageGraphNodeView<'_>> {
         match node {
             PackageNode::Root => Some(PackageGraphNodeView {
@@ -1151,9 +1052,6 @@ impl PackageGraph {
         }
     }
 
-    /// Looks up manifest-independent facts for a package
-    /// identity. Unlike [`Self::package_dir`], this returns `None` for the
-    /// synthetic root workspace when no root JavaScript scope exists.
     fn package_view_inner(&self, package: &PackageName) -> Option<PackageGraphNodeView<'_>> {
         match package {
             PackageName::Root => {
@@ -1185,11 +1083,6 @@ impl PackageGraph {
         }
     }
 
-    /// Resolves the complete context for tasks in `package`.
-    ///
-    /// Non-root identities must exist in repository knowledge. The root
-    /// identity denotes Turbo's root task namespace and is always anchored at
-    /// the repository directory.
     fn package_task_context_inner(&self, package: &PackageName) -> Option<PackageTaskContext<'_>> {
         let (package, directory, definition_path, kind, toolchain) = match package {
             PackageName::Root => {
@@ -1235,11 +1128,6 @@ impl PackageGraph {
         })
     }
 
-    /// Iterates every authoritative Turbo task namespace.
-    ///
-    /// The root namespace is always first and present exactly once, including
-    /// in repositories without a root JavaScript scope. All other identities
-    /// follow authoritative repository observation order.
     fn package_task_contexts_inner(&self) -> impl Iterator<Item = PackageTaskContext<'_>> + '_ {
         std::iter::once(PackageName::Root)
             .chain(
@@ -1253,9 +1141,6 @@ impl PackageGraph {
             })
     }
 
-    /// Iterates the structural graph sentinel followed by every authoritative
-    /// execution scope. The root JavaScript scope is omitted when no root
-    /// `package.json` exists.
     fn node_views_inner(
         &self,
     ) -> impl Iterator<Item = (PackageNode, PackageGraphNodeView<'_>)> + '_ {
@@ -1282,22 +1167,16 @@ impl PackageGraph {
             .filter_map(|(node, view)| view.map(|view| (node, view)))
     }
 
-    /// User-facing identities of real packages, excluding root and aggregate
-    /// execution scopes.
     fn real_package_names_inner(&self) -> impl Iterator<Item = &str> {
         self.knowledge.packages().map(|scope| scope.identity())
     }
 
-    /// User-facing identities of non-package aggregate execution scopes.
     fn aggregate_scope_names_inner(&self) -> impl Iterator<Item = &str> {
         self.knowledge
             .aggregate_scopes()
             .map(|scope| scope.identity())
     }
 
-    /// Iterates authoritative execution-scope identities and their directories.
-    /// The structural graph sentinel is excluded, while aggregate scopes are
-    /// included and the root JavaScript scope is present only when it exists.
     fn package_scope_directories_inner(
         &self,
     ) -> impl Iterator<Item = (PackageName, &AnchoredSystemPath)> + '_ {
@@ -1309,11 +1188,6 @@ impl PackageGraph {
         })
     }
 
-    /// Resolve the legacy single-package execution optimization from both the
-    /// requested mode and authoritative execution scopes. Native package and
-    /// aggregate scopes veto it; a root-only empty workspace does not enable it
-    /// unless it was requested. Run and watch loaders must use the same
-    /// decision.
     fn resolved_single_package_inner(&self, requested: bool) -> bool {
         let mut scopes = self.package_scope_directories();
         requested
@@ -1321,13 +1195,10 @@ impl PackageGraph {
             && scopes.next().is_none()
     }
 
-    /// Native definition path for a package or execution scope. A pure Cargo
-    /// repository's compatibility root node has no native definition.
     fn package_definition_path_inner(&self, package: &PackageName) -> Option<&AnchoredSystemPath> {
         self.package_view(package)?.definition_path()
     }
 
-    /// Ecosystem provenance for a package or execution scope.
     fn package_toolchain_inner(
         &self,
         package: &PackageName,
@@ -1335,8 +1206,6 @@ impl PackageGraph {
         self.package_view(package)?.toolchain()
     }
 
-    /// Both public spellings of one concrete graph node. The root namespace
-    /// is always addressed as `//`, never via a toolchain selector.
     fn package_selectors_inner<'a>(
         &'a self,
         package: &'a PackageName,
@@ -1347,8 +1216,6 @@ impl PackageGraph {
         Some((name, format!("{owner}:{name}")))
     }
 
-    /// Resolve an exact user selector to concrete graph identities. A bare
-    /// name includes every toolchain; a qualified name always selects one.
     fn resolve_package_selector_inner(&self, selector: &str) -> Vec<PackageName> {
         if selector == ROOT_PKG_NAME {
             return vec![PackageName::Root];
@@ -1370,15 +1237,6 @@ impl PackageGraph {
         matches
     }
 
-    /// The owning, not-yet-loaded toolchain for a scope that this graph
-    /// carries as inventory-only metadata.
-    ///
-    /// Inventory scopes are graph nodes with exact identity, directory, and
-    /// provenance — addressable for package-level queries — but they carry no
-    /// task catalogue, edges, or contracts. `None` means the scope is either
-    /// not an inventory scope or not a scope at all; consult
-    /// [`PackageGraph::package_view`] to distinguish. Consumers that need an
-    /// inventory scope's task metadata must load its owner first.
     fn unloaded_scope_owner_inner(
         &self,
         package: &PackageName,
@@ -1386,41 +1244,24 @@ impl PackageGraph {
         self.unloaded_scopes.get(package)
     }
 
-    /// Every toolchain that still owns at least one inventory-only scope in
-    /// this graph. Generic provenance — no toolchain is named here.
     fn unloaded_owners_inner(&self) -> BTreeSet<crate::toolchain::ToolchainId> {
         self.unloaded_scopes.values().cloned().collect()
     }
 
-    /// Whether this graph carries any inventory-only scope. A graph with no
-    /// unloaded scopes is a complete snapshot that any consumer can reuse;
-    /// a graph with some must re-inventory (or load) before finalizing
-    /// selections that could consult them.
     fn has_unloaded_scopes_inner(&self) -> bool {
         !self.unloaded_scopes.is_empty()
     }
 
-    /// Whether this identity represents a real package rather than an
-    /// execution-only scope.
     fn is_real_package_inner(&self, package: &PackageName) -> bool {
         self.package_view(package)
             .is_some_and(|view| view.kind() == PackageGraphNodeKind::Package)
     }
 
-    /// Whether this identity represents a non-package aggregate scope.
     fn is_aggregate_scope_inner(&self, package: &PackageName) -> bool {
         self.package_view(package)
             .is_some_and(|view| view.kind() == PackageGraphNodeKind::Aggregate)
     }
 
-    /// The changes a changed resolution file makes to the packages whose
-    /// external resolution it defines.
-    ///
-    /// The comparison belongs to the domain that owns `path` in
-    /// [`PackageGraph::resolution_files`]. A domain with no comparison for the
-    /// file cannot attribute the change, so every package the domain owns is
-    /// selected as a written rule; a path no domain owns is not a resolution
-    /// change.
     fn changed_packages_from_lockfile_contents_inner(
         &self,
         path: &AnchoredSystemPath,
@@ -1462,12 +1303,6 @@ impl PackageGraph {
         self.external_dependency_changes(changes)
     }
 
-    /// Every package owned by a resolution domain whose comparison is absent.
-    ///
-    /// Without a comparison the domain cannot narrow a changed resolution file
-    /// to particular members, so the written rule selects all of them. If the
-    /// graph carries no membership for the domain, selection stays
-    /// undetermined rather than guessing another domain.
     fn resolution_domain_changes(
         &self,
         domain: &ExternalResolutionDomainId,
@@ -1497,10 +1332,6 @@ impl PackageGraph {
 
     fn package_resolution_states_inner(&self) -> HashMap<String, PackageResolutionState> {
         let resolution = &self.external_resolution;
-        // One conservative fingerprint per unresolved domain, computed once
-        // per call: consumer-scoping comes from routing it through each
-        // member's task hash, so only tasks that (transitively) consume a
-        // member invalidate on these files.
         let mut fallbacks = HashMap::<ExternalResolutionDomainId, ResolutionFingerprint>::new();
         self.package_task_contexts()
             .map(|context| {
@@ -1517,14 +1348,6 @@ impl PackageGraph {
                                     .package_resolution(context.package().as_str())
                                     .and_then(|package| package.fingerprint())
                                     .map_or(PackageResolutionState::Missing, |fingerprint| {
-                                        // Contributor-supplied partial resolution
-                                        // combines the member's partial exact
-                                        // fingerprint with the domain's fallback
-                                        // file fingerprint, so consumers see
-                                        // lock/source changes the partial listing
-                                        // does not capture — without perturbing
-                                        // the repo-wide hash. Cache eligibility
-                                        // is unchanged: partial stays ineligible.
                                         let fingerprint = if matches!(
                                             completeness,
                                             crate::external_resolution::ResolutionCompleteness::Partial(_)
@@ -1547,15 +1370,6 @@ impl PackageGraph {
                                         }
                                     }),
                                 ExternalResolutionData::Unavailable(reason) => {
-                                    // Contributor-supplied domains route their
-                                    // conservative fallback per-consumer: the
-                                    // domain's availability must not be able
-                                    // to move co-selected task hashes, so the
-                                    // member carries a fingerprint instead of
-                                    // contributing to the repo-wide hash. The
-                                    // core lockfile domain keeps the historical
-                                    // stable empty fingerprint and global
-                                    // fallback.
                                     let fallback = if domain.is_contributor_supplied() {
                                         self.domain_fallback_fingerprint(domain, &mut fallbacks)
                                     } else {
@@ -1574,21 +1388,11 @@ impl PackageGraph {
             .collect()
     }
 
-    /// The conservative fingerprint for a domain whose exact package-level
-    /// resolution is unavailable or partial: a deterministic hash of the
-    /// domain's declared fallback inputs, anchored at the domain root.
-    ///
-    /// Each input contributes its anchored path, a presence marker, and a
-    /// content hash, so a file appearing, disappearing, or changing content
-    /// changes the fingerprint. `None` when the domain declares no fallback
-    /// inputs.
     fn domain_fallback_fingerprint(
         &self,
         domain: &crate::external_resolution::ExternalResolutionDomain,
         cache: &mut HashMap<ExternalResolutionDomainId, ResolutionFingerprint>,
     ) -> Option<ResolutionFingerprint> {
-        // `xxhash-rust` 0.8 exposes only the one-shot `xxh64` function, so the
-        // per-input digests are folded into one small combined buffer.
         use xxhash_rust::xxh64::xxh64;
 
         if domain.fallback_inputs().is_empty() {
@@ -1607,7 +1411,6 @@ impl PackageGraph {
                     combined.push(1);
                     combined.extend_from_slice(&xxh64(&contents, 0).to_be_bytes());
                 }
-                // Absence is state: a file appearing changes the fingerprint.
                 Err(_) => combined.push(2),
             }
         }
@@ -1629,9 +1432,6 @@ impl PackageGraph {
 
     fn package_dir_inner(&self, package: &PackageName) -> Option<&AnchoredSystemPath> {
         match package {
-            // Compatibility: the synthetic root workspace has historically
-            // had the repository directory even when no JavaScript scope
-            // exists. `node_view` is the API that distinguishes those cases.
             PackageName::Root => Some(self.knowledge.repository_directory()),
             PackageName::Other(_) => self.package_view(package)?.directory(),
         }
@@ -1729,17 +1529,6 @@ impl PackageGraph {
         )
     }
 
-    /// For a given package in the repo, returns the set of packages
-    /// that this one depends on, excluding those that are unresolved.
-    ///
-    /// Example:
-    ///
-    /// a -> b -> c (external)
-    ///
-    /// dependencies(a) = {b, c}
-    ///
-    /// If the package graph contains cycles, the returned set will include
-    /// all members of any cycle reachable from `node`.
     fn dependencies_inner<'a>(&'a self, node: &PackageNode) -> HashSet<&'a PackageNode> {
         let mut dependencies = turborepo_graph_utils::transitive_closure(
             &self.graph,
@@ -1753,17 +1542,6 @@ impl PackageGraph {
         dependencies
     }
 
-    /// For a given package in the repo, returns the set of packages
-    /// that depend on this one, excluding those that are unresolved.
-    ///
-    /// Example:
-    ///
-    /// a -> b -> c (external)
-    ///
-    /// ancestors(c) = {a, b}
-    ///
-    /// If the package graph contains cycles, the returned set will include
-    /// all members of any cycle reachable from `node`.
     fn ancestors_inner(&self, node: &PackageNode) -> HashSet<&PackageNode> {
         let mut dependents = if self.root_internal_dependencies().contains(node) {
             return self.inheriting_nodes_and_dependents(&self.inheriting_node_indices(), [node]);
@@ -1795,8 +1573,6 @@ impl PackageGraph {
             .collect()
     }
 
-    /// Whether `package` inherits the root JavaScript package's dependency
-    /// closure. Unknown names inherit.
     fn root_dependency_inputs_inner(&self, package: &PackageName) -> RootDependencyInputs {
         self.package_task_context(package)
             .map_or(RootDependencyInputs::Inherited, |context| {
@@ -1811,7 +1587,6 @@ impl PackageGraph {
         }
     }
 
-    /// Every task namespace that inherits root dependency inputs, root first.
     fn packages_with_root_dependency_inputs_inner(&self) -> impl Iterator<Item = PackageName> + '_ {
         self.package_task_contexts()
             .filter(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
@@ -1823,8 +1598,6 @@ impl PackageGraph {
             .all(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
     }
 
-    /// Marks every inheriting namespace changed by `root_internal_dep`,
-    /// replacing any existing reason.
     fn mark_root_dependency_change_inner(
         &self,
         changed: &mut HashMap<WorkspacePackage, crate::change_mapper::PackageInclusionReason>,
@@ -1885,11 +1658,6 @@ impl PackageGraph {
             .collect()
     }
 
-    /// Provides a path from the root package to package.
-    ///
-    /// Currently only provides the shortest path as calculating all paths can
-    /// be O(n!). If the package graph contains cycles, the shortest path may
-    /// traverse through cycle members.
     fn root_internal_dependency_explanation_inner(
         &self,
         package: &WorkspacePackage,
@@ -1916,8 +1684,6 @@ impl PackageGraph {
 
     fn root_internal_dependencies(&self) -> &HashSet<PackageNode> {
         self.root_internal_dependencies.get_or_init(|| {
-            // We cannot call self.dependencies(&PackageNode::Workspace(PackageName::Root))
-            // as it will infinitely recurse.
             let mut dependencies: HashSet<PackageNode> = turborepo_graph_utils::transitive_closure(
                 &self.graph,
                 Some(self.root_workspace_index),
@@ -1931,14 +1697,6 @@ impl PackageGraph {
         })
     }
 
-    /// Returns the transitive closure of the given nodes in the package
-    /// graph. Note that this includes the nodes themselves. If you want just
-    /// the dependencies, or the dependents, use `dependencies` or `ancestors`.
-    /// Alternatively, if you need just direct dependents, use
-    /// `immediate_dependents`.
-    ///
-    /// If the package graph contains cycles, the returned set will include
-    /// all members of any cycle reachable from the starting nodes.
     fn transitive_closure_inner<'a, 'b, I: IntoIterator<Item = &'b PackageNode>>(
         &'a self,
         nodes: I,
@@ -1952,8 +1710,6 @@ impl PackageGraph {
         )
     }
 
-    /// Like [`Self::transitive_closure`], but only follows edges with
-    /// [`DependencyKind::Production`].
     fn production_transitive_closure_inner<'a, 'b, I: IntoIterator<Item = &'b PackageNode>>(
         &'a self,
         nodes: I,
@@ -1982,10 +1738,6 @@ impl PackageGraph {
         visited
     }
 
-    /// Unique external package identities from the resolution generation.
-    ///
-    /// Display names are the producer-supplied human names captured during
-    /// observation. This is the query authority for external package listing.
     fn external_package_identities_inner(&self) -> &[ExternalPackageIdentity] {
         self.external_package_identities
             .get_or_init(|| self.build_external_package_identities())
@@ -2015,9 +1767,6 @@ impl PackageGraph {
         identities
     }
 
-    /// Exact external identities attributed to the given packages by the
-    /// resolution generation. Used by prune lockfile-key unions so they no
-    /// read resolution generation identities.
     fn external_package_identities_for_packages_inner<'a, I>(
         &self,
         packages: I,
@@ -2057,22 +1806,6 @@ impl PackageGraph {
         identities
     }
 
-    /// Conservative global-hash inputs for domains whose exact external
-    /// resolution is unavailable or partial — restricted to core's own
-    /// lockfile domain.
-    ///
-    /// Contributors declare these paths on their resolution domains, keeping
-    /// the main engine parser-neutral. The historical single-package
-    /// JavaScript fallback is retained for graphs without a generation.
-    ///
-    /// Contributor-supplied unavailable and partial domains never contribute
-    /// here: their conservative fallback is routed per-consumer through the
-    /// claiming members' fingerprints (see
-    /// [`PackageResolutionState::Unavailable`] and the partial fingerprint
-    /// combination in [`Self::package_resolution_states`]), so a native
-    /// domain's availability or partiality cannot move an unrelated task's
-    /// hash. The core lockfile domain keeps its historical global fallback
-    /// for both.
     fn external_resolution_fallback_inputs_inner(&self) -> Option<Vec<AbsoluteSystemPathBuf>> {
         let Some(generation) = self.resolution_generation() else {
             let package_manager = self.javascript().package_manager()?;
@@ -2086,14 +1819,6 @@ impl PackageGraph {
 
         let mut paths = Vec::new();
         for domain in generation.domains() {
-            // Contributor-supplied unavailable and partial domains never
-            // contribute here: their conservative fallback is routed
-            // per-consumer through the claiming members' fingerprints (see
-            // [`PackageResolutionState::Unavailable`] and the partial
-            // fingerprint combination in [`Self::package_resolution_states`]),
-            // so a native domain's availability or partiality cannot move an
-            // unrelated task's hash. The core lockfile domain keeps the
-            // historical global fallback for both.
             let needs_fallback = match domain.data() {
                 ExternalResolutionData::Unavailable(_) => !domain.is_contributor_supplied(),
                 ExternalResolutionData::Resolved {
@@ -2118,13 +1843,6 @@ impl PackageGraph {
         (!paths.is_empty()).then_some(paths)
     }
 
-    /// The changed file that this graph hashes as a conservative
-    /// external-resolution fallback, if any.
-    ///
-    /// A fallback input is a global hash input, so its change moves every task
-    /// hash. Affected detection reads the same inputs to stay consistent with
-    /// hashing when no lockfile path changed, as in a workspace whose lockfile
-    /// cannot be read and whose root `package.json` is the fallback.
     fn changed_external_resolution_fallback_inner<'a>(
         &self,
         changed_files: &'a HashSet<AnchoredSystemPathBuf>,
@@ -2141,12 +1859,6 @@ impl PackageGraph {
             .map(|changed| &**changed)
     }
 
-    /// Resolve a lockfile package to the generation identity that shares its
-    /// exact `(key, version)`, retaining any stored human name.
-    ///
-    /// A lockfile `Package` names the entry only, while an identity also
-    /// records the artifact that entry installs, so the match is on key and
-    /// version.
     fn resolve_external_package_identity_inner(
         &self,
         package: &turborepo_lockfiles::Package,
@@ -2156,12 +1868,6 @@ impl PackageGraph {
         })
     }
 
-    /// JavaScript-domain external resolution outcome, preserving the reason a
-    /// lockfile could not be read or parsed. Unlike
-    /// [`Self::javascript_external_package_identities`], which collapses every
-    /// non-resolved state to an empty list, this distinguishes a resolved
-    /// (possibly empty) listing from an unavailable one so callers can emit
-    /// metrics on parse failures.
     fn javascript_external_resolution_inner(&self) -> JavascriptExternalResolution {
         let Some(generation) = self.resolution_generation() else {
             return JavascriptExternalResolution::NotAvailable;
@@ -2192,9 +1898,6 @@ impl PackageGraph {
         }
     }
 
-    /// JavaScript-domain external identities only. Used by N-API lockfile
-    /// listing which historically filtered through the JS lockfile human-name
-    /// path and therefore excluded Cargo identities.
     fn javascript_external_package_identities_inner(&self) -> Vec<ExternalPackageIdentity> {
         let Some(generation) = self.resolution_generation() else {
             return Vec::new();
@@ -2228,8 +1931,6 @@ impl PackageGraph {
         self.internal_dependencies_for_external_identity(identity)
     }
 
-    /// Internal dependents of one external identity, computed on first request
-    /// and retained for later ones.
     fn internal_dependencies_for_external_identity_inner(
         &self,
         identity: &ExternalPackageIdentity,
@@ -2244,8 +1945,6 @@ impl PackageGraph {
         Some(dependents)
     }
 
-    /// The nodes that depend on one external identity, computed once and never
-    /// retained per identity when every node is a dependent.
     fn external_identity_dependents(
         &self,
         declarations: &Declarations,
@@ -2288,13 +1987,11 @@ impl PackageGraph {
         Arc::new(dependents)
     }
 
-    /// Whether every node in the graph depends on these declarations.
     fn every_node_depends(
         &self,
         inheriting: &[petgraph::graph::NodeIndex],
         declarations: &Declarations,
     ) -> bool {
-        // A declaring node outside the graph keeps its own entry in the set.
         declarations
             .nodes
             .iter()
@@ -2351,10 +2048,6 @@ impl fmt::Display for PackageNode {
         }
     }
 }
-/// Deterministically combines a member's partial exact resolution
-/// fingerprint with its domain's fallback file fingerprint, so consumers
-/// invalidate on either the partial listing or the underlying lock/source
-/// files changing.
 fn combine_resolution_fingerprints(
     resolved: &ResolutionFingerprint,
     fallback: &ResolutionFingerprint,
