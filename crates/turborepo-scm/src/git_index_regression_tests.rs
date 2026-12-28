@@ -1,6 +1,6 @@
 //! Regression tests for the git index → file hashing pipeline.
 //!
-//! These tests capture the exact behavior of the gix-index-backed RepoGitIndex
+//! These tests capture the exact behavior of the index-backed RepoGitIndex
 //! and compare it against the per-package git fallback.
 //!
 //! Test categories:
@@ -36,7 +36,7 @@ impl TestRepo {
         full.create_with_contents(content).unwrap();
         // Backdate the mtime so it is strictly older than any subsequently
         // written git index. Tests here run fast enough that a fresh mtime
-        // can collide with the index timestamp, tripping gix's racy-git
+        // can collide with the index timestamp, tripping the racy-git
         // heuristic and conservatively classifying clean files as modified,
         // which makes assertions like `to_hash.is_empty()` flaky.
         let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
@@ -370,17 +370,10 @@ fn test_oid_from_index_matches_hash_object() {
 
     let full_path = repo.root.join_unix_path(path("my-pkg/verify.txt"));
     let file_contents = std::fs::read(&full_path).unwrap();
-    let oid = gix_object::compute_hash(
-        gix_index::hash::Kind::Sha1,
-        gix_object::Kind::Blob,
-        &file_contents,
-    )
-    .unwrap();
-    let hash_object_oid = oid.to_string();
+    let hash_object_oid = crate::crlf::hash_bytes_as_blob(&file_contents).unwrap();
 
     assert_eq!(
-        committed_oid,
-        hash_object_oid.as_str(),
+        committed_oid, &hash_object_oid,
         "ls-tree OID must match hash_object OID for the same content"
     );
 }
@@ -414,8 +407,8 @@ fn test_racy_entries_still_produce_correct_final_hashes() {
 }
 
 #[test]
-fn test_gix_index_sorted_order_preserved_through_pipeline() {
-    // The gix-index path relies on the git index being sorted and rayon
+fn test_index_sorted_order_preserved_through_pipeline() {
+    // The index path relies on the git index being sorted and rayon
     // preserving order. This test creates files whose alphabetical order
     // differs from creation order and verifies binary search works correctly
     // for every package.
@@ -756,7 +749,7 @@ fn test_superset_prefixes_with_gitignore_produce_same_hashes() {
 // Category 6: Index construction equivalence tests
 //
 // These tests establish ground truth for the per-package hashes produced by
-// the current index construction path (gix-index + walk). Any alternative
+// the current index construction path (index + walk). Any alternative
 // construction (e.g., subprocess-based) must produce identical results.
 // The tests use get_hashes_no_index (subprocess fallback) as an independent
 // oracle to verify correctness.

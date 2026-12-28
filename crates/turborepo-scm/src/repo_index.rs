@@ -57,10 +57,11 @@ impl RepoGitIndex {
 
     #[tracing::instrument(skip(git))]
     pub(crate) fn new_tracked(git: &GitRepo) -> Result<Self, Error> {
-        Self::new_from_gix_index(git)
+        Self::new_from_index(git)
     }
 
-    /// Build the index by reading `.git/index` directly via gix-index.
+    /// Build the index by reading `.git/index` directly with the compact index
+    /// reader.
     ///
     /// This replaces both `git ls-tree` and `git status` with a single
     /// operation: reading the index file gives us committed blob OIDs, and
@@ -73,7 +74,7 @@ impl RepoGitIndex {
     /// content-hashed inline. This avoids reading every file from disk on
     /// freshly cloned/checked-out repos.
     #[tracing::instrument(skip(git))]
-    fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
+    fn new_from_index(git: &GitRepo) -> Result<Self, Error> {
         use rayon::prelude::*;
 
         let git_dir = crate::worktree::resolve_git_dir(git.root())?;
@@ -83,15 +84,10 @@ impl RepoGitIndex {
             return Err(Error::git_error("no git index file found"));
         }
 
-        let index = gix_index::File::at(
-            index_path.as_std_path(),
-            gix_index::hash::Kind::Sha1,
-            true, // skip_hash: don't verify the index checksum (2x faster)
-            gix_index::decode::Options::default(),
-        )
-        .map_err(|e| Error::git_error(format!("failed to read git index: {}", e)))?;
+        let index = crate::git_index::GitIndex::open(index_path.as_std_path())
+            .map_err(|e| Error::git_error(format!("failed to read git index: {}", e)))?;
 
-        let stat_opts = gix_index::entry::stat::Options {
+        let stat_opts = crate::git_index::StatOptions {
             trust_ctime: true,
             check_stat: true,
             // Nanosecond precision reduces false racy-git entries on modern
@@ -108,7 +104,7 @@ impl RepoGitIndex {
         // Use the total entry count as a capacity hint (slightly over-
         // estimates when submodules are present, but avoids a full
         // sequential scan of all entries).
-        let num_entries = index.entries().len();
+        let num_entries = index.entries.len();
 
         // Conditions under which we can never prove `git diff HEAD` empty:
         // submodule changes don't appear in the index stat comparison;
@@ -120,12 +116,10 @@ impl RepoGitIndex {
         // provable, repos with attributes always run the diff.
         let has_special_entries = index.is_sparse()
             || git.git_attrs().is_some()
-            || index.entries().iter().any(|e| {
-                e.mode.is_submodule()
-                    || e.flags.intersects(
-                        gix_index::entry::Flags::INTENT_TO_ADD
-                            | gix_index::entry::Flags::SKIP_WORKTREE,
-                    )
+            || index.entries.iter().any(|e| {
+                e.is_submodule()
+                    || e.intent_to_add
+                    || e.skip_worktree
                     || e.path(&index).ends_with(b".gitattributes")
             });
 
@@ -135,14 +129,14 @@ impl RepoGitIndex {
         // invalidate the extension, so absence is the conservative signal.
         let cache_tree_root = index.tree().and_then(|tree| {
             (tree.name.is_empty() && tree.num_entries == Some(num_entries as u32))
-                .then(|| tree.id.to_string())
+                .then(|| hex::encode(tree.oid))
         });
 
         let attrs = git.git_attrs();
 
         // On Windows a per-entry stat opens a handle to every tracked file
         // (CreateFileW, a metadata query, and CloseHandle), which dominates this
-        // pass on NTFS. A directory listing returns every field gix's Windows
+        // pass on NTFS. A directory listing returns every field the Windows
         // `Stat` uses, so list each parent directory once instead. Entries a
         // listing doesn't cover, or that don't match it, take the per-file path.
         #[cfg(windows)]
@@ -160,10 +154,10 @@ impl RepoGitIndex {
         // is what makes snapshot-restored workspaces (where every entry is
         // stat-stale) behave like fresh checkouts.
         let classified: Vec<Result<EntryClassification, Error>> = index
-            .entries()
+            .entries
             .par_iter()
             .enumerate()
-            .filter(|(_, e)| !e.mode.is_submodule())
+            .filter(|(_, e)| !e.is_submodule())
             .map_init(
                 || attrs.map(|a| a.new_outcome()),
                 |attr_outcome, (_entry_index, e)| {
@@ -185,15 +179,9 @@ impl RepoGitIndex {
                     // per-entry path_clean normalization before stat calls.
                     let abs_path = git.root().join_unix_path_unchecked(&rel_path);
 
-                    match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
+                    match std::fs::symlink_metadata(abs_path.as_std_path()) {
                         Ok(fs_meta) => {
-                            let fs_stat =
-                                gix_index::entry::Stat::from_fs(&fs_meta).map_err(|err| {
-                                    Error::git_error(format!(
-                                        "failed to convert stat for {}: {}",
-                                        rel_path, err
-                                    ))
-                                })?;
+                            let fs_stat = crate::git_index::IndexStat::from_fs(&fs_meta);
 
                             let stat_matches = e.stat.matches(&fs_stat, stat_opts);
                             let is_racy = e.stat.is_racy(index_timestamp, stat_opts);
@@ -279,9 +267,8 @@ impl RepoGitIndex {
         unsupported_paths.dedup();
 
         debug!(
-            "built tracked repo git index (gix-index): clean_count={}, status_count={}, \
-             diff_skip_blocked={}, diff_unsafe_count={}, eol_sensitive_count={}, special={}, \
-             cache_tree_root={:?}",
+            "built tracked repo git index: clean_count={}, status_count={}, diff_skip_blocked={}, \
+             diff_unsafe_count={}, eol_sensitive_count={}, special={}, cache_tree_root={:?}",
             ls_tree_hashes.len(),
             status_entries.len(),
             diff_skip_blocked,
@@ -1111,11 +1098,11 @@ enum EntryClassification {
 
 /// Classifies an index entry whose working-tree stat matches the index.
 fn clean_entry(
-    entry: &gix_index::Entry,
+    entry: &crate::git_index::IndexEntry,
     rel_path: RelativeUnixPathBuf,
 ) -> Result<EntryClassification, Error> {
     let mut hex_buf = [0u8; 40];
-    hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).map_err(|err| {
+    hex::encode_to_slice(entry.oid, &mut hex_buf).map_err(|err| {
         Error::git_error(format!("failed to encode object id for {rel_path}: {err}"))
     })?;
     Ok(EntryClassification::Clean {
@@ -1126,22 +1113,22 @@ fn clean_entry(
 }
 
 /// Working-tree stats for index entries, read from one listing of each parent
-/// directory, indexed like `index.entries()`. `None` means the listing didn't
+/// directory, indexed like `index.entries`. `None` means the listing didn't
 /// produce the entry (missing, renamed by case only, or unreadable directory),
 /// so the caller falls back to a per-file stat.
 #[cfg(windows)]
 fn listed_stats(
     root: &turbopath::AbsoluteSystemPath,
-    index: &gix_index::File,
-) -> Vec<Option<gix_index::entry::Stat>> {
+    index: &crate::git_index::GitIndex,
+) -> Vec<Option<crate::git_index::IndexStat>> {
     use std::collections::HashMap;
 
     use rayon::prelude::*;
 
-    let entries = index.entries();
+    let entries = &index.entries;
     let mut by_dir: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
-        if entry.mode.is_submodule() {
+        if entry.is_submodule() {
             continue;
         }
         let path: &[u8] = entry.path(index);
@@ -1152,7 +1139,7 @@ fn listed_stats(
         by_dir.entry(dir).or_default().push(i);
     }
 
-    let listed: Vec<(usize, gix_index::entry::Stat)> = by_dir
+    let listed: Vec<(usize, crate::git_index::IndexStat)> = by_dir
         .par_iter()
         .flat_map_iter(|(dir, indices)| {
             let mut found = Vec::new();
@@ -1165,7 +1152,7 @@ fn listed_stats(
             };
             // `DirEntry::metadata` comes from the listing itself on Windows and,
             // like `symlink_metadata`, describes links rather than their targets.
-            let listing: HashMap<std::ffi::OsString, gix_index::entry::Stat> = read_dir
+            let listing: HashMap<std::ffi::OsString, crate::git_index::IndexStat> = read_dir
                 .flatten()
                 .filter_map(|dir_entry| {
                     let stat = listed_stat(&dir_entry.metadata().ok()?)?;
@@ -1192,13 +1179,13 @@ fn listed_stats(
     stats
 }
 
-/// Mirrors `gix_index::entry::Stat::from_fs` on Windows, which only uses the
-/// last-write time, creation time, and size.
+/// Mirrors `IndexStat::from_fs` on Windows, which only uses the last-write
+/// time, creation time, and size.
 #[cfg(windows)]
-fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
-    Some(gix_index::entry::Stat {
-        mtime: metadata.modified().ok()?.try_into().ok()?,
-        ctime: metadata.created().ok()?.try_into().ok()?,
+fn listed_stat(metadata: &std::fs::Metadata) -> Option<crate::git_index::IndexStat> {
+    Some(crate::git_index::IndexStat {
+        mtime: crate::git_index::StatTime::from_system_time(metadata.modified().ok()?)?,
+        ctime: crate::git_index::StatTime::from_system_time(metadata.created().ok()?)?,
         dev: 0,
         ino: 0,
         uid: 0,
@@ -1207,30 +1194,43 @@ fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
     })
 }
 
+/// Whether the filesystem metadata marks a regular file with the owner
+/// executable bit, matching Git's index mode comparison.
+fn fs_is_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.file_type().is_file() && metadata.mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 /// Content-verify a stat-stale (or racy) index entry against its recorded
 /// oid. Returns `Clean` when the working-tree content still hashes to the
 /// index oid, `Modified` otherwise — including every case we can't verify
 /// (type changes, read errors, exotic modes), which downstream consumers
 /// re-hash or hand to `git diff` exactly as before this optimization.
 fn verify_candidate(
-    entry: &gix_index::Entry,
+    entry: &crate::git_index::IndexEntry,
     rel_path: RelativeUnixPathBuf,
     abs_path: &turbopath::AbsoluteSystemPath,
-    fs_meta: &gix_index::fs::Metadata,
+    fs_meta: &std::fs::Metadata,
     text_attr: crate::crlf::TextAttr,
 ) -> EntryClassification {
-    use gix_index::entry::Mode;
-
     let modified = |path| EntryClassification::Modified { path };
 
     let mut hex_buf = [0u8; 40];
-    if hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).is_err() {
+    if hex::encode_to_slice(entry.oid, &mut hex_buf).is_err() {
         return modified(rel_path);
     }
     let index_oid = OidHash::from_hex_buf(hex_buf);
 
     match entry.mode {
-        Mode::SYMLINK => {
+        crate::git_index::MODE_SYMLINK => {
             if !fs_meta.is_symlink() {
                 return modified(rel_path);
             }
@@ -1258,7 +1258,7 @@ fn verify_candidate(
                 _ => modified(rel_path),
             }
         }
-        Mode::FILE | Mode::FILE_EXECUTABLE => {
+        crate::git_index::MODE_FILE | crate::git_index::MODE_FILE_EXECUTABLE => {
             if !fs_meta.is_file() || fs_meta.is_symlink() {
                 return modified(rel_path);
             }
@@ -1294,7 +1294,8 @@ fn verify_candidate(
             }
 
             #[cfg(unix)]
-            let exec_matches = (entry.mode == Mode::FILE_EXECUTABLE) == fs_meta.is_executable();
+            let exec_matches =
+                (entry.mode == crate::git_index::MODE_FILE_EXECUTABLE) == fs_is_executable(fs_meta);
             // git ignores the executable bit where the filesystem can't
             // represent it (core.fileMode=false, the default on Windows).
             #[cfg(not(unix))]
@@ -2419,21 +2420,18 @@ mod listed_stats_tests {
         commit_all(&root);
         root.join_component("deleted.txt").remove_file().unwrap();
 
-        let index = gix_index::File::at(
+        let index = crate::git_index::GitIndex::open(
             root.join_components(&[".git", "index"]).as_std_path(),
-            gix_index::hash::Kind::Sha1,
-            true,
-            gix_index::decode::Options::default(),
         )
         .unwrap();
         let listed = listed_stats(&root, &index);
-        assert_eq!(listed.len(), index.entries().len());
-        for (entry, listed) in index.entries().iter().zip(&listed) {
+        assert_eq!(listed.len(), index.entries.len());
+        for (entry, listed) in index.entries.iter().zip(&listed) {
             let rel = std::str::from_utf8(entry.path(&index)).unwrap();
             let abs = root.as_std_path().join(rel.replace('/', "\\"));
-            let per_file = gix_index::fs::Metadata::from_path_no_follow(&abs)
+            let per_file = std::fs::symlink_metadata(&abs)
                 .ok()
-                .map(|meta| gix_index::entry::Stat::from_fs(&meta).unwrap());
+                .map(|meta| crate::git_index::IndexStat::from_fs(&meta));
             assert_eq!(*listed, per_file, "{rel}");
         }
         assert_eq!(listed.iter().filter(|stat| stat.is_none()).count(), 1);

@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gix_repo_index_works_in_linked_worktree() {
+    fn test_repo_index_works_in_linked_worktree() {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
@@ -381,7 +381,7 @@ mod tests {
             ],
         );
 
-        // The gix fast path must work from a linked worktree; before the
+        // The repo-index fast path must work from a linked worktree; before the
         // `.git` pointer file was resolved, this returned None and every
         // package fell back to git subprocesses.
         let scm = crate::SCM::new(&worktree_path);

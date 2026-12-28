@@ -32,6 +32,7 @@ mod file_hash_mode_tests;
 pub mod git;
 mod git_base;
 mod git_cli;
+mod git_index;
 mod git_state;
 mod hash_object;
 mod ignore_snapshot;

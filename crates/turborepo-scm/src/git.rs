@@ -3554,7 +3554,7 @@ mod tests {
                 "racy_rewrite_same_content",
                 |root| {
                     // Rewrite identical content: mtime changes, content does
-                    // not. The gix index conservatively classifies this as
+                    // not. The repo index conservatively classifies this as
                     // modified; the dirty hash must not.
                     let path = root.join("foo.txt");
                     let content = fs::read(&path).unwrap();

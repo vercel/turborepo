@@ -17,7 +17,6 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use gix_attributes::{Search, search::MetadataCollection};
 use sha1::{Digest, Sha1};
 use tracing::warn;
 use turbopath::AbsoluteSystemPath;
@@ -42,8 +41,354 @@ pub(crate) enum TextAttr {
 /// Only the root-level `.gitattributes` is loaded. Per-directory
 /// `.gitattributes` files (e.g. `src/.gitattributes`) are not consulted.
 pub(crate) struct GitAttrs {
-    search: Search,
-    collection: MetadataCollection,
+    lines: Vec<AttrLine>,
+}
+
+/// Reusable scratch state for [`GitAttrs::resolve_text_attr_with`]. The
+/// matcher is allocation-free, so this carries no state.
+pub(crate) struct AttrOutcome;
+
+struct AttrLine {
+    pattern: AttrPattern,
+    text: TextAttr,
+}
+
+struct AttrPattern {
+    text: Vec<u8>,
+    no_sub_dir: bool,
+    absolute: bool,
+    must_be_dir: bool,
+}
+
+impl AttrPattern {
+    fn parse(mut pat: &[u8]) -> Option<Self> {
+        if pat.is_empty() || pat[0] == b'!' {
+            return None;
+        }
+        if pat[0] == b'\\' && matches!(pat.get(1), Some(b'!') | Some(b'#')) {
+            pat = &pat[1..];
+        }
+        if pat.iter().all(u8::is_ascii_whitespace) {
+            return None;
+        }
+        let mut absolute = false;
+        let mut must_be_dir = false;
+        if pat.first() == Some(&b'/') {
+            absolute = true;
+            pat = &pat[1..];
+        }
+        if pat.last() == Some(&b'/') {
+            must_be_dir = true;
+            pat = &pat[..pat.len() - 1];
+        }
+        Some(Self {
+            text: pat.to_vec(),
+            no_sub_dir: !pat.contains(&b'/'),
+            absolute,
+            must_be_dir,
+        })
+    }
+
+    fn matches(&self, relative_path: &[u8]) -> bool {
+        if self.must_be_dir {
+            return false;
+        }
+        let target = if self.no_sub_dir && !self.absolute {
+            match relative_path.iter().rposition(|&b| b == b'/') {
+                Some(slash) => &relative_path[slash + 1..],
+                None => relative_path,
+            }
+        } else {
+            relative_path
+        };
+        wildmatch(&self.text, target)
+    }
+}
+
+const WILDMATCH_DEPTH: usize = 64;
+
+/// Match a gitattributes pattern (wildmatch with `WM_PATHNAME` semantics:
+/// `*` and `?` do not cross `/`, `**` as a whole path component does).
+fn wildmatch(pattern: &[u8], text: &[u8]) -> bool {
+    match_recursive(pattern, text, 0)
+}
+
+fn match_recursive(pattern: &[u8], text: &[u8], depth: usize) -> bool {
+    if depth >= WILDMATCH_DEPTH {
+        return false;
+    }
+    let mut p = 0usize;
+    let mut t = 0usize;
+    while p < pattern.len() {
+        match pattern[p] {
+            b'\\' => {
+                if p + 1 >= pattern.len() || t >= text.len() || text[t] != pattern[p + 1] {
+                    return false;
+                }
+                p += 2;
+                t += 1;
+            }
+            b'?' => {
+                if t >= text.len() || text[t] == b'/' {
+                    return false;
+                }
+                p += 1;
+                t += 1;
+            }
+            b'*' => {
+                let star_start = p;
+                while p < pattern.len() && pattern[p] == b'*' {
+                    p += 1;
+                }
+                let stars = p - star_start;
+                if stars >= 2 {
+                    let bounded_start = star_start == 0 || pattern[star_start - 1] == b'/';
+                    let bounded_end = p == pattern.len()
+                        || pattern[p] == b'/'
+                        || (pattern[p] == b'\\' && pattern.get(p + 1) == Some(&b'/'));
+                    if bounded_start && bounded_end {
+                        if p == pattern.len() {
+                            return true;
+                        }
+                        let after_slash = if pattern[p] == b'/' { p + 1 } else { p + 2 };
+                        if match_recursive(&pattern[after_slash..], &text[t..], depth + 1) {
+                            return true;
+                        }
+                        let mut index = t;
+                        while index < text.len() {
+                            if text[index] == b'/'
+                                && match_recursive(
+                                    &pattern[after_slash..],
+                                    &text[index + 1..],
+                                    depth + 1,
+                                )
+                            {
+                                return true;
+                            }
+                            index += 1;
+                        }
+                        return false;
+                    }
+                }
+                let rest = &pattern[p..];
+                let mut index = t;
+                loop {
+                    if match_recursive(rest, &text[index..], depth + 1) {
+                        return true;
+                    }
+                    if index >= text.len() || text[index] == b'/' {
+                        return false;
+                    }
+                    index += 1;
+                }
+            }
+            b'[' => {
+                if t >= text.len() || text[t] == b'/' {
+                    return false;
+                }
+                let (matched, next) = match_class(pattern, p, text[t]);
+                if !matched {
+                    return false;
+                }
+                p = next;
+                t += 1;
+            }
+            literal => {
+                if t >= text.len() || text[t] != literal {
+                    return false;
+                }
+                p += 1;
+                t += 1;
+            }
+        }
+    }
+    t == text.len()
+}
+
+fn match_class(pattern: &[u8], start: usize, ch: u8) -> (bool, usize) {
+    let mut index = start + 1;
+    if index >= pattern.len() {
+        return (false, pattern.len());
+    }
+    let negate = pattern[index] == b'!' || pattern[index] == b'^';
+    if negate {
+        index += 1;
+    }
+    let content_start = index;
+    if index < pattern.len() && pattern[index] == b']' {
+        index += 1;
+    }
+    while index < pattern.len() && pattern[index] != b']' {
+        index += 1;
+    }
+    if index >= pattern.len() {
+        return (false, pattern.len());
+    }
+    let content = &pattern[content_start..index];
+    let next = index + 1;
+
+    let mut matched = false;
+    let mut k = 0usize;
+    while k < content.len() {
+        let first = if content[k] == b'\\' && k + 1 < content.len() {
+            k += 1;
+            content[k]
+        } else {
+            content[k]
+        };
+        if k + 2 < content.len() && content[k + 1] == b'-' {
+            let mut end = content[k + 2];
+            if end == b'\\' && k + 3 < content.len() {
+                end = content[k + 3];
+                k += 1;
+            }
+            if first <= ch && ch <= end {
+                matched = true;
+            }
+            k += 3;
+        } else {
+            if first == ch {
+                matched = true;
+            }
+            k += 1;
+        }
+    }
+    (matched != negate, next)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawState {
+    Set,
+    Unset,
+    Unspecified,
+    Value(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+struct RawAssignment {
+    name: String,
+    state: RawState,
+}
+
+fn valid_attr_name(name: &[u8]) -> Option<String> {
+    if name.is_empty() || name[0] == b'-' {
+        return None;
+    }
+    if name
+        .iter()
+        .all(|b| matches!(b, b'-' | b'.' | b'_' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'))
+    {
+        std::str::from_utf8(name).ok().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn parse_assignments(bytes: &[u8]) -> Option<Vec<RawAssignment>> {
+    let mut result = Vec::new();
+    for token in bytes.split(|b| b.is_ascii_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let (head, value) = match token.iter().position(|&b| b == b'=') {
+            Some(eq) => (&token[..eq], Some(&token[eq + 1..])),
+            None => (token, None),
+        };
+        let (name_bytes, state) = if let Some(rest) = head.strip_prefix(b"-") {
+            (rest, RawState::Unset)
+        } else if let Some(rest) = head.strip_prefix(b"!") {
+            (rest, RawState::Unspecified)
+        } else {
+            (
+                head,
+                match value {
+                    Some(v) => RawState::Value(v.to_vec()),
+                    None => RawState::Set,
+                },
+            )
+        };
+        let name = valid_attr_name(name_bytes)?;
+        result.push(RawAssignment { name, state });
+    }
+    Some(result)
+}
+
+fn unquote_pattern(line: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut index = 1usize;
+    while index < line.len() {
+        let byte = line[index];
+        index += 1;
+        match byte {
+            b'"' => return Some((out, index)),
+            b'\\' => {
+                if index >= line.len() {
+                    return None;
+                }
+                let escaped = line[index];
+                index += 1;
+                match escaped {
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(0x0b),
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escaped - b'0');
+                        for _ in 0..2 {
+                            if index < line.len() && (b'0'..=b'7').contains(&line[index]) {
+                                value = value * 8 + u32::from(line[index] - b'0');
+                                index += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(value as u8);
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn state_to_text_attr(state: &RawState) -> TextAttr {
+    match state {
+        RawState::Set => TextAttr::Set,
+        RawState::Unset => TextAttr::Unset,
+        RawState::Unspecified => TextAttr::Unspecified,
+        RawState::Value(value) => {
+            if value.as_slice() == b"auto" {
+                TextAttr::Auto
+            } else {
+                TextAttr::Set
+            }
+        }
+    }
+}
+
+fn apply_assignments(
+    assignments: &[RawAssignment],
+    macros: &std::collections::HashMap<String, Vec<RawAssignment>>,
+    depth: usize,
+    resolved: &mut Option<TextAttr>,
+) {
+    if depth > 16 {
+        return;
+    }
+    for assignment in assignments {
+        if assignment.name == "text" {
+            *resolved = Some(state_to_text_attr(&assignment.state));
+        } else if let Some(expansion) = macros.get(&assignment.name) {
+            apply_assignments(expansion, macros, depth + 1, resolved);
+        }
+    }
 }
 
 const BUF_SIZE: usize = 64 * 1024;
@@ -52,108 +397,119 @@ impl GitAttrs {
     /// Load `.gitattributes` from `root`. Returns `None` if no file exists or
     /// the file cannot be parsed.
     pub(crate) fn load(root: &AbsoluteSystemPath) -> Option<Self> {
-        let mut buf = Vec::new();
-        let mut collection = MetadataCollection::default();
-
-        // Initialize with built-in macros (e.g. `binary` → `-diff -merge -text`)
-        let mut search = match Search::new_globals(
-            std::iter::empty::<std::path::PathBuf>(),
-            &mut buf,
-            &mut collection,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("failed to initialize gitattributes globals: {e}");
-                Search::default()
-            }
-        };
-
         let gitattributes_path = root.join_component(".gitattributes");
-        let added = match search.add_patterns_file(
-            gitattributes_path.as_std_path().into(),
-            false,
-            Some(root.as_std_path()),
-            &mut buf,
-            &mut collection,
-            true,
-        ) {
-            Ok(added) => added,
-            Err(e) => {
+        let bytes = match std::fs::read(gitattributes_path.as_std_path()) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
                 warn!(
                     path = %gitattributes_path,
-                    "failed to parse .gitattributes, CRLF normalization will be skipped: {e}"
+                    "failed to parse .gitattributes, CRLF normalization will be skipped: {err}"
                 );
-                false
+                return None;
             }
         };
 
-        if !added {
-            return None;
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let mut macros: std::collections::HashMap<String, Vec<RawAssignment>> =
+            std::collections::HashMap::new();
+        macros.insert(
+            "binary".to_string(),
+            vec![
+                RawAssignment {
+                    name: "diff".into(),
+                    state: RawState::Unset,
+                },
+                RawAssignment {
+                    name: "merge".into(),
+                    state: RawState::Unset,
+                },
+                RawAssignment {
+                    name: "text".into(),
+                    state: RawState::Unset,
+                },
+            ],
+        );
+
+        let mut raw_lines: Vec<(AttrPattern, Vec<RawAssignment>)> = Vec::new();
+        for raw_line in bytes.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line = match line.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                Some(pos) => &line[pos..],
+                None => continue,
+            };
+            if line.is_empty() || line[0] == b'#' {
+                continue;
+            }
+
+            let (pattern_part, attrs_part): (Vec<u8>, &[u8]) = if line[0] == b'"' {
+                match unquote_pattern(line) {
+                    Some((unquoted, consumed)) => (unquoted, &line[consumed..]),
+                    None => continue,
+                }
+            } else {
+                match line.iter().position(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+                    Some(pos) => (line[..pos].to_vec(), &line[pos..]),
+                    None => (line.to_vec(), &[][..]),
+                }
+            };
+
+            let assignments = match parse_assignments(attrs_part) {
+                Some(assignments) => assignments,
+                None => continue,
+            };
+
+            if let Some(macro_name) = pattern_part.strip_prefix(b"[attr]") {
+                if let Some(name) = valid_attr_name(macro_name) {
+                    macros.insert(name, assignments);
+                }
+                continue;
+            }
+
+            let Some(pattern) = AttrPattern::parse(&pattern_part) else {
+                continue;
+            };
+            raw_lines.push((pattern, assignments));
         }
 
-        Some(Self { search, collection })
+        let mut lines = Vec::new();
+        for (pattern, assignments) in raw_lines {
+            let mut resolved = None;
+            apply_assignments(&assignments, &macros, 0, &mut resolved);
+            if let Some(text) = resolved {
+                lines.push(AttrLine { pattern, text });
+            }
+        }
+        Some(Self { lines })
     }
 
-    /// Create a reusable `Outcome` for repeated calls to
+    /// Create a reusable scratch value for repeated calls to
     /// [`resolve_text_attr_with`]. Callers in hot loops (e.g. rayon
     /// parallel iterators) should create one per thread and pass it into
-    /// each call to avoid per-file allocation.
-    pub(crate) fn new_outcome(&self) -> gix_attributes::search::Outcome {
-        let mut outcome = gix_attributes::search::Outcome::default();
-        outcome.initialize(&self.collection);
-        outcome
+    /// each call.
+    pub(crate) fn new_outcome(&self) -> AttrOutcome {
+        AttrOutcome
     }
 
-    /// Resolve the `text` attribute using a caller-supplied `Outcome`,
-    /// avoiding per-file allocation. The outcome is reset before each
-    /// query so it can be reused across calls.
+    /// Resolve the `text` attribute using a caller-supplied scratch value.
     pub(crate) fn resolve_text_attr_with(
         &self,
         relative_path: &str,
-        outcome: &mut gix_attributes::search::Outcome,
+        _outcome: &mut AttrOutcome,
     ) -> TextAttr {
-        outcome.reset();
-
-        let matched = self.search.pattern_matching_relative_path(
-            relative_path.into(),
-            gix_attributes::glob::pattern::Case::Sensitive,
-            Some(false),
-            outcome,
-        );
-
-        if !matched {
-            return TextAttr::Unspecified;
+        for line in self.lines.iter().rev() {
+            if line.pattern.matches(relative_path.as_bytes()) {
+                return line.text;
+            }
         }
-
-        Self::text_attr_from_outcome(outcome)
+        TextAttr::Unspecified
     }
 
-    /// Convenience method that allocates an `Outcome` per call. Prefer
+    /// Convenience method that allocates a scratch value per call. Prefer
     /// [`resolve_text_attr_with`] in hot paths.
     pub(crate) fn resolve_text_attr(&self, relative_path: &str) -> TextAttr {
         let mut outcome = self.new_outcome();
         self.resolve_text_attr_with(relative_path, &mut outcome)
-    }
-
-    fn text_attr_from_outcome(outcome: &gix_attributes::search::Outcome) -> TextAttr {
-        for m in outcome.iter() {
-            if m.assignment.name.as_str() == "text" {
-                return match m.assignment.state {
-                    gix_attributes::StateRef::Set => TextAttr::Set,
-                    gix_attributes::StateRef::Unset => TextAttr::Unset,
-                    gix_attributes::StateRef::Value(v) => {
-                        if v.as_bstr() == "auto" {
-                            TextAttr::Auto
-                        } else {
-                            TextAttr::Set
-                        }
-                    }
-                    gix_attributes::StateRef::Unspecified => TextAttr::Unspecified,
-                };
-            }
-        }
-
-        TextAttr::Unspecified
     }
 }
 
@@ -176,8 +532,8 @@ pub(crate) fn resolve_or_load<'a>(
 }
 
 /// Whether normalization should actually be applied given the text attribute
-/// and the file's scan results. Centralizes the decision so the gix and sha1
-/// hash paths cannot diverge.
+/// and the file's scan results. Centralizes the decision so the git-path and
+/// manual hash paths cannot diverge.
 fn should_normalize(attr: TextAttr, scan: &ScanResult) -> bool {
     match attr {
         TextAttr::Set => scan.crlf_count > 0,
@@ -541,7 +897,7 @@ fn hash_file_for_cache(
 
 /// Hash a working-tree file as a git blob (used when `.git/` is present).
 ///
-/// Uses the `sha1` crate rather than gix's collision-detected SHA-1
+/// Uses the `sha1` crate rather than collision-detected SHA-1
 /// (`sha1_checked`, a Rust port of sha1dc). The `sha1` crate dispatches to
 /// hardware SHA extensions at runtime (SHA-NI on x86, the crypto extensions
 /// on aarch64), which is 5-8x faster than sha1dc's software compression.
