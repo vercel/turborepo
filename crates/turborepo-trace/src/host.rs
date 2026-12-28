@@ -538,11 +538,11 @@ fn globals(tj: &TurboJson) -> TurboGlobals {
 }
 
 fn future_flags(flags: FutureFlags) -> TurboFutureFlags {
-    TurboFutureFlags {
-        cargo: flags.experimental_cargo_workspaces,
-        python: flags.experimental_python_workspaces,
-        go: flags.experimental_go_workspaces,
-    }
+    TurboFutureFlags::from_toolchains(
+        turborepo_ecosystems::registry_from_flags(&flags)
+            .enabled_ids()
+            .map(|id| id.as_str().to_owned()),
+    )
 }
 
 fn path_to_root(rel: &str) -> String {
