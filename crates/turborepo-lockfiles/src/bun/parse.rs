@@ -1,59 +1,15 @@
 use std::{borrow::Cow, collections::HashMap, str::FromStr};
 
-use biome_json_parser::JsonParserOptions;
-use biome_json_syntax::{JsonSyntaxKind, JsonSyntaxNode};
 use itertools::Itertools as _;
+use turborepo_spanned::json::JsonParserOptions;
 use turborepo_spanned::ParseDiagnostic;
 
 use super::{BunLockfile, BunLockfileData, Error, LockfileVersion, PackageIndex};
 
-// Biome has already validated the document, including the positions of trailing
-// commas. Keep the original bytes (and avoid an allocation for strict JSON)
-// while omitting only comma tokens immediately before a closing array or
-// object.
-fn strip_trailing_commas<'a>(input: &'a str, syntax: &JsonSyntaxNode) -> Cow<'a, str> {
-    let mut output: Option<String> = None;
-    let mut last_end = 0;
-    let mut token = syntax.first_token();
-
-    while let Some(current) = token {
-        let next = current.next_token();
-        if current.kind() == JsonSyntaxKind::COMMA
-            && next.as_ref().is_some_and(|next| {
-                matches!(
-                    next.kind(),
-                    JsonSyntaxKind::R_BRACK | JsonSyntaxKind::R_CURLY
-                )
-            })
-        {
-            let range = current.text_trimmed_range();
-            let start = usize::from(range.start());
-            let end = usize::from(range.end());
-            output
-                .get_or_insert_with(|| String::with_capacity(input.len()))
-                .push_str(&input[last_end..start]);
-            last_end = end;
-        }
-        token = next;
-    }
-
-    if let Some(mut output) = output {
-        output.push_str(&input[last_end..]);
-        Cow::Owned(output)
-    } else {
-        Cow::Borrowed(input)
-    }
-}
-
-/// Removes the same trailing commas as [`strip_trailing_commas`] without
-/// building a syntax tree: a comma is dropped only when the previous
-/// significant token ends a value and the next one closes an array or
-/// object. On any input biome accepts, that is exactly the set of comma
-/// tokens biome's tree places before `]`/`}`, so the output is identical.
-/// Inputs biome would reject are never fixed up into valid JSON by this
-/// (e.g. `[,]` keeps its comma), so the caller can treat a strict-JSON parse
-/// failure of the output as "use the biome path". Returns `None` for an
-/// unterminated string.
+/// Strips trailing commas without building a syntax tree: a comma is dropped
+/// only when the previous significant token ends a value and the next one
+/// closes an array or object. Invalid input is never repaired into valid JSON
+/// (e.g. `[,]` keeps its comma). Returns `None` for an unterminated string.
 fn strip_trailing_commas_fast(input: &str) -> Option<Cow<'_, str>> {
     let bytes = input.as_bytes();
     let mut removed: Vec<usize> = Vec::new();
@@ -118,21 +74,21 @@ impl BunLockfile {
         Self::from_str(s)
     }
 
-    fn parse_data_with_biome(s: &str) -> Result<BunLockfileData, crate::Error> {
-        let parsed_json = biome_json_parser::parse_json(
+    fn parse_data_with_json(s: &str) -> Result<BunLockfileData, crate::Error> {
+        let (_, diagnostics) = turborepo_spanned::json::deserialize_from_json_str::<serde_json::Value>(
             s,
             JsonParserOptions::default().with_allow_trailing_commas(),
+            "bun.lock",
         );
-        if parsed_json.has_errors() {
-            let diags = parsed_json
-                .into_diagnostics()
-                .into_iter()
-                .map(|diagnostic| ParseDiagnostic::from(&diagnostic).to_string())
+        if !diagnostics.is_empty() {
+            let diags = diagnostics
+                .iter()
+                .map(|diagnostic| ParseDiagnostic::from(diagnostic).to_string())
                 .join("\n");
             return Err(crate::Error::BiomeJsonError(diags));
         }
-        let syntax_tree = parsed_json.syntax();
-        let strict_json = strip_trailing_commas(s, &syntax_tree);
+        let strict_json = strip_trailing_commas_fast(s)
+            .ok_or_else(|| crate::Error::BiomeJsonError("Unable to parse JSON.".to_string()))?;
         Ok(serde_json::from_str(
             strict_json.strip_prefix('\u{feff}').unwrap_or(&strict_json),
         )?)
@@ -143,14 +99,14 @@ impl FromStr for BunLockfile {
     type Err = crate::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Fast path: strip trailing commas lexically and parse as strict JSON,
-        // skipping biome's syntax tree. Anything the strict parse rejects goes
-        // through the biome path, which owns validation and error reporting.
+        // Fast path: strip trailing commas lexically and parse as strict JSON.
+        // Anything the strict parse rejects goes through the JSONC parser,
+        // which owns validation and error reporting.
         let fast = strip_trailing_commas_fast(s.strip_prefix('\u{feff}').unwrap_or(s))
             .and_then(|strict_json| serde_json::from_str::<BunLockfileData>(&strict_json).ok());
         let data = match fast {
             Some(data) => data,
-            None => Self::parse_data_with_biome(s)?,
+            None => Self::parse_data_with_json(s)?,
         };
 
         if LockfileVersion::from_i32(data.lockfile_version).is_none() {
@@ -201,20 +157,14 @@ pub(super) fn validate_ident_checksums(
 mod tests {
     use std::borrow::Cow;
 
-    use biome_json_parser::JsonParserOptions;
 
-    use super::{BunLockfile, strip_trailing_commas};
+    use super::BunLockfile;
 
     #[test]
     fn removes_only_trailing_comma_tokens() {
         let input = r#"{"key,]":"value,}", "nested": [1, {"x": "a,b",},],}"#;
-        let parsed = biome_json_parser::parse_json(
-            input,
-            JsonParserOptions::default().with_allow_trailing_commas(),
-        );
-        assert!(!parsed.has_errors());
         assert_eq!(
-            strip_trailing_commas(input, &parsed.syntax()),
+            super::strip_trailing_commas_fast(input).unwrap(),
             r#"{"key,]":"value,}", "nested": [1, {"x": "a,b"}]}"#
         );
     }
@@ -222,10 +172,9 @@ mod tests {
     #[test]
     fn borrows_json_without_trailing_commas() {
         let input = r#"{"lockfileVersion":1,"workspaces":{},"packages":{}}"#;
-        let parsed = biome_json_parser::parse_json(input, JsonParserOptions::default());
         assert!(matches!(
-            strip_trailing_commas(input, &parsed.syntax()),
-            Cow::Borrowed(_)
+            super::strip_trailing_commas_fast(input),
+            Some(Cow::Borrowed(_))
         ));
         assert!(BunLockfile::from_bytes(input.as_bytes()).is_ok());
     }
@@ -237,20 +186,16 @@ mod tests {
         assert!(BunLockfile::from_bytes(input.as_bytes()).is_ok());
     }
 
-    fn assert_fast_matches_biome(input: &str) {
-        let parsed = biome_json_parser::parse_json(
-            input,
-            JsonParserOptions::default().with_allow_trailing_commas(),
-        );
-        assert!(!parsed.has_errors(), "biome must accept: {input}");
-        assert_eq!(
-            super::strip_trailing_commas_fast(input).expect("lexes"),
-            strip_trailing_commas(input, &parsed.syntax()),
+    fn assert_fast_strips_to_valid_json(input: &str) {
+        let stripped = super::strip_trailing_commas_fast(input).expect("lexes");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stripped).is_ok(),
+            "stripped JSON must be valid: {stripped}"
         );
     }
 
     #[test]
-    fn fast_comma_stripping_matches_biome() {
+    fn fast_comma_stripping_produces_valid_json() {
         for input in [
             r#"{"key,]":"value,}", "nested": [1, {"x": "a,b",},],}"#,
             "{\"esc\\\"aped,]\": \"back\\\\slash\\\\\",  \"arr\": [true, false, null, -1.5e3 ,\n  \
@@ -259,19 +204,19 @@ mod tests {
             "{\r\n\"a\":[1,\r\n],\r\n\"b\":{\"c\":[],},\r\n}",
             r#"{"u": "\u00e9,]", "e": [{}, [], "",],}"#,
         ] {
-            assert_fast_matches_biome(input);
+            assert_fast_strips_to_valid_json(input);
         }
     }
 
     #[test]
-    fn fast_comma_stripping_matches_biome_on_fixtures() {
+    fn fast_comma_stripping_produces_valid_json_on_fixtures() {
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lockfile-tests/fixtures");
         let mut checked = 0;
         for entry in std::fs::read_dir(&fixtures).expect("fixtures dir") {
             let path = entry.expect("entry").path().join("bun.lock");
             if let Ok(contents) = std::fs::read_to_string(&path) {
-                assert_fast_matches_biome(contents.strip_prefix('\u{feff}').unwrap_or(&contents));
+                assert_fast_strips_to_valid_json(contents.strip_prefix('\u{feff}').unwrap_or(&contents));
                 assert!(BunLockfile::from_bytes(contents.as_bytes()).is_ok());
                 checked += 1;
             }
@@ -281,8 +226,8 @@ mod tests {
 
     #[test]
     fn fast_comma_stripping_never_repairs_invalid_json() {
-        // Commas biome rejects (not preceded by a value) are kept, so the
-        // strict parse fails and the biome path reports the error.
+        // Commas not preceded by a value are kept, so the strict parse fails
+        // and the JSONC path reports the error.
         for invalid in [r#"[,]"#, r#"{,}"#, r#"[1,,]"#, r#"{"a":,}"#, r#"{"a":1},"#] {
             let stripped = super::strip_trailing_commas_fast(invalid).expect("lexes");
             assert!(

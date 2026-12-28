@@ -18,7 +18,7 @@
 //! Note: Future flags are only allowed in the root `turbo.json` and will cause
 //! an error if specified in workspace packages.
 
-use biome_deserialize_macros::Deserializable;
+use turborepo_spanned::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 

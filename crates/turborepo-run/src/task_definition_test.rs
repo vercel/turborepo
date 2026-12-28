@@ -1,5 +1,5 @@
 use anyhow::Result;
-use biome_json_parser::JsonParserOptions;
+use turborepo_spanned::json::JsonParserOptions;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 use turbopath::RelativeUnixPath;

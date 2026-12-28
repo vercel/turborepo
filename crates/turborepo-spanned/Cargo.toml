@@ -10,17 +10,15 @@ license = "MIT"
 concept = "Carries source locations (`Spanned<T>`) so diagnostics can show a snippet."
 
 [dependencies]
-biome_deserialize = { workspace = true }
-biome_diagnostics = { workspace = true }
-biome_json_parser = { workspace = true }
+jsonc-parser = { workspace = true }
 miette = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+turborepo-spanned-macros = { workspace = true }
 
 [dev-dependencies]
-biome_deserialize_macros = { workspace = true }
-serde_json = { workspace = true }
 syn = { version = "2", features = ["full"] }
 test-case = { workspace = true }
 

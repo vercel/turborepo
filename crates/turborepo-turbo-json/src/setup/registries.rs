@@ -8,10 +8,9 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use biome_deserialize::{
+use turborepo_spanned::{
     Deserializable, DeserializableValue, DeserializationDiagnostic, VisitableType,
 };
-use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use turborepo_spanned::{Spanned, WithMetadata};

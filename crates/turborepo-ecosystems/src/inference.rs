@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use biome_json_parser::JsonParserOptions;
+use turborepo_spanned::json::JsonParserOptions;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 #[cfg(test)]

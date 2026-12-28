@@ -11,10 +11,9 @@ use std::{
     sync::Arc,
 };
 
-use biome_deserialize::{
+use turborepo_spanned::{
     Deserializable, DeserializableValue, DeserializationDiagnostic, VisitableType,
 };
-use biome_deserialize_macros::Deserializable;
 use miette::{NamedSource, SourceSpan};
 use schemars::{
     JsonSchema,

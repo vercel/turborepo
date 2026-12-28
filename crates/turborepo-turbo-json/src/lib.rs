@@ -389,7 +389,7 @@ pub fn task_outputs_from_processed(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use biome_json_parser::JsonParserOptions;
+    use turborepo_spanned::json::JsonParserOptions;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use test_case::test_case;

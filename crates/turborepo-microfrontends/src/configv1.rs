@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use biome_deserialize_macros::Deserializable;
-use biome_json_parser::JsonParserOptions;
+use turborepo_spanned::Deserializable;
+use turborepo_spanned::json::JsonParserOptions;
 use serde::Serialize;
 
 use crate::{
@@ -90,13 +90,13 @@ struct LocalHost {
     port: Option<u16>,
 }
 
-impl biome_deserialize::Deserializable for LocalHost {
+impl turborepo_spanned::Deserializable for LocalHost {
     fn deserialize(
-        value: &impl biome_deserialize::DeserializableValue,
+        value: &impl turborepo_spanned::DeserializableValue,
         name: &str,
-        diagnostics: &mut Vec<biome_deserialize::DeserializationDiagnostic>,
+        diagnostics: &mut Vec<turborepo_spanned::DeserializationDiagnostic>,
     ) -> Option<Self> {
-        use biome_deserialize::VisitableType;
+        use turborepo_spanned::VisitableType;
 
         // Check what type we have
         match value.visitable_type()? {
@@ -124,7 +124,7 @@ impl biome_deserialize::Deserializable for LocalHost {
             }
             _ => {
                 diagnostics.push(
-                    biome_deserialize::DeserializationDiagnostic::new(format!(
+                    turborepo_spanned::DeserializationDiagnostic::new(format!(
                         "Expected a number, string, or object for '{name}'"
                     ))
                     .with_range(value.range()),
@@ -168,16 +168,16 @@ impl ConfigV1 {
         );
 
         let Some(config) = config else {
-            return Err(Error::biome_error(errs));
+            return Err(Error::json_error(errs));
         };
         // Only accept the config if there were no errors during parsing
         if !errs.is_empty() {
-            return Err(Error::biome_error(errs));
+            return Err(Error::json_error(errs));
         }
         if strictness == Strictness::Strict {
             let errors = config.strict_errors();
             if !errors.is_empty() {
-                return Err(Error::biome_error(errors));
+                return Err(Error::json_error(errors));
             }
         }
         // Accept any version. This allows the Turborepo proxy to work with
@@ -188,16 +188,15 @@ impl ConfigV1 {
     }
 
     /// Reports the fields that only the lenient schema accepts as unknown keys.
-    fn strict_errors(&self) -> Vec<biome_diagnostics::Error> {
-        let mut errors: Vec<biome_diagnostics::Error> = Vec::new();
+    fn strict_errors(&self) -> Vec<turborepo_spanned::DeserializationDiagnostic> {
+        let mut errors: Vec<turborepo_spanned::DeserializationDiagnostic> = Vec::new();
         let mut push = |key: &str, allowed: &[&str]| {
             errors.push(
-                biome_deserialize::DeserializationDiagnostic::new_unknown_key(
+                turborepo_spanned::DeserializationDiagnostic::new_unknown_key(
                     key,
-                    biome_deserialize::TextRange::default(),
+                    turborepo_spanned::TextRange::default(),
                     allowed,
-                )
-                .into(),
+                ),
             );
         };
 

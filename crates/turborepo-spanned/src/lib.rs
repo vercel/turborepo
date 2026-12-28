@@ -6,17 +6,25 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 
+extern crate self as turborepo_spanned;
+
 pub mod json;
+mod de;
+
+pub use de::{
+    Deserializable, DeserializableValue, DeserializationDiagnostic, DeserializationVisitor,
+    TextRange, VisitableType,
+};
+pub use turborepo_spanned_macros::Deserializable;
 
 use std::{
-    fmt::Display,
+    borrow::Borrow,
     iter,
     iter::Once,
     ops::{Deref, DerefMut, Range},
     sync::Arc,
 };
 
-use biome_deserialize::{Deserializable, DeserializableValue, DeserializationDiagnostic};
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
@@ -39,7 +47,7 @@ pub const MAX_PARSE_DIAGNOSTICS: usize = 50;
 /// file.
 pub const MAX_PARSE_DIAGNOSTIC_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// A little helper to convert from biome's syntax errors to miette.
+/// A parse or deserialization diagnostic rendered with miette.
 #[derive(Debug, Error, Diagnostic)]
 #[error("{message}")]
 pub struct ParseDiagnostic {
@@ -84,18 +92,18 @@ impl ParseDiagnostic {
         }
     }
 
-    /// Converts biome diagnostics into `ParseDiagnostic` entries that share a
-    /// single source buffer, bounding diagnostic count and aggregate message
-    /// bytes.
-    pub fn from_biome_diagnostics<D>(
+    /// Converts deserialization diagnostics into `ParseDiagnostic` entries
+    /// that share a single source buffer, bounding diagnostic count and
+    /// aggregate message bytes.
+    pub fn from_diagnostics<D>(
         diagnostics: impl IntoIterator<Item = D>,
         path: &str,
         source: &str,
     ) -> Vec<Self>
     where
-        D: AsRef<dyn biome_diagnostics::Diagnostic>,
+        D: Borrow<DeserializationDiagnostic>,
     {
-        Self::from_biome_diagnostics_bounded(
+        Self::from_diagnostics_bounded(
             diagnostics,
             path,
             source,
@@ -104,7 +112,7 @@ impl ParseDiagnostic {
         )
     }
 
-    pub fn from_biome_diagnostics_bounded<D>(
+    pub fn from_diagnostics_bounded<D>(
         diagnostics: impl IntoIterator<Item = D>,
         path: &str,
         source: &str,
@@ -112,7 +120,7 @@ impl ParseDiagnostic {
         max_message_bytes: usize,
     ) -> Vec<Self>
     where
-        D: AsRef<dyn biome_diagnostics::Diagnostic>,
+        D: Borrow<DeserializationDiagnostic>,
     {
         let mut iter = diagnostics.into_iter().peekable();
         if iter.peek().is_none() {
@@ -130,8 +138,8 @@ impl ParseDiagnostic {
                 break;
             }
 
-            let diagnostic = item.as_ref();
-            let raw_message = BiomeMessage(diagnostic).to_string();
+            let diagnostic = item.borrow();
+            let raw_message = diagnostic.message().to_owned();
             let message = if result.is_empty() {
                 truncate_message(raw_message, max_message_bytes)
             } else if total_message_bytes.saturating_add(raw_message.len()) > max_message_bytes {
@@ -142,11 +150,7 @@ impl ParseDiagnostic {
             };
 
             total_message_bytes = total_message_bytes.saturating_add(message.len());
-            let span = diagnostic.location().span.map(|span| {
-                let start: usize = span.start().into();
-                let end: usize = span.end().into();
-                start..end
-            });
+            let span = diagnostic.range().map(Into::into);
             result.push(Self::with_shared_source(
                 message,
                 Arc::clone(&shared_source),
@@ -183,34 +187,24 @@ fn truncate_message(mut message: String, max_bytes: usize) -> String {
     message
 }
 
-struct BiomeMessage<'a, T: ?Sized>(&'a T);
-
-impl<T: biome_diagnostics::Diagnostic + ?Sized> Display for BiomeMessage<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.description(f)
+impl From<&DeserializationDiagnostic> for ParseDiagnostic {
+    fn from(diagnostic: &DeserializationDiagnostic) -> Self {
+        let label = diagnostic.range().map(|range| {
+            let start = range.start();
+            let len = range.len();
+            (start, len).into()
+        });
+        Self {
+            message: diagnostic.message().to_owned(),
+            source_code: None,
+            label,
+        }
     }
 }
 
-impl<T: biome_diagnostics::Diagnostic + ?Sized> From<&'_ T> for ParseDiagnostic {
-    fn from(diagnostic: &T) -> Self {
-        let location = diagnostic.location();
-        let message = BiomeMessage(diagnostic).to_string();
-        let path = location
-            .resource
-            .and_then(|r| r.as_file().map(|p| p.to_string()))
-            .unwrap_or_default();
-        let source_code = location
-            .source_code
-            .map(|s| Arc::new(NamedSource::new(path, Arc::<str>::from(s.text))));
-        Self {
-            message,
-            source_code,
-            label: location.span.map(|span| {
-                let start: usize = span.start().into();
-                let len: usize = span.len().into();
-                (start, len).into()
-            }),
-        }
+impl From<DeserializationDiagnostic> for ParseDiagnostic {
+    fn from(diagnostic: DeserializationDiagnostic) -> Self {
+        Self::from(&diagnostic)
     }
 }
 
@@ -453,13 +447,11 @@ impl<T: WithMetadata> WithMetadata for Vec<T> {
 mod tests {
     use std::sync::Arc;
 
-    use biome_deserialize::DeserializationDiagnostic;
-    use biome_diagnostics::Error;
     use miette::Diagnostic as _;
     use serde_json::json;
     use test_case::test_case;
 
-    use crate::{ParseDiagnostic, Spanned};
+    use crate::{DeserializationDiagnostic, ParseDiagnostic, Spanned};
 
     #[test_case(Spanned { value: 10, range: Some(0..2), path: None, text: None }, "10")]
     #[test_case(Spanned { value: "hello world", range: None, path: None, text: Some(Arc::from("hello world")) }, "\"hello world\"")]
@@ -473,20 +465,23 @@ mod tests {
     }
 
     #[test]
-    fn test_from_biome_diagnostics_empty() {
-        let diags =
-            ParseDiagnostic::from_biome_diagnostics(Vec::<Error>::new(), "turbo.json", "{}");
+    fn test_from_diagnostics_empty() {
+        let diags = ParseDiagnostic::from_diagnostics(
+            Vec::<DeserializationDiagnostic>::new(),
+            "turbo.json",
+            "{}",
+        );
         assert!(diags.is_empty());
     }
 
     #[test]
-    fn test_from_biome_diagnostics_shares_source_and_caps_count() {
-        let errors: Vec<Error> = (0..10)
-            .map(|i| Error::from(DeserializationDiagnostic::new(format!("error {i}"))))
+    fn test_from_diagnostics_shares_source_and_caps_count() {
+        let errors: Vec<DeserializationDiagnostic> = (0..10)
+            .map(|i| DeserializationDiagnostic::new(format!("error {i}")))
             .collect();
         let source = r#"{"a": 1, "b": 2}"#;
         let diags =
-            ParseDiagnostic::from_biome_diagnostics_bounded(errors, "turbo.json", source, 3, 1024);
+            ParseDiagnostic::from_diagnostics_bounded(errors, "turbo.json", source, 3, 1024);
 
         assert_eq!(diags.len(), 4);
         assert_eq!(diags[0].to_string(), "error 0");
@@ -523,14 +518,14 @@ mod tests {
     }
 
     #[test]
-    fn test_from_biome_diagnostics_caps_message_bytes_and_utf8_boundaries() {
+    fn test_from_diagnostics_caps_message_bytes_and_utf8_boundaries() {
         let errors = vec![
-            Error::from(DeserializationDiagnostic::new("日本語日本語")),
-            Error::from(DeserializationDiagnostic::new("second error")),
+            DeserializationDiagnostic::new("日本語日本語"),
+            DeserializationDiagnostic::new("second error"),
         ];
         // "日本語" is 9 bytes; a 7-byte cap must walk back to byte 6 ("日本").
         let diags =
-            ParseDiagnostic::from_biome_diagnostics_bounded(errors, "turbo.json", "{}", 10, 7);
+            ParseDiagnostic::from_diagnostics_bounded(errors, "turbo.json", "{}", 10, 7);
 
         assert_eq!(diags.len(), 2);
         assert_eq!(diags[0].to_string(), "日本...");
@@ -541,10 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn test_from_biome_diagnostics_zero_cap() {
-        let errors = vec![Error::from(DeserializationDiagnostic::new("error 0"))];
+    fn test_from_diagnostics_zero_cap() {
+        let errors = vec![DeserializationDiagnostic::new("error 0")];
         let diags =
-            ParseDiagnostic::from_biome_diagnostics_bounded(errors, "turbo.json", "{}", 0, 1024);
+            ParseDiagnostic::from_diagnostics_bounded(errors, "turbo.json", "{}", 0, 1024);
 
         assert_eq!(diags.len(), 1);
         assert_eq!(

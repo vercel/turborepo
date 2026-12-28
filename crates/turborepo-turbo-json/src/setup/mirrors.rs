@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use biome_deserialize_macros::Deserializable;
+use turborepo_spanned::Deserializable;
 use miette::{NamedSource, SourceSpan};
 use schemars::JsonSchema;
 use serde::Serialize;

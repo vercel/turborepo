@@ -8,7 +8,7 @@ license = "MPL-2.0"
 concept = "String type that works around one limit of the `turbo.json` parser."
 
 [dependencies]
-biome_deserialize = { workspace = true }
+turborepo-spanned = { workspace = true }
 schemars = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true

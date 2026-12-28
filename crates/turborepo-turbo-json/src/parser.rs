@@ -1,20 +1,18 @@
 //! Parser for turbo.json configuration files
 //! Turbo.json parsing module
 //!
-//! This module provides parsing functionality for turbo.json using biome's
-//! JSON parser with support for comments and trailing commas.
+//! This module provides parsing functionality for turbo.json using a JSONC
+//! parser with support for comments and trailing commas.
 
 use std::{backtrace, collections::BTreeMap, fmt::Debug, sync::Arc};
 
-use biome_deserialize::{
-    Deserializable, DeserializableValue, DeserializationDiagnostic, DeserializationVisitor,
-    VisitableType,
-};
-use biome_json_parser::JsonParserOptions;
-use biome_json_syntax::TextRange;
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_spanned::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
+use turborepo_spanned::json::JsonParserOptions;
+use turborepo_spanned::{
+    Deserializable, DeserializableValue, DeserializationDiagnostic, DeserializationVisitor,
+    MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, TextRange, VisitableType, WithMetadata,
+};
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 
@@ -25,7 +23,7 @@ use crate::raw::{
     RawRootTurboJson, RawStructuredInput, RawTaskDefinition, RawTaskInput, RawTurboJson,
 };
 
-/// Error type for turbo.json parsing failures using biome parser
+/// Error type for turbo.json parsing failures
 #[derive(Debug, Error, Diagnostic)]
 #[error("Failed to parse turbo.json.")]
 #[diagnostic(code(turbo_json_parse_error))]
@@ -163,12 +161,12 @@ impl DeserializationVisitor for RawTaskInputVisitor {
 
     fn visit_str(
         self,
-        value: biome_deserialize::Text,
+        value: &str,
         _range: TextRange,
         _name: &str,
         diagnostics: &mut Vec<DeserializationDiagnostic>,
     ) -> Option<Self::Output> {
-        match UnescapedString::from_escaped(value.text().to_string()) {
+        match UnescapedString::from_escaped(value.to_string()) {
             Ok(value) => Some(RawTaskInput::String(value)),
             Err(error) => {
                 diagnostics.push(DeserializationDiagnostic::new(format!("{error}")));
@@ -590,7 +588,7 @@ pub fn parse_turbo_json<T: Deserializable + WithMetadata>(
     );
 
     if !errors.is_empty() {
-        let diagnostics = ParseDiagnostic::from_biome_diagnostics(errors, file_path, text);
+        let diagnostics = ParseDiagnostic::from_diagnostics(errors, file_path, text);
         return Err(BiomeParseError::new(diagnostics));
     }
 

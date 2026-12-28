@@ -10,7 +10,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use biome_deserialize_macros::Deserializable;
+use turborepo_spanned::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use turborepo_repository::toolchain::ToolchainId;

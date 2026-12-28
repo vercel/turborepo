@@ -11,11 +11,6 @@ concept = "Parses, validates, merges, and loads `turbo.json` files, one per pack
 workspace = true
 
 [dependencies]
-biome_deserialize = { workspace = true }
-biome_deserialize_macros = { workspace = true }
-biome_diagnostics = { workspace = true }
-biome_json_parser = { workspace = true }
-biome_json_syntax = { workspace = true }
 camino = { workspace = true, features = ["serde1"] }
 miette = { workspace = true, features = ["fancy"] }
 rayon = { workspace = true }

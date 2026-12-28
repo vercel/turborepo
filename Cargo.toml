@@ -100,6 +100,7 @@ turborepo-download = { path = "crates/turborepo-download" }
 turborepo-task-graph = { path = "crates/turborepo-task-graph" }
 turborepo-env = { path = "crates/turborepo-env" }
 turborepo-spanned = { path = "crates/turborepo-spanned" }
+turborepo-spanned-macros = { path = "crates/turborepo-spanned-macros" }
 turborepo-frameworks = { path = "crates/turborepo-frameworks" }
 turborepo-gitignore = { path = "crates/turborepo-gitignore" }
 turborepo-hash = { path = "crates/turborepo-hash" }
@@ -187,11 +188,6 @@ anyhow = "1.0.69"
 assert_cmd = "2.0.8"
 axum = { version = "0.8.4", default-features = false }
 base64 = "0.22.1"
-biome_deserialize = { version = "0.6.0", features = ["serde"] }
-biome_deserialize_macros = { version = "0.6.0" }
-biome_diagnostics = { version = "0.5.7" }
-biome_json_parser = { version = "0.5.7" }
-biome_json_syntax = { version = "0.5.7" }
 bitflags = "2.11"
 bytes = "1.11.1"
 camino = "1.1.4"

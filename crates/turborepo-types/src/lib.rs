@@ -16,7 +16,6 @@ pub mod output_plan;
 
 use std::{fmt, str::FromStr, sync::Arc};
 
-use biome_deserialize_macros::Deserializable;
 use globwalk::{GlobError, ValidatedGlob};
 pub use output_plan::{OutputPlan, OutputRequest, StructuredOutput};
 use schemars::JsonSchema;
@@ -27,7 +26,7 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 use turborepo_secret::Credential;
-use turborepo_spanned::Spanned;
+use turborepo_spanned::{Deserializable, Spanned};
 use turborepo_task_id::{TaskId, TaskName};
 
 /// Configuration file names.
@@ -1267,11 +1266,11 @@ pub enum ExperimentalCIConfig {
 // practice.
 impl Eq for ExperimentalCIConfig {}
 
-impl biome_deserialize::Deserializable for ExperimentalCIConfig {
+impl turborepo_spanned::Deserializable for ExperimentalCIConfig {
     fn deserialize(
-        value: &impl biome_deserialize::DeserializableValue,
+        value: &impl turborepo_spanned::DeserializableValue,
         name: &str,
-        diagnostics: &mut Vec<biome_deserialize::DeserializationDiagnostic>,
+        diagnostics: &mut Vec<turborepo_spanned::DeserializationDiagnostic>,
     ) -> Option<Self> {
         value.deserialize(ExperimentalCIConfigVisitor, name, diagnostics)
     }
@@ -1279,18 +1278,18 @@ impl biome_deserialize::Deserializable for ExperimentalCIConfig {
 
 struct ExperimentalCIConfigVisitor;
 
-impl biome_deserialize::DeserializationVisitor for ExperimentalCIConfigVisitor {
+impl turborepo_spanned::DeserializationVisitor for ExperimentalCIConfigVisitor {
     type Output = ExperimentalCIConfig;
 
-    const EXPECTED_TYPE: biome_deserialize::VisitableType =
-        biome_deserialize::VisitableType::BOOL.union(biome_deserialize::VisitableType::MAP);
+    const EXPECTED_TYPE: turborepo_spanned::VisitableType =
+        turborepo_spanned::VisitableType::BOOL.union(turborepo_spanned::VisitableType::MAP);
 
     fn visit_bool(
         self,
         value: bool,
-        _range: biome_deserialize::TextRange,
+        _range: turborepo_spanned::TextRange,
         _name: &str,
-        _diagnostics: &mut Vec<biome_deserialize::DeserializationDiagnostic>,
+        _diagnostics: &mut Vec<turborepo_spanned::DeserializationDiagnostic>,
     ) -> Option<Self::Output> {
         Some(ExperimentalCIConfig::Enabled(value))
     }
@@ -1299,23 +1298,23 @@ impl biome_deserialize::DeserializationVisitor for ExperimentalCIConfigVisitor {
         self,
         members: impl Iterator<
             Item = Option<(
-                impl biome_deserialize::DeserializableValue,
-                impl biome_deserialize::DeserializableValue,
+                impl turborepo_spanned::DeserializableValue,
+                impl turborepo_spanned::DeserializableValue,
             )>,
         >,
-        _range: biome_deserialize::TextRange,
+        _range: turborepo_spanned::TextRange,
         _name: &str,
-        diagnostics: &mut Vec<biome_deserialize::DeserializationDiagnostic>,
+        diagnostics: &mut Vec<turborepo_spanned::DeserializationDiagnostic>,
     ) -> Option<Self::Output> {
         let entries = members
             .filter_map(|entry| {
                 let (key, value) = entry?;
-                let key = <String as biome_deserialize::Deserializable>::deserialize(
+                let key = <String as turborepo_spanned::Deserializable>::deserialize(
                     &key,
                     "",
                     diagnostics,
                 )?;
-                let value = <serde_json::Value as biome_deserialize::Deserializable>::deserialize(
+                let value = <serde_json::Value as turborepo_spanned::Deserializable>::deserialize(
                     &value,
                     "",
                     diagnostics,
