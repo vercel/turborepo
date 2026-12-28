@@ -87,8 +87,10 @@ fn lock_root_candidates_from(data: Option<std::path::PathBuf>) -> Vec<std::path:
     if let Ok(root) = lock_root_in(data) {
         candidates.push(root);
     }
-    candidates
-        .push(Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })));
+    for base in ["/tmp", "/var/tmp"] {
+        candidates
+            .push(Path::new(base).join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })));
+    }
     candidates
 }
 
@@ -121,19 +123,7 @@ fn lock_store(root: &Path) -> io::Result<turborepo_tool_install::UserStore> {
     }
     #[cfg(not(test))]
     {
-        let candidates = lock_root_candidates();
-        if let Ok(store) = lock_store_from_candidates(root, &candidates) {
-            return Ok(store);
-        }
-        let tmp_candidate =
-            Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() }));
-        if std::fs::symlink_metadata(&tmp_candidate).is_ok() {
-            turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other)
-        } else {
-            Err(io::Error::other(
-                "cannot locate a private setup lock directory",
-            ))
-        }
+        lock_store_from_candidates(root, &lock_root_candidates())
     }
 }
 
@@ -157,11 +147,6 @@ pub(crate) fn existing_lock_anchor(root: &Path) -> io::Result<Option<std::path::
             {
                 return Ok(Some(store.repo(&root)));
             }
-        }
-        if let Ok(default) = turborepo_tool_install::UserStore::default_root()
-            && let Ok(Some(store)) = turborepo_tool_install::UserStore::existing(&default, &root)
-        {
-            return Ok(Some(store.repo(&root)));
         }
         Ok(None)
     }

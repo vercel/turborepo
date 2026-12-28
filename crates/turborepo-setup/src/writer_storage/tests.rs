@@ -327,6 +327,7 @@ fn lock_candidates_skip_repository_contained_roots() {
         [
             data.join("turborepo").join("locks"),
             Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
+            Path::new("/var/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
         ]
     );
     let fallback = tempfile::tempdir().unwrap();
