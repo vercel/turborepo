@@ -5,6 +5,7 @@
 //! exactly what we want to display to the user.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io,
     io::Write,
@@ -692,11 +693,15 @@ impl<'a> RunSummary<'a> {
                     .ok_or_else(|| Error::MissingWorkspace((*pkg).to_owned()))?
                     .directory();
 
-                writeln!(tab_writer, "{pkg}\t{dir}").map_err(|source| {
-                    crate::tracker::Error::IO {
-                        operation: "format_and_print_text",
-                        source,
-                    }
+                writeln!(
+                    tab_writer,
+                    "{}\t{}",
+                    escape_dry_run_text(pkg.as_str()),
+                    escape_dry_run_text(dir.as_str())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
                 })?;
             }
             tab_writer
@@ -727,7 +732,7 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  External Dependencies Hash\t=\t{}",
-            self.global_hash_summary.hash_of_external_dependencies
+            escape_dry_run_text(self.global_hash_summary.hash_of_external_dependencies)
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -738,7 +743,7 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Global Cache Key\t=\t{}",
-            self.global_hash_summary.root_key
+            escape_dry_run_text(self.global_hash_summary.root_key)
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -749,11 +754,14 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Global Env Vars\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .specified
-                .env
-                .join(", ")
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .specified
+                    .env
+                    .join(", ")
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -764,12 +772,15 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Global Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .configured
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .configured
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -780,12 +791,15 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Inferred Global Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .inferred
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .inferred
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -796,12 +810,15 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Global Passed Through Env Vars\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .specified
-                .pass_through_env
-                .unwrap_or_default()
-                .join(", ")
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .specified
+                    .pass_through_env
+                    .unwrap_or_default()
+                    .join(", ")
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -812,12 +829,15 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Global Passed Through Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .pass_through
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .pass_through
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -828,14 +848,17 @@ impl<'a> RunSummary<'a> {
             ui,
             GREY,
             "  Engines Values\t=\t{}",
-            self.global_hash_summary
-                .engines
-                .as_ref()
-                .map(|engines| engines
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .join(", "))
-                .unwrap_or_default()
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .engines
+                    .as_ref()
+                    .map(|engines| engines
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .join(", "))
+                    .unwrap_or_default()
+            )
         )
         .map_err(|source| crate::tracker::Error::IO {
             operation: "format_and_print_text",
@@ -861,35 +884,55 @@ impl<'a> RunSummary<'a> {
 
         for task in &self.tasks {
             if self.monorepo {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id).map_err(|source| {
-                    crate::tracker::Error::IO {
-                        operation: "format_and_print_text",
-                        source,
-                    }
+                cwriteln!(
+                    out,
+                    ui,
+                    BOLD,
+                    "{}",
+                    escape_dry_run_text(&task.task_id.to_string())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
                 })?;
             } else {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id.task()).map_err(|source| {
-                    crate::tracker::Error::IO {
-                        operation: "format_and_print_text",
-                        source,
-                    }
+                cwriteln!(
+                    out,
+                    ui,
+                    BOLD,
+                    "{}",
+                    escape_dry_run_text(task.task_id.task())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
                 })?;
             };
 
             let mut tab_writer = TabWriter::new(&mut out).padding(1).minwidth(0);
-            cwriteln!(tab_writer, ui, GREY, "  Task\t=\t{}", task.task).map_err(|source| {
-                crate::tracker::Error::IO {
-                    operation: "format_and_print_text",
-                    source,
-                }
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Task\t=\t{}",
+                escape_dry_run_text(&task.task)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
             })?;
             if self.monorepo {
-                cwriteln!(tab_writer, ui, GREY, "  Package\t=\t{}", &task.package).map_err(
-                    |source| crate::tracker::Error::IO {
-                        operation: "format_and_print_text",
-                        source,
-                    },
-                )?;
+                cwriteln!(
+                    tab_writer,
+                    ui,
+                    GREY,
+                    "  Package\t=\t{}",
+                    escape_dry_run_text(&task.package)
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
             let hash = task
                 .shared
@@ -897,11 +940,16 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .or(task.shared.hash_reason.as_deref())
                 .unwrap_or("<unknown>");
-            cwriteln!(tab_writer, ui, GREY, "  Hash\t=\t{}", hash).map_err(|source| {
-                crate::tracker::Error::IO {
-                    operation: "format_and_print_text",
-                    source,
-                }
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Hash\t=\t{}",
+                escape_dry_run_text(hash)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
             })?;
             cwriteln!(
                 tab_writer,
@@ -929,19 +977,24 @@ impl<'a> RunSummary<'a> {
             if self.monorepo
                 && let Some(directory) = &task.shared.directory
             {
-                cwriteln!(tab_writer, ui, GREY, "  Directory\t=\t{}", directory).map_err(
-                    |source| crate::tracker::Error::IO {
-                        operation: "format_and_print_text",
-                        source,
-                    },
-                )?;
+                cwriteln!(
+                    tab_writer,
+                    ui,
+                    GREY,
+                    "  Directory\t=\t{}",
+                    escape_dry_run_text(directory)
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Command\t=\t{}",
-                task.shared.command
+                escape_dry_run_text(&task.shared.command)
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -952,10 +1005,13 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Outputs\t=\t{}",
-                task.shared
-                    .outputs
-                    .as_ref()
-                    .map_or_else(String::new, |outputs| outputs.join(", "))
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .outputs
+                        .as_ref()
+                        .map_or_else(String::new, |outputs| outputs.join(", "))
+                )
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -966,7 +1022,7 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Log File\t=\t{}",
-                task.shared.log_file.as_deref().unwrap_or_default()
+                escape_dry_run_text(task.shared.log_file.as_deref().unwrap_or_default())
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -983,12 +1039,17 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependencies.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependencies\t=\t{}", dependencies).map_err(
-                |source| crate::tracker::Error::IO {
-                    operation: "format_and_print_text",
-                    source,
-                },
-            )?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Dependencies\t=\t{}",
+                escape_dry_run_text(&dependencies)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let dependents = if !self.monorepo {
                 task.shared
@@ -1000,19 +1061,29 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependents.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependents\t=\t{}", dependents).map_err(
-                |source| crate::tracker::Error::IO {
-                    operation: "format_and_print_text",
-                    source,
-                },
-            )?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Dependents\t=\t{}",
+                escape_dry_run_text(&dependents)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let with = task.shared.with.iter().join(", ");
-            cwriteln!(tab_writer, ui, GREY, "  With\t=\t{}", with).map_err(|source| {
-                crate::tracker::Error::IO {
-                    operation: "format_and_print_text",
-                    source,
-                }
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  With\t=\t{}",
+                escape_dry_run_text(&with)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
             })?;
 
             cwriteln!(
@@ -1032,7 +1103,7 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Env Vars\t=\t{}",
-                task.shared.environment_variables.specified.env.join(", ")
+                escape_dry_run_text(&task.shared.environment_variables.specified.env.join(", "))
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1043,7 +1114,7 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Env Vars Values\t=\t{}",
-                task.shared.environment_variables.configured.join(", ")
+                escape_dry_run_text(&task.shared.environment_variables.configured.join(", "))
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1054,7 +1125,7 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Inferred Env Vars Values\t=\t{}",
-                task.shared.environment_variables.inferred.join(", ")
+                escape_dry_run_text(&task.shared.environment_variables.inferred.join(", "))
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1066,12 +1137,17 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Passed Through Env Vars\t=\t{}",
-                task.shared
-                    .environment_variables
-                    .specified
-                    .pass_through_env
-                    .as_ref()
-                    .map_or_else(String::new, |pass_through_env| pass_through_env.join(", "))
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .environment_variables
+                        .specified
+                        .pass_through_env
+                        .as_ref()
+                        .map_or_else(String::new, |pass_through_env| {
+                            pass_through_env.join(", ")
+                        })
+                )
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1082,11 +1158,14 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Passed Through Env Vars Values\t=\t{}",
-                task.shared
-                    .environment_variables
-                    .pass_through
-                    .as_ref()
-                    .map_or_else(String::new, |vars| vars.join(", "))
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .environment_variables
+                        .pass_through
+                        .as_ref()
+                        .map_or_else(String::new, |vars| vars.join(", "))
+                )
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1103,7 +1182,7 @@ impl<'a> RunSummary<'a> {
                     ui,
                     GREY,
                     "  Resolved Task Definition\t=\t{}",
-                    task_definition_json
+                    escape_dry_run_text(&task_definition_json)
                 )
                 .map_err(|source| crate::tracker::Error::IO {
                     operation: "format_and_print_text",
@@ -1116,7 +1195,7 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Framework\t=\t{}",
-                task.shared.framework
+                escape_dry_run_text(&task.shared.framework)
             )
             .map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -1251,8 +1330,127 @@ fn completed_task(task: &TaskSummary) -> CompletedTask {
 /// task, so a large monorepo's dry run prints megabytes.
 const TEXT_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
 
+/// Escapes repository-controlled text in the dry-run summary. Control
+/// characters become visible escapes so a value stays on one line, and
+/// workflow-command delimiters (`::` and legacy `##[`) are broken so a
+/// checkout cannot emit a GitHub Actions workflow command into the step log.
+fn escape_dry_run_text(text: &str) -> Cow<'_, str> {
+    let needs_escape =
+        text.chars().any(is_unsafe_dry_run_char) || text.contains("::") || text.contains("##[");
+    if !needs_escape {
+        return Cow::Borrowed(text);
+    }
+
+    let mut escaped = String::with_capacity(text.len() + 8);
+    let mut previous = None;
+    let mut hashes = 0usize;
+    for c in text.chars() {
+        if is_unsafe_dry_run_char(c) {
+            escaped.extend(c.escape_default());
+            previous = None;
+            hashes = 0;
+        } else if c == ':' {
+            if previous == Some(':') {
+                escaped.push('\\');
+            }
+            escaped.push(':');
+            previous = Some(':');
+            hashes = 0;
+        } else if c == '#' {
+            escaped.push('#');
+            previous = Some('#');
+            hashes += 1;
+        } else if c == '[' && hashes >= 2 {
+            escaped.push('\\');
+            escaped.push('[');
+            previous = Some('[');
+            hashes = 0;
+        } else {
+            escaped.push(c);
+            previous = Some(c);
+            hashes = 0;
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn is_unsafe_dry_run_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Writes serialized JSON without letting string values contain a raw
+/// workflow-command delimiter. Escaping the byte as a JSON unicode escape
+/// keeps the parsed document identical while raw stdout carries no `::` or
+/// legacy `##[` sequence.
+struct JsonDelimiterWriter<'a, W: Write> {
+    writer: &'a mut W,
+    previous_was_colon: bool,
+    hashes: usize,
+}
+
+impl<'a, W: Write> JsonDelimiterWriter<'a, W> {
+    fn new(writer: &'a mut W) -> Self {
+        Self {
+            writer,
+            previous_was_colon: false,
+            hashes: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for JsonDelimiterWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut start = 0;
+        for (index, &byte) in buf.iter().enumerate() {
+            match byte {
+                b':' if self.previous_was_colon => {
+                    self.writer.write_all(&buf[start..index])?;
+                    self.writer.write_all(b"\\u003a")?;
+                    start = index + 1;
+                }
+                b'[' if self.hashes >= 2 => {
+                    self.writer.write_all(&buf[start..index])?;
+                    self.writer.write_all(b"\\u005b")?;
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            match byte {
+                b':' => {
+                    self.previous_was_colon = true;
+                    self.hashes = 0;
+                }
+                b'#' => {
+                    self.previous_was_colon = false;
+                    self.hashes += 1;
+                }
+                _ => {
+                    self.previous_was_colon = false;
+                    self.hashes = 0;
+                }
+            }
+        }
+        self.writer.write_all(&buf[start..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn write_pretty_json(writer: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
-    serde_json::to_writer_pretty(&mut *writer, value)?;
+    serde_json::to_writer_pretty(&mut JsonDelimiterWriter::new(writer), value)?;
     // Match the two trailing newlines produced by `println!` and `format_json`.
     writer
         .write_all(b"\n\n")
@@ -1404,6 +1602,24 @@ mod tests {
         write_pretty_json(&mut output, &serde_json::json!({ "key": "value" })).unwrap();
 
         assert_eq!(output, b"{\n  \"key\": \"value\"\n}\n\n");
+    }
+
+    #[test]
+    fn pretty_json_neutralizes_workflow_delimiters_without_changing_values() {
+        let value = json!({
+            "command": "echo ::error::forged && echo ##[stop-commands]token"
+        });
+        let mut output = Vec::new();
+        write_pretty_json(&mut output, &value).unwrap();
+        let text = String::from_utf8(output).unwrap();
+
+        assert!(!text.contains("::"), "raw `::` remained in JSON: {text}");
+        assert!(
+            !text.contains("##["),
+            "raw legacy delimiter remained in JSON: {text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, value);
     }
 
     #[test]
@@ -1576,6 +1792,23 @@ mod tests {
             capture.0.lock().unwrap().len(),
             1,
             "a summary without execution announces nothing"
+        );
+    }
+
+    #[test]
+    fn dry_run_text_escapes_workflow_delimiters_and_control_characters() {
+        assert_eq!(escape_dry_run_text("echo build"), "echo build");
+        assert_eq!(
+            escape_dry_run_text("echo ::error::forged"),
+            "echo :\\:error:\\:forged"
+        );
+        assert_eq!(
+            escape_dry_run_text("echo ###[stop-commands]token"),
+            "echo ###\\[stop-commands]token"
+        );
+        assert_eq!(
+            escape_dry_run_text("echo ok\n\t\x1b[31m::stop-commands::token"),
+            "echo ok\\n\\t\\u{1b}[31m:\\:stop-commands:\\:token"
         );
     }
 }
