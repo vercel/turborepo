@@ -1,3 +1,11 @@
+//! Type-only bare imports without `node_modules`: `import type {X} from
+//! 'semver'` where the importer only declares `@types/semver` resolves to the
+//! `@types/semver` package node through the lockfile (as TypeScript resolves
+//! it), with no `unresolved_specifier`. A runtime import of the same undeclared
+//! name stays unresolved and uncertain. (Left unresolved, one such type import
+//! puts every test that reaches its file on the uncertainty floor.)
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -91,6 +99,7 @@ snapshots:
         .collect();
     assert!(unc.is_empty(), "{unc:?}");
 
+    // Runtime imports don't fall back: `semver` itself is not installed.
     let runtime = g.node_by_path("packages/a/src/runtime.ts").unwrap();
     assert!(
         !g.out_edges(runtime)

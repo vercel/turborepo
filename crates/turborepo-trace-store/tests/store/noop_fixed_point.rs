@@ -1,3 +1,26 @@
+//! A refresh of an unchanged tree is a fixed point: it reuses every shard and
+//! every shard's observed tree state, traces nothing, and leaves every file and
+//! directory below the graph directory exactly as it was.
+//!
+//! The general check: for every fixture tree (the task, framework and impact
+//! fixtures, the host-paths repository and the synthetic monorepo of
+//! `reuse.rs`) and for every place a graph directory can be (next to the
+//! repository, `<root>/.turbotrace`, a directory of another name inside the
+//! root), build, refresh, refresh. The trees run on several threads at once, as
+//! builds of different graphs in one process do.
+//!
+//! Regression tests for:
+//! - a build that did not wait for its own background write of the observation
+//!   cache when another build in the process waited at the same moment (the
+//!   next refresh found no cache and checked every tree part again; a rare
+//!   failure of `reuse.rs` under load);
+//! - a graph directory inside the root under another name than `.turbotrace`:
+//!   deep membership listings entered it and project discovery probed below it,
+//!   so every build changed what the next one observed (the tracer's file
+//!   system now hides it);
+//! - `graph.json` rewritten by every refresh.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -23,6 +46,7 @@ fn rebuild(root: &Path, out: &Path) -> BuildReport {
         ..Default::default()
     };
     let mut r = build(&opts, &langs()).unwrap();
+    // The observation cache is written in the background.
     r.wait_for_writes();
     r
 }
@@ -43,6 +67,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// Every file and directory below `dir`: path, kind, size (files) and mtime.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, bool, u64, std::time::SystemTime)> {
     fn walk(d: &Path, out: &mut Vec<(PathBuf, bool, u64, std::time::SystemTime)>) {
         let md = std::fs::symlink_metadata(d).unwrap();
@@ -65,10 +90,14 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, bool, u64, std::time::SystemTime)> {
     out
 }
 
+/// Where the graph directory is.
 #[derive(Copy, Clone, Debug)]
 enum Place {
+    /// Next to the repository.
     Outside,
+    /// `<root>/.turbotrace`, the default.
     Default,
+    /// A directory of another name inside the root, not ignored.
     Named,
 }
 
@@ -82,6 +111,8 @@ impl Place {
     }
 }
 
+/// What a refresh did that a refresh of an unchanged tree must not do (empty:
+/// nothing).
 fn not_a_fixed_point(
     r: &BuildReport,
     first: &BuildReport,
@@ -133,6 +164,9 @@ fn not_a_fixed_point(
     v
 }
 
+/// Build, refresh, refresh of the tree at `root` (already old enough to be
+/// trusted), with the graph directory at `place`: what the two refreshes did
+/// wrong.
 fn check(name: &str, root: &Path, place: Place) -> Vec<String> {
     let out = place.dir(root);
     let first = rebuild(root, &out);
@@ -147,6 +181,7 @@ fn check(name: &str, root: &Path, place: Place) -> Vec<String> {
     wrong
 }
 
+/// A tree to check: its name and how to create it in a directory.
 type Fixture = (String, Box<dyn Fn(&Path) + Send + Sync>);
 
 fn fixtures() -> Vec<Fixture> {
@@ -174,6 +209,8 @@ fn fixtures() -> Vec<Fixture> {
         "host-paths".to_owned(),
         Box::new(move |to| copy_tree(&src, to)),
     ));
+    // The tree of `reuse.rs`: root-level deep listings enter more gitignored
+    // build-output directories than a shard's tree part keeps.
     v.push((
         "monorepo".to_owned(),
         Box::new(|to| {
@@ -214,6 +251,9 @@ fn a_refresh_of_an_unchanged_tree_is_a_fixed_point_for_every_fixture() {
                     let root = std::fs::canonicalize(t.path()).unwrap().join("repo");
                     std::fs::create_dir(&root).unwrap();
                     create(&root);
+                    // The graph directory exists before the tree is aged, so that the first
+                    // build does not modify the root directory (see the test below for a
+                    // build that does).
                     std::fs::create_dir_all(place.dir(&root)).unwrap();
                     backdate(t.path(), 60).unwrap();
                     let w = check(name, &root, *place);
@@ -232,6 +272,11 @@ fn a_refresh_of_an_unchanged_tree_is_a_fixed_point_for_every_fixture() {
     );
 }
 
+/// A tree written just now, with a graph directory the first build creates
+/// inside it: its directories are too young to be trusted (a change in the same
+/// clock tick would not show in an mtime), so the first build keeps no reusable
+/// state. Once the tree is two seconds old, one refresh records it, and the
+/// refresh after that is a fixed point.
 #[test]
 fn a_young_tree_converges_one_refresh_after_the_racy_window() {
     let young = |place: Place| {
@@ -248,6 +293,7 @@ fn a_young_tree_converges_one_refresh_after_the_racy_window() {
         std::thread::sleep(
             turborepo_trace_store::hash::RACY_WINDOW + std::time::Duration::from_millis(200),
         );
+        // Nothing is traced (shards are keyed by content), whatever is checked again.
         let r = rebuild(&root, &out);
         assert_eq!((r.traced, r.written), (0, 0), "{place:?}");
         for nth in ["second", "third"] {

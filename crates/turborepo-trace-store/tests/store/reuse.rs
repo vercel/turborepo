@@ -1,3 +1,9 @@
+//! Shard reuse on a synthetic monorepo (`support::monorepo`): a refresh
+//! re-traces only the packages whose inputs changed. Regression test for keys
+//! invalidated by something global (the framework config listing, task
+//! discovery, options).
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -11,6 +17,8 @@ fn langs() -> Vec<Arc<dyn Language>> {
     vec![Arc::new(turborepo_trace_lang_js::JsLanguage)]
 }
 
+/// The store lives next to the repository, so writing it does not touch the
+/// walked tree.
 fn rebuild(root: &Path) -> BuildReport {
     let opts = GraphOptions {
         root: root.to_path_buf(),
@@ -47,6 +55,8 @@ fn shape() -> Monorepo {
         packages: 24,
         files_per_package: 6,
         third_party: 12,
+        // Enough build-output directories that root-level deep listings enter more than a
+        // shard's tree part keeps (256).
         dist_dirs: 12,
         ..Default::default()
     }
@@ -107,6 +117,8 @@ fn added_file_retraces_its_package_only() {
     assert_eq!(traced_roots(&b, &a), [pkg]);
 }
 
+/// A jest config added in one package re-keys that package and the root package
+/// (whose tree contains it), not every package of the repository.
 #[test]
 fn added_jest_config_retraces_governed_packages_only() {
     let (_t, root, st) = setup();
@@ -121,6 +133,7 @@ fn added_jest_config_retraces_governed_packages_only() {
     assert_eq!(traced_roots(&b, &a), ["".to_owned(), pkg]);
 }
 
+/// Several files edited across packages: exactly those packages.
 #[test]
 fn spread_edits_retrace_their_packages() {
     let (_t, root, st) = setup();
@@ -137,6 +150,9 @@ fn spread_edits_retrace_their_packages() {
     assert_eq!(traced_roots(&b, &a), want);
 }
 
+/// A no-op refresh reuses every shard's observed tree state, including shards
+/// whose deep listings (a root `**/__mocks__/**`, task discovery) enter many
+/// gitignored directories: nothing is listed or probed again.
 #[test]
 fn noop_refresh_reuses_tree_parts() {
     let (_t, root, _) = setup();
@@ -145,10 +161,14 @@ fn noop_refresh_reuses_tree_parts() {
     assert!(b.walk_cached);
     assert_eq!(b.traced, 0);
     assert_eq!(b.tree_reused, [a.first_party, 0], "{:?}", b.tree_reused);
+    // And again: tree parts and listings reused without being recomputed are kept.
     let c = rebuild(&root);
     assert_eq!(c.tree_reused, [a.first_party, 0]);
 }
 
+/// A version bump in a low-level package's manifest re-keys the package and the
+/// packages that resolve imports through it (they read its `package.json`), not
+/// every package that depends on it transitively through turbo's `^build`.
 #[test]
 fn manifest_bump_does_not_retrace_transitive_dependents() {
     let (_t, root, _) = setup();
@@ -176,9 +196,14 @@ fn manifest_bump_does_not_retrace_transitive_dependents() {
             "{r} depends on {target} only transitively but was re-traced: {traced:?}"
         );
     }
+    // The fixture has transitive dependents (so the check above means something).
     assert!(deps.iter().filter(|(_, d)| !d.is_empty()).count() > direct.len() + 1);
 }
 
+/// After a tree change, only the tree parts that depend on a changed directory
+/// are recomputed: an added source file in one package leaves the observed tree
+/// state of most other packages reusable (per-directory reuse, not
+/// all-or-nothing on the walk).
 #[test]
 fn added_file_rechecks_few_tree_parts() {
     let (_t, root, st) = setup();
@@ -204,6 +229,10 @@ fn added_file_rechecks_few_tree_parts() {
     );
 }
 
+/// A file replaced through a rename (as `git checkout` writes files) changes
+/// its directory's mtime but not its entries: with unchanged contents, every
+/// tree part is reused, even for the repository root, which nearly every
+/// package's observations depend on.
 #[test]
 fn rename_rewrite_keeps_tree_parts() {
     let (_t, root, _) = setup();
@@ -218,6 +247,8 @@ fn rename_rewrite_keeps_tree_parts() {
     assert_eq!(b.tree_reused, [a.first_party, 0]);
 }
 
+/// The options digest covers the build identity (a hash of the sources that
+/// decide shard contents): two identities never share a digest.
 #[test]
 fn build_identity_enters_the_options_digest() {
     let tracer = turborepo_trace_core::Tracer::builder()
@@ -234,6 +265,10 @@ fn build_identity_enters_the_options_digest() {
     assert!(!turborepo_trace_store::build::build_id().is_empty());
 }
 
+/// The build identity names the support this build compiles in: the task
+/// sources and recognizers, and the graph adapters. The same release built
+/// without a feature-gated group (say `python`) discovers fewer tasks and
+/// framework inputs in one tree, so the two must not share a graph.
 #[test]
 fn build_identity_names_the_compiled_support() {
     let id = turborepo_trace_store::build::build_id();
@@ -245,6 +280,8 @@ fn build_identity_names_the_compiled_support() {
         )),
         "{id}"
     );
+    // The task support names what discovery and recognition run, not a
+    // hand-written group name.
     let tasks = turborepo_trace_tasks::support_key();
     let named: Vec<&str> = tasks.split(',').collect();
     for source in turborepo_trace_tasks::sources::sources() {
@@ -252,6 +289,9 @@ fn build_identity_names_the_compiled_support() {
     }
 }
 
+/// A store written by a binary with another build identity (another options
+/// digest) is not reused: every first-party shard is traced again, task records
+/// included.
 #[test]
 fn changed_build_identity_invalidates_every_shard() {
     let (_t, root, _) = setup();

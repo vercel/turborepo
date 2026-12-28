@@ -1,3 +1,8 @@
+//! Output packages (`TaskSpec::output_package`) in the composed graph: Prisma's
+//! default client is the package `@prisma/client`, so its installed opaque node
+//! links back to `prisma generate`, and so do the importers of the package.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};

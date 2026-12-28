@@ -1,3 +1,10 @@
+//! Workspace dependencies without installed `node_modules` (lockfile-only
+//! resolution): a pnpm `link:` importer entry resolves like a
+//! `node_modules/<name>` link to the package directory, through the target's
+//! `exports` / `main`, so a source edit in a workspace package selects the
+//! tests of the packages that import it (not only manifest edits).
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -14,6 +21,8 @@ fn write(root: &Path, rel: &str, contents: &str) {
     std::fs::write(p, contents).unwrap();
 }
 
+/// `b` imports `a` (no `exports`, `main` to a source file) and `c/util`
+/// (`exports` map); nothing is installed.
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let r = std::fs::canonicalize(t.path()).unwrap();
@@ -86,18 +95,22 @@ fn source_edit_in_linked_workspace_package_selects_importing_tests() {
     build(&opts, &langs).unwrap();
     let g = Graph::open(&out).unwrap();
     let test = "packages/b/src/b.test.ts";
+    // Through `main` (no `exports`), transitively.
     assert_eq!(
         affected(&g, "packages/a/src/lib.ts", test),
         Verdict::Affected
     );
+    // Through an `exports` subpath.
     assert_eq!(
         affected(&g, "packages/c/src/util.ts", test),
         Verdict::Affected
     );
+    // The target manifests stay inputs (`exports` / `main` decide the target).
     assert_eq!(
         affected(&g, "packages/c/package.json", test),
         Verdict::Affected
     );
+    // A file the import does not reach.
     assert_eq!(
         affected(&g, "packages/c/src/main.ts", test),
         Verdict::Unaffected

@@ -1,3 +1,8 @@
+//! A task that records more absolute written paths than the bound still covers
+//! the repository files the unrecorded ones may name, including files of a
+//! sibling workspace package.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -68,6 +73,10 @@ fn exhausted_written_paths_cover_a_sibling_package() {
     );
 }
 
+/// A graph's caches go where `GraphOptions::cache_dir` says, and a graph
+/// opened with that directory reads and writes them there: the build's walk and
+/// observation caches, and the graph's composed and table caches. Nothing is
+/// written below the graph directory's own `cache/`.
 #[test]
 fn caches_live_in_the_graph_options_cache_directory() {
     let t = tempfile::tempdir().unwrap();
