@@ -34,7 +34,8 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
 fn test_store_root() -> io::Result<&'static Path> {
     static STORE: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> =
         std::sync::OnceLock::new();
@@ -46,11 +47,12 @@ fn test_store_root() -> io::Result<&'static Path> {
     Ok(root)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
 pub(crate) fn test_anchor(root: &Path) -> std::path::PathBuf {
     let canonical = root.canonicalize().expect("canonicalize test root");
     let store = turborepo_tool_install::UserStore::at(
-        test_store_root().expect("locate test store"),
+        &lock_store_root().expect("locate test store"),
         &canonical,
     )
     .expect("open test store");
@@ -58,15 +60,61 @@ pub(crate) fn test_anchor(root: &Path) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+fn data_dir_from(
+    xdg: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    xdg.filter(|path| path.is_absolute()).or_else(|| {
+        home.filter(|path| path.is_absolute())
+            .map(|home| home.join(".local/share"))
+    })
+}
+
+#[cfg(all(unix, not(test)))]
+#[allow(clippy::disallowed_methods)]
+fn data_dir() -> Option<std::path::PathBuf> {
+    data_dir_from(
+        std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    )
+}
+
+#[cfg(unix)]
+fn lock_root_in(data: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
+    data.map(|data| data.join("turborepo").join("locks"))
+        .ok_or_else(|| io::Error::other("cannot locate the user data directory"))
+}
+
+#[cfg(unix)]
+fn lock_store_root() -> io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        test_store_root().map(Path::to_path_buf)
+    }
+    #[cfg(not(test))]
+    {
+        lock_root_in(data_dir())
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub(crate) fn existing_lock_anchor(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    let root = root.canonicalize()?;
+    let store_root = lock_store_root()?;
+    let Some(store) = turborepo_tool_install::UserStore::existing(&store_root, &root)
+        .map_err(io::Error::other)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(store.repo(&root)))
+}
+
+#[cfg(unix)]
 fn lock_anchor(root: &Path) -> io::Result<Directory> {
     use std::os::unix::fs::MetadataExt;
 
-    #[cfg(test)]
-    let store =
-        turborepo_tool_install::UserStore::at(test_store_root().map_err(io::Error::other)?, root)
-            .map_err(io::Error::other)?;
-    #[cfg(not(test))]
-    let store = turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other)?;
+    let store = turborepo_tool_install::UserStore::at(&lock_store_root()?, root)
+        .map_err(io::Error::other)?;
     let store_root = Directory::root(store.root())?;
     let repos = store_root.child("repos")?;
     let metadata = repos.file.metadata()?;

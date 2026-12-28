@@ -289,3 +289,28 @@ fn writer_lock_uses_a_private_anchor_outside_the_repository() {
     anchored.try_lock().unwrap();
     anchored.unlock().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn lock_root_uses_the_user_data_directory() {
+    let data = std::path::Path::new("/tmp/data");
+    assert_eq!(
+        lock_root_in(Some(data.to_path_buf())).unwrap(),
+        data.join("turborepo").join("locks")
+    );
+    assert!(lock_root_in(None).is_err());
+    assert_eq!(
+        data_dir_from(Some(data.to_path_buf()), None),
+        Some(data.to_path_buf())
+    );
+    assert_eq!(
+        data_dir_from(None, Some(data.to_path_buf())),
+        Some(data.join(".local/share"))
+    );
+    assert_eq!(data_dir_from(Some(path("relative")), None), None);
+}
+
+#[cfg(unix)]
+fn path(value: &str) -> std::path::PathBuf {
+    value.into()
+}

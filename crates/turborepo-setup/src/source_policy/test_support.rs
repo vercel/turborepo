@@ -66,14 +66,10 @@ pub fn stored_zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[cfg(unix)]
 fn writer_lock(root: &Path) -> io::Result<Option<std::fs::File>> {
-    let root = root.canonicalize()?;
-    let default = turborepo_tool_install::UserStore::default_root().map_err(io::Error::other)?;
-    let Some(store) =
-        turborepo_tool_install::UserStore::existing(&default, &root).map_err(io::Error::other)?
-    else {
+    let Some(anchor) = crate::writer_storage::existing_lock_anchor(root)? else {
         return Ok(None);
     };
-    match std::fs::File::open(store.repo(&root)) {
+    match std::fs::File::open(anchor) {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
