@@ -699,6 +699,21 @@ fn build_state_tracks_compatibility_not_test_selection_or_workspace_edits() {
     let mut test = std::process::Command::new("cargo");
     test.args(["test", "--package=app", "--locked"]);
     let key = plan(&test).unwrap();
+    for marker in ["CI", "TF_BUILD"] {
+        let mut ci = std::process::Command::new("cargo");
+        ci.env_clear().args(test.get_args()).env(marker, "true");
+        assert_ne!(key, plan(&ci).unwrap(), "{marker}");
+        for (name, value) in [
+            ("CARGO_INCREMENTAL", "1"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+        ] {
+            let mut local = std::process::Command::new("cargo");
+            local.args(test.get_args()).env(name, value);
+            ci.env(name, value);
+            assert_eq!(plan(&local).unwrap(), plan(&ci).unwrap(), "{name}");
+            ci.env_remove(name);
+        }
+    }
     let (_other, other) = tempdir_root();
     write(&other, &["Cargo.toml"], "[workspace]");
     write(&other, &["Cargo.lock"], "version = 4");
@@ -2760,6 +2775,36 @@ async fn test_cargo_derived_task_io() {
         );
     }
     assert_eq!(io.package_default_inputs, Some(true));
+    for marker in ["CI", "TF_BUILD"] {
+        assert!(io.env.contains(&marker.to_string()));
+    }
+    for (name, value) in [
+        ("CARGO_INCREMENTAL", "1"),
+        ("CARGO_BUILD_INCREMENTAL", "false"),
+    ] {
+        let environment =
+            toolchain::TaskIOEnvironment::new(HashMap::from([(name.into(), value.into())]));
+        let explicit = app_contract
+            .derived_task_io(
+                &app_ctx,
+                "build",
+                "../..",
+                &deps,
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &environment,
+                },
+            )
+            .unwrap();
+        assert!(explicit.env.contains(&name.to_string()));
+        assert!(
+            !explicit
+                .env
+                .iter()
+                .any(|key| matches!(key.as_str(), "CI" | "TF_BUILD"))
+        );
+    }
     assert!(io.env.contains(&"RUSTC_WRAPPER".to_string()));
     assert!(!io.env.contains(&"RUSTUP_HOME".to_string()));
     assert!(io.env.contains(&"RUSTUP_TOOLCHAIN".to_string()));

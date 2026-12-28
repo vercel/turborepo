@@ -463,7 +463,19 @@ pub const HASHED_ENV_VARS: &[&str] = &[
     "WASM_MUSL_SYSROOT",
 ];
 
+// Cargo 1.99 and later use these markers to disable incremental compilation by
+// default. Do not infer the Cargo version from rustc: they can differ.
+pub(super) fn incremental_ci_inputs(env: &toolchain::TaskIOEnvironment) -> &'static [&'static str] {
+    if env.get("CARGO_INCREMENTAL").is_some() || env.get("CARGO_BUILD_INCREMENTAL").is_some() {
+        &[]
+    } else {
+        &["CI", "TF_BUILD"]
+    }
+}
+
 pub(crate) const TASK_IO_ENV_VARS: &[&str] = &[
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_INCREMENTAL",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
@@ -684,6 +696,13 @@ impl TaskContract for CargoTaskContract {
             env: HASHED_ENV_VARS.iter().map(|var| var.to_string()).collect(),
             ..Default::default()
         };
+        if subcommand != "fmt" {
+            io.env.extend(
+                incremental_ci_inputs(context.environment)
+                    .iter()
+                    .map(|name| name.to_string()),
+            );
+        }
         let dependency_directories = || {
             dependencies
                 .iter()
