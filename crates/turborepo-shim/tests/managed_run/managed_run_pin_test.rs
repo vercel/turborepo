@@ -117,8 +117,6 @@ impl Repo {
                             source,
                         }
                     })?;
-                    // The managed pnpm launcher runs managed Node, which
-                    // echoes the pnpm entry point and arguments it received.
                     if tool.id == "node" {
                         fs::copy(
                             turborepo_testkit::echo_args_binary().expect("echo_args binary"),
@@ -250,7 +248,6 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
         return;
     }
 
-    // No repository-local turbo: the global CLI runs the selection itself.
     let (code, text) = repo.turbo(&build);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("pnpm.cjs run build"), "{text}");
@@ -287,8 +284,6 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
         assert!(!text.contains("pnpm.cjs run"), "a task ran: {text}");
     }
 
-    // This build copied into the repository is compatible: managed run hands
-    // off to it and the selection holds after handoff.
     let version = include_str!("../../../../version.txt")
         .lines()
         .next()

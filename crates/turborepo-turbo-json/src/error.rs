@@ -75,9 +75,6 @@ pub struct UnnecessaryPackageTaskSyntaxError {
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
-    // ============================================================
-    // File existence and location errors
-    // ============================================================
     #[error(
         "Could not find turbo.json or turbo.jsonc.\nFollow directions at https://turborepo.dev/docs \
          to create one."
@@ -93,9 +90,6 @@ pub enum Error {
         directory: String,
     },
 
-    // ============================================================
-    // Parsing errors
-    // ============================================================
     #[error(transparent)]
     #[diagnostic(transparent)]
     Parse(#[from] ParseError),
@@ -110,9 +104,6 @@ pub enum Error {
         source: std::io::Error,
     },
 
-    // ============================================================
-    // Task definition validation errors
-    // ============================================================
     #[error(
         "Package tasks (<package>#<task>) are not allowed in single-package repositories: found \
          {task_id}"
@@ -153,9 +144,6 @@ pub enum Error {
     #[diagnostic(transparent)]
     UnnecessaryPackageTaskSyntax(Box<UnnecessaryPackageTaskSyntaxError>),
 
-    // ============================================================
-    // Extends validation errors
-    // ============================================================
     #[error("You must extend from the root of the workspace first.")]
     ExtendsRootFirst {
         #[label("'//' should be first")]
@@ -197,9 +185,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // Field value validation errors
-    // ============================================================
     #[error("`{field}` cannot contain an environment variable.")]
     InvalidDependsOnValue {
         field: &'static str,
@@ -227,9 +212,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // Pipeline/tasks field errors
-    // ============================================================
     #[error("Found `pipeline` field instead of `tasks`.")]
     #[diagnostic(help("Changed in 2.0: `pipeline` has been renamed to `tasks`."))]
     PipelineField {
@@ -239,9 +221,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // $TURBO_ROOT$ DSL errors
-    // ============================================================
     #[error("\"$TURBO_ROOT$\" must be used at the start of glob.")]
     InvalidTurboRootUse {
         #[label("\"$TURBO_ROOT$\" must be used at the start of glob.")]
@@ -258,9 +237,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // Task `with` field errors
-    // ============================================================
     #[error("`with` cannot use dependency relationships.")]
     InvalidTaskWith {
         #[label("Remove `^` from start of task name.")]
@@ -370,9 +346,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // Root-only field errors
-    // ============================================================
     #[error(
         "The \"setup\" key can only be used in the root turbo.json. Please remove it from Package \
          Configurations."
@@ -409,9 +382,6 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
-    // ============================================================
-    // Setup policy errors
-    // ============================================================
     #[error("The \"setup\" key requires \"futureFlags.experimentalSetup\" to be enabled.")]
     #[diagnostic(help(
         "Add `\"futureFlags\": {{ \"experimentalSetup\": true }}` to your root turbo.json."
@@ -495,8 +465,6 @@ pub enum Error {
 
 impl From<crate::parser::BiomeParseError> for Error {
     fn from(err: crate::parser::BiomeParseError) -> Self {
-        // BiomeParseError has the same structure as ParseError
-        // We convert it directly
         Error::Parse(ParseError {
             diagnostics: err.diagnostics,
             backtrace: backtrace::Backtrace::capture(),

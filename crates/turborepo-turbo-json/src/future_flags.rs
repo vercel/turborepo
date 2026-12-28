@@ -22,9 +22,6 @@ use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-// The one declaration of every future flag. A row names the flag's Rust field
-// and its documentation. The struct, its camelCase JSON keys, and its defaults
-// are generated from the rows.
 macro_rules! future_flags {
     (
         $(

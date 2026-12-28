@@ -10,9 +10,6 @@
 // miette's derive macros, not directly by code. The derive macros generate code
 // that reads these fields for error formatting and display.
 #![allow(unused_assignments)]
-// The rich miette Error (including source text and spans) is returned throughout
-// parsing and validation. Clippy reports 50+ sites; narrow per-function allows
-// would obscure this crate-wide error API without changing its size.
 #![allow(clippy::result_large_err)]
 
 use std::{collections::HashSet, sync::Arc};
@@ -71,16 +68,6 @@ pub use validator::{TOPOLOGICAL_PIPELINE_DELIMITER, Validator};
 /// Constant for environment variable delimiter in pipeline dependencies
 pub const ENV_PIPELINE_DELIMITER: &str = "$";
 
-// A turbo.json config that is synthesized but not yet resolved.
-// This means that we've done the work to synthesize the config from
-// package.json, but we haven't yet resolved the workspace
-// turbo.json files into a single definition. Therefore we keep the
-// `RawTaskDefinition` type so we can determine which fields are actually
-// set when we resolve the configuration.
-//
-// Note that the values here are limited to pipeline configuration.
-// Configuration that needs to account for flags, env vars, etc. is
-// handled via layered config.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TurboJson {
     text: Option<Arc<str>>,
@@ -106,8 +93,6 @@ impl TryFrom<RawTurboJson> for TurboJson {
             return Err(Error::PipelineField { span, text });
         }
 
-        // `setup` is only allowed in root turbo.json. `futureFlags` is
-        // rejected by the package parser before reaching this conversion.
         if raw_turbo.extends.is_some()
             && let Some(setup) = raw_turbo.setup
         {
@@ -170,7 +155,6 @@ impl TryFrom<RawTurboJson> for TurboJson {
                 global_deps
             },
             tasks,
-            // copy these over, we don't need any changes here.
             extends: raw_turbo
                 .extends
                 .unwrap_or_default()
@@ -180,7 +164,6 @@ impl TryFrom<RawTurboJson> for TurboJson {
                 .future_flags
                 .map(|f| f.into_inner())
                 .unwrap_or_default(),
-            // Remote Cache config is handled through layered config
         })
     }
 }
@@ -278,8 +261,6 @@ impl TurboJson {
 
         let mut turbo_json = TurboJson::try_from(raw_turbo_json)?;
         if !was_root {
-            // Only root turbo.json can declare future flags; package configs
-            // inherit them from root while root keeps its own parsed flags.
             turbo_json.future_flags = future_flags;
         }
         Ok(Some(turbo_json))
@@ -363,8 +344,6 @@ pub fn task_outputs_from_processed(
     let mut inclusions = Vec::new();
     let mut exclusions = Vec::new();
 
-    // Resolve all globs with the turbo_root path
-    // Absolute path validation was already done during glob parsing
     let resolved = outputs
         .iter()
         .map(|glob| glob.resolve(turbo_root_path))
@@ -439,8 +418,6 @@ mod tests {
             }
         }))
         .unwrap();
-        // We do this comparison manually so we don't compare the `task_name_range`
-        // fields, which are expected to be different
         let pruned_pipeline = pruned_json.tasks.unwrap();
         let expected_pipeline = expected.tasks.unwrap();
         for (
@@ -635,14 +612,10 @@ mod tests {
         );
         let raw_turbo_json: RawTurboJson = deserialized.unwrap();
 
-        // Verify that futureFlags is parsed correctly (empty now that flags are
-        // removed)
         assert!(raw_turbo_json.future_flags.is_some());
         let future_flags = raw_turbo_json.future_flags.as_ref().unwrap();
         assert_eq!(future_flags.as_inner(), &FutureFlags::default());
 
-        // Verify that the futureFlags field doesn't cause errors during conversion to
-        // TurboJson
         let turbo_json = TurboJson::try_from(raw_turbo_json);
         assert!(turbo_json.is_ok());
     }
@@ -684,13 +657,10 @@ mod tests {
         );
         let raw_turbo_json: RawTurboJson = deserialized.unwrap();
 
-        // Verify that futureFlags is parsed correctly
         assert!(raw_turbo_json.future_flags.is_some());
         let future_flags = raw_turbo_json.future_flags.as_ref().unwrap();
         assert!(future_flags.as_inner().errors_only_show_hash);
 
-        // Verify that the futureFlags field doesn't cause errors during conversion to
-        // TurboJson
         let turbo_json = TurboJson::try_from(raw_turbo_json);
         assert!(turbo_json.is_ok());
         assert!(turbo_json.unwrap().future_flags.errors_only_show_hash);
@@ -792,8 +762,6 @@ mod tests {
         );
     }
 
-    // Tests moved from the former monolithic CLI crate during consolidation
-
     #[test_case("{}", "empty boundaries")]
     #[test_case(r#"{"tags": {} }"#, "empty tags")]
     #[test_case(
@@ -855,8 +823,6 @@ mod tests {
         "package rule"
     )]
     fn test_deserialize_boundaries(json: &str, name: &str) {
-        // Match the options used by parse_turbo_json: production turbo.json
-        // parsing allows comments and trailing commas.
         let (deserialized, _) = deserialize_from_json_str(
             json,
             JsonParserOptions::default()
@@ -1060,7 +1026,6 @@ mod tests {
             let package_config = result.unwrap();
             let raw_config = RawTurboJson::from(package_config);
             assert!(raw_config.extends.is_some());
-            // Verify root-only fields are None
             assert!(raw_config.global_env.is_none());
             assert!(raw_config.global_dependencies.is_none());
             assert!(raw_config.future_flags.is_none());
@@ -1085,19 +1050,17 @@ mod tests {
 
         let serialized = serde_json::to_string(&parsed).unwrap();
 
-        // The serialized JSON should not contain "deny":null
         let reparsed: RawTurboJson = RawRootTurboJson::parse(&serialized, "turbo.json")
             .unwrap()
             .try_into()
             .unwrap();
 
-        // Verify the structure is preserved
         assert!(reparsed.boundaries.is_some());
         let boundaries = reparsed.boundaries.as_ref().unwrap();
         assert!(boundaries.dependencies.is_some());
         let deps = boundaries.dependencies.as_ref().unwrap();
         assert!(deps.allow.is_some());
-        assert!(deps.deny.is_none()); // This should be None, not null
+        assert!(deps.deny.is_none());
     }
 
     #[test]
@@ -1119,13 +1082,10 @@ mod tests {
             .try_into()
             .unwrap();
 
-        // Simulate the prune operation
         let pruned = parsed.prune_tasks(&["app-a"]);
 
-        // Serialize the pruned config
         let serialized = serde_json::to_string_pretty(&pruned).unwrap();
 
-        // Parse the serialized config to ensure it's valid
         let reparsed_result = RawRootTurboJson::parse(&serialized, "turbo.json");
         assert!(
             reparsed_result.is_ok(),
@@ -1135,14 +1095,12 @@ mod tests {
 
         let reparsed: RawTurboJson = reparsed_result.unwrap().try_into().unwrap();
 
-        // Verify boundaries structure is preserved
         assert!(reparsed.boundaries.is_some());
         let boundaries = reparsed.boundaries.as_ref().unwrap();
         assert!(boundaries.dependencies.is_some());
         let deps = boundaries.dependencies.as_ref().unwrap();
         assert!(deps.allow.is_some());
-        assert!(deps.deny.is_none()); // This should be None, not serialized as
-        // null
+        assert!(deps.deny.is_none());
     }
 
     #[test]
@@ -1168,12 +1126,10 @@ mod tests {
             .try_into()
             .unwrap();
 
-        // Before resolve: top-level fields should be None, global should be Some
         assert!(raw.global.is_some());
         assert!(raw.global_dependencies.is_none());
         assert!(raw.ui.is_none());
 
-        // After resolve via TurboJson::try_from: values should be accessible
         let turbo_json = TurboJson::try_from(raw).unwrap();
         assert_eq!(turbo_json.global_deps, vec!["tsconfig.json"]);
         assert_eq!(turbo_json.global_env, vec!["CI"]);
@@ -1339,8 +1295,6 @@ mod tests {
 
     #[test]
     fn test_all_top_level_keys_rejected_with_global_config_flag() {
-        // Table-driven: every top-level global key must be rejected when
-        // futureFlags.globalConfiguration is enabled.
         let cases: &[(&str, &str)] = &[
             (r#""globalDependencies": ["f.txt"]"#, "globalDependencies"),
             (r#""globalEnv": ["CI"]"#, "globalEnv"),

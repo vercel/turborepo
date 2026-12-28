@@ -241,11 +241,6 @@ pub struct RawObservabilityOtelTaskAttributes {
     pub hashes: Option<Spanned<bool>>,
 }
 
-// When adding a new global field, also update:
-// 1. The corresponding top-level field on `RawTurboJson`
-// 2. `resolve_global_config()` on `RawTurboJson`
-// 3. `validate_no_top_level_global_keys()` in this file
-// 4. `WithMetadata` impl in `parser.rs`
 /// Global configuration that applies to all tasks in the monorepo.
 ///
 /// When `futureFlags.globalConfiguration` is enabled, these fields live
@@ -390,7 +385,6 @@ pub struct RawGlobalConfig {
     pub experimental_observability: Option<RawExperimentalObservability>,
 }
 
-// Root turbo.json
 #[derive(Default, Debug, Clone, Deserializable)]
 pub struct RawRootTurboJson {
     pub span: Spanned<()>,
@@ -399,15 +393,11 @@ pub struct RawRootTurboJson {
     pub schema: Option<UnescapedString>,
     /// Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
     pub agent_guidance: Option<Spanned<bool>>,
-    // Global root filesystem dependencies
     pub global_dependencies: Option<Vec<Spanned<UnescapedString>>>,
     pub global_env: Option<Vec<Spanned<UnescapedString>>>,
     pub global_pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
-    // Tasks is a map of task entries which define the task graph
-    // and cache behavior on a per task or per package-task basis.
     pub tasks: Option<Pipeline>,
     pub pipeline: Option<Spanned<Pipeline>>,
-    // Configuration options when interfacing with the remote cache
     pub remote_cache: Option<RawRemoteCacheOptions>,
     pub ui: Option<Spanned<UIMode>>,
     #[deserializable(rename = "dangerouslyDisablePackageManagerCheck")]
@@ -433,7 +423,6 @@ pub struct RawRootTurboJson {
     pub _comment: Option<String>,
 }
 
-// Package turbo.json
 /// A `turbo.json` file in a package in the monorepo (not the root)
 #[derive(Default, Debug, Clone, Deserializable)]
 pub struct RawPackageTurboJson {
@@ -445,7 +434,6 @@ pub struct RawPackageTurboJson {
     pub pipeline: Option<Spanned<Pipeline>>,
     pub tags: Option<Spanned<Vec<Spanned<String>>>>,
     pub boundaries: Option<Spanned<BoundariesConfig>>,
-    // Parsed only to reject it with a root-only diagnostic.
     pub setup: Option<Spanned<RawSetupPolicy>>,
     #[deserializable(rename = "//")]
     pub _comment: Option<String>,
@@ -462,7 +450,6 @@ pub struct RawPackageTurboJson {
 #[serde(rename_all = "camelCase")]
 #[schemars(rename_all = "camelCase")]
 pub struct RawTurboJson {
-    // Internal field - excluded from schema
     #[serde(skip)]
     #[schemars(skip)]
     pub span: Spanned<()>,
@@ -544,7 +531,6 @@ pub struct RawTurboJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tasks: Option<Pipeline>,
 
-    // Deprecated field - excluded from schema
     #[serde(skip_serializing)]
     #[schemars(skip)]
     pub pipeline: Option<Spanned<Pipeline>>,
@@ -688,7 +674,6 @@ pub struct RawTurboJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<Spanned<RawSetupPolicy>>,
 
-    // Internal field - excluded from schema
     #[deserializable(rename = "//")]
     #[serde(skip)]
     #[schemars(skip)]
@@ -844,7 +829,6 @@ macro_rules! task_definition {
 }
 
 task_definition! {
-    // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     extends: Option<Spanned<bool>> => Option<Spanned<bool>>,
@@ -998,7 +982,6 @@ task_definition! {
     #[serde(skip_serializing_if = "Option::is_none")]
     interactive: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
-    // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     env_mode: Option<Spanned<EnvMode>> => Option<Spanned<EnvMode>>,
@@ -1139,7 +1122,6 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
 /// Returns an error if any top-level global key is set when the
 /// `globalConfiguration` future flag is enabled.
 fn validate_no_top_level_global_keys(root: &RawRootTurboJson) -> Result<(), Error> {
-    // For Spanned<T> fields we can point at the exact location.
     macro_rules! check_spanned {
         ($field:expr, $key:literal, $hint:literal) => {
             if let Some(val) = &$field {
@@ -1154,7 +1136,6 @@ fn validate_no_top_level_global_keys(root: &RawRootTurboJson) -> Result<(), Erro
         };
     }
 
-    // For non-Spanned fields (Vecs, plain structs) we report without a span.
     macro_rules! check_present {
         ($field:expr, $key:literal, $hint:literal) => {
             if $field.is_some() {
@@ -1277,8 +1258,6 @@ impl RawTurboJson {
             return Ok(None);
         };
 
-        // Anchoring the path can fail if the path resides outside of the repository
-        // Just display absolute path in that case.
         let root_relative_path = repo_root.anchor(path).map_or_else(
             |_| path.as_str().to_owned(),
             |relative| relative.to_string(),
@@ -1306,47 +1285,6 @@ impl RawTurboJson {
 
         this
     }
-
-    // NOTE: This method depends on turborepo-task-access types
-    // (`TaskAccessTraceFile`) and has been commented out for now. It will be
-    // re-enabled when the dependency structure is resolved.
-    //
-    // pub fn from_task_access_trace(trace: &HashMap<String, TaskAccessTraceFile>)
-    // -> Option<Self> {     if trace.is_empty() {
-    //         return None;
-    //     }
-    //
-    //     let mut pipeline = Pipeline::default();
-    //
-    //     for (task_name, trace_file) in trace {
-    //         let spanned_outputs: Vec<Spanned<UnescapedString>> = trace_file
-    //             .outputs
-    //             .iter()
-    //             .map(|output| Spanned::new(output.clone()))
-    //             .collect();
-    //         let task_definition = RawTaskDefinition {
-    //             outputs: Some(spanned_outputs),
-    //             env: Some(
-    //                 trace_file
-    //                     .accessed
-    //                     .env_var_keys
-    //                     .iter()
-    //                     .map(|unescaped_string|
-    // Spanned::new(unescaped_string.clone()))                     .collect(),
-    //             ),
-    //             ..Default::default()
-    //         };
-    //
-    //         let name = TaskName::from(task_name.as_str());
-    //         let root_task = name.into_root_task();
-    //         pipeline.insert(root_task, Spanned::new(task_definition.clone()));
-    //     }
-    //
-    //     Some(RawTurboJson {
-    //         tasks: Some(pipeline),
-    //         ..RawTurboJson::default()
-    //     })
-    // }
 }
 
 /// A root `turbo.json` (or `turbo.jsonc`) that has been read from disk and
@@ -1390,8 +1328,6 @@ impl RootConfig {
         path: &AbsoluteSystemPath,
         contents: &str,
     ) -> Result<RootConfig, Error> {
-        // Anchoring the path can fail if the path resides outside of the
-        // repository; display the absolute path in that case.
         let root_relative_path = repo_root.anchor(path).map_or_else(
             |_| path.as_str().to_owned(),
             |relative| relative.to_string(),
@@ -1400,9 +1336,6 @@ impl RootConfig {
         let (mut raw, setup_policy) =
             RawTurboJson::from_root(RawRootTurboJson::parse(contents, &root_relative_path)?)?;
         let unflattened_global = raw.global.clone();
-        // Flatten the `global` key into the top-level fields once at load time,
-        // so settings derivation reads the flattened fields directly. This is a
-        // reading path; a later call is a no-op.
         raw.resolve_global_config();
 
         Ok(RootConfig {
@@ -1449,9 +1382,6 @@ mod test {
 
     use super::{RawTurboJson, RootConfig};
 
-    // A checkout can commit `turbo.json` as a link to a host stream. Reading it
-    // is refused instead of read until memory runs out, and a command that found
-    // no configuration before the fix now reports the file it cannot read.
     #[cfg(unix)]
     #[test]
     fn read_refuses_a_config_linked_to_a_device() -> Result<(), Box<dyn std::error::Error>> {

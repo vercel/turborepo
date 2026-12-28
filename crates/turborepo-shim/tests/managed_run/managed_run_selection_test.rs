@@ -11,7 +11,6 @@ use turborepo_shim::{
 };
 
 fn capable_global() -> Capabilities {
-    // Synthetic future complete implementation, never the production report.
     Capabilities::parse(
         br#"{"abiVersion":1,"cliVersion":"synthetic-global","managedRunSchemas":[0]}"#,
     )
@@ -72,7 +71,6 @@ fn absent_pin_requires_global_support() {
 fn compatible_installed_peer_is_preserved_even_when_global_is_incomplete() {
     for report in [
         r#"{"abiVersion":1,"cliVersion":"old-build-label","managedRunSchemas":[0]}"#.to_owned(),
-        // Unknown newer features are fine; the required ones must be present.
         prelaunch(0, None, r#""future-adapter","node","pnpm""#),
     ] {
         let (_temp, binary) = peer(&report);
@@ -114,7 +112,6 @@ fn installed_incompatible_pin_is_never_replaced_even_by_a_complete_global() {
         ),
         (need(), prelaunch(1, None, r#""node","pnpm""#), "not 0"),
         (need(), prelaunch(0, None, r#""node""#), "support for pnpm"),
-        // A `turbo setup --no-lock` clone needs a CLI that activates it.
         (
             clone_local,
             prelaunch(0, None, r#""node","pnpm""#),
@@ -311,7 +308,6 @@ fn escaped_descendant_cannot_block_the_deadline_or_reader_cleanup() {
     let owner = FixtureOwner(pid);
     assert!(result.unwrap_err().to_string().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(10));
-    // Groups are best-effort cleanup, not confinement of arbitrary native code.
     drop(owner);
     assert_gone(pid);
 }

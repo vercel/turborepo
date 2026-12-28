@@ -149,8 +149,6 @@ pub(super) fn validate(raw: &[Spanned<RawSetupRegistry>]) -> Result<Vec<SetupReg
                                   without `..`";
                     return Err(invalid(path, reason));
                 }
-                // Without this, `path` could make any file of the repository
-                // a registry, such as one that holds secrets.
                 if !(path.ends_with(".yaml") || path.ends_with(".yml")) {
                     let reason = "`path` must name a YAML file, ending in `.yaml` or `.yml`";
                     return Err(invalid(path, reason));

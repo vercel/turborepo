@@ -62,15 +62,12 @@ fn turbo_json_to_config_layer(turbo_json: &RawTurboJson) -> Result<ConfigLayer, 
             let (span, text) = cache_dir.span_and_text("turbo.json");
             Error::TurboJsonError(turborepo_turbo_json::Error::AbsoluteCacheDir { span, text })
         })?;
-        // Convert the relative unix path to an anchored system path
-        // For unix/macos this is a no-op
         let cache_dir_system = cache_dir_unix.to_anchored_system_path_buf();
         Some(Utf8PathBuf::from(cache_dir_system.to_string()))
     } else {
         None
     };
 
-    // Don't allow token to be set for shared config.
     opts.token = None;
     opts.ui = turbo_json.ui.as_ref().map(|ui| *ui.as_inner());
     opts.allow_no_package_manager = turbo_json
@@ -138,7 +135,6 @@ pub(crate) fn load_root_config(
     let turbo_json_path = existing_config.root_turbo_json_path(repo_root)?;
     match RootConfig::read(repo_root, &turbo_json_path) {
         Ok(root) => Ok(root),
-        // Preserve config's IO error variant for read failures.
         Err(turborepo_turbo_json::Error::Io { source: error, .. }) => Err(Error::Io(
             turbopath::IoError::new("load_root_config", error),
         )),
@@ -242,9 +238,7 @@ mod test {
 
         let root = load_root_config(repo_root, &existing_config).unwrap();
         let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
-        // The raw field is populated from turbo.json
         assert_eq!(config.configured_daemon(), Some(false));
-        // But the getter always returns None since daemon is deprecated for turbo run
         assert_eq!(config.daemon(), None);
     }
 
@@ -275,9 +269,7 @@ mod test {
 
         let root = load_root_config(repo_root, &existing_config).unwrap();
         let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
-        // The raw field is populated from the custom turbo.json path
         assert_eq!(config.configured_daemon(), Some(false));
-        // But the getter always returns None since daemon is deprecated for turbo run
         assert_eq!(config.daemon(), None);
     }
 
@@ -289,7 +281,6 @@ mod test {
         let root = load_root_config(repo_root, &ResolvedConfig::default()).unwrap();
         assert!(root.is_none());
 
-        // A missing root falls back to defaults rather than erroring.
         let config = configuration_layer_from_root(root.as_ref()).unwrap();
         assert_eq!(config.daemon, None);
     }
@@ -306,7 +297,6 @@ mod test {
             .expect("expected a root config");
         assert_eq!(root.path, path);
 
-        // Deriving options from the loaded value reuses the parse.
         let config = configuration_layer_from_root(Some(&root)).unwrap();
         assert_eq!(config.daemon, Some(false));
     }
@@ -332,8 +322,6 @@ mod test {
         let tmpdir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
         let path = repo_root.join_component(CONFIG_FILE);
-        // Invalid UTF-8 makes the read fail; the error must remain
-        // config::Error::Io rather than being rewritten into a parse error.
         std::fs::write(path.as_std_path(), [0xFF, 0xFE, 0x80]).unwrap();
 
         let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
@@ -369,8 +357,6 @@ mod test {
             .unwrap();
 
         let root = load_root_config(repo_root, &ResolvedConfig::default()).unwrap();
-        // Deriving twice from the same loaded root yields identical options and
-        // never touches the file again.
         let first = configuration_layer_from_root(root.as_ref()).unwrap();
         let second = configuration_layer_from_root(root.as_ref()).unwrap();
         assert_eq!(first.concurrency, second.concurrency);
@@ -510,7 +496,6 @@ mod test {
         .try_into()
         .unwrap();
         let config = resolved(&turbo_json);
-        // Should be None because future flag is disabled
         assert_eq!(config.experimental_observability(), None);
     }
 
@@ -578,7 +563,6 @@ mod test {
         .try_into()
         .unwrap();
         let config = resolved(&turbo_json);
-        // Should be None because future flag is not set (defaults to false)
         assert_eq!(config.experimental_observability(), None);
     }
 
@@ -616,7 +600,6 @@ mod test {
         let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
         assert_eq!(otel_config.enabled, Some(true));
 
-        // Verify headers are parsed correctly
         let headers = otel_config.headers.as_ref().unwrap();
         assert_eq!(
             headers.get("Authorization"),
@@ -627,7 +610,6 @@ mod test {
             Some(&"custom-value".to_string())
         );
 
-        // Verify resource is parsed correctly
         let resource = otel_config.resource.as_ref().unwrap();
         assert_eq!(resource.get("service.name"), Some(&"turborepo".to_string()));
         assert_eq!(resource.get("service.version"), Some(&"1.0.0".to_string()));
@@ -675,7 +657,6 @@ mod test {
             "serialized output should not contain null for omitted fields, got:\n{serialized}"
         );
 
-        // Re-parse must succeed (this is the turbo prune round-trip scenario)
         let reparsed: turborepo_turbo_json::RawTurboJson =
             RawRootTurboJson::parse(&serialized, "turbo.json")
                 .unwrap()
@@ -731,7 +712,6 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
         let config = resolved(&turbo_json);
         assert_eq!(
@@ -789,7 +769,6 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
         let config = resolved(&turbo_json);
         assert_eq!(
