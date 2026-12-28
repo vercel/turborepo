@@ -156,9 +156,7 @@ pub struct Answers {
 }
 
 thread_local! {
-    /// The open answer logs of this thread ([`answers`]), innermost last.
     static ANSWERS: std::cell::RefCell<Vec<Answers>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Whether one is open (read on every lookup).
     static ANSWERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -173,7 +171,6 @@ thread_local! {
 /// that asks the cache itself, needs all of it: a path may go, appear, or come
 /// to be of another kind.
 pub fn answers<R>(f: impl FnOnce() -> R) -> (R, Answers) {
-    // An unwinding `f` leaves no log behind.
     struct Close(usize);
     impl Drop for Close {
         fn drop(&mut self) {
@@ -195,7 +192,6 @@ pub fn answers<R>(f: impl FnOnce() -> R) -> (R, Answers) {
         a.pop().unwrap_or_default()
     });
     drop(close);
-    // What `f` asked is a part of what an enclosing caller asked.
     ANSWERS.with(|a| {
         if let Some(outer) = a.borrow_mut().last_mut() {
             outer.asked.extend(log.asked.iter().cloned());
@@ -237,11 +233,8 @@ pub struct DirCacheStats {
 
 type Slot<T> = Arc<OnceLock<T>>;
 
-/// A cached file read: contents, or the error kind.
 type ReadResult = Result<Arc<[u8]>, io::ErrorKind>;
 
-/// A cached manifest view: the bytes and whether they are the view (else the
-/// file as it is).
 type ViewResult = Result<(Arc<[u8]>, bool), io::ErrorKind>;
 
 /// A concurrent, read-once cache of directory listings.
@@ -256,32 +249,21 @@ pub struct DirCache {
     id: u64,
     dirs: DashMap<Box<[u8]>, Slot<Option<Arc<DirListing>>>>,
     links: DashMap<Box<[u8]>, Slot<Option<LinkInfo>>>,
-    /// Memo for [`DirCache::read_link`].
     readlinks: DashMap<Box<[u8]>, Slot<Option<Arc<Path>>>>,
     #[cfg(windows)]
     checkout_links: DashMap<PathBuf, (Arc<Path>, LinkInfo)>,
-    /// Memo for [`DirCache::read_cached`].
     contents: DashMap<Box<[u8]>, Slot<ReadResult>>,
-    /// Memo for [`DirCache::read_manifest`].
     views: DashMap<Box<[u8]>, Slot<ViewResult>>,
-    /// Memo for [`DirCache::read_manifest_loader`].
     loader_views: DashMap<Box<[u8]>, Slot<ViewResult>>,
-    /// Memo for [`DirCache::dir_exact`].
     exact_dirs: DashMap<Box<[u8]>, bool>,
-    /// Full canonicalization (nothing kept), for [`DirCache::canonicalize`].
     canon: LinkResolver,
     dirs_read: AtomicU64,
     links_resolved: AtomicU64,
-    /// Report observations to [`crate::record`] (graph mode).
     record: bool,
-    /// The tree the cache's users are confined to ([`DirCache::confine`]).
     confine: OnceLock<Confine>,
     #[cfg(windows)]
     incomplete_listing: OnceLock<PathBuf>,
-    /// A directory the cache does not show ([`DirCache::hide`]).
     hidden: OnceLock<PathBuf>,
-    /// A base and a name: the directories of that name below the base are not
-    /// shown ([`DirCache::hide_named`]).
     hidden_named: OnceLock<(PathBuf, Box<[u8]>)>,
 }
 
@@ -293,7 +275,6 @@ pub fn shared_prefix(base: &Path, path: &Path) -> usize {
     if p.first() != Some(&b'/') || b.first() != Some(&b'/') {
         return 0;
     }
-    // The end of the last component both have.
     let mut end = 0;
     let mut ours = p[1..].split(|&x| x == b'/');
     let mut theirs = b[1..].split(|&x| x == b'/');
@@ -318,8 +299,6 @@ pub fn shared_prefix(base: &Path, path: &Path) -> usize {
 /// in the record, also for a checkout below `/tmp`.
 pub fn from_base(base: &Path, text: &str) -> String {
     let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '@');
-    // The base and the directories above it, nearest first, each with what stands
-    // for it. `/` is in every absolute path: nothing can be said about it.
     let dirs: Vec<(String, String)> = base
         .ancestors()
         .enumerate()
@@ -327,11 +306,8 @@ pub fn from_base(base: &Path, text: &str) -> String {
         .map(|(up, d)| (format!("{}/", d.display()), "../".repeat(up)))
         .collect();
     let mut out = String::with_capacity(text.len());
-    // Start of the text not yet copied.
     let mut at = 0;
     for (i, c) in text.char_indices() {
-        // Only where a path starts: `src/work/x` and `/a/work/x` name other
-        // directories.
         if i < at || c != '/' {
             continue;
         }
@@ -343,7 +319,6 @@ pub fn from_base(base: &Path, text: &str) -> String {
             continue;
         }
         let rest = &text[i..];
-        // The longest one first: a path inside the base stays as it is.
         if let Some((up, (dir, stands))) = dirs
             .iter()
             .enumerate()
@@ -537,8 +512,6 @@ pub struct ElsewhereReadings {
     pub truncated: bool,
 }
 
-/// Interpret a Windows drive path as a possible checkout location. Only
-/// repository-relative suffixes are looked up, never the source's drive.
 #[cfg(windows)]
 fn checkout_spelling(spec: &str) -> String {
     use std::path::{Component, Prefix};
@@ -612,7 +585,6 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> ElsewhereReading
             }
         }
         let whole = PathBuf::from(format!("/{}", parts.join("/")));
-        // A Windows checkout may live under a drive's dev or tmp folder.
         if (!cfg!(windows) && (is_temp_path(&whole) || is_pseudo_fs(&whole)))
             || parts.contains(&".git")
         {
@@ -654,7 +626,6 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> ElsewhereReading
     let Some(mut below) = depth else {
         return ElsewhereReadings::default();
     };
-    // Levels above the root, and the names that follow them.
     let mut up = 0;
     let mut parts: Vec<&str> = Vec::new();
     for c in spec.split('/') {
@@ -730,11 +701,9 @@ pub fn mounted_at(spec: &str) -> Option<Elsewhere> {
     })
 }
 
-/// See [`DirCache::confine`].
 #[derive(Debug)]
 struct Confine {
     base: PathBuf,
-    /// Directories outside `base` that belong to the project all the same.
     roots: Vec<PathBuf>,
 }
 
@@ -800,9 +769,6 @@ impl DirCache {
         self.incomplete_listing.get().map(PathBuf::as_path)
     }
 
-    /// A confined Windows trace may only query the local checkout. In
-    /// particular, do not ask the OS to resolve a network or device prefix
-    /// to decide whether it belongs to the checkout.
     #[cfg(windows)]
     fn permits_lookup(&self, path: &Path) -> bool {
         use std::path::{Component, Prefix};
@@ -982,7 +948,6 @@ impl DirCache {
         slot.get().cloned().flatten()
     }
 
-    /// [`DirCache::list`] without recording, for internal existence checks.
     pub(crate) fn list_quiet(&self, dir: &Path) -> Option<Arc<DirListing>> {
         let dir = normalize_if_needed(dir);
         let key = dir.as_os_str().as_bytes();
@@ -999,7 +964,6 @@ impl DirCache {
             return None;
         }
         self.dirs_read.fetch_add(1, Ordering::Relaxed);
-        // The hidden directory: not listed, and not an entry of its parent.
         let hidden = self.hidden.get();
         if hidden.is_some_and(|h| dir.starts_with(h)) {
             return None;
@@ -1007,8 +971,6 @@ impl DirCache {
         let hidden_name = hidden
             .filter(|h| h.parent() == Some(dir))
             .and_then(|h| h.file_name());
-        // Directories hidden by name, in `dir` when it is the base or below it; `dir`
-        // itself is hidden when one of its components below the base has that name.
         let mut named: Option<&[u8]> = None;
         if let Some((base, name)) = self.hidden_named.get()
             && let Ok(rel) = dir.strip_prefix(base)
@@ -1026,14 +988,9 @@ impl DirCache {
                 if hidden_name.is_some_and(|n| n == e.file_name()) {
                     return None;
                 }
-                // `file_type` uses `d_type` and only falls back to `lstat` when the
-                // filesystem reports DT_UNKNOWN.
                 #[cfg(windows)]
                 if self.confined() {
                     use std::os::windows::fs::MetadataExt;
-                    // A sibling probe can list a directory containing links
-                    // (e.g. managed setup's .turbo/bin). Keep them visible,
-                    // but never follow them to determine their type.
                     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
                     let Ok(meta) = e.metadata() else {
                         let _ = self.incomplete_listing.set(dir.to_owned());
@@ -1115,8 +1072,6 @@ impl DirCache {
 
     fn stat_or_link(&self, path: &Path) -> Result<Stat, bool> {
         let path = normalize_if_needed(path);
-        // The confined root is already canonical. Its parent is outside the
-        // checkout and must never be listed to establish the root's type.
         #[cfg(windows)]
         if self.base() == Some(path.as_ref()) && self.permits_lookup(&path) {
             return Ok(Stat {
@@ -1125,7 +1080,6 @@ impl DirCache {
             });
         }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            // The root directory (or an empty path).
             return if path.as_os_str() == "/" {
                 Ok(Stat {
                     kind: FileKind::Dir,
@@ -1184,8 +1138,6 @@ impl DirCache {
         if exceeds_lookup_budget(dir) {
             return false;
         }
-        // The builder already canonicalized the checkout. Its parent cannot
-        // be listed by a confined Windows trace, even to check spelling.
         let mut pending = Vec::new();
         let mut current = dir;
         let mut exact = loop {
@@ -1275,9 +1227,6 @@ impl DirCache {
         self.lookup_case(&path)
     }
 
-    /// Case-insensitive retry of a path whose exact [`DirCache::stat`] missed.
-    /// Ancestors are walked in a loop. A recursive walk of a deep relative
-    /// literal overflows the stack before the first listing.
     fn lookup_case(&self, path: &Path) -> Lookup {
         let mut stack = Vec::new();
         let mut cur = path;
@@ -1292,8 +1241,6 @@ impl DirCache {
                 stack.push(cur);
                 break;
             }
-            // The recursive form stats the parent first. A hit is `Found`, and
-            // the caller accepts only a case-mismatched directory.
             if self.stat(parent).is_some() {
                 return Lookup::Missing;
             }
@@ -1350,8 +1297,6 @@ impl DirCache {
         Some(link)
     }
 
-    /// Walk the physical parent of each link, including a link inside a
-    /// linked package. Never ask the OS to canonicalize an unchecked path.
     #[cfg(any(windows, test))]
     fn checkout_link(&self, path: &Path) -> Option<(Arc<Path>, LinkInfo)> {
         use std::path::Component;
@@ -1398,8 +1343,6 @@ impl DirCache {
         None
     }
 
-    /// Accept only relative targets whose components are ordinary entries.
-    /// Check before each step, so `link/..` cannot hide a second reparse point.
     #[cfg(any(windows, test))]
     fn checkout_target(&self, dir: &mut PathBuf, raw: &Path) -> Option<FileKind> {
         use std::path::Component;
@@ -1517,8 +1460,6 @@ impl DirCache {
         self.contents_of(&path).map_err(io::Error::from)
     }
 
-    /// The cached contents of the file at `path` (normalized), without
-    /// recording.
     fn contents_of(&self, path: &Path) -> ReadResult {
         let key = path.as_os_str().as_bytes();
         let slot = match self.contents.get(key) {
@@ -1701,8 +1642,6 @@ impl DirCache {
     }
 }
 
-/// Maximum symlinks followed while resolving one path (Linux `MAXSYMLINKS` is
-/// 40).
 const MAX_LINK_DEPTH: u32 = 40;
 
 /// A path with its symlinked components resolved, from
@@ -2004,7 +1943,6 @@ mod tests {
         let base = tmp.path().join("repo");
         fs::create_dir(&base).unwrap();
         cache.confine(&base, []);
-        // Check non-local spellings with the pure predicate only.
         for path in [
             r"\\server.invalid\share\file",
             r"\\?\UNC\server.invalid\share\file",
@@ -2029,7 +1967,6 @@ mod tests {
     fn text_is_written_from_the_base() {
         let base = Path::new("/work/ci/repo");
         let t = |s: &str| from_base(base, s);
-        // Inside: left to the store.
         assert_eq!(
             t("not found /work/ci/repo/a/tsconfig.json"),
             "not found /work/ci/repo/a/tsconfig.json"
@@ -2044,8 +1981,6 @@ mod tests {
             "/etc/x, ../repo2/y and /work/ci/repo/z"
         );
         assert_eq!(t("nothing here"), "nothing here");
-        // Only where a path starts: a directory of the repository, or of another path,
-        // that is called like one the checkout lives in is not that directory.
         assert_eq!(
             t("@/src/work/x -> /work/ci/repo/src/work/x"),
             "@/src/work/x -> /work/ci/repo/src/work/x"
@@ -2061,9 +1996,6 @@ mod tests {
         );
     }
 
-    /// The reading in which an absolute directory is itself the place the
-    /// repository is mounted at: for a computed name below it and for its
-    /// listing.
     #[test]
     fn an_absolute_directory_may_be_where_the_repository_is_mounted() {
         for (spec, mount) in [
@@ -2090,7 +2022,6 @@ mod tests {
             "/app/*, an absolute path: it names the files of the repository if the repository is \
              mounted at /app"
         );
-        // No place a repository is mounted at.
         for spec in [
             "/",
             "",
@@ -2120,8 +2051,6 @@ mod tests {
                 .map(|e| e.rel)
                 .collect()
         };
-        // An absolute path: every place it could be mounted at, the file system root
-        // first.
         assert_eq!(
             rels(Some(0), "/vercel/cmp/repo/data/abs.json"),
             [
@@ -2132,7 +2061,6 @@ mod tests {
                 "abs.json"
             ]
         );
-        // The same from every directory, also from one outside the repository.
         assert_eq!(rels(Some(3), "/app/x.json"), ["app/x.json", "x.json"]);
         assert_eq!(rels(None, "/app/x.json"), ["app/x.json", "x.json"]);
         assert_eq!(
@@ -2143,7 +2071,6 @@ mod tests {
             rels(Some(0), "/app/fixtures/"),
             ["app/fixtures", "fixtures"]
         );
-        // The mount point itself names no file.
         assert_eq!(rels(Some(0), "/"), [""; 0]);
         assert_eq!(rels(Some(0), "/app"), ["app"]);
         let e = &seen_from_elsewhere(Some(0), "/vercel/cmp/repo/data/abs.json").readings[3];
@@ -2156,7 +2083,6 @@ mod tests {
             seen_from_elsewhere(Some(0), "/x.json").readings[0].when,
             "the repository is mounted at /"
         );
-        // Places no checkout is kept at under a name the code writes out.
         for spec in [
             "/tmp/ci/repo/data/abs.json",
             "/var/folders/ab/T/x/package.json",
@@ -2169,9 +2095,7 @@ mod tests {
         ] {
             assert_eq!(rels(Some(0), spec), [""; 0], "{spec}");
         }
-        // Not those: an ordinary directory that is called like one.
         assert_eq!(rels(Some(0), "/tmpx/a"), ["tmpx/a", "a"]);
-        // A directory of the system is no mount point; a checkout can be below one.
         assert_eq!(
             rels(Some(0), "/usr/src/app/a.json"),
             ["usr/src/app/a.json", "app/a.json", "a.json"]
@@ -2204,8 +2128,6 @@ mod tests {
                 "{spec}"
             );
         }
-        // A climb above the root: back inside when the directories it goes through are
-        // called what it says. One reading, since the number of levels is known.
         assert_eq!(rels(Some(0), "../repo/data/x.json"), ["data/x.json"]);
         assert_eq!(rels(Some(1), "../../repo/data/x.json"), ["data/x.json"]);
         assert_eq!(
@@ -2220,12 +2142,10 @@ mod tests {
             "../../../a/repo/data/x.json, a path that leaves the repository: it names data/x.json \
              if the repository is checked out in a directory called a/repo"
         );
-        // Not back inside: the directory of the checkout itself, or above it.
         assert_eq!(rels(Some(0), "../repo"), [""; 0]);
         assert_eq!(rels(Some(0), "../.."), [""; 0]);
         assert_eq!(rels(Some(2), "../../../../a/b"), [""; 0]);
         assert_eq!(rels(Some(0), "../.git/hooks/x"), [""; 0]);
-        // A path that stays inside names what it says.
         for (depth, spec) in [
             (0, "data/x.json"),
             (1, "../data/x.json"),
@@ -2234,7 +2154,6 @@ mod tests {
         ] {
             assert_eq!(rels(Some(depth), spec), [""; 0], "{spec}");
         }
-        // From a directory that is not in the repository only an absolute path counts.
         assert_eq!(rels(None, "../repo/data/x.json"), [""; 0]);
     }
 
@@ -2244,13 +2163,10 @@ mod tests {
         let seen = seen_from_elsewhere(Some(0), &long);
         assert!(seen.truncated);
         assert!(seen.readings.is_empty());
-        // Exactly the budget is read.
         let deep = format!("/{}", vec!["a"; MAX_ELSEWHERE_COMPONENTS].join("/"));
         let seen = seen_from_elsewhere(Some(0), &deep);
         assert!(!seen.truncated);
         assert_eq!(seen.readings.len(), MAX_ELSEWHERE_COMPONENTS);
-        // A component long enough to reach the byte budget on its own keeps the places
-        // read up to it and stops there.
         let wide = format!("/{}", vec!["a".repeat(50_000); 4].join("/"));
         let seen = seen_from_elsewhere(Some(0), &wide);
         assert!(seen.truncated);
@@ -2262,7 +2178,6 @@ mod tests {
                 .sum::<usize>()
                 <= MAX_ELSEWHERE_BYTES
         );
-        // The deepest path a checkout is kept at is read as before.
         let at = format!("/home/runner/work/repo/repo/{}", vec!["pkg"; 40].join("/"));
         let seen = seen_from_elsewhere(Some(0), &at);
         assert!(!seen.truncated);
@@ -2273,19 +2188,16 @@ mod tests {
     #[test]
     fn the_local_part_of_a_path_starts_where_it_leaves_the_way_to_the_base() {
         let fs = DirCache::new();
-        // Not confined: the whole path.
         assert_eq!(fs.local_offset(Path::new("/a/node_modules/x")), 0);
         assert_eq!(fs.local(Path::new("/a/b")), Path::new("/a/b"));
         fs.confine(Path::new("/ci/node_modules/app/repo"), []);
         let local = |p: &str| fs.local(Path::new(p)).to_str().unwrap().to_owned();
-        // Inside the base: relative to it.
         assert_eq!(local("/ci/node_modules/app/repo/src/a.js"), "src/a.js");
         assert_eq!(
             local("/ci/node_modules/app/repo/node_modules/x/i.js"),
             "node_modules/x/i.js"
         );
         assert_eq!(local("/ci/node_modules/app/repo"), "");
-        // Outside: below the last directory shared with the base.
         assert_eq!(
             local("/ci/node_modules/app/store/x@1/node_modules/x"),
             "store/x@1/node_modules/x"
@@ -2294,7 +2206,6 @@ mod tests {
         assert_eq!(local("/ci/node_modules/app"), "");
         assert_eq!(local("/ci/node_modules/application/x"), "application/x");
         assert_eq!(local("/ci/node_modules/app/repo2/x"), "repo2/x");
-        // Nothing shared: the path as it is.
         assert_eq!(
             local("/usr/lib/node_modules/npm"),
             "/usr/lib/node_modules/npm"
@@ -2320,8 +2231,6 @@ mod tests {
         t
     }
 
-    /// A hidden directory is no entry of its parent, cannot be listed and holds
-    /// nothing; a directory of the same name elsewhere is an ordinary one.
     #[test]
     fn a_hidden_directory_does_not_exist() {
         let t = tree();
@@ -2354,11 +2263,8 @@ mod tests {
         assert!(files.iter().all(|f| !f.starts_with(r.join("graph"))));
         assert!(files.contains(&r.join("src/graph/kept.txt")));
         assert!(c.is_file(&r.join("src/graph/kept.txt")));
-        // Without it, everything is there.
         let c = DirCache::new();
         assert!(c.is_file(&r.join("graph/cache/obs")));
-        // By name, below a base: every directory called `graph` there, not a file of
-        // that name, and nothing outside the base.
         fs::write(r.join("src/Nested/graph"), "a file").unwrap();
         let c = DirCache::new();
         c.hide_named(&r.join("src"), "graph");
@@ -2410,7 +2316,6 @@ mod tests {
         assert!(c.list(&r.join("nope")).is_none());
         assert!(c.is_dir(Path::new("/")));
         assert!(c.is_file(&r.join("src/Nested/../a.txt")));
-        // Reads are cached.
         let before = c.stats().dirs_read;
         assert!(c.is_file(&r.join("src/a.txt")));
         assert_eq!(c.stats().dirs_read, before);
@@ -2450,7 +2355,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Mismatch in a parent directory component.
         match c.lookup(&r.join("SRC/nested/b.txt")) {
             Lookup::CaseMismatch { actual, .. } => {
                 assert_eq!(actual, r.join("src/Nested/B.txt"))
@@ -2512,18 +2416,11 @@ mod tests {
                 });
             }
         });
-        // Same number of reads as a single sequential lookup: each directory (the
-        // parent and its ancestors, for exact-spelling checks) is read exactly
-        // once.
         let sequential = DirCache::new();
         assert!(sequential.is_file(&r.join("src/a.txt")));
         assert_eq!(c.stats().dirs_read, sequential.stats().dirs_read);
     }
 
-    /// A pnpm-style layout below a (possibly symlinked, e.g. macOS `/var`) temp
-    /// root: `node_modules/foo -> .pnpm/foo@1.0.0/node_modules/foo`, and
-    /// foo's dependency `.pnpm/foo@1.0.0/node_modules/bar ->
-    /// ../../bar@2.0.0/node_modules/bar`.
     fn pnpm_tree() -> tempfile::TempDir {
         use crate::os::symlink;
         let t = tempfile::tempdir().unwrap();
@@ -2544,7 +2441,6 @@ mod tests {
             r.join("node_modules/.pnpm/foo@1.0.0/node_modules/bar"),
         )
         .unwrap();
-        // A file link, a chain of links and a cycle.
         symlink("index.js", bar_dir.join("alias.js")).unwrap();
         symlink("foo", r.join("node_modules/chain")).unwrap();
         symlink("loop2", r.join("loop1")).unwrap();
@@ -2561,12 +2457,10 @@ mod tests {
         let real_foo = r.join("node_modules/.pnpm/foo@1.0.0/node_modules/foo");
         let real_bar = r.join("node_modules/.pnpm/bar@2.0.0/node_modules/bar");
 
-        // Non-links come back unchanged with no links.
         let rp = lr.resolve(&c, &real_foo.join("index.js"));
         assert_eq!(rp.path, real_foo.join("index.js"));
         assert!(rp.links.is_empty());
 
-        // Symlinked parent directory.
         let rp = lr.resolve(&c, &r.join("node_modules/foo/index.js"));
         assert_eq!(rp.path, real_foo.join("index.js"));
         assert_eq!(
@@ -2575,7 +2469,6 @@ mod tests {
             "the link is reported with its target"
         );
 
-        // A dependency reached from the real location of foo.
         let rp = lr.resolve(
             &c,
             &r.join("node_modules/.pnpm/foo@1.0.0/node_modules/bar/alias.js"),
@@ -2592,12 +2485,9 @@ mod tests {
             ]
         );
 
-        // Two links in the path: foo, then bar inside foo's real node_modules.
         let rp = lr.resolve(&c, &r.join("node_modules/foo/../bar/index.js"));
-        // Lexical normalization happens first (Node's path.resolve semantics).
         assert_eq!(rp.path, r.join("node_modules/bar/index.js"));
 
-        // A chain: chain -> foo (a link itself) -> real foo.
         let rp = lr.resolve(&c, &r.join("node_modules/chain/index.js"));
         assert_eq!(rp.path, real_foo.join("index.js"));
         assert_eq!(rp.links.len(), 2);
@@ -2607,11 +2497,9 @@ mod tests {
         );
         assert_eq!(rp.links[1], (r.join("node_modules/foo"), real_foo.clone()));
 
-        // A cycle terminates.
         let rp = lr.resolve(&c, &r.join("loop1/x"));
         assert!(rp.links.len() as u32 >= MAX_LINK_DEPTH);
 
-        // readlink only ran for symlink entries: foo, bar, alias, chain, loop1, loop2.
         assert_eq!(c.stats().links_resolved, 6);
     }
 
@@ -2624,12 +2512,10 @@ mod tests {
         fs::write(real.join("target/a.js"), "").unwrap();
         symlink(real.join("target"), real.join("base")).unwrap();
         let c = DirCache::new();
-        // The base itself is a symlink: kept as spelled.
         let base = real.join("base");
         let rp = LinkResolver::new(&base).resolve(&c, &base.join("a.js"));
         assert_eq!(rp.path, base.join("a.js"));
         assert!(rp.links.is_empty());
-        // With nothing kept, it is resolved.
         let rp = c.canonicalize(&base.join("a.js"));
         assert_eq!(rp.path, real.join("target/a.js"));
         assert_eq!(rp.links, [(base, real.join("target"))]);
@@ -2645,7 +2531,6 @@ mod tests {
         assert!(f.finish().is_empty(), "a plain cache never records");
 
         let c = DirCache::with_recording();
-        // Outside a frame nothing is kept.
         assert!(!c.exists(&r.join("missing")));
         let f = crate::record::start();
         assert!(c.is_file(&r.join("src/a.txt")));
@@ -2676,7 +2561,6 @@ mod tests {
         assert_eq!(&*c.read_cached(&r.join("src/a.txt")).unwrap(), b"a");
         let err = c.read_cached(&r.join("src/missing.json")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        // Wrong case is a miss even on case-insensitive filesystems.
         assert!(c.read_cached(&r.join("src/A.txt")).is_err());
         c.clear();
         assert_eq!(&*c.read_cached(&r.join("src/a.txt")).unwrap(), b"changed");

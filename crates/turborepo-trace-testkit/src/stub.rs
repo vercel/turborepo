@@ -80,7 +80,6 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Extracts directives from `src`. Linear; never panics.
 fn extract<'s>(src: &'s [u8], out: &mut RefSink<'s>) {
     let mut c = Cursor::new(src);
     while !c.is_eof() {
@@ -120,7 +119,6 @@ fn extract<'s>(src: &'s [u8], out: &mut RefSink<'s>) {
             }
         };
         let Some(kind) = kind else {
-            // Unknown directive: ignore the rest of the line.
             c.skip_until(b'\n');
             continue;
         };
@@ -157,12 +155,10 @@ fn extract<'s>(src: &'s [u8], out: &mut RefSink<'s>) {
                 ));
             }
         }
-        // Anything after the argument on the same line is ignored.
         c.skip_until(b'\n');
     }
 }
 
-/// Parses `term ('+' term)*` where `term` is a string or `?name`.
 fn parse_arg<'s>(c: &mut Cursor<'s>) -> Result<(Specifier<'s>, Span), String> {
     let src = c.src();
     let start = c.pos();
@@ -202,7 +198,6 @@ fn parse_arg<'s>(c: &mut Cursor<'s>) -> Result<(Specifier<'s>, Span), String> {
     }
     let span = c.span_from(start);
     let value = Value::concat_all(terms.iter().cloned());
-    // Keep the zero-copy borrowed literal for the common single-string case.
     let spec = match (&value, single_borrowed, terms.len()) {
         (Value::Str(_), Some(s), 1) => Specifier::literal(s),
         _ => value.to_specifier(),
@@ -210,7 +205,6 @@ fn parse_arg<'s>(c: &mut Cursor<'s>) -> Result<(Specifier<'s>, Span), String> {
     Ok((spec, span))
 }
 
-/// A string term; each `*` inside it is a wildcard.
 fn glob_value(text: &str) -> Value {
     if !text.contains('*') {
         return Value::str(text);
@@ -225,7 +219,6 @@ fn glob_value(text: &str) -> Value {
     Value::concat_all(parts)
 }
 
-/// Resolver for the stub language.
 struct StubResolver {
     modules: std::path::PathBuf,
     code: PathResolver,

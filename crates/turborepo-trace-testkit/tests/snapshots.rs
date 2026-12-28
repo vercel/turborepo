@@ -1,10 +1,3 @@
-//! Fixture snapshot tests for `fixtures/stub/basic`.
-//!
-//! Update snapshots with `INSTA_UPDATE=always cargo test -p
-//! turborepo-trace-testkit --test snapshots` (or `cargo insta review`), then
-//! review the diff.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_core::Tracer;

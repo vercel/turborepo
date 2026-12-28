@@ -1,6 +1,3 @@
-//! The plugin-testkit conformance suite for the stub language.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_testkit::{Config, Escape, Wrapper, conformance, stub::StubLanguage};
@@ -17,9 +14,6 @@ const CONFIG: Config = Config {
         Wrapper::new("   #", "\n"),
         Wrapper::new("#", "\r\n"),
     ],
-    // Strings only occur as arguments. An `asset` string is itself a reference, so the empty
-    // wrapper yields one reference; a statement inside the string must not add another.
-    // `unknown` lines are skipped as a whole.
     strings: &[
         Wrapper::new("asset \"", "\"\n").escape(Escape::Backslash(b"\"")),
         Wrapper::new("unknown \"", "\"\n").escape(Escape::Backslash(b"\"")),

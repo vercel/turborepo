@@ -1,5 +1,3 @@
-//! `turbo trace affected`, and the fingerprint of a selection's inputs.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -187,19 +185,12 @@ pub struct AffectedCmd {
     pub cache_dirs: Vec<PathBuf>,
 }
 
-/// Whether `name` is a file of an entry of turbo's local cache: the archive
-/// or one of its sidecars (`<hash>.tar.zst`, `<hash>-meta.json`,
-/// `<hash>-manifest.json`, the hash being 16 hexadecimal digits), or the
-/// temporary file one of them is written as (`.<its name>.<...>.tmp`).
 fn is_cache_entry(name: &str) -> bool {
     turborepo_cache::parse_entry_file_name(name).is_some_and(|entry| {
         entry.hash.len() == 16 && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
     })
 }
 
-/// Those of `paths` (relative to `root`) that git does not track: neither in
-/// the index, nor in `HEAD`, nor in a base the working tree is compared with
-/// (`bases`). None when git cannot say.
 fn untracked_among(
     root: &Path,
     paths: &[String],
@@ -233,7 +224,6 @@ fn untracked_among(
         .collect()
 }
 
-/// Writes the selection document `doc` as JSON to `out`.
 fn emit_selection(doc: crate::selection::Document, out: &mut dyn Write) -> Result<()> {
     serde_json::to_writer_pretty(&mut *out, &doc)?;
     writeln!(out)?;
@@ -257,12 +247,6 @@ impl Default for AffectedCmd {
     }
 }
 
-/// `p` (relative to `base`, or absolute) as a root-relative path.
-///
-/// `base` is the working directory. When that is not inside the repository
-/// (`--root` names the repository from elsewhere: a CI step that runs in
-/// another directory), a relative path is relative to the root: there is
-/// nothing else it could name.
 fn rel_to_root(root: &Path, base: &Path, p: &str) -> Option<String> {
     let base = if base.starts_with(root) { base } else { root };
     let abs = turborepo_trace_core::fs::normalize(&base.join(p));
@@ -289,8 +273,6 @@ fn read_input(src: &str) -> Result<String> {
     Ok(s)
 }
 
-/// Parses `--changed-from` text: NUL- or newline-separated paths or name-status
-/// lines.
 fn parse_changes(text: &str, root: &Path, bare: &mut Vec<String>) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     let nul = text.contains('\0');
@@ -306,8 +288,6 @@ fn parse_changes(text: &str, root: &Path, bare: &mut Vec<String>) -> Result<Vec<
         if line.trim().is_empty() {
             continue;
         }
-        // NUL-separated `git diff --name-status -z`: status and paths are separate
-        // items.
         let line = if nul && is_status(line) && !line.contains('\t') {
             let n = if line.starts_with('R') || line.starts_with('C') {
                 2
@@ -331,7 +311,6 @@ fn parse_changes(text: &str, root: &Path, bare: &mut Vec<String>) -> Result<Vec<
             let cs = ChangeSet::from_name_status(&line).map_err(|e| anyhow::anyhow!("{e}"))?;
             out.extend(cs.files);
         } else {
-            // A path without a status: what it was before is not known (`bare`).
             let p = line.trim();
             let kind = if root.join(p).exists() {
                 ChangeKind::Modified
@@ -353,8 +332,6 @@ fn is_status(s: &str) -> bool {
         && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Resolved entries: graph nodes plus entries that exist but are not graph
-/// nodes.
 pub(crate) struct Entries {
     pub(crate) set: NodeSet,
     pub(crate) missing: Vec<String>,
@@ -384,7 +361,6 @@ pub(crate) fn collect_entries(
     };
     for e in globs_or_files {
         if is_task_id(e) {
-            // A task id, or a glob over task ids.
             let set_tasks = collect_tasks(g, std::slice::from_ref(e), true)?;
             if set_tasks.is_empty() {
                 bail!("{e}: no such task in the graph");
@@ -394,10 +370,6 @@ pub(crate) fn collect_entries(
             }
             continue;
         }
-        // A spec that names a file is that file, whatever characters its name has: a
-        // route directory `[slug]` is a character class to the matcher and
-        // `{a,b}` an alternation, so as a pattern the path of
-        // `app/[slug]/page.test.tsx` matches nothing.
         let named = is_glob(e)
             .then(|| rel_to_root(root, cwd, e))
             .flatten()
@@ -481,22 +453,14 @@ pub(crate) fn collect_entries(
     })
 }
 
-/// Whether an entry argument names a task (`task:…`, `make:…`, `docker:…`,
-/// `<kind>:…`) rather than a path.
 fn is_task_id(e: &str) -> bool {
     turborepo_trace_tasks::spec::TaskId::parse(e).is_some() && !Path::new(e).exists()
 }
 
-/// Task nodes matching any of `globs`: globs with a `:` match full ids, others
-/// match ids without the kind prefix (`apps/*#build`; `**#test` crosses
-/// directories). Unless `all`, a wildcard leaves out the tasks that are run by
-/// hand by their nature ([`crate::task_entries`]).
 pub(crate) fn collect_tasks(g: &Graph, globs: &[String], all: bool) -> Result<NodeSet> {
     Ok(crate::task_entries::collect(g, globs, all))
 }
 
-/// One line about how a changed config file was applied (`--stats`,
-/// `--explain`).
 fn config_note(r: &crate::configdiff::Report) -> String {
     let fields = if r.fields.is_empty() {
         String::new()
@@ -541,64 +505,31 @@ fn config_note(r: &crate::configdiff::Report) -> String {
     }
 }
 
-/// Whether a read with a computed path is assumed to stay inside the package it
-/// runs for (`turborepo_trace_graph::names`, "The package assumption").
-/// `TURBO_TRACE_DEBUG_NAMES_PACKAGE=0` turns the assumption off for A/B
-/// measurements: strings then name changed paths anywhere in the repository.
 pub(crate) fn names_in_package() -> bool {
     turborepo_trace_core::debug::var_os("NAMES_PACKAGE").is_none_or(|v| v != "0")
 }
 
-/// Whether a string that climbs from the working directory (a Go string with
-/// parent steps) names its rest at the directories it climbs to, and its shape
-/// only inside the package (`turborepo_trace_graph::names`, "Strings that
-/// climb from the working directory"); only with the package assumption.
-/// `TURBO_TRACE_DEBUG_NAMES_CLIMB_CWD=0` turns it off for A/B measurements:
-/// such a string then names its shape anywhere in the repository.
 pub(crate) fn names_climb_cwd() -> bool {
     names_in_package()
         && turborepo_trace_core::debug::var_os("NAMES_CLIMB_CWD").is_none_or(|v| v != "0")
 }
 
-/// Whether a process that an entry reaches only through a build task takes its
-/// working directory and package from that task
-/// (`turborepo_trace_graph::names`, "Who runs a process").
-/// `TURBO_TRACE_DEBUG_NAMES_TASK_RUNNER=0` turns it off for A/B measurements:
-/// such a process is then named as if the entry ran it.
 pub(crate) fn names_by_runner() -> bool {
     turborepo_trace_core::debug::var_os("NAMES_TASK_RUNNER").is_none_or(|v| v != "0")
 }
 
-/// Whether an unresolved import in a Python file is covered by what its
-/// resolution recorded (`AffectedOptions::python_declared`): the places a
-/// module of that name could appear in the repository, and the dependency
-/// declarations and lockfiles next to the file or above it, from which its
-/// environment is assumed to be installed. `TURBO_TRACE_DEBUG_PY_DECLARED=0`
-/// turns it off for A/B measurements: such an import is open again.
 pub(crate) fn python_declared() -> bool {
     turborepo_trace_core::debug::var_os("PY_DECLARED").is_none_or(|v| v != "0")
 }
 
-/// Whether a read below a temporary directory that the code writes out
-/// (`/tmp/…`) is taken to name no file of the repository
-/// (`AffectedOptions::temp_reads`). `TURBO_TRACE_DEBUG_TEMP_READS=0`
-/// turns the assumption off for A/B measurements: such a read is an open
-/// record, as under `--strict`.
 pub(crate) fn temp_reads() -> bool {
     turborepo_trace_core::debug::var_os("TEMP_READS").is_none_or(|v| v != "0")
 }
 
-/// Whether a read with a computed directory directly below a place the
-/// repository may be mounted at (`` `/app/${dir}/x.json` ``) is taken to name
-/// no directory of the repository (`AffectedOptions::mount_reads`).
-/// `TURBO_TRACE_DEBUG_MOUNT_READS=0` turns the assumption off for
-/// A/B measurements: such a read is an open record, as under `--strict`.
 pub(crate) fn mount_reads() -> bool {
     turborepo_trace_core::debug::var_os("MOUNT_READS").is_none_or(|v| v != "0")
 }
 
-/// Whether reads with a computed path are bounded by names (crate::names)
-/// instead of being open.
 pub(crate) fn names_enabled() -> bool {
     crate::names::enabled()
 }
@@ -610,19 +541,10 @@ pub(crate) fn engine_options(runtime_only: bool, policy: Policy) -> EngineOption
         } else {
             EdgeFilter::ALL
         },
-        // The graph is refreshed from the working tree (or, with --no-refresh, may be from
-        // either side of the change), so deleted paths must also match probes.
         affected: AffectedOptions::default().policy(policy).after_change(true),
     }
 }
 
-/// The options `affected`, `uncertainty` and `lint` evaluate with:
-/// [`engine_options`] with every rule that an environment variable can switch
-/// off taken from it (the names of computed reads, their package assumption and
-/// who runs a process; the declared packages of module loads and the resolution
-/// step; what covers an unresolved Python import). One function, so that the
-/// three commands cannot differ in what they take a record to be. A
-/// command adds its own strict flags.
 pub(crate) fn selection_options(root: &Path, runtime_only: bool, policy: Policy) -> EngineOptions {
     let mut opts = engine_options(runtime_only, policy);
     opts.affected = opts
@@ -639,9 +561,6 @@ pub(crate) fn selection_options(root: &Path, runtime_only: bool, policy: Policy)
     opts
 }
 
-/// A failure to read the base revision or the diff (a shallow clone without the
-/// base commit, no repository): the selection document names it apart from
-/// other errors.
 #[derive(Debug)]
 pub(crate) struct DiffUnreadable;
 
@@ -651,8 +570,6 @@ impl std::fmt::Display for DiffUnreadable {
     }
 }
 
-/// The line of `--explain` that says which test frameworks take the file as
-/// a test (the `framework` of its items in the `--json` document).
 fn write_test_frameworks(
     g: &turborepo_trace_store::Graph,
     n: turborepo_trace_graph::NodeId,
@@ -665,10 +582,6 @@ fn write_test_frameworks(
     Ok(())
 }
 
-/// The lines of `--explain` for the readings from the repository root that the
-/// per-test working-directory layer did not take for `entry`
-/// (`turborepo_trace_store::Graph::cwd_assumed`): the assumption, where it
-/// decided.
 fn write_cwd_assumed(
     g: &turborepo_trace_store::Graph,
     entry: turborepo_trace_graph::NodeId,
@@ -693,9 +606,6 @@ fn write_cwd_assumed(
     Ok(())
 }
 
-/// The uncertainty notes of one explained entry (at most 20). A note that an
-/// entry explained before it printed is not printed again: with several
-/// entries, the line that says why each is selected stays easy to find.
 fn write_notes_once(
     g: &Graph,
     notes: &[turborepo_trace_graph::UncertaintyNote],
@@ -729,8 +639,6 @@ pub(crate) fn cmd_affected<H: HarnessOptions + ?Sized>(
     cmd_affected_for(cmd, harness, out)
 }
 
-/// The option set of `affected`, through the selection document's fail-open
-/// contract.
 fn cmd_affected_for<H: HarnessOptions + ?Sized>(
     cmd: AffectedCmd,
     harness: &H,
@@ -750,8 +658,6 @@ fn cmd_affected_for<H: HarnessOptions + ?Sized>(
         }
         return affected(cmd, harness, out);
     }
-    // The selection document: whatever fails, the caller gets a document that says
-    // the full set runs and why.
     let (mode, mode_source, note) = crate::selection::resolve_mode(cmd.mode);
     if let Some(n) = note {
         turborepo_stdio::stderrln!("turbo trace: {n}");
@@ -793,21 +699,14 @@ fn cmd_affected_for<H: HarnessOptions + ?Sized>(
     }
 }
 
-/// The tracked diff computed while the graph refreshes: its changes, the
-/// parsed old and new sides of changed lockfiles, and git's tracked list for
-/// the untracked scan.
 struct TrackedDiff {
     changes: Result<Vec<Change>>,
     pre: lockdiff::PreParsed,
     tracked_files: Option<Result<std::collections::HashSet<String>, turborepo_scm::Error>>,
 }
 
-/// The tracked diff of the changes stage: git's diff against the base, the
-/// parsed old and new sides of changed lockfiles, and git's tracked list for
-/// the untracked scan.
 fn tracked_diff(root: &Path, git: &GitBase, prefetch_files: bool, stats: bool) -> TrackedDiff {
     let t0 = Instant::now();
-    // The tracked list for the untracked scan, alongside the diff.
     let (changes, tracked_files) = std::thread::scope(|s| {
         let ls = prefetch_files.then(|| s.spawn(|| GitBase::tracked_files(root)));
         let t = git
@@ -838,7 +737,6 @@ fn tracked_diff(root: &Path, git: &GitBase, prefetch_files: bool, stats: bool) -
     }
 }
 
-/// What the changes stage reads.
 struct ChangesInput<'a> {
     root: &'a Path,
     cwd: &'a Path,
@@ -855,7 +753,6 @@ struct ChangesInput<'a> {
     no_steering: bool,
 }
 
-/// What the changes stage produces.
 struct ChangesOutput {
     changes: Vec<Change>,
     bare: std::collections::HashSet<String>,
@@ -864,9 +761,6 @@ struct ChangesOutput {
     steering_changes: Vec<Change>,
 }
 
-/// The changes stage: the changes a run evaluates, the paths whose status was
-/// not stated, the parsed lockfile sides, and the steering files among the
-/// changes.
 fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
     let ChangesInput {
         root,
@@ -883,11 +777,7 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
         steering,
         no_steering,
     } = input;
-    // 1. Changes.
     let mut changes: Vec<Change> = Vec::new();
-    // The paths that were given without a status (`--changed`, a plain line of
-    // `--changed-from`): the tool knows whether each is there now, and nothing
-    // about before (crate::dirchange::Origin).
     let mut bare: Vec<String> = Vec::new();
     for c in changed {
         let rel = rel_to_root(root, cwd, c)
@@ -914,11 +804,8 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
         bare.extend(plain);
         changes.extend(given);
     }
-    // (A path that some line gives with a status has that status.)
     let bare: std::collections::HashSet<String> =
         bare.into_iter().filter(|p| !stated.contains(p)).collect();
-    // The source's changes have their status, like `--changed-from` name-status
-    // lines.
     if let Some(src) = change_source {
         let list = src
             .changes()
@@ -928,12 +815,6 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
         }
         changes.extend(list.changes);
     }
-    // A path given without a status can't say "added": an existing path the graph
-    // has no node for may be new. Only as an addition does it match the
-    // listings that have no edge for it (a listing truncated at `--max-glob`, a
-    // listing resolved per test). (Whether its directory is new is another
-    // question, and one that a node does not answer: the refreshed graph has a
-    // node for a source file that is new. See crate::dirchange.)
     for c in changes.iter_mut() {
         if c.kind == ChangeKind::Modified
             && bare.contains(&c.path)
@@ -952,7 +833,6 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
         changes = tracked_changes.map_err(|e| e.context(DiffUnreadable))?;
         pre = parsed;
         let walked = report.map(|r| (r.walked.as_slice(), r.walked_links.as_slice()));
-        // The graph directory is not part of the change set.
         let (_, out_dir) = loc.resolve()?;
         let out_rel = std::fs::canonicalize(&out_dir)
             .unwrap_or(out_dir)
@@ -969,10 +849,6 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
             changes.retain(|c| !c.path.starts_with(&o));
         }
     }
-    // The graph directory is not part of a source's changes either (an untracked
-    // `.turbotrace` is an added path to git), and neither are the entries of the
-    // host's cache directories: the command itself writes both (the graph, and
-    // the cache entry of the graph's transport) before the changes are read.
     if change_source.is_some() {
         let below = |dir: &Path| {
             std::fs::canonicalize(dir)
@@ -986,9 +862,6 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
             let o = format!("{p}/");
             changes.retain(|c| !c.path.starts_with(&o));
         }
-        // Only a file git does not track is one the command wrote: a file named
-        // like a cache entry that is tracked (in the index, in `HEAD` or at the
-        // base) is a file of the repository, and its change stays.
         let mut entries: Vec<String> = Vec::new();
         for dir in cache_dirs {
             if let Some(p) = below(dir) {
@@ -1015,7 +888,6 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
     changes.extend(turbo_section_changes(root, &changes, git));
     changes.sort();
     changes.dedup();
-    // Repo steering files leave the change set (crate::steering).
     let steer = crate::steering::Steering::new(steering, !no_steering)?;
     let steering_changes = steer.of(&changes);
     Ok(ChangesOutput {
@@ -1027,10 +899,8 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
     })
 }
 
-/// The graph the engine runs on: the store's graph with its derived layer.
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
-/// What the evaluate stage reads.
 struct EvaluateInput<'a, 'e, 'g> {
     root: &'a Path,
     cwd: &'a Path,
@@ -1064,7 +934,6 @@ struct EvaluateInput<'a, 'e, 'g> {
     explain: &'a [String],
 }
 
-/// What the evaluate stage produces.
 struct EvaluateOutput {
     fx: lockdiff::Effects,
     cfx: crate::configdiff::Effects,
@@ -1096,8 +965,6 @@ struct EvaluateOutput {
     lock_elapsed: std::time::Duration,
 }
 
-/// The evaluate stage: the lockfile, workflow, config and change-set rules,
-/// entries, and the search that reports what the changes select.
 fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutput> {
     let EvaluateInput {
         root,
@@ -1132,8 +999,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         explain,
     } = input;
     let t_stage = Instant::now();
-    // 3. Lockfiles and manifests, while the graph's tables and the engine's indexes
-    //    load.
     let (fx, t_fx, t_warm, t_prepare) = std::thread::scope(|s| {
         let warm = s.spawn(|| {
             let t = Instant::now();
@@ -1149,9 +1014,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         (fx, t_fx, t_warm, t_prepare)
     });
     turborepo_trace_core::timing::mark("affected: lockfiles | tables + engine indexes");
-    // A dependency diff replaces the install effects of a lockfile, not
-    // the file's bytes. Seed the file itself for explicit data reads, without
-    // treating every resolution that consulted the lockfile as changed.
     let mut cs = ChangeSet::new();
     for path in &fx.drop {
         if let Some(node) = dg.node_by_path(path) {
@@ -1168,18 +1030,12 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             }
         }
     }
-    // A vitest config whose alias entries changed selects the tests that can load a
-    // file with an affected request (crate::aliasdiff). For the workflow layer
-    // below, such a config is not a changed definition of the script that runs
-    // the tests.
     let (alias_drop, alias_seeds, alias_notes) = {
         let a = crate::aliasdiff::effects(engine, root, changes, git.as_ref(), &|p| {
             fx.drop.contains(p) || steer.is_steering(p)
         });
         (a.drop, a.seeds, a.notes)
     };
-    // Workflow and action files: which jobs changed and which tests they run
-    // (crate::workflows), instead of a file change that reaches every task.
     let kept: Vec<Change> = changes
         .iter()
         .filter(|c| !fx.drop.contains(&c.path) && !alias_drop.contains(&c.path))
@@ -1189,7 +1045,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         crate::workflows::Effects::default()
     } else {
         let mut wf = crate::workflows::effects(g, engine, root, &kept, git.as_ref());
-        // Package scripts whose command changed select the tests they start.
         crate::workflows::script_effects(
             g,
             root,
@@ -1205,7 +1060,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     fx.notes.extend(alias_notes);
     fx.notes.extend(wf.notes.iter().cloned());
     fx.drop.extend(wf.drop.iter().cloned());
-    // Config files whose changed fields decide who is affected (crate::configdiff).
     let lockfile_diffed = fx.drop.iter().any(|p| {
         matches!(
             p.rsplit('/').next(),
@@ -1227,9 +1081,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         strict,
         &|p| fx.drop.contains(p) || steer.is_steering(p),
     );
-    // A config module that links a package the lockfile diff changed counts as
-    // changed for the nodes that read its values too
-    // (crate::configdiff::config_imports).
     let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
         .map(turborepo_trace_graph::PackageId)
         .filter(|&p| {
@@ -1253,8 +1104,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         .collect();
     crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
     fx.notes.extend(cfx.notes.iter().cloned());
-    // A `next.config` whose route rules changed is no input change for the jest
-    // tests of a `next/jest` project (crate::nextconfigdiff).
     let (next_drop, next_seeds) = {
         let n = crate::nextconfigdiff::effects(engine, root, changes, git.as_ref(), strict, &|p| {
             fx.drop.contains(p) || cfx.drop.contains(p) || steer.is_steering(p)
@@ -1262,8 +1111,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         fx.notes.extend(n.notes);
         (n.drop, n.seeds)
     };
-    // A tsconfig whose project references changed is no input change for tests that
-    // only transpile (crate::tsconfigdiff).
     let tsfx = crate::tsconfigdiff::effects(engine, root, changes, git.as_ref(), &|p| {
         fx.drop.contains(p)
             || cfx.drop.contains(p)
@@ -1271,8 +1118,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             || alias_drop.contains(p)
             || steer.is_steering(p)
     });
-    // A referenced tsconfig project that governed a file at the base and does not
-    // now is no input of the file in this graph (crate::tsgovern).
     let tsfx = {
         let mut tsfx = tsfx;
         let packages: Vec<crate::tsgovern::ChangedPackage<'_>> = fx
@@ -1315,11 +1160,9 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         }
     }
     cs.seeds.extend(cfx.seeds.iter().cloned());
-    // Readers of a changed manifest that got the same of it at both revisions.
     cs.spared.extend(cfx.spared.iter().cloned());
     #[cfg(feature = "rust")]
     for (path, mut readers) in cargo_spared {
-        // A derived input (e.g. a cwd-relative read) still observes the file.
         readers.retain(|&n| dg.inputs(n).filter(|p| *p == path).count() == 1);
         cs.spared.push((path, readers));
     }
@@ -1344,10 +1187,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             }
         }
     }
-    // Directories the change made or removed: no file of the diff names them, and a
-    // lookup that asked for one by name has another answer (crate::dirchange). Of
-    // every change: a file that a rule above took out of the change set is
-    // there or gone all the same.
     let origin = crate::dirchange::Origin { bare, before: &[] };
     cs.dirs = crate::dirchange::dirs(root, changes, git.as_ref(), &origin, &|d| {
         let mut any = false;
@@ -1355,8 +1194,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         any
     });
     turborepo_trace_core::timing::mark("affected: directories of the change");
-    // Only steering files changed: the uncertainty floor is theirs alone
-    // (crate::steering).
     let steering_only = !steering_changes.is_empty() && cs == ChangeSet::new();
     let eval_opts = if steering_only {
         aopts.clone().policy(Policy::Ignore)
@@ -1375,11 +1212,9 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         crate::rustnames::scope_test_edits(root, engine, base, &mut cs);
     }
 
-    // 4. Entries and evaluation.
     let lock_elapsed = t_stage.elapsed();
     let mut specs = entry_specs.to_vec();
     specs.extend(entries_opt.iter().cloned());
-    // Entries to explain are entries too.
     specs.extend(explain.iter().cloned());
     let t_entries0 = Instant::now();
     let mut entries = if let Some(entries) = cargo_entries {
@@ -1394,8 +1229,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     let t_entries = t_entries0.elapsed();
     turborepo_trace_core::timing::mark("affected: entries");
     let t_eval0 = Instant::now();
-    // With a base revision, modified files that only reach entries through barrels
-    // whose names they don't provide are skipped (crate::barrel).
     let relations = crate::barrel::Relations::new(engine.graph(), root);
     let graph_facts = crate::barrel::GraphFacts {
         mock_files: &|| {
@@ -1405,14 +1238,10 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         },
         mocks: &|needles| {
             g.map_facts(turborepo_trace_lang_js::mocks::MockScan::TAG, &|n, f| {
-                // A call with a computed module name has `null` after its method;
-                // any other call matters only when its text has one of the names.
                 if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
                     return None;
                 }
                 let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
-                // Also the uses that are not a call the scan can read: a mock call
-                // on another receiver names a module just the same.
                 let requests = scan
                     .calls
                     .iter()
@@ -1440,10 +1269,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         None,
         Some(&source),
     );
-    // Erased-equal files and per-entry edge modes (crate::erase,
-    // query::barrel::modes).
     let (pruning_stats, pruning_json) = (outcome.stats_line(), outcome.pruning_json(g));
-    // What `--explain` says about changed exports (crate::barrel).
     let export_notes = outcome.export_notes();
     let crate::barrel::Outcome {
         mut report,
@@ -1455,20 +1281,16 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         ..
     } = outcome;
     turborepo_trace_core::timing::mark("affected: evaluate (barrels, erase, modes, passes)");
-    // For `why`: what each mechanism below selects by itself (crate::witness).
     let mut alone = crate::witness::Alone::new(why);
     if let Some(r) = alone.layer(&report) {
         r.entries.clone_from(&report.entries);
     }
-    // What the steering changes reach through explicit references.
     let steering_reach = crate::steering::reach(engine, steer, steering_changes);
     crate::steering::merge(g, &steering_reach, &entries.set, &mut report);
     if let Some(r) = alone.layer(&report) {
         crate::steering::merge(g, &steering_reach, &entries.set, r);
     }
     if steering_only {
-        // The loads of steering files are open here, as before: nothing else changed,
-        // so no package is affected that could bound them (crate::loads).
         crate::steering::floor(
             engine,
             steer,
@@ -1477,26 +1299,17 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             &mut report,
         );
         report.policy = policy;
-        // An entry outside the graph can only be affected if it is a steering file
-        // itself.
         entries.missing.retain(|m| steer.is_steering(m));
     }
-    // Changed workflow jobs and the tests they run (crate::workflows).
     wf.apply(g, &entries.set, &mut report);
     if let Some(r) = alone.layer(&report) {
         wf.apply(g, &entries.set, r);
     }
-    // Tests of tasks that start a changed service before running them
-    // (crate::services).
     let svc = crate::services::effects(g, engine, &cs, &eval_opts);
     svc.apply(g, &entries.set, &mut report);
     if let Some(r) = alone.layer(&report) {
         svc.apply(g, &entries.set, r);
     }
-    // Tests whose Next.js config loads something the change affects
-    // (crate::nextconfigdiff). The config and what it loads are evaluated as
-    // entries of their own here; the names and the loads layer below run for
-    // them too, and the tests are selected after those.
     let mut next_loads = crate::nextconfigdiff::prepare(
         engine,
         root,
@@ -1507,10 +1320,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         strict,
     );
     fx.notes.extend(svc.notes.iter().cloned());
-    // Changed paths that code loaded with a computed read names (crate::names).
     let names_stats = if aopts.named && !engine.named_sites(aopts).is_empty() {
-        // Repo steering files count only through explicit references (crate::steering):
-        // like the uncertainty floor, a name is not one.
         let named_changes: Vec<Change> = changes
             .iter()
             .filter(|c| !steer.is_steering(&c.path))
@@ -1531,14 +1341,12 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             aopts.named_in_package && aopts.named_climbs_from_cwd,
         );
         let t = Instant::now();
-        // The entries the engine evaluated without type-only edges.
         let runtime = pruned
             .runtime_entries
             .clone()
             .unwrap_or_else(|| turborepo_trace_graph::NodeSet::new(g.node_count()));
         let t_runtime = t.elapsed();
         if let Some(top) = names_report {
-            // Which names select how many entries, before the names are merged in.
             let already: std::collections::HashSet<u32> = report
                 .entries
                 .iter()
@@ -1583,7 +1391,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             }
         }
         if let Some(top) = names_report {
-            // Which reads the names are paired with.
             let rows = engine.named_site_report(
                 &layer.index,
                 &named_changes,
@@ -1591,7 +1398,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 Some(&runtime),
                 aopts,
             );
-            // How many of the selected entries have k such files.
             let mut per_entry: std::collections::HashMap<u32, u32> =
                 std::collections::HashMap::new();
             for r in &rows {
@@ -1621,8 +1427,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 );
             }
         }
-        // The same for what Next.js configs load (crate::nextconfigdiff), when a read
-        // that names bound runs while one of them loads: in the same pass.
         let mut also = None;
         if let Some(p) = next_loads.as_mut()
             && p.holds(engine, &engine.named_sites(aopts))
@@ -1678,9 +1482,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     } else {
         String::new()
     };
-    // Loads with an unknown target select an entry only when the change can reach
-    // them (crate::loads). Like the floor and the names, repo steering files do
-    // not count.
     let loads_applied = {
         let load_paths: Vec<Change> = changes
             .iter()
@@ -1691,10 +1492,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             .runtime_entries
             .clone()
             .unwrap_or_else(|| NodeSet::new(g.node_count()));
-        // A manifest or a layout file before the change (crate::loads::lent).
         let base = |path: &str| git.as_ref().and_then(|g| g.show(path));
-        // The same for what Next.js configs load (crate::nextconfigdiff), when a load
-        // with an unknown target runs while one of them loads.
         if let Some(p) = next_loads.as_mut()
             && p.holds(engine, &engine.declared_sites(&eval_opts))
         {
@@ -1735,8 +1533,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             &mut report,
         )
     };
-    // Tests whose Next.js config loads something the change affects
-    // (crate::nextconfigdiff).
     if let Some(p) = next_loads {
         let loaded = p.finish(engine, &cs, aopts, &eval_opts);
         loaded.apply(g, &entries.set, &mut report);
@@ -1778,7 +1574,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     })
 }
 
-/// What the select stage reads.
 struct SelectInput<'a> {
     root: &'a Path,
     cwd: &'a Path,
@@ -1804,7 +1599,6 @@ struct SelectInput<'a> {
     full_package: &'a [String],
 }
 
-/// What the select stage produces.
 struct SelectOutput<'a> {
     affected: Vec<&'a str>,
     unknown: Vec<&'a str>,
@@ -1815,8 +1609,6 @@ struct SelectOutput<'a> {
     document: Option<crate::selection::Document>,
 }
 
-/// The select stage: the verdicts, counts, entry lists, and selection document
-/// built from the evaluated report.
 fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     let SelectInput {
         root,
@@ -1856,9 +1648,6 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
         Some(Verdict::Unknown) => n_unk += entries.missing.len(),
         _ => {}
     }
-    // `--explain` and `why` make the files they name entries. The selection, which
-    // runs without them, lists a file that looks like a test and is no entry as
-    // an unknown test: it always runs, whatever its trace would say.
     let not_tests = not_tests
         .iter()
         .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
@@ -1916,7 +1705,6 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     })
 }
 
-/// What the report stage reads.
 struct ReportInput<'a, 'e, 'g> {
     root: &'a Path,
     cwd: &'a Path,
@@ -1949,15 +1737,11 @@ struct ReportInput<'a, 'e, 'g> {
     out: &'a mut dyn Write,
 }
 
-/// What the report stage produces.
 struct ReportOutput {
     why_code: ExitCode,
     exit_code: ExitCode,
 }
 
-/// The report stage: renders the selection as the format asks, or the
-/// explanation `--why` or `--explain` asks for, and turns its verdicts into the
-/// exit code `--exit-code` reports.
 fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput> {
     let ReportInput {
         root,
@@ -2004,7 +1788,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
         let test = explain
             .first()
             .map(|x| rel_to_root(root, cwd, x).unwrap_or_else(|| x.clone()));
-        // The entries the selection lists; the explained test is one for `why`.
         let mut listed = selection_entries;
         if let Some(n) = test.as_deref().and_then(|t| g.node_by_path(t))
             && !unknown_tests.contains(n)
@@ -2050,7 +1833,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                      and no configuration of the test frameworks asked for lists it",
                     turborepo_trace_graph::output::show(&rel)
                 )?;
-                // Not a test here, and one in a checkout elsewhere: the place decides.
                 if let Some(note) = crate::lint::above_root_note(root, &rel) {
                     writeln!(out, "  assumed: {note}")?;
                 }
@@ -2067,7 +1849,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                         unmatched: Vec::new(),
                     };
                     turborepo_trace_graph::output::write_affected_explain(dg, &single, out)?;
-                    // Which exports changed, and which file reads one of them.
                     if e.verdict == turborepo_trace_graph::Verdict::Affected {
                         export_notes.write(g, pruned, &e.witness, out)?;
                     }
@@ -2090,7 +1871,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                     turborepo_trace_graph::output::write_temp_assumption(&notes, out)?;
                     turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
                     write_cwd_assumed(g, e.entry, out)?;
-                    // A test only by a pattern's reading above the repository root.
                     if let Some(note) = crate::lint::above_root_note(root, &rel) {
                         writeln!(
                             out,
@@ -2105,8 +1885,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                     "affected {}: not in the graph (not a traced source file)",
                     turborepo_trace_graph::output::show(&rel)
                 )?,
-                // Only an entry has a verdict: a file the entry specs did not select is not
-                // "unaffected" (nothing was evaluated for it).
                 None if g
                     .node_by_path(&rel)
                     .is_some_and(|n| entries.set.contains(n)) =>
@@ -2146,7 +1924,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                         "{}: not an entry in the graph",
                         turborepo_trace_graph::output::show(&rel)
                     )?;
-                    // No test here, and one in a checkout elsewhere: the place decides.
                     if let Some(note) = crate::lint::above_root_note(root, &rel) {
                         writeln!(
                             out,
@@ -2360,14 +2137,8 @@ fn prepare_engine(
     let mut opts = selection_options(root, runtime_only, policy);
     opts.affected = opts.affected.strict_eval(strict_eval).strict(strict);
     let aopts = opts.affected.clone();
-    // Under --strict a working-directory path keeps its reading from the repository
-    // root (`turborepo_trace_store::Graph::set_cwd_root_always`), and a read whose
-    // directory cannot be bounded is not resolved with the test that reaches it
-    // (`turborepo_trace_store::Graph::set_cwd_strict`).
     g.set_cwd_root_always(strict);
     g.set_cwd_strict(strict);
-    // Working-directory-relative references resolved per test (same node ids as
-    // `g`).
     let (mut patch, closed_tables) = crate::graph::derived_patch(g, stats)?;
     let closed = crate::xfile::closed_spans(&closed_tables);
     let cargo_entries = cargo
@@ -2404,7 +2175,6 @@ fn affected<H: HarnessOptions + ?Sized>(
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let t0 = Instant::now();
-    // The test `why` explains is an entry, as one of `--explain` is.
     if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
         cmd.explain = vec![test];
     }
@@ -2424,16 +2194,12 @@ fn affected<H: HarnessOptions + ?Sized>(
              --tasks <glob>"
         );
     }
-    // A host's change source: its base is the merge base its changes are against
-    // (or the ref, for a history with several), resolved here as for `--since`.
     let source_base = cmd.change_source.as_ref().and_then(|s| s.base());
     let since = if cmd.change_source.is_some() {
         source_base.as_deref()
     } else {
         harness.since().filter(|s| !s.is_empty())
     };
-    // The base: the merge base of the revision and HEAD (GitBase). Everything
-    // below that reads the base reads it through `git`.
     let git = match since {
         Some(rev) => Some(
             GitBase::new(&root, rev, lockdiff::exact_base(harness.exact_base()))
@@ -2447,7 +2213,6 @@ fn affected<H: HarnessOptions + ?Sized>(
     {
         turborepo_stdio::stderrln!("turbo trace: {}", g.describe());
     }
-    // The revision as given, and the commit it resolved to.
     let since_given = since;
     let since = git.as_ref().map(|g| g.rev.as_str());
 
@@ -2459,14 +2224,8 @@ fn affected<H: HarnessOptions + ?Sized>(
     }
     let cwd = cmd.loc.working_dir(&root);
 
-    // 2. Graph (refreshed while git computes the tracked diff), then the changes
-    //    stage.
-    // The git thread also parses changed lockfiles (old and new sides) ahead of
-    // step 3.
     let root_ref = &root;
     let stats = harness.stats();
-    // A refresh reports the walked files: the untracked scan then needs git's
-    // tracked list.
     let no_refresh = harness.no_refresh();
     let prefetch_ls = !no_refresh;
     let (mut g, report, tracked) = std::thread::scope(|s| {
@@ -2604,7 +2363,6 @@ fn affected<H: HarnessOptions + ?Sized>(
     })?;
     let t_lock = before_evaluate + lock_elapsed;
     turborepo_trace_core::timing::mark("affected: steering + workflow runs");
-    // For `why`: the selection without a change, which holds whatever changes.
     alone.no_change(|| {
         let none = ChangeSet::new();
         crate::barrel::evaluate(
@@ -2619,7 +2377,6 @@ fn affected<H: HarnessOptions + ?Sized>(
         )
         .report
     });
-    // Entries that exist but are not in the graph cannot be cleared.
     let missing_verdict = match policy {
         Policy::Affected => Some(Verdict::Affected),
         Policy::Unknown => Some(Verdict::Unknown),
@@ -2776,18 +2533,12 @@ fn affected<H: HarnessOptions + ?Sized>(
     Ok(why_code)
 }
 
-/// What a product run asks of the stages.
 pub(crate) enum ProductMode {
-    /// The selection document (`--format selection --mode enforce`).
     Selection,
-    /// The readable explanation of these entries.
     Explain(Vec<String>),
-    /// The witnesses of one entry, or the summary (`why`).
     Why(crate::witness::WhyOpts),
 }
 
-/// The typed request of the product API (`turbo trace` and `turbo run`): the
-/// stages the command and the harness share, without the harness's options.
 pub(crate) struct ProductInput<'a> {
     pub(crate) loc: GraphLoc,
     pub(crate) cache_dirs: Vec<PathBuf>,
@@ -2799,15 +2550,11 @@ pub(crate) struct ProductInput<'a> {
     pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
 }
 
-/// What a product run produces: the selection document, or the rendered exit
-/// code of `--explain` and `why`.
 pub(crate) enum ProductOutput {
     Selection(Box<crate::selection::Document>),
     ExitCode(ExitCode),
 }
 
-/// Runs the typed stages for the product API, without a command-line option
-/// structure or an in-process document hand-off.
 pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<ProductOutput> {
     let ProductInput {
         loc,
@@ -3047,13 +2794,6 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
     Ok(ProductOutput::ExitCode(why_code))
 }
 
-/// For every changed turbo config (`turbo.json`, `turbo.jsonc`), the sections
-/// of it that changed, as changes of the section pseudo-paths that tasks have
-/// as inputs (`turbo.json#tasks/build`, `turbo.json#global`; see
-/// `turborepo_trace_tasks::sources::turbo`). With the old contents (`--since`),
-/// only the task entries that differ; without them, or when the config was
-/// added, deleted or does not parse, the global section, which every
-/// task the config governs depends on.
 fn turbo_section_changes(root: &Path, changes: &[Change], git: Option<&GitBase>) -> Vec<Change> {
     use turborepo_trace_tasks::sources::turbo;
     let mut out = Vec::new();

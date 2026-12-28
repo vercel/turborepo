@@ -170,7 +170,6 @@ impl Observations {
         dedup_vec(&mut self.loader_reads);
         dedup_vec(&mut self.packages);
         dedup_vec(&mut self.links);
-        // The same set (by identity: a set is recorded by reference), once.
         if self.key.len() > 1 {
             let mut seen = std::collections::HashSet::with_capacity(self.key.len());
             self.key.retain(|k| seen.insert(Arc::as_ptr(k)));
@@ -181,9 +180,7 @@ impl Observations {
 #[derive(Default)]
 struct State {
     frames: Vec<Observations>,
-    /// Nesting depth of [`pause`]: everything is dropped while positive.
     paused: u32,
-    /// Nesting depth of [`pause_listings`].
     listings_paused: u32,
 }
 
@@ -234,7 +231,6 @@ fn pop(depth: usize) -> Observations {
             depth,
             "recording frames closed out of order"
         );
-        // Frames close in LIFO order; be robust if one leaked anyway.
         s.frames.truncate(depth);
         s.frames.pop().unwrap_or_default()
     })
@@ -511,14 +507,12 @@ mod tests {
             read(Path::new("/r"));
             7
         };
-        // Captured inside a listings pause: everything is captured, nothing leaks out.
         let outer = start();
         let (v, obs) = pause_listings(|| capture(work));
         assert_eq!(v, 7);
         assert_eq!(obs.listings, [(PathBuf::from("/d"), "**".to_string())]);
         assert_eq!(obs.missing, [PathBuf::from("/m")]);
         assert!(outer.finish().is_empty());
-        // Replay applies the pauses in effect at the replay.
         let outer = start();
         pause_listings(|| replay(&obs));
         let got = outer.finish();
@@ -529,7 +523,6 @@ mod tests {
         pause(|| replay(&obs));
         let got = outer.finish();
         assert_eq!(got, obs);
-        // The pause state is restored after a capture.
         let outer = start();
         pause_listings(|| {
             let _ = capture(|| ());
@@ -612,7 +605,6 @@ mod tests {
         assert_eq!(got.key.len(), 1);
         assert!(Arc::ptr_eq(&got.key[0], &set), "held by reference");
         assert!(!got.is_empty());
-        // A capture keeps them, and a replay records them again, still apart.
         let outer = start();
         let ((), obs) = capture(|| {
             read(Path::new("/c"));
@@ -626,7 +618,6 @@ mod tests {
         assert_eq!(all.key.len(), 2);
         all.dedup();
         assert_eq!(all.key.len(), 1);
-        // Nothing is recorded without a frame.
         key(&set);
         let f = start();
         assert!(f.finish().is_empty());

@@ -1,24 +1,3 @@
-//! The rule `test-pattern-above-root`: a test pattern that matches through the
-//! directories the checkout lies below.
-//!
-//! jest and Playwright match their test patterns against the **absolute** path
-//! of a file, and so does the trace (`turborepo_trace_frameworks::location`).
-//! A pattern that can match the names of directories above the repository root
-//! then gives other tests at another place: `testMatch:
-//! ['**/src/**/*.test.js']` takes every `*.test.js` of a checkout below a
-//! directory called `src`, and `testPathIgnorePatterns: ['/dist/']` leaves a
-//! checkout below `dist` without tests. Where the place decides, the graph
-//! records the absolute root (a graph built at one place is evaluated again at
-//! another), and this rule says so: per pattern, the directories it matches
-//! through, and how many files are tests here that are none at a neutral place
-//! and the other way round.
-//!
-//! It reports whether or not the pattern also finds tests the ordinary way, and
-//! jest's default patterns too: below a directory called `__tests__` every file
-//! is a test for jest, and below `node_modules` none is.
-//!
-//! The key of a finding is the pattern as written.
-
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
@@ -33,12 +12,8 @@ use super::{Ctx, Finding};
 
 const RULE: &str = "test-pattern-above-root";
 
-/// The runners that match absolute paths.
 const RUNNERS: &[&str] = &["jest", "playwright"];
 
-/// Loads a config as the graph build does: inside a file-system context
-/// confined to the repository, so that the adapter knows the root its discovery
-/// is written from.
 fn load(
     fw: &dyn turborepo_trace_frameworks::Framework,
     root: &Path,
@@ -50,8 +25,6 @@ fn load(
     fw.load(config, &fs)
 }
 
-/// The repository's files (from the root, sorted): the nodes of the graph that
-/// are files of the tree.
 fn tree_files<G: GraphView>(g: &G) -> Vec<String> {
     let mut files: Vec<String> = (0..g.node_count())
         .map(NodeId)
@@ -66,8 +39,6 @@ fn tree_files<G: GraphView>(g: &G) -> Vec<String> {
     files
 }
 
-/// What a difference is made of, in words: the pattern and the directories it
-/// matches through, for the file `example`.
 fn because(spec: &DiscoverySpec, root: &Path, example: &str) -> (String, String) {
     let names = location::names(spec, root, example);
     let through = if names.is_empty() {
@@ -110,12 +81,6 @@ fn because(spec: &DiscoverySpec, root: &Path, example: &str) -> (String, String)
     }
 }
 
-/// What to do about a finding whose culprit is `key` (the pattern as the config
-/// writes it, or `node_modules` / `location`). A pattern already written from
-/// the project root (`<rootDir>/src/`) answers differently here only through
-/// the characters of the checkout's path that it reads as pattern syntax
-/// (`c++`, `[x]`), or by stepping above the root with `..`: writing it from the
-/// root again would change nothing.
 fn fix_for(key: &str) -> String {
     if key == "node_modules" {
         return "Check the repository out outside a `node_modules` directory: jest takes every \
@@ -135,13 +100,9 @@ fn fix_for(key: &str) -> String {
         .to_owned()
 }
 
-/// The findings of `test-pattern-above-root`.
 pub(crate) fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let files = tree_files(ctx.derived);
     let tree = Tree::new(&files);
-    // The graph holds the root for a project whose tests the place decides (or may
-    // decide): only the configs of those are loaded. Playwright's configs are no
-    // part of a graph: each is looked at.
     let recorded: std::collections::BTreeSet<String> = ctx
         .graph
         .located()
@@ -155,7 +116,6 @@ pub(crate) fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
         let Some(fw) = turborepo_trace_frameworks::framework(runner) else {
             continue;
         };
-        // jest: the configs the graph holds a root for, and no other is loaded.
         let configs: Vec<&String> = if *runner == "jest" {
             recorded.iter().collect()
         } else {
@@ -230,9 +190,6 @@ pub(crate) fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(out)
 }
 
-/// For `affected --explain`: when the answer "is the file at `rel` (from the
-/// root) a test" is another one here than at a neutral place, the sentence that
-/// says so. `None` when the place decides nothing for it.
 pub(crate) fn above_root_note(root: &Path, rel: &str) -> Option<String> {
     let abs = root.join(rel);
     for runner in RUNNERS {
@@ -292,8 +249,6 @@ pub(crate) fn above_root_note(root: &Path, rel: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A configured pattern that contains a terminal control is escaped in the
-    /// explanation, the same way the readable lint report escapes controls.
     #[test]
     fn above_root_note_escapes_pattern_controls() {
         let d = tempfile::tempdir().unwrap();

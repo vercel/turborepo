@@ -25,12 +25,8 @@ pub fn glob_to_regex(glob: &str) -> (String, bool) {
     (format!("^{body}$"), approx)
 }
 
-/// How deep groups (`(…)`, `{…}`, extglobs) of a glob may nest. A part nested
-/// deeper is translated as "anything", an over-approximation.
 const MAX_GLOB_NESTING: usize = 32;
-/// Patterns longer than this are not translated: the result is "anything".
 const MAX_GLOB_CHARS: usize = 4_096;
-/// Characters visited, plus characters written, across one translation.
 const MAX_GLOB_WORK: usize = 200_000;
 
 fn glob_body(g: &str, approx: &mut bool, depth: usize, work: &mut usize) -> String {
@@ -44,7 +40,6 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize, work: &mut usize) -> Stri
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        // Extglobs.
         if matches!(c, '?' | '*' | '+' | '@' | '!')
             && b.get(i + 1) == Some(&'(')
             && let Some(close) = close_of(&closes, i + 1)
@@ -123,8 +118,6 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize, work: &mut usize) -> Stri
                 }
                 None => out.push_str("\\{"),
             },
-            // A plain group: picomatch keeps parentheses as a regex group, with `|`
-            // alternatives (`*.(test|spec).ts`).
             '(' => match close_of(&closes, i) {
                 Some(close) => {
                     let inner: String = b[i + 1..close].iter().collect();
@@ -153,9 +146,6 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize, work: &mut usize) -> Stri
     out
 }
 
-/// Matching closer for each opener, from one left-to-right pass. `()`, `{}` and
-/// `[]` are counted apart, as [`glob_body`] looks up one kind at a time. An
-/// opener with no closer is `None` (no second scan of the failed suffix).
 fn delimiter_closes(b: &[char]) -> Vec<Option<usize>> {
     let mut close_at = vec![None; b.len()];
     let (mut paren, mut brace, mut bracket) = (Vec::new(), Vec::new(), Vec::new());
@@ -205,7 +195,6 @@ fn charge_glob(work: &mut usize, n: usize, approx: &mut bool) -> bool {
     }
 }
 
-/// Splits on `sep` outside `{}`, `()` and `[]`.
 fn split_top(s: &str, sep: char) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -275,9 +264,6 @@ mod tests {
         Regex::new(&glob_to_regex(glob).0).is_ok_and(|r| r.is_match(path))
     }
 
-    /// An unmatched group is a literal parenthesis, found in one pass. A
-    /// pattern over the length budget is "anything", not a translation of
-    /// the suffix.
     #[test]
     fn unmatched_groups_and_length_budget() {
         assert!(glob_matches("app/(auth/*.ts", "app/(auth/a.ts"));

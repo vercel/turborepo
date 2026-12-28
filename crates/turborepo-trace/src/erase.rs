@@ -1,63 +1,3 @@
-//! `affected`: erased-equal changes (`turborepo_trace_graph::barrel::erase`).
-//!
-//! [`erased_equal`] decides whether the base and head versions of a modified JS
-//! or TS file produce the same runtime JavaScript, so that a test run by a
-//! per-file transpiler cannot observe the change by loading the file as a
-//! module. A raw-source import (`?raw`, a raw loader) reads the bytes, comments
-//! included. That edge is not a module load. The graph classifies it
-//! (`turborepo_trace_graph::barrel::erase`). Both
-//! versions are reduced to a [`Canonical`] form and compared; anything that
-//! cannot be reduced counts as a change.
-//!
-//! # The canonical form
-//!
-//! 1. **Parse** with oxc (parser plus semantic syntax checks). A version with
-//!    syntax or early errors, or Flow syntax, has no canonical form: a syntax
-//!    error breaks every test that loads the file.
-//! 2. **Erase** ([`Mode::Erased`]): run oxc's TypeScript transform, configured
-//!    to do nothing but erase, and print the result without comments:
-//!    - `only_remove_type_imports`: imports are kept unless they are `import
-//!      type` (the `verbatimModuleSyntax` reading). Whether another transpiler
-//!      also drops an import whose bindings are unused or only used as types
-//!      depends on the value references to those bindings, and the printed code
-//!      contains every value reference, so equal prints imply equal decisions
-//!      under either setting;
-//!    - class fields without initializer are kept (`x: number;` prints as
-//!      `x;`): equal prints mean equal field lists, whatever
-//!      `useDefineForClassFields` says;
-//!    - no JSX transform, no downleveling, no enum inlining: JSX, enums (as
-//!      their runtime object), namespaces with values and parameter properties
-//!      all stay in the print.
-//! 3. **Marks**: facts the print does not carry are compared next to it:
-//!    - how each import or re-export without value specifiers was written
-//!      (`import 'x'`, `import {} from 'x'`, `import {type A} from 'x'`):
-//!      transpilers disagree on which of these load `x`;
-//!    - the names bound by ambient declarations (`declare const x`, `declare
-//!      module`, `declare global`): they emit nothing, but can shadow an import
-//!      and so change which imports count as used;
-//!    - `const` and `declare` on enums (inlined or not by some transpilers);
-//!    - directive comments: JSX pragmas, `@jest-environment` and friends, Flow
-//!      pragmas, coverage and bundler annotations, `sourceMappingURL`,
-//!      triple-slash references. All other comments are trivia.
-//! 4. **No erasure** ([`Mode::Raw`]) for files where types have runtime meaning
-//!    that depends on configuration that is not read: any decorator
-//!    (`emitDecoratorMetadata` / SWC `decoratorMetadata` emit the *types* of
-//!    decorated members), `import x = require()`, `export =` and `export as
-//!    namespace`. Such a file is only equal when both versions have the same
-//!    tokens and the same line breaks between them (comments and blank lines
-//!    may differ).
-//! 5. **Declaration files** ([`Mode::Declaration`]): a `.d.ts` file has no
-//!    runtime code at all; two versions that parse are equal.
-//!
-//! # What this assumes
-//!
-//! - The runner transpiles each file on its own
-//!   (`turborepo_trace_graph::barrel::Runner`), and its transform does not
-//!   derive runtime code from type annotations other than decorator metadata.
-//! - Tests don't observe source positions or comments of other modules (line
-//!   numbers in stack traces, `Function.prototype.toString()` of a function
-//!   with comments).
-
 use std::path::Path;
 
 use oxc_allocator::Allocator;
@@ -79,18 +19,13 @@ use turborepo_trace_lang_js::{
     lexer::{Lexer, TokKind},
 };
 
-/// How a version was reduced.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Types erased with the TypeScript transform.
     Erased,
-    /// Tokens and line breaks (types have runtime meaning here).
     Raw,
-    /// A declaration file: no runtime code.
     Declaration,
 }
 
-/// The runtime-relevant content of one version of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Canonical {
     /// How it was reduced.
@@ -106,13 +41,10 @@ pub(crate) struct Canonical {
 
 pub(crate) use turborepo_trace_lang_js::symbols::DIRECTIVES;
 
-/// What the pre-transform scan collects.
 #[derive(Default)]
 struct Scan {
-    /// A construct whose runtime meaning depends on types or configuration.
     hard: bool,
     marks: Vec<String>,
-    /// Depth of ambient declarations being walked.
     ambient: u32,
 }
 
@@ -141,7 +73,6 @@ impl<'a> Visit<'a> for Scan {
         self.hard = true;
     }
 
-    // Type declarations bind no values and contain nothing the scan looks for.
     fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
 
     fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
@@ -252,7 +183,6 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
-/// Prints a program without comments.
 fn print(program: &Program<'_>) -> String {
     Codegen::new()
         .with_options(CodegenOptions {
@@ -263,7 +193,6 @@ fn print(program: &Program<'_>) -> String {
         .code
 }
 
-/// The transform options that only erase types (see the module documentation).
 fn erase_options() -> TransformOptions {
     TransformOptions {
         typescript: TypeScriptOptions {
@@ -280,15 +209,10 @@ fn erase_options() -> TransformOptions {
     }
 }
 
-/// Whether `c` ends a line (ECMAScript line terminators).
 fn is_line_end(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// The tokens of `src` with the line breaks between them, comments and other
-/// whitespace dropped. `comments` are the comment spans (sorted). `None` when
-/// the lexer fails or leaves bytes that are neither a token, a comment nor
-/// whitespace.
 fn raw_tokens(path: &str, src: &str, comments: &[(u32, u32)]) -> Option<String> {
     let bytes = src.as_bytes();
     let mut lx = Lexer::new(bytes, Dialect::from_path(Path::new(path)));
@@ -301,7 +225,6 @@ fn raw_tokens(path: &str, src: &str, comments: &[(u32, u32)]) -> Option<String> 
         if start < pos || end < start || end > bytes.len() {
             return None;
         }
-        // The gap before the token: whitespace and comments only.
         let mut newline = false;
         let mut p = pos;
         while p < start {
@@ -326,7 +249,6 @@ fn raw_tokens(path: &str, src: &str, comments: &[(u32, u32)]) -> Option<String> 
         if t.kind == TokKind::Eof {
             break;
         }
-        // A line break before the first token means nothing.
         out.push(if newline || out.is_empty() { '\n' } else { ' ' });
         out.push_str(src.get(start..end)?);
         pos = end;
@@ -337,7 +259,6 @@ fn raw_tokens(path: &str, src: &str, comments: &[(u32, u32)]) -> Option<String> 
     Some(out)
 }
 
-/// The canonical form of one version of `path`, or why it has none.
 pub(crate) fn canonical(path: &str, src: &str) -> Result<Canonical, &'static str> {
     let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
     let alloc = Allocator::default();
@@ -398,8 +319,6 @@ pub(crate) fn canonical(path: &str, src: &str) -> Result<Canonical, &'static str
     })
 }
 
-/// Whether the base and head versions of `path` have the same runtime
-/// JavaScript; the error says why not (or why that cannot be shown).
 pub(crate) fn erased_equal(path: &str, base: &str, head: &str) -> Result<(), String> {
     if base == head {
         return Ok(());
@@ -438,7 +357,6 @@ mod tests {
 
     #[test]
     fn types_comments_and_formatting_are_erased() {
-        // Annotations, interfaces, aliases, generics, assertions, modifiers.
         assert!(eq(
             "a.ts",
             "export function f(a: number): number { return a + 1; }\n",
@@ -467,14 +385,12 @@ mod tests {
             "export function f(a: number): number;\nexport function f(a: string): string;\nexport \
              function f(this: void, a?: any) { return a; }\n"
         ));
-        // Type-only imports and exports.
         assert!(eq(
             "a.ts",
             "import { b } from './b';\nexport const a = b;\n",
             "import type { T } from './t';\nimport { b, type U } from './b';\nexport type { T } \
              from './t';\nexport const a: T | U = b;\n"
         ));
-        // Comments and whitespace.
         assert!(eq(
             "a.ts",
             "export const a = 1; // one\n",
@@ -490,7 +406,6 @@ mod tests {
             "export const C = (p) => <div a={p.a}>x</div>;\n",
             "export const C = (p: Props): JSX.Element => <div a={p.a}>x</div>;\n"
         ));
-        // Ambient declarations with the same names.
         assert!(eq(
             "a.ts",
             "declare const x: number;\nexport const a = 1;\n",
@@ -514,7 +429,6 @@ mod tests {
             "import { b } from './b';\nexport const a = 1;\n",
             "import { b } from './c';\nexport const a = 1;\n"
         ));
-        // A string is not a comment, and JSX text is not whitespace.
         assert!(!eq(
             "a.ts",
             "export const a = 'x';\n",
@@ -525,7 +439,6 @@ mod tests {
             "export const C = () => <b>a b</b>;\n",
             "export const C = () => <b>a  b</b>;\n"
         ));
-        // Statement order.
         assert!(!eq("a.ts", "f();\ng();\n", "g();\nf();\n"));
     }
 
@@ -561,7 +474,6 @@ mod tests {
             "export namespace N { export const a = 1; }\n",
             "export namespace N { export const a = 2; }\n"
         ));
-        // A namespace with types only has no runtime code.
         assert!(eq(
             "a.ts",
             "export namespace N { export type A = 1; }\nexport const a = 1;\n",
@@ -572,7 +484,6 @@ mod tests {
             "export class K { constructor(x: number) {} }\n",
             "export class K { constructor(private x: number) {} }\n"
         ));
-        // Visibility of a parameter property has no runtime meaning.
         assert!(eq(
             "a.ts",
             "export class K { constructor(public x: number) {} }\n",
@@ -582,7 +493,6 @@ mod tests {
 
     #[test]
     fn class_fields_count() {
-        // `useDefineForClassFields`: a field without initializer defines a property.
         assert!(!eq(
             "a.ts",
             "export class K { }\n",
@@ -593,7 +503,6 @@ mod tests {
             "export class K { x: number; }\n",
             "export class K { x?: string; }\n"
         ));
-        // `declare` fields emit nothing.
         assert!(eq(
             "a.ts",
             "export class K { }\n",
@@ -608,7 +517,6 @@ mod tests {
 
     #[test]
     fn decorators_keep_their_types() {
-        // emitDecoratorMetadata: the parameter type is emitted.
         assert!(!eq(
             "a.ts",
             "@Injectable()\nexport class K { constructor(private a: A) {} }\n",
@@ -619,20 +527,17 @@ mod tests {
             "export class K { @Prop() x: string; }\n",
             "export class K { @Prop() x: number; }\n"
         ));
-        // Comments and blank lines are still trivia.
         assert!(eq(
             "a.ts",
             "@Injectable()\nexport class K { constructor(private a: A) {} }\n",
             "// The service.\n@Injectable()\n\nexport class K { constructor(private a: A) {} } // \
              end\n"
         ));
-        // Adding a decorator, or a type next to one.
         assert!(!eq(
             "a.ts",
             "export class K { x: string; }\n",
             "export class K { @Prop() x: string; }\n"
         ));
-        // Line breaks are kept (automatic semicolon insertion).
         assert!(!eq(
             "a.ts",
             "@D() export class K {}\nfunction f() { return 1 }\n",
@@ -661,8 +566,6 @@ mod tests {
 
     #[test]
     fn imports_that_may_load_a_module_count() {
-        // `import {type A}` loads './t' under verbatimModuleSyntax; `import type` never
-        // does.
         assert!(!eq(
             "a.ts",
             "import type { A } from './t';\nexport const a = 1;\n",
@@ -683,14 +586,11 @@ mod tests {
             "import { type A } from './t';\nexport const a = 1;\n",
             "import { type A, type B } from './t';\nexport const a = 1;\n"
         ));
-        // An import whose only use is a type is kept or elided by its value references,
-        // which are the same at both revisions.
         assert!(eq(
             "a.ts",
             "import { A } from './t';\nexport const a = 1;\n",
             "import { A } from './t';\nexport const a: A = 1;\n"
         ));
-        // A new import is a new module load (unless it is `import type`).
         assert!(!eq(
             "a.ts",
             "export const a = 1;\n",
@@ -720,7 +620,6 @@ mod tests {
 
     #[test]
     fn exported_type_names_count_when_they_disappear() {
-        // `export { A }` of a local type is erased; of nothing, it is a syntax error.
         assert!(eq(
             "a.ts",
             "interface A { x: 1 }\nexport { A };\nexport const a = 1;\n",
@@ -806,7 +705,6 @@ mod tests {
             why("a.ts", "export const a = ;\n", "export const a = 1;\n"),
             "base: parse errors"
         );
-        // Early errors.
         assert!(!eq(
             "a.ts",
             "export function f() { let x = 1; }\n",
@@ -818,13 +716,11 @@ mod tests {
     #[test]
     fn raw_tokens_cover_the_source() {
         let src = "a /* c */ b\n// d\n`x ${y} z` + 'q'\n";
-        // Comment spans as the parser reports them.
         let comments = [(2, 9), (12, 16)];
         assert_eq!(
             raw_tokens("a.ts", src, &comments).as_deref(),
             Some("\na b\n`x ${ y } z` + 'q'")
         );
-        // Bytes that are neither tokens, comments nor whitespace.
         assert_eq!(raw_tokens("a.ts", "a /* c */ b", &[]), None);
     }
 }

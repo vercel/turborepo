@@ -52,7 +52,6 @@ pub const INERT_FIELDS: &[&str] = &[
 /// is not a JSON object: such a manifest has no view, and a reader depends on
 /// the file as it is.
 pub fn view(bytes: &[u8]) -> Option<Vec<u8>> {
-    // A key written with escapes is not recognized, and kept: the safe side.
     project(bytes, |key| {
         !INERT_FIELDS.iter().any(|f| f.as_bytes() == key)
     })
@@ -91,15 +90,11 @@ pub const LOADER_FIELDS: &[&str] = &[
 /// in order (like [`view`], which holds every byte of this one). `None` when
 /// `bytes` is not a JSON object.
 pub fn loader_view(bytes: &[u8]) -> Option<Vec<u8>> {
-    // A key written with escapes may spell one of the fields: kept, the safe side.
     project(bytes, |key| {
         key.contains(&b'\\') || LOADER_FIELDS.iter().any(|f| f.as_bytes() == key)
     })
 }
 
-/// The members of the top-level object of `bytes` whose key `keep` accepts,
-/// byte for byte and in order, separated by commas. `None` when `bytes` is not
-/// a JSON object.
 fn project(bytes: &[u8], keep: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).ok()?;
     let b = bytes;
@@ -154,7 +149,6 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// The index after the closing quote of the string that opens at `i`.
 fn string_end(b: &[u8], mut i: usize) -> Option<usize> {
     i += 1;
     loop {
@@ -166,7 +160,6 @@ fn string_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// The index after the JSON value that starts at `i`.
 fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     match *b.get(i)? {
         b'"' => string_end(b, i),
@@ -224,13 +217,11 @@ mod tests {
             l(m).unwrap(),
             r##"{"name":"root","main":"./index.js","imports":{ "#cfg": "./configs/base.json" },"exports":{ "./base": "./configs/base.json" }}"##
         );
-        // It does not move with a field outside it,
         let other = m
             .replace("pnpm@9.1.0", "pnpm@10.0.0")
             .replace("\"1\"", "\"2\"");
         assert_ne!(v(m), v(&other));
         assert_eq!(l(m), l(&other));
-        // and moves with each field of its own.
         for (a, b) in [
             ("\"root\"", "\"other\""),
             ("./index.js", "./main.js"),
@@ -239,7 +230,6 @@ mod tests {
         ] {
             assert_ne!(l(m), l(&m.replace(a, b)), "{a}");
         }
-        // A key written with an escape may be one of them: kept.
         let escaped = ["{\"na", "\\u006d", "e\":\"x\",\"private\":true}"].concat();
         assert_eq!(
             l(&escaped).unwrap(),
@@ -280,7 +270,6 @@ mod tests {
         assert_eq!(v(a), v(b));
         let c = r#"{"name":"a","main":"y.js","dependencies":{"b":"1.0.0"}}"#;
         assert_ne!(v(a), v(c));
-        // Member order is kept: it is the meaning of a conditions object.
         assert_ne!(
             v(r#"{"exports":{"import":"./a","default":"./b"}}"#),
             v(r#"{"exports":{"default":"./b","import":"./a"}}"#)
@@ -294,7 +283,6 @@ mod tests {
         assert_eq!(v(""), None);
         assert_eq!(v("{}").as_deref(), Some("{}"));
         assert_eq!(v(" {\"scripts\":{}} ").as_deref(), Some("{}"));
-        // A key written with an escape is kept (not recognized as inert).
         let escaped = ["{\"scri", "\\u0070", "ts\":1}"].concat();
         assert_eq!(v(&escaped).as_deref(), Some(escaped.as_str()));
     }

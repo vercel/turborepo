@@ -29,9 +29,6 @@ pub type Nest = (Matches, Matches);
 #[derive(Clone, Copy)]
 pub struct Brackets<K: 'static> {
     pairs: &'static [(K, K)],
-    /// `(continuation token, opener kind)`: a token that continues the group
-    /// of that opener without the group being closed (a JavaScript template
-    /// literal's middle).
     continues: &'static [(K, K)],
     recovery: Recovery,
 }
@@ -84,9 +81,6 @@ impl<K: Copy + PartialEq + 'static> Brackets<K> {
             .find_map(|&(token, open)| (token == k).then_some(open))
     }
 
-    /// Partners for each token index and, when `want_open`, the innermost
-    /// unmatched opener enclosing each token. `None` only under
-    /// [`Recovery::Fail`].
     fn walk<F: Fn(usize) -> K>(&self, len: usize, kind: F, want_open: bool) -> Option<Nest> {
         let mut mates = vec![None; len];
         let mut open_of = if want_open {
@@ -298,7 +292,6 @@ mod tests {
         assert_eq!(mates[1], Some(4));
         assert_eq!(mates[2], Some(3));
 
-        // A mismatched closer leaves the opener unmatched and the walk running.
         let src = b"(]x)";
         let mates = GO.mates(src.len(), |i| src[i]).unwrap();
         assert_eq!(mates[0], Some(3));

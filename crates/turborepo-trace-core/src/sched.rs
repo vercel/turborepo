@@ -1,6 +1,3 @@
-//! Per-file reference resolution and successor expansion, plus the parallel
-//! traversal scheduler (`traversal`, behind the `trace-mode` feature).
-
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use crate::{
@@ -14,17 +11,12 @@ mod traversal;
 #[cfg(feature = "trace-mode")]
 pub(crate) use traversal::{FileNode, INCLUDED, PARSED, Run};
 
-/// The real path of a file plus the symlinks crossed to reach it, from
-/// [`Shared::realize`].
 #[derive(Debug)]
 pub(crate) struct Realized {
     pub real: FileId,
     pub links: Vec<FileId>,
 }
 
-/// The result of [`Shared::resolve_refs`]: edges with their successors
-/// (parallel vectors) and, when recording, the edge range and observations of
-/// each reference.
 #[derive(Debug, Default)]
 pub(crate) struct Resolved {
     pub edges: Vec<Edge>,
@@ -47,10 +39,6 @@ pub struct RefGroup {
 }
 
 impl Shared {
-    /// Resolves the references of one file (in extraction order) and computes
-    /// the successors of every edge. With `record`, each reference, and the
-    /// file-level edges, is resolved inside its own [`crate::record`] frame
-    /// and reported as a [`RefGroup`].
     pub(crate) fn resolve_refs(
         &self,
         file: FileId,
@@ -184,7 +172,6 @@ impl Shared {
             }
         }
 
-        // Edges of the file as a whole (its own package scope, special cases).
         let frame = record.then(crate::record::start);
         let first = edges.len();
         for x in resolver.file_edges(file, &rcx) {
@@ -228,24 +215,11 @@ impl Shared {
         out
     }
 
-    /// Concrete files reached through `edge`, plus the symlinks crossed to
-    /// reach them.
-    ///
-    /// Rewrites the edge target to real paths, so graph nodes are real files
-    /// (pnpm layouts resolve to `node_modules/.pnpm/...`). Expands
-    /// directory targets, marking the edge
-    /// [`UncertaintyKind::PatternTooBroad`] if the expansion hits the glob
-    /// limit. [`crate::fs::is_pseudo_fs`] for a path outside the base. The
-    /// files of the tree are files wherever the tree is: a checkout on a
-    /// RAM disk (`/dev/shm/ci/repo`) is below `/dev`, and every edge into
-    /// it would have no successor.
     fn pseudo_fs(&self, path: &Path) -> bool {
         !path.starts_with(&self.options.base) && crate::fs::is_pseudo_fs(path)
     }
 
     fn successors(&self, edge: &mut Edge) -> (Vec<FileId>, Vec<FileId>) {
-        // Kernel pseudo-filesystems are never part of a deployment or a build input; do
-        // not even resolve their links (`/proc/self`).
         if let Target::File(id) | Target::Dir(id) = &edge.to
             && self.pseudo_fs(&self.interner.path(*id))
         {
@@ -262,7 +236,6 @@ impl Shared {
                 for m in matches.iter_mut() {
                     *m = self.realize_into(*m, &mut links);
                 }
-                // A link and its target may both match.
                 let mut seen = HashSet::new();
                 matches.retain(|m| seen.insert(*m));
                 matches.clone()
@@ -270,8 +243,6 @@ impl Shared {
             Target::Dir(id) => {
                 *id = self.realize_into(*id, &mut links);
                 let dir = self.interner.path(*id);
-                // `.git` is not part of the tree: nothing below it is a dependency, and
-                // how many files it holds says nothing about the repository.
                 let (files, truncated) = if self.fs.is_repository_metadata(&dir) {
                     (Vec::new(), false)
                 } else {
@@ -287,15 +258,11 @@ impl Shared {
                             self.options.max_glob
                         ),
                     );
-                    // A data read (not a module load) of the directory reads contents below
-                    // it only: covered (see `Uncertainty::scope`).
                     let data = matches!(
                         edge.kind,
                         crate::RefKind::Asset | crate::RefKind::FsRead | crate::RefKind::FsReadDir
                     );
                     edge.uncertainty = Some(if data && edge.flags.contains(RefFlags::NAMES) {
-                        // Names only: the `**` membership the walk recorded covers every
-                        // path that can appear or disappear, and contents are not observed.
                         Uncertainty::new(
                             UncertaintyKind::PartialSpecifier,
                             edge.span,
@@ -324,23 +291,17 @@ impl Shared {
         (succ, links)
     }
 
-    /// [`Shared::realize`], appending the links crossed to `links`.
     fn realize_into(&self, file: FileId, links: &mut Vec<FileId>) -> FileId {
         let r = self.realize(file);
         links.extend_from_slice(&r.links);
         r.real
     }
 
-    /// The real path of `file` and the symlinks crossed to get there
-    /// (`readlink` only for entries `d_type` reports as links). Records
-    /// each link's target in [`Shared::symlinks`]. Cached per file.
     pub(crate) fn realize(&self, file: FileId) -> Arc<Realized> {
         if let Some(r) = self.real.get(&file) {
             return Arc::clone(&r);
         }
         let path = self.interner.path(file);
-        // Memoized per file, so recording here would depend on which file got here
-        // first.
         let rp = if self.fs.records() {
             crate::record::pause(|| self.link_resolver.resolve(&self.fs, &path))
         } else {

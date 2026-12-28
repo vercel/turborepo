@@ -1,30 +1,8 @@
-//! The `[lint]` table of the hints file (`TURBO_TRACE_DEBUG_HINTS`, for the
-//! tests; `turbo trace lint` takes its options from flags only).
-//!
-//! ```toml
-//! [lint]
-//! baseline = "lint-baseline.json"   # relative to the repository root
-//! tests = ["jest", "vitest"]                   # whose cost is reported; default: all
-//! exclude = ["**/__fixtures__/**"]             # globs over repo-relative paths
-//!
-//! [lint.rules]
-//! unconstrained-load = "error"                 # off | warn | error
-//! unconstrained-read = "off"
-//! ```
-//!
-//! The file is the one the hints are read from
-//! (`turborepo_trace_store::Hints`), which accepts and ignores this table. It
-//! is parsed here a second time, with a type that knows only `[lint]`: unknown
-//! keys inside the table are errors, everything outside it belongs to
-//! other readers.
-
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
-/// `[lint]` as written. Rule names and severities are checked by the caller,
-/// which knows the rules.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Config {
     /// The baseline file, relative to the repository root.
@@ -55,7 +33,6 @@ struct RawLint {
     rules: BTreeMap<String, String>,
 }
 
-/// Parses the text of a `turbotrace.toml`.
 pub(crate) fn parse(text: &str, source: &str) -> Result<Config> {
     let raw: RawRoot = toml::from_str(text).map_err(|e| anyhow!("{source}: {e}"))?;
     let source = source.to_owned();
@@ -74,15 +51,12 @@ pub(crate) fn parse(text: &str, source: &str) -> Result<Config> {
     })
 }
 
-/// The file `crate::graph::derived` reads the hints from: the one named by
-/// `TURBO_TRACE_DEBUG_HINTS` (the tests' configuration file), else none.
 fn path() -> Option<PathBuf> {
     turborepo_trace_core::debug::var_os("HINTS")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
 }
 
-/// The `[lint]` table of the hints file; the defaults when there is none.
 pub(crate) fn load() -> Result<Config> {
     let Some(p) = path() else {
         return Ok(Config::default());
@@ -125,13 +99,11 @@ unconstrained-load = "warn"
         assert_eq!(c.exclude, ["**/__fixtures__/**"]);
         assert_eq!(c.rules["unconstrained-load"], "warn");
 
-        // No table: the defaults.
         let c = parse("[[env]]\nname = \"X\"\nvalues = []\n", "t").unwrap();
         assert_eq!(
             (c.baseline, c.tests, c.exclude.len(), c.rules.len()),
             (None, None, 0, 0)
         );
-        // An unknown key in the table is an error that names the file.
         let e = parse("[lint]\nbaselin = \"x\"\n", "turbotrace.toml").unwrap_err();
         assert!(e.to_string().contains("turbotrace.toml") && e.to_string().contains("baselin"));
     }
