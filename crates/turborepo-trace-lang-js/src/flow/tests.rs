@@ -1,6 +1,3 @@
-//! Tests of the value-flow engine through the extractor: one per construct,
-//! plus the cases where a site must stay uncertain.
-
 use turborepo_trace_core::{Base, RefKind};
 
 use crate::{
@@ -13,8 +10,6 @@ const HEAD: &str = "import fs, { readFileSync, readdirSync, existsSync } from 'n
                     resolve, dirname } from 'node:path';\nimport { fileURLToPath, pathToFileURL } \
                     from 'node:url';\nimport os, { tmpdir } from 'node:os';\n";
 
-/// The dynamic references of `HEAD + body`, one per line: `<kind>
-/// <base>:<spec>` plus ` !<uncertainty kind>/<origin>`.
 pub(super) fn show_as(body: &str, dialect: Dialect, name: &str) -> String {
     let src = format!("{HEAD}{body}");
     let ex = scan_named(src.as_bytes(), dialect, ScanOptions::default(), Some(name));
@@ -26,9 +21,7 @@ pub(super) fn show_as(body: &str, dialect: Dialect, name: &str) -> String {
         let base = match r.base {
             Base::FileDir => "dir",
             Base::Cwd => "cwd",
-            // Next to a resolved module.
             Base::Language(crate::extract::evaluator::RESOLVED_BASE) => "mod",
-            // Module strings in registry position (another mechanism, with its own tests).
             _ => continue,
         };
         let mut line = format!("{} {base}:{}", r.kind.as_str(), r.spec);
@@ -44,7 +37,6 @@ pub(super) fn show(body: &str) -> String {
     show_as(body, Dialect::TS, "main.ts")
 }
 
-/// The detail of the first uncertain reference.
 fn detail(body: &str) -> String {
     let src = format!("{HEAD}{body}");
     let ex = scan_named(
@@ -87,8 +79,6 @@ fn pipeline_steps() {
     assert!(threaded.is_some(), "thread failed");
 }
 
-// ---- bindings ----
-
 #[test]
 fn a_long_literal_stays_uncertain() {
     let body = format!(
@@ -111,7 +101,6 @@ fn function_local_const() {
         ),
         "fs_read dir:fixtures/a.json"
     );
-    // Nested scopes and block scoping.
     assert_eq!(
         show(
             "export function a() {\n  const dir = join(__dirname, 'a');\n  if (x) { const dir = \
@@ -143,7 +132,6 @@ fn let_without_initializer_joins_every_assignment() {
         ),
         "fs_read dir:ci.json | local.json"
     );
-    // `var` hoisting and assignment in a closure.
     assert_eq!(
         show(
             "function init() { dir = join(__dirname, 'late'); }\nvar dir = join(__dirname, \
@@ -183,7 +171,6 @@ fn self_referential_assignment() {
             "let dir = join(__dirname, 'a');\ndir = path.resolve(dir, \
              'b');\nreadFileSync(join(dir, 'x'));\n"
         ),
-        // Flow-insensitive: before and after the reassignment (and again).
         "fs_read dir:a/x | a/b/x | a/b/b/x\nfs_read dir:<unknown> !computed_specifier/unknown"
     );
 }
@@ -198,7 +185,6 @@ fn destructuring() {
         ),
         "fs_read dir:fixtures/a.json\nfs_read dir:fixtures/b.json"
     );
-    // A default applies when the property may be missing.
     assert_eq!(
         show(
             "export function f(opts: { dir?: string }) {\n  const { dir = join(__dirname, 'd') } \
@@ -207,8 +193,6 @@ fn destructuring() {
         "fs_read_dir dir:d\nfs_read_dir dir:<unknown> !computed_specifier/param"
     );
 }
-
-// ---- objects and arrays ----
 
 #[test]
 fn object_lookup_with_unknown_key_reads_every_value() {
@@ -284,7 +268,6 @@ fn object_helpers() {
              readFileSync(join(__dirname, file));\nfor (const name of Object.keys(T)) \
              readFileSync(join(__dirname, name));\n"
         ),
-        // Keys and values of different entries are not correlated.
         "fs_read dir:a/a.sql | b/a.sql | a/b.sql | b/b.sql\nfs_read dir:a.sql | b.sql\nfs_read \
          dir:a | b"
     );
@@ -303,8 +286,6 @@ fn spread_and_array_join() {
     );
 }
 
-// ---- strings ----
-
 #[test]
 fn templates_concat_and_string_methods() {
     assert_eq!(
@@ -322,15 +303,12 @@ fn templates_concat_and_string_methods() {
         ),
         "fs_read dir:config.yaml\nfs_read dir:a"
     );
-    // An unknown transformation of a known path is unknown.
     assert_eq!(
         show("const p = join(__dirname, 'a.ts').replace(/\\.ts$/, '.js');\nreadFileSync(p);\n"),
         "fs_read dir:<unknown> !computed_specifier/unknown"
     );
 }
 
-/// A step is one eval, so the step budget does not bound the text one call
-/// builds: a replacement past the string cap leaves the value unknown.
 #[test]
 fn replacements_stay_within_the_string_cap() {
     let long = "b".repeat(5000);
@@ -340,7 +318,6 @@ fn replacements_stay_within_the_string_cap() {
         )),
         "fs_read dir:./* !partial_specifier/unknown"
     );
-    // 24 doublings are 16 MiB of text out of a 600 byte source line.
     assert_eq!(
         show(&format!(
             "const p = 'a'{};\nreadFileSync(p);\n",
@@ -368,13 +345,10 @@ fn urls() {
              MIGRATIONS);\nreadFileSync(one);\nreadFileSync(new URL('two.sql', \
              MIGRATIONS).pathname);\n"
         ),
-        // `new URL(<literal>, <file URL>)` is itself a read (nft's asset rule): the directory,
-        // and `one.sql` twice.
         "fs_read dir:../migrations\nfs_read dir:../migrations/* \
          !partial_specifier/unknown\nfs_read dir:../migrations/one.sql\nfs_read \
          dir:../migrations/one.sql\nfs_read dir:../migrations/two.sql"
     );
-    // A base URL without a trailing slash names a file: its directory is the base.
     assert_eq!(
         show(
             "const here = new URL('./data/index.json', import.meta.url);\nreadFileSync(new \
@@ -383,8 +357,6 @@ fn urls() {
         "fs_read dir:data/index.json\nfs_read dir:data/other.json"
     );
 }
-
-// ---- functions ----
 
 #[test]
 fn local_function_results() {
@@ -397,7 +369,6 @@ fn local_function_results() {
         ),
         "fs_read dir:__fixtures__/a.json\nfs_read dir:__fixtures__/b.json"
     );
-    // Several returns, async, object methods.
     assert_eq!(
         show(
             "async function pick(kind: string) {\n  if (kind === 'a') return join(__dirname, \
@@ -411,8 +382,6 @@ fn local_function_results() {
 
 #[test]
 fn calls_are_evaluated_per_call_site() {
-    // The exported helper may be called from elsewhere, but this call is fully
-    // known.
     assert_eq!(
         show(
             "export function fixture(name: string) { return join(__dirname, 'fx', name); \
@@ -449,7 +418,6 @@ fn parameters_of_functions_only_called_in_the_file() {
         ),
         "fs_read dir:d/a.json"
     );
-    // Destructured parameters and parameters flowing through two functions.
     assert_eq!(
         show(
             "function inner({ file }: { file: string }) { return readFileSync(file); }\nfunction \
@@ -473,7 +441,6 @@ fn parameters_of_escaping_functions_keep_a_param_record() {
         detail("export function parse(p: string) { return readFileSync(p); }\n"),
         "p; parameter parse#0"
     );
-    // Used as a value.
     assert_eq!(
         show(
             "function parse(p: string) { return readFileSync(p); \
@@ -481,7 +448,6 @@ fn parameters_of_escaping_functions_keep_a_param_record() {
         ),
         "fs_read dir:a.json\nfs_read dir:<unknown> !computed_specifier/param"
     );
-    // A parameter below a known directory is a pattern, not an uncertainty.
     assert_eq!(
         show(
             "export function parse(name: string) { return readFileSync(join(__dirname, 'fx', \
@@ -489,7 +455,6 @@ fn parameters_of_escaping_functions_keep_a_param_record() {
         ),
         "fs_read dir:fx/* !partial_specifier/unknown"
     );
-    // Closures returned from a function, methods, callbacks of unknown functions.
     assert_eq!(
         show(
             "export function reader(dir: string) { return (name: string) => \
@@ -503,7 +468,6 @@ fn parameters_of_escaping_functions_keep_a_param_record() {
 
 #[test]
 fn shadowing_a_top_level_constant() {
-    // The token evaluator would take the top-level `dir`.
     assert_eq!(
         show(
             "const dir = join(__dirname, 'a');\nexport function f(dir: string) { return \
@@ -527,8 +491,6 @@ fn test_tables() {
     );
 }
 
-// ---- origins ----
-
 #[test]
 fn environment() {
     assert_eq!(
@@ -542,7 +504,6 @@ fn environment() {
         detail("const p = process.env.DATA_FILE;\nreadFileSync(p);\n"),
         "p; env DATA_FILE"
     );
-    // A known default stays a reference; the environment part is recorded.
     assert_eq!(
         show(
             "const dir = process.env.SCRATCH_DIR || path.resolve(process.cwd(), \
@@ -552,7 +513,6 @@ fn environment() {
         "fs_read_dir cwd:.tmp !cwd_dependent/cwd\nfs_read_dir dir:<unknown> \
          !env_dependent/env\nfs_read dir:config/a.json\nfs_read dir:<unknown> !env_dependent/env"
     );
-    // Below a known directory the variable only selects a file: a pattern.
     assert_eq!(
         show("readFileSync(join(__dirname, 'config', process.env.NODE_ENV + '.json'));\n"),
         "fs_read dir:config/*.json !partial_specifier/unknown"
@@ -570,7 +530,6 @@ fn temporary_directories_are_outside_the_repository() {
         ),
         ""
     );
-    // `mkdtemp` next to the file stays inside the repository.
     assert_eq!(
         show("const d = fs.mkdtempSync(join(__dirname, 'tmp-'));\nreadFileSync(join(d, 'a'));\n"),
         "fs_read dir:tmp-*/a !partial_specifier/unknown"
@@ -611,8 +570,6 @@ fn argv_imports_calls_and_data() {
 
 #[test]
 fn a_join_of_origins_is_not_ignorable() {
-    // A parameter joined with runtime data: only the parameter alternative is
-    // `param`.
     assert_eq!(
         show(
             "export function f(p: string) {\n  const cfg = JSON.parse(readFileSync(p, 'utf8'));\n  \
@@ -637,7 +594,6 @@ fn directory_listings() {
          !partial_specifier/unknown\nfs_read_dir dir:migrations\nfs_read dir:migrations/* \
          !partial_specifier/unknown"
     );
-    // A listing of a parameter's directory is the parameter's business.
     assert_eq!(
         show(
             "export async function all(dir: string) {\n  for (const f of await readdir(dir)) \
@@ -647,8 +603,6 @@ fn directory_listings() {
          !computed_specifier/param"
     );
 }
-
-// ---- classes ----
 
 #[test]
 fn class_fields() {
@@ -667,7 +621,6 @@ fn class_fields() {
         ),
         "fs_read_dir dir:<unknown> !computed_specifier/param"
     );
-    // A public field can be written by anyone.
     assert_eq!(
         show(
             "export class Open {\n  dir = join(__dirname, 'd');\n  list() { return \
@@ -677,9 +630,6 @@ fn class_fields() {
     );
 }
 
-// ---- mutable state ----
-
-// rustfmt's `format_strings` would change this item's string literals.
 #[rustfmt::skip]
 #[test]
 fn containers_passed_to_unknown_code_are_not_trusted() {
@@ -697,7 +647,6 @@ fn containers_passed_to_unknown_code_are_not_trusted() {
         ),
         "fs_read dir:d/a.json\nfs_read dir:<unknown> !computed_specifier/unknown"
     );
-    // Frozen exports and containers that are only read are fine.
     assert_eq!(
         show(
             "export const cfg = { dir: join(__dirname, 'd') } as const;\n\
@@ -718,7 +667,6 @@ fn property_writes_are_part_of_the_value() {
         ),
         "fs_read_dir dir:d | e\nfs_read_dir dir:o"
     );
-    // A write through an alias is seen by reads of that property anywhere.
     assert_eq!(
         show(
             "const cfg = { inner: { dir: join(__dirname, 'd') } };\nconst i = cfg.inner;\ni.dir = \
@@ -772,11 +720,8 @@ fn eval_keeps_the_token_results() {
     );
 }
 
-/// Values the engine must not mistake for "never a path" (each would lose the
-/// record of a site that can name a file).
 #[test]
 fn derived_values_are_not_void() {
-    // Regex matches are strings derived from the text.
     assert_eq!(
         show(
             "const text = readFileSync(join(__dirname, 'a.txt'), 'utf8');\nfor (const m of \
@@ -785,7 +730,6 @@ fn derived_values_are_not_void() {
         ),
         "fs_read dir:a.txt\nfs_read dir:d/* !partial_specifier/unknown"
     );
-    // A URL against a base that is not a file URL is unknown, not "another scheme".
     assert_eq!(
         show(
             "const root = new URL('.', somewhere.href);\nawait import(new URL('lib/x.js', \
@@ -793,7 +737,6 @@ fn derived_values_are_not_void() {
         ),
         "dynamic_import dir:<unknown> !computed_specifier/unknown"
     );
-    // `then` returns what its callback returns.
     assert_eq!(
         show(
             "export async function f() {\n  const first = await readdir(join(__dirname, \
@@ -802,13 +745,10 @@ fn derived_values_are_not_void() {
         ),
         "fs_read_dir dir:d\nfs_read dir:e/* !partial_specifier/unknown"
     );
-    // A method of an unknown object named like a string predicate can return
-    // anything.
     assert_eq!(
         show("export function g(repo: any) { return readFileSync(repo.search('x')); }\n"),
         "fs_read dir:<unknown> !computed_specifier/param"
     );
-    // A character of a string, a chained `Set.add`, an injected class field.
     assert_eq!(
         show(
             "const names = 'ab';\nreadFileSync(join(__dirname, 'c', names[0]));\nconst s = new \
@@ -820,8 +760,6 @@ fn derived_values_are_not_void() {
          !computed_specifier/unknown"
     );
 }
-
-// ---- module loads ----
 
 #[test]
 fn module_loads() {
@@ -858,9 +796,6 @@ fn registries_with_many_values_stay_exact() {
     assert_eq!(out.matches(" | ").count(), 19, "{out}");
 }
 
-/// A `Set` filled from a local function's result and from lookups in a constant
-/// table, then iterated for `require`: every table value and the cwd-relative
-/// path.
 #[test]
 fn route_registry_built_into_a_set() {
     let mut body = String::from("const ROUTES = {\n");
@@ -882,9 +817,6 @@ fn route_registry_built_into_a_set() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3, "{out}");
     assert_eq!(lines[0], "fs_read cwd:src/routes.ts !cwd_dependent/cwd");
-    // The cwd-relative path keeps its base and a literal specifier (the per-test
-    // working directory layer resolves it); the 18 table values stay exact
-    // alternatives.
     assert_eq!(lines[1], "require cwd:./src/routes !cwd_dependent/cwd");
     assert!(
         lines[2]
@@ -895,16 +827,12 @@ fn route_registry_built_into_a_set() {
     assert!(!lines[2].contains('!'), "{out}");
 }
 
-// ---- bounds ----
-
 #[test]
 fn unparseable_files_keep_the_token_results() {
-    // The token result stays, with an open record: nothing checked the name `d`.
     assert_eq!(
         show("const d = join(__dirname, 'x');\nreadFileSync(join(d, 'a'));\nfunction {\n"),
         "fs_read dir:x/a !computed_specifier/unknown"
     );
-    // A literal needs no check.
     assert_eq!(
         show("readFileSync('/etc/hosts');\nrequire('./x');\nfunction {\n"),
         "fs_read dir:/etc/hosts\nrequire dir:./x"
@@ -952,13 +880,8 @@ fn many_sites_stay_linear() {
     assert!(start.elapsed().as_secs() < 20);
 }
 
-// ---- next to a resolved module, and resolved from another place ----
-
 const MODULE: &str = "import { createRequire } from 'node:module';\n";
 
-/// A file next to a module that `import.meta.resolve` / `require.resolve`
-/// finds: the URL and path functions keep the module, through bindings and
-/// local functions.
 #[test]
 fn next_to_a_resolved_module() {
     assert_eq!(
@@ -984,8 +907,6 @@ fn next_to_a_resolved_module() {
          mod:require.resolve('eve/package.json')/../README.md\nrequire dir:eve\ndynamic_import \
          mod:require.resolve('eve')/../y.js"
     );
-    // A parameter of an exported function: a pattern below the directory, and the
-    // record of a partial specifier.
     assert_eq!(
         show(
             "const root = new URL('dist/', \
@@ -995,16 +916,12 @@ fn next_to_a_resolved_module() {
         "require dir:eve/package.json\ndynamic_import \
          mod:require.resolve('eve/package.json')/../dist/* !partial_specifier/unknown"
     );
-    // Text appended without a `/` is not a path below the module.
     assert_eq!(
         show("await import(dirname(require.resolve('eve')) + '-other/x.js');\n"),
         "dynamic_import dir:<unknown> !computed_specifier/unknown\nrequire dir:eve"
     );
 }
 
-/// `createRequire(x)` as a value: bindings, containers and local functions decide where
-/// the calls resolve from; what cannot be evaluated is unknown, never the file.
-// rustfmt's `format_strings` would change this item's string literals.
 #[rustfmt::skip]
 #[test]
 fn create_require_is_a_value() {
@@ -1019,7 +936,6 @@ fn create_require_is_a_value() {
          require mod:require.resolve('dep', from '../other')\n\
          require mod:require.resolve('dep/sub', from '../other')"
     );
-    // A URL object, a `file:` string and a directory with its `/`.
     assert_eq!(
         m(
             "createRequire(new URL('../other/a.js', import.meta.url))('./x.js');\n\
@@ -1030,14 +946,12 @@ fn create_require_is_a_value() {
         "require dir:../other/x.js\nrequire dir:../other/y.js\nrequire dir:../other/z.js\n\
          require dir:../other/w.js"
     );
-    // The file itself, however it is written.
     assert_eq!(
         m("let req = createRequire(fileURLToPath(import.meta.url));\n\
            req('./a.js');\n\
            createRequire(join(__dirname, 'package.json'))('dep');\n"),
         "require dir:./a.js\nrequire dir:dep"
     );
-    // Nested: a `require` for a module found through another one.
     assert_eq!(
         m(
             "const eve = createRequire(import.meta.url).resolve('eve/package.json');\n\
@@ -1049,7 +963,6 @@ fn create_require_is_a_value() {
          require mod:require.resolve('dep', from require.resolve('eve/package.json')/'..')/../lib/x.js\n\
          require mod:require.resolve('leaf', from require.resolve('dep', from require.resolve('eve/package.json')/'..')/'..')"
     );
-    // Not evaluated: a parameter, the working directory, a pattern, a function's result.
     for anchor in [
         "dir",
         "process.cwd() + '/'",
@@ -1064,7 +977,6 @@ fn create_require_is_a_value() {
             "{anchor}: {out}"
         );
     }
-    // A `require` function passed along is the one that was passed.
     assert_eq!(
         m(
             "const other = createRequire(join(__dirname, '../other/a.js'));\n\
@@ -1075,8 +987,6 @@ fn create_require_is_a_value() {
     );
 }
 
-/// `require.resolve(request, options)` in the engine: the entries of `paths`,
-/// through bindings; anything else in their place is unknown.
 #[test]
 fn resolve_options() {
     assert_eq!(
@@ -1091,18 +1001,11 @@ fn resolve_options() {
          require.resolve('dep', from require.resolve('eve')/'..')\nrequire dir:<unknown> \
          !computed_specifier/call"
     );
-    // (The record of the `resolve` call itself has no origin that another file's
-    // value could answer: the load is asked of its callee. The `require` of its
-    // result is a value like any other.)
-    // (An object held in a binding and handed to a call is not trusted to stay as
-    // it was written: the entries are found, and a record stays. Written in
-    // place it is exact.)
     assert_eq!(
         show("require(require.resolve('dep', { paths: [join(__dirname, '../other')] }));\n"),
         "require mod:require.resolve('dep', from '../other')\nrequire mod:require.resolve('dep', \
          from '../other')"
     );
-    // The options are written elsewhere too: unknown as well.
     let out = show(
         "const options = { paths: [join(__dirname, '../other')] };\nexport function set(p: \
          string[]) { options.paths = p; }\nrequire.resolve('dep', options);\n",
@@ -1111,8 +1014,6 @@ fn resolve_options() {
         out.contains("require dir:<unknown> !computed_specifier/"),
         "{out}"
     );
-    // An entry that is a file searches from its directory (the resolver decides);
-    // an array with unknown elements is unknown.
     assert_eq!(
         show(
             "require.resolve('dep', { paths: [require.resolve('eve/package.json')] });\nexport \
@@ -1123,12 +1024,6 @@ fn resolve_options() {
     );
 }
 
-/// A load asked of a `require` function made for a place the engine cannot
-/// evaluate keeps its record, and the record names no origin that a binder
-/// could answer (`param`, `call`, `imported`), whatever makes the place
-/// unknown: the facts make such a site no sink, and a file whose only records
-/// are of this kind is no binding site. No environment template stands for it
-/// either: none of these has an alternative that could be evaluated.
 #[test]
 fn a_load_from_an_unknown_place_names_no_origin() {
     let unknown = "require dir:<unknown> !computed_specifier/unknown";
@@ -1168,16 +1063,12 @@ fn a_load_from_an_unknown_place_names_no_origin() {
             "{what}: no template"
         );
     }
-    // The file's own `require` with a value from elsewhere is a value like any
-    // other.
     assert_eq!(
         show("export function load(name: string) { return require(name); }\n"),
         "require dir:<unknown> !computed_specifier/param"
     );
 }
 
-/// The references of `MODULE + body` ([`show`]) and its environment templates,
-/// one per line: `use <origin of the record>/<where the load searches from>`.
 fn loads(body: &str) -> String {
     use turborepo_trace_core::env::EnvFact;
     let src = format!("{MODULE}{body}");
@@ -1207,24 +1098,17 @@ fn loads(body: &str) -> String {
     out.join("\n")
 }
 
-/// A load asked of a `require` function whose request comes from the
-/// environment keeps its template, and the template says where the function
-/// searches from: only a relative value depends on that, and the environment
-/// layer resolves it from there (or not at all, where the place is not known).
 #[test]
 fn a_load_from_the_environment_says_where_it_searches() {
     let open = "require dir:<unknown> !env_dependent/env";
-    // A name that can be bound again: asked of its callee, which is the file's own.
     assert_eq!(
         loads("let req = createRequire(import.meta.url);\nreq(process.env.PLUGIN);\n"),
         format!("{open}\nuse env/File")
     );
-    // A computed place in the file's directory.
     assert_eq!(
         loads("const req = createRequire(join(__dirname, 'noop.js'));\nreq(process.env.PLUGIN);\n"),
         format!("{open}\nuse env/File")
     );
-    // A known place in another directory.
     assert_eq!(
         loads(
             "const req = createRequire(join(__dirname, '..', 'other', \
@@ -1232,7 +1116,6 @@ fn a_load_from_the_environment_says_where_it_searches() {
         ),
         format!("{open}\nuse env/Dir(\"../other\")")
     );
-    // A place that is not known: the variable is still what is asked for.
     assert_eq!(
         loads(
             "const req = createRequire(join(process.cwd(), \
@@ -1240,8 +1123,6 @@ fn a_load_from_the_environment_says_where_it_searches() {
         ),
         format!("{open}\nuse env/Unknown")
     );
-    // Next to another request, which the unknown place leaves unknown: two records,
-    // and the template stands for the one of the variable.
     assert_eq!(
         loads(
             "const req = createRequire(join(process.cwd(), 'noop.js'));\nreq(process.env.PLUGIN \
@@ -1249,8 +1130,6 @@ fn a_load_from_the_environment_says_where_it_searches() {
         ),
         format!("require dir:<unknown> !computed_specifier/unknown\n{open}\nuse env/Unknown")
     );
-    // A path resolved where it is asked is the same for every `require` function:
-    // its template is anchored at the working directory, whatever the place.
     assert_eq!(
         loads(
             "const req = createRequire(join(process.cwd(), \
@@ -1260,13 +1139,6 @@ fn a_load_from_the_environment_says_where_it_searches() {
     );
 }
 
-/// The request is the result of an imported function (which may be an
-/// environment helper). Asked of the file's own `require` function it has a
-/// template; the record names no origin a binder could answer, and the template
-/// says the origin its record ends with. Where another alternative of the load
-/// has a record of the same kind at the same place, the template says that its
-/// record is shared: resolving it must not close the other. From a place that
-/// is not known the call has no template.
 #[test]
 fn a_load_of_what_an_imported_function_returns() {
     let own = "import { pluginPath } from './env';\nconst req = createRequire(join(__dirname, \

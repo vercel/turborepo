@@ -1,5 +1,3 @@
-//! Tests of the environment facts ([`super::env`]).
-
 use turborepo_trace_core::{
     Origin,
     env::{EnvAlt, EnvBase, EnvFact, EnvName, EnvPart, EnvTerm, EnvValue},
@@ -68,8 +66,6 @@ fn var(name: &str) -> EnvPart {
     EnvPart::Var(EnvName::Name(name.to_owned()))
 }
 
-/// `readFile(envOr(NAME, DEFAULT))` with a helper imported from a workspace
-/// package.
 #[test]
 fn use_through_an_imported_helper() {
     let fs = facts(
@@ -92,8 +88,6 @@ fn use_through_an_imported_helper() {
     assert_eq!(c.args[1].value, [lit("/etc/ssl/acme/client.pem")]);
 }
 
-/// The helper call bound to a constant first, and a helper with a callback
-/// fallback.
 #[test]
 fn use_through_a_const_and_a_callback() {
     let fs = facts(
@@ -113,7 +107,6 @@ fn use_through_a_const_and_a_callback() {
     assert_eq!(cb.args[1].returns, Some(vec![lit("/etc/b")]));
 }
 
-/// `process.env.X` through a const and a guard.
 #[test]
 fn use_of_a_variable_through_a_const_and_a_guard() {
     let fs = facts(
@@ -131,7 +124,6 @@ fn use_of_a_variable_through_a_const_and_a_guard() {
     );
 }
 
-/// A variable as the head of a path, a fallback, and a derived value.
 #[test]
 fn use_templates() {
     let fs = facts(
@@ -151,9 +143,7 @@ fn use_templates() {
             vec![var("DATA_DIR"), EnvPart::Lit("/seed/a.json".into())]
         )]
     );
-    // The fallback is an ordinary reference of the site; the fact has the variable.
     assert_eq!(us[1].2.alts, [term(EnvBase::Str, vec![var("CONFIG_FILE")])]);
-    // A value derived from a variable is not the variable.
     assert!(matches!(us[2].2.alts.as_slice(), [EnvAlt::Unknown(_)]));
     assert_eq!(
         us[3].2.alts,
@@ -161,8 +151,6 @@ fn use_templates() {
     );
 }
 
-/// Assignments: `process.env.X = v`, restore from a saved value, a test
-/// server's environment object, `stubEnv`, a spawn `env`, a shell command line.
 #[test]
 fn assignments() {
     let fs = facts(
@@ -190,7 +178,6 @@ fn assignments() {
         find("PRICES_FIXTURE"),
         [
             &vec![lit("/tmp/prices-fixture.json")],
-            // Restoring the saved value: the variable itself.
             &vec![term(EnvBase::Str, vec![var("PRICES_FIXTURE")])],
         ],
         "{got:?}"
@@ -222,14 +209,10 @@ fn assignments() {
         [alts] if matches!(alts.as_slice(), [EnvAlt::Unknown(_)])
     ));
     assert_eq!(find("SHELL_FILE"), [&vec![lit("./conf/c.json")]]);
-    // Never a path: not recorded.
     assert!(find("NOT_A_PATH").is_empty());
-    // The line of the first assignment.
     assert_eq!(got.iter().find(|g| g.0 == "PRICES_FIXTURE").unwrap().1, 6);
 }
 
-/// Assertions and test names are not assignments; a temporary path is outside
-/// the repository.
 #[test]
 fn not_assignments() {
     let fs = facts(
@@ -243,9 +226,6 @@ fn not_assignments() {
     assert_eq!(sets(&fs), [], "{fs:?}");
 }
 
-/// The helper family: a variable named by a parameter, with a fallback
-/// parameter, a fallback callback, a rest parameter, and a function that
-/// delegates.
 #[test]
 fn helpers() {
     let fs = facts(
@@ -285,13 +265,10 @@ fn helpers() {
     for i in 0..4 {
         assert!(or.contains(&arg_var(i)), "{or:?}");
     }
-    // Not a string, and a derived value: no helper.
     assert_eq!(helper(&fs, "inTests"), None);
     assert_eq!(helper(&fs, "upper"), None);
 }
 
-/// Files without references still give their assignments; files without
-/// candidates are not parsed.
 #[test]
 fn files_without_references() {
     let fs = facts(
@@ -305,8 +282,6 @@ fn files_without_references() {
             .collect::<Vec<_>>(),
         [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
     );
-    // Constants, typed declarations, case labels, import lists, string values and
-    // comments are not assignments of a variable.
     assert!(!super::env::may_have_facts(
         b"import { AAA, BBB } from './c';\nconst MAX_SIZE = 3;\nconst X_Y: number = 1;\n\
           export const a = MAX_SIZE + 1;\nfoo(a == B_C, MAX_SIZE);\n\
@@ -342,8 +317,6 @@ fn files_without_references() {
     }
 }
 
-/// A quote inside a regex literal is not a string delimiter: the prefilter has
-/// to find an object key, or a string argument, later on the same line.
 #[test]
 fn regex_literal_quotes_do_not_hide_environment_facts() {
     let src = "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };\n";
@@ -369,8 +342,6 @@ fn regex_literal_quotes_do_not_hide_environment_facts() {
     );
 }
 
-/// A contextual keyword (`of`) followed by division can be lexed as a regex
-/// through the next `/`; the prefilter must not hide an object key between.
 #[test]
 fn division_after_contextual_keyword_does_not_hide_environment_facts() {
     let src = "const of = 8, cfg = { half: of / 2, DATA_FILE: 'data.json', quarter: of / 4 };\n";
@@ -384,8 +355,6 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
         [("DATA_FILE".to_owned(), vec![lit("data.json")])]
     );
 
-    // The apparent regex can end at a slash inside a string, leaving the key
-    // inside a mis-lexed string token after the regex.
     let src = "const of = 8, cfg = { half: of / 2, y: 'a/b', DATA_FILE: 'data.json', quarter: of \
                / 4 };\n";
     assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
@@ -398,9 +367,6 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
         [("DATA_FILE".to_owned(), vec![lit("data.json")])]
     );
 
-    // Division after a function-expression body can also be mis-lexed as a
-    // regex, with the closing quote of `a/b` starting a string that swallows
-    // the key.
     let src = "const n = function() {} / 2, y = 'a/b', cfg = { DATA_FILE: 'data.json' };\n";
     assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
     let fs = facts("function-division.js", src);
@@ -412,8 +378,6 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
         [("DATA_FILE".to_owned(), vec![lit("data.json")])]
     );
 
-    // TypeScript generic type arguments end in `>`, which the lexer also
-    // treats as a regex-allowing predecessor.
     let src = "type box<T> = number; const n = 8 as box<number> / 2, y = \"a/b\", cfg = { \
                DATA_FILE: \"data.json\" };\n";
     assert!(super::env::may_have_facts(src.as_bytes(), Dialect::TS));
@@ -427,7 +391,6 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
     );
 }
 
-/// Facts are off without the scan option, and for declaration files.
 #[test]
 fn facts_are_opt_in() {
     let ex = scan_named(
@@ -439,9 +402,6 @@ fn facts_are_opt_in() {
     assert!(ex.facts.is_empty());
 }
 
-/// A chain of top-level functions that ends in a computed environment read.
-/// Discovery follows the calls up the chain; following one link per round over
-/// every body is cubic in the number of functions.
 #[test]
 fn a_delegation_chain_is_not_rescanned() {
     let n = 1500;
@@ -462,9 +422,6 @@ fn a_delegation_chain_is_not_rescanned() {
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }
 
-/// The call chain is followed across more than one function, and a function
-/// past the file's discovery budget is still a candidate, so the helper at the
-/// head of the chain is found.
 #[test]
 fn helper_discovery_follows_calls_through_the_budget() {
     let short = "function inner(k: string): string { return process.env[k]; }\nfunction mid(k: \
@@ -498,9 +455,6 @@ fn helper_discovery_follows_calls_through_the_budget() {
     );
 }
 
-/// Thousands of declarations of one name cost discovery no more than the same
-/// file with every declaration named apart: each is one caller of the name,
-/// not an edge to every declaration that has it.
 #[test]
 fn same_named_functions_do_not_multiply_edges() {
     let file = |same: bool| {
@@ -535,7 +489,6 @@ fn same_named_functions_do_not_multiply_edges() {
     );
 }
 
-/// A delegating function with a non-ASCII name is followed like any other.
 #[test]
 fn helper_discovery_follows_a_unicode_name() {
     let fs = facts(
@@ -552,8 +505,6 @@ fn helper_discovery_follows_a_unicode_name() {
     );
 }
 
-/// JavaScript identifiers may continue with combining marks and joiners; the
-/// backward callee scan has to keep all of them.
 #[test]
 fn helper_discovery_follows_unicode_marks_and_joiners() {
     for callee in ["read\u{0301}", "read\u{200c}", "read\u{200d}"] {
@@ -573,8 +524,6 @@ fn helper_discovery_follows_unicode_marks_and_joiners() {
     }
 }
 
-/// Repeated candidate variable names in one call are evaluated once rather than
-/// per argument pair.
 #[test]
 fn call_with_many_repeated_names_stays_linear() {
     let mut src = String::from("set(");
@@ -597,8 +546,6 @@ fn call_with_many_repeated_names_stays_linear() {
     );
 }
 
-/// Distinct candidate variable names past `MAX_ALTS` stop evaluating once every
-/// name must overflow, instead of building quadratic argument combinations.
 #[test]
 fn call_with_many_distinct_names_stays_linear() {
     let mut src = String::from("set(");
@@ -622,8 +569,6 @@ fn call_with_many_distinct_names_stays_linear() {
     );
 }
 
-/// Call-argument collection preserves exact alternatives for single, repeated,
-/// and multiple candidate names, including the `MAX_ALTS` boundary.
 #[test]
 fn call_argument_semantics() {
     let fs = facts(
@@ -672,9 +617,6 @@ fn call_argument_semantics() {
     ));
 }
 
-/// Exhausting the collector's per-file evaluation budget emits a conservative
-/// unknown rather than evaluating tens of thousands of arguments or dropping
-/// the variable.
 #[test]
 fn collector_budget_emits_conservative_unknown() {
     let mut src = String::from("set('BUDGET_VAR'");
@@ -699,9 +641,6 @@ fn collector_budget_emits_conservative_unknown() {
     );
 }
 
-/// Upper-case expression statements on one line: every candidate asks which
-/// byte precedes it, and the prefilter answers every query in one forward pass
-/// instead of rescanning the text before each one.
 #[test]
 fn single_line_of_candidates_is_prefiltered_once() {
     let mut src = String::new();
@@ -715,15 +654,12 @@ fn single_line_of_candidates_is_prefiltered_once() {
     assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
 }
 
-/// A file past the flow pass's size bound is not scanned: the prefilter reports
-/// a possible fact and the bounded pass decides.
 #[test]
 fn file_past_the_flow_size_bound_is_not_scanned() {
     let src = vec![b' '; super::MAX_BYTES + 1];
     assert!(super::env::may_have_facts(&src, Dialect::JS));
 }
 
-/// A file of candidates on one line still gives the assignment at its end.
 #[test]
 fn assignment_after_a_line_of_candidates() {
     let mut src = String::new();

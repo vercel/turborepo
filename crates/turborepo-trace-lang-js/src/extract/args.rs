@@ -25,7 +25,6 @@ use crate::lexer::Token;
 /// computed with their text truncated.
 pub const MAX_ARG_TOKENS: usize = 256;
 
-/// Maximum number of source bytes recorded in a computed-specifier uncertainty.
 const MAX_DETAIL: usize = 200;
 
 /// The value of an argument.
@@ -98,7 +97,6 @@ pub fn evaluate<'s>(src: &'s [u8], toks: &[Token], truncated: bool) -> Evaluated
         && let [t] = toks
         && let Some(lit) = literal(src, t)
     {
-        // Keep plain literals borrowed.
         return match lit {
             Ok(s) => Evaluated {
                 spec: Specifier::Literal(s),
@@ -145,7 +143,6 @@ pub fn evaluate<'s>(src: &'s [u8], toks: &[Token], truncated: bool) -> Evaluated
     }
 }
 
-/// The largest `n <= max` that does not split a UTF-8 sequence in `s`.
 fn floor_boundary(s: &[u8], max: usize) -> usize {
     if s.len() <= max {
         return s.len();

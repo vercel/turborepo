@@ -1,45 +1,21 @@
-//! node-pre-gyp's `binary` configuration
-//! (`@mapbox/node-pre-gyp/lib/util/versioning.js`): `binary.module_path` is a
-//! template such as `./lib/binding/{configuration}/
-//! {node_abi}-{platform}-{arch}` or `./lib/binding/napi-v{napi_build_version}`,
-//! and the addon is `<module_path>/<module_name>.node`.
-//!
-//! Placeholders that depend on the target platform are expanded for
-//! [`Platform`]. Ones that depend on the Node runtime (`node_abi`, several
-//! `napi_versions`) become `*` and are reported, so the caller can attach a
-//! partial-specifier uncertainty.
-
 use serde_json::Value;
 
 use super::Platform;
 
-/// Longest template expansion this module builds. Each placeholder copies a
-/// whole manifest field, so a compact `package.json` that repeats a large one
-/// would otherwise expand into an arbitrarily large string. Real addon paths
-/// come nowhere near this: Linux `PATH_MAX` is 4096 bytes for a whole path.
 pub(crate) const MAX_PATTERN_BYTES: usize = 4096;
 
-/// The addon location derived from a `binary` config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModulePattern {
-    /// Path relative to the package root, with `*` for unknown parts.
     pub pattern: String,
-    /// Placeholders that could not be expanded.
     pub unknown: Vec<String>,
 }
 
-/// Why a `binary` config has no addon path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoPattern {
-    /// No `binary.module_name` or `binary.module_path` string.
     Missing,
-    /// The expanded path would exceed [`MAX_PATTERN_BYTES`].
     TooLarge,
 }
 
-/// Expands the `binary` config of package.json `pj` for `platform`.
-/// [`NoPattern`] if there is no usable `binary.module_name`/
-/// `binary.module_path`, or if expanding it would exceed [`MAX_PATTERN_BYTES`].
 pub(crate) fn module_pattern(pj: &Value, platform: &Platform) -> Result<ModulePattern, NoPattern> {
     let binary = pj.get("binary").ok_or(NoPattern::Missing)?;
     let module_name = binary
@@ -128,8 +104,6 @@ pub(crate) fn module_pattern(pj: &Value, platform: &Platform) -> Result<ModulePa
     Ok(ModulePattern { pattern, unknown })
 }
 
-/// Appends `s` to `out`, or `None` once the result would exceed
-/// [`MAX_PATTERN_BYTES`].
 fn push_bounded(out: &mut String, s: &str) -> Option<()> {
     if out.len().checked_add(s.len())? > MAX_PATTERN_BYTES {
         return None;
@@ -184,8 +158,6 @@ mod tests {
 
     #[test]
     fn repeated_placeholder_does_not_expand_past_the_budget() {
-        // One 4 KiB field copied 4096 times is 16 MiB of output from a compact
-        // manifest; the expansion stops at the budget instead of building it.
         let pj = serde_json::json!({
             "name": "x".repeat(MAX_PATTERN_BYTES),
             "binary": {
