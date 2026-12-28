@@ -4,7 +4,7 @@
 //! lockfile parsing inside the YAML scanner, and its serde layer adds
 //! buffering overhead for the `#[serde(flatten)]`/`#[serde(untagged)]`
 //! shapes in [`PnpmLockfile`]. This module builds the same structs from
-//! `saphyr-parser` events, which scan roughly twice as fast.
+//! scanner events, which scan roughly twice as fast as serde.
 //!
 //! Correctness strategy: this parser is deliberately conservative. Anything
 //! outside the regular, machine-generated subset of YAML that pnpm emits —
@@ -16,7 +16,6 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
 use serde_yaml_ng::{Mapping, Number, Value};
 
 #[path = "data_scanner.rs"]
@@ -28,6 +27,27 @@ use super::{
     Snapshots,
 };
 use crate::pnpm::LockfileVersion;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
+}
+
+pub(super) enum Event<'a> {
+    Scalar(Cow<'a, str>, ScalarStyle, usize, Option<()>),
+    SequenceStart(usize, Option<()>),
+    SequenceEnd,
+    MappingStart(usize, Option<()>),
+    MappingEnd,
+    StreamStart,
+    StreamEnd,
+    DocumentStart,
+    DocumentEnd,
+}
 
 /// Marker for "this input is outside the supported fast-path subset".
 /// Callers fall back to the serde parser; this is not an error condition.
@@ -53,12 +73,11 @@ impl Unsupported {
 
 type FResult<T> = Result<T, Unsupported>;
 
-/// Attempt to parse a pnpm lockfile from YAML using the fast paths.
-/// Tier 1 is a structural line scanner specialized to the pnpm subset;
-/// tier 2 replays the input through the general saphyr event parser.
-/// Returns `None` when the input uses YAML constructs outside the
-/// supported subset (or is malformed); the caller must then use the serde
-/// path, which either parses it or reports a proper error.
+/// Attempt to parse a pnpm lockfile from YAML using the fast path.
+/// The structural line scanner is specialized to the pnpm subset and returns
+/// `None` when the input uses YAML constructs outside the supported subset
+/// (or is malformed); the caller then uses the serde path, which either parses
+/// it or reports a proper error.
 pub(super) fn parse(bytes: &[u8]) -> Option<PnpmLockfile> {
     let text = std::str::from_utf8(bytes).ok()?;
     // pnpm's environment lockfile precedes the main lockfile in a separate
@@ -82,7 +101,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<PnpmLockfile> {
         lockfile.leading_documents.push(leading);
         return Some(lockfile);
     }
-    parse_with_scanner(text).or_else(|| parse_with_saphyr(text))
+    parse_with_scanner(text)
 }
 
 fn parse_with_scanner(text: &str) -> Option<PnpmLockfile> {
@@ -96,7 +115,7 @@ fn parse_with_scanner(text: &str) -> Option<PnpmLockfile> {
     // path a pure optimization: anything it bails on gets the same
     // treatment the input would have gotten without it.
     let mut events = Events {
-        source: Source::Lines(scanner::LineScanner::new(text)),
+        source: scanner::LineScanner::new(text),
         peeked: None,
     };
     parse_lockfile(&mut events).ok()
@@ -189,7 +208,7 @@ fn parse_fragment(fragment: &str) -> FResult<TopLevelFields> {
         return Ok(fields);
     }
     let mut events = Events {
-        source: Source::Lines(scanner::LineScanner::new(fragment)),
+        source: scanner::LineScanner::new(fragment),
         peeked: None,
     };
     let mut fields = TopLevelFields::default();
@@ -308,7 +327,7 @@ fn parse_fragment_chunked(fragment: &str, chunk_count: usize) -> Option<TopLevel
         .map(|(begin, end)| {
             let doc = format!("{header}{}", &fragment[begin..end]);
             let mut events = Events {
-                source: Source::Lines(scanner::LineScanner::new(&doc)),
+                source: scanner::LineScanner::new(&doc),
                 peeked: None,
             };
             let mut fields = TopLevelFields::default();
@@ -324,21 +343,8 @@ fn parse_fragment_chunked(fragment: &str, chunk_count: usize) -> Option<TopLevel
     Some(merged)
 }
 
-fn parse_with_saphyr(text: &str) -> Option<PnpmLockfile> {
-    let mut events = Events {
-        source: Source::Saphyr(Box::new(Parser::new_from_str(text))),
-        peeked: None,
-    };
-    parse_lockfile(&mut events).ok()
-}
-
-enum Source<'a> {
-    Saphyr(Box<Parser<'a, StrInput<'a>>>),
-    Lines(scanner::LineScanner<'a>),
-}
-
 struct Events<'a> {
-    source: Source<'a>,
+    source: scanner::LineScanner<'a>,
     peeked: Option<Event<'a>>,
 }
 
@@ -347,13 +353,7 @@ impl<'a> Events<'a> {
         if let Some(ev) = self.peeked.take() {
             return Ok(ev);
         }
-        match &mut self.source {
-            Source::Saphyr(parser) => match parser.next() {
-                Some(Ok((ev, _span))) => Ok(ev),
-                Some(Err(_)) | None => Err(Unsupported::here()),
-            },
-            Source::Lines(scanner) => scanner.next_event(),
-        }
+        self.source.next_event()
     }
 
     fn peek(&mut self) -> FResult<&Event<'a>> {
@@ -450,7 +450,6 @@ impl<'a> Events<'a> {
                         return Ok(());
                     }
                 }
-                Event::Alias(_) => return Err(Unsupported::here()),
                 _ => return Err(Unsupported::here()),
             }
         }
@@ -1289,7 +1288,7 @@ fn parse_root_mapping(events: &mut Events, fields: &mut TopLevelFields) -> FResu
         _ => return Err(Unsupported::here()),
     }
     match events.next()? {
-        Event::DocumentStart(_) => {}
+        Event::DocumentStart => {}
         _ => return Err(Unsupported::here()),
     }
 
@@ -1648,7 +1647,7 @@ snapshots:
 
     #[test]
     fn test_explicit_key_without_value_line_falls_back() {
-        // `? key` at EOF (saphyr gives it a null value; the scanner
+        // `? key` at EOF (a general YAML parser gives it a null value; the scanner
         // declines rather than model that).
         assert_falls_back("lockfileVersion: '9.0'\nimporters:\n  .: {}\noverrides:\n  ? orphan\n");
         // `? key` followed by a line that is not its `: value` line.
@@ -1799,7 +1798,7 @@ snapshots:
     }
 
     #[test]
-    fn test_scanner_rejects_what_saphyr_rejects() {
+    fn test_scanner_rejects_malformed_yaml() {
         // `a: b: c` is a YAML error; accepting it would fabricate a
         // lockfile where the serde path reports an error.
         assert!(
@@ -1843,13 +1842,10 @@ snapshots:
              resolution: {integrity: sha512-b}\n    deprecated: >-\n      folded last\n\n    \
              engines: {node: '>=10'}\n",
         );
-        // `|+` keep-chomping stays outside the scanner subset.
-        assert!(
-            parse_with_scanner(
-                "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  a@1.0.0:\n    \
-                 resolution: {integrity: sha512-a}\n    deprecated: |+\n      kept\n\n"
-            )
-            .is_none()
+        // `|+` keep-chomping preserves trailing blank lines.
+        assert_scanner_matches_serde(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  a@1.0.0:\n    resolution: \
+             {integrity: sha512-a}\n    deprecated: |+\n      kept\n\n",
         );
     }
 
@@ -1875,10 +1871,14 @@ snapshots:
     fn test_scanner_comment_and_crlf_handling() {
         // Full-line comments are meaning-preserving to skip.
         assert_scanner_matches_serde("lockfileVersion: '9.0'\n# a comment\nimporters:\n  .: {}\n");
-        // Inline comments are outside the scanner subset but fine for later tiers.
+        // Inline comments are outside the scanner subset and use the serde path.
         let inline_comment = "lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: y # trailing\n";
         assert!(parse_with_scanner(inline_comment).is_none());
-        assert_fast_matches_serde(inline_comment);
+        assert_falls_back(inline_comment);
+        assert_eq!(
+            PnpmLockfile::from_bytes(inline_comment.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(inline_comment.as_bytes()).unwrap()
+        );
         let crlf = "lockfileVersion: '9.0'\r\nimporters:\r\n  .: {}\r\n";
         assert_scanner_matches_serde(crlf);
 

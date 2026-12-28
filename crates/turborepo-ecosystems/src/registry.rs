@@ -134,7 +134,7 @@ impl ToolchainBootstrap for RustBootstrap {
             return Ok(None);
         };
         // Match Cargo's in-process inventory parser, without expanding members.
-        let document: toml_edit::DocumentMut = contents
+        let document: toml::Table = contents
             .parse()
             .map_err(|source| error(turborepo_cargo::Error::ManifestParse(Box::new(source))))?;
         let Some(workspace) = document.get("workspace") else {

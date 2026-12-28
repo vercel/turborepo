@@ -157,7 +157,7 @@ pub enum Error {
         source: Box<toml::de::Error>,
     },
     #[error("failed to parse root pyproject.toml: {0}")]
-    ManifestEdit(#[from] Box<toml_edit::TomlError>),
+    ManifestEdit(#[from] Box<toml::de::Error>),
     #[error(transparent)]
     WorkspaceGlob(#[from] turborepo_repository::workspaces::Error),
     #[error("invalid [tool.uv.workspace] exclude pattern {pattern:?}: {source}")]

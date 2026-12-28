@@ -1,8 +1,7 @@
 //! Unix process scopes that graceful shutdown signals and drains as one unit.
 
-use std::io;
+use std::{collections::HashMap, io};
 
-use sysinfo::{PidExt, ProcessExt, System, SystemExt};
 use tracing::debug;
 
 use super::ProcessScope;
@@ -58,57 +57,95 @@ pub(crate) fn has_live_member_in_process_group(pgid: libc::pid_t) -> bool {
 
     // In containers whose PID 1 does not promptly reap orphaned descendants,
     // `kill(-pgid, 0)` still succeeds while only zombies remain in the group.
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return true;
-        };
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !name.bytes().all(|b| b.is_ascii_digit()))
-            {
-                continue;
-            }
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let Some(state) = fields.next() else {
-                continue;
-            };
-            // Fields after `)`: state (0), ppid (1), pgrp (2).
-            let Some(pgrp) = fields.nth(1).and_then(|s| s.parse::<libc::pid_t>().ok()) else {
-                continue;
-            };
-            if pgrp == pgid && !matches!(state, "Z" | "X" | "x") {
-                return true;
-            }
-        }
-        false
-    }
+    let Some(processes) = process_table() else {
+        return true;
+    };
+    processes
+        .iter()
+        .any(|process| process.pgid == pgid && !process.zombie)
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Zombies still exist in the process group until reaped; they are not
-        // live members and must not keep shutdown draining.
-        let mut system = System::new();
-        system.refresh_processes();
-        for (pid, process) in system.processes() {
-            if matches!(process.status(), sysinfo::ProcessStatus::Zombie) {
-                continue;
-            }
-            let pid = pid.as_u32() as libc::pid_t;
-            if unsafe { libc::getpgid(pid) } == pgid {
-                return true;
-            }
+struct ProcessInfo {
+    pid: libc::pid_t,
+    ppid: libc::pid_t,
+    pgid: libc::pid_t,
+    zombie: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn process_table() -> Option<Vec<ProcessInfo>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut processes = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
         }
-        false
+        let Ok(pid) = name.parse::<libc::pid_t>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let Some(ppid) = fields.next().and_then(|value| value.parse().ok()) else {
+            continue;
+        };
+        let Some(pgid) = fields.next().and_then(|value| value.parse().ok()) else {
+            continue;
+        };
+        processes.push(ProcessInfo {
+            pid,
+            ppid,
+            pgid,
+            zombie: matches!(state, "Z" | "X" | "x"),
+        });
     }
+    Some(processes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_table() -> Option<Vec<ProcessInfo>> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid=,stat="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse().ok()) else {
+            continue;
+        };
+        let Some(ppid) = fields.next().and_then(|value| value.parse().ok()) else {
+            continue;
+        };
+        let Some(pgid) = fields.next().and_then(|value| value.parse().ok()) else {
+            continue;
+        };
+        let Some(stat) = fields.next() else {
+            continue;
+        };
+        let zombie = matches!(stat.as_bytes().first(), Some(b'Z' | b'X' | b'x'));
+        processes.push(ProcessInfo {
+            pid,
+            ppid,
+            pgid,
+            zombie,
+        });
+    }
+    Some(processes)
 }
 
 pub(in crate::child) fn process_group_matches_identity(
@@ -145,27 +182,24 @@ pub(in crate::child) fn signal_process_group(
 }
 
 fn descendant_pids(root_pid: libc::pid_t) -> Vec<libc::pid_t> {
-    // Only the process table is needed here. `System::new_all` would also
-    // refresh the users list, which on musl calls the non-reentrant
-    // `getgrgid`/`getpwuid`. This function runs concurrently (once per child)
-    // during graceful shutdown, and racing those libc calls corrupts musl's
-    // heap and segfaults (#13254).
-    let mut system = System::new();
-    system.refresh_processes();
+    let Some(processes) = process_table() else {
+        return Vec::new();
+    };
+    let mut children: HashMap<libc::pid_t, Vec<libc::pid_t>> = HashMap::new();
+    for process in &processes {
+        children.entry(process.ppid).or_default().push(process.pid);
+    }
 
-    let root_pid = sysinfo::Pid::from_u32(root_pid as u32);
     let mut descendants = Vec::new();
     let mut stack = vec![root_pid];
-
     while let Some(parent_pid) = stack.pop() {
-        for (pid, process) in system.processes() {
-            if process.parent() == Some(parent_pid) {
-                stack.push(*pid);
-                descendants.push(pid.as_u32() as libc::pid_t);
+        if let Some(children) = children.get(&parent_pid) {
+            for &pid in children {
+                stack.push(pid);
+                descendants.push(pid);
             }
         }
     }
-
     descendants
 }
 

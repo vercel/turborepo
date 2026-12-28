@@ -88,7 +88,7 @@ pub(super) fn static_package_dependencies(
             let config = static_manifest_document(&path)?;
             unresolved |= ["paths", "source", "patch", "replace"]
                 .iter()
-                .any(|key| config.get(key).is_some());
+                .any(|key| config.get(*key).is_some());
         }
     }
     let directories = workspace
@@ -149,9 +149,10 @@ pub(super) struct StaticPathDependency {
 /// The `[package].name` a `Cargo.toml` manifest declares. Virtual workspace
 /// manifests declare no package and return `None`.
 pub fn manifest_package_name(contents: &str) -> Option<String> {
-    let document: toml_edit::DocumentMut = contents.parse().ok()?;
+    let document: toml::Table = contents.parse().ok()?;
     document
         .get("package")?
+        .as_table()?
         .get("name")?
         .as_str()
         .map(str::to_owned)
@@ -159,7 +160,7 @@ pub fn manifest_package_name(contents: &str) -> Option<String> {
 
 pub(super) fn static_manifest_document(
     manifest_path: &AbsoluteSystemPath,
-) -> Result<toml_edit::DocumentMut, Error> {
+) -> Result<toml::Table, Error> {
     let contents = manifest_path
         .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(Error::WorkspaceFileRead)?;
@@ -168,23 +169,24 @@ pub(super) fn static_manifest_document(
         .map_err(|error| Error::ManifestParse(Box::new(error)))
 }
 
-pub(super) fn static_string_array(table: &toml_edit::Table, key: &str) -> Vec<String> {
+pub(super) fn static_string_array(table: &toml::Table, key: &str) -> Vec<String> {
     table
         .get(key)
-        .and_then(toml_edit::Item::as_array)
+        .and_then(toml::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(toml_edit::Value::as_str)
+        .filter_map(toml::Value::as_str)
         .map(str::to_string)
         .collect()
 }
 
-pub(super) fn static_path_dependency(item: &toml_edit::Item) -> Option<StaticPathDependency> {
+pub(super) fn static_path_dependency(item: &toml::Value) -> Option<StaticPathDependency> {
+    let table = item.as_table()?;
     Some(StaticPathDependency {
-        path: item.get("path")?.as_str()?.to_string(),
-        optional: item
+        path: table.get("path")?.as_str()?.to_string(),
+        optional: table
             .get("optional")
-            .and_then(toml_edit::Item::as_bool)
+            .and_then(toml::Value::as_bool)
             .unwrap_or(false),
     })
 }
@@ -193,13 +195,13 @@ pub(super) fn static_path_dependency(item: &toml_edit::Item) -> Option<StaticPat
 /// accepts as either a table or an inline table (`dependencies = { ... }`
 /// inside `[workspace]`).
 pub(super) fn static_workspace_dependency_paths(
-    document: &toml_edit::DocumentMut,
+    document: &toml::Table,
 ) -> HashMap<String, StaticPathDependency> {
     document
         .get("workspace")
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|table| table.iter())
         .filter_map(|(name, item)| {
@@ -208,13 +210,13 @@ pub(super) fn static_workspace_dependency_paths(
         .collect()
 }
 
-pub(super) fn static_workspace_metadata(document: &toml_edit::DocumentMut) -> serde_json::Value {
+pub(super) fn static_workspace_metadata(document: &toml::Table) -> serde_json::Value {
     let mut metadata = serde_json::Map::new();
     let name = document
         .get("workspace")
-        .and_then(toml_edit::Item::as_table)
+        .and_then(toml::Value::as_table)
         .and_then(|workspace| workspace.get("metadata"))
-        .and_then(toml_edit::Item::as_table)
+        .and_then(toml::Value::as_table)
         .and_then(|metadata| metadata.get("name"));
     if let Some(name) = name {
         // `workspace_name` owns the public validation/error behavior. Preserve
@@ -234,16 +236,17 @@ pub(super) fn static_workspace_metadata(document: &toml_edit::DocumentMut) -> se
 /// iteration order is the manifest's own in both cases.
 pub(super) fn static_add_dependency_table(
     dependencies: &mut Vec<MetadataDependency>,
-    table: &dyn toml_edit::TableLike,
+    table: &toml::Table,
     kind: Option<&str>,
     manifest_directory: &AbsoluteSystemPath,
     repo_root: &AbsoluteSystemPath,
     workspace_dependencies: &HashMap<String, StaticPathDependency>,
 ) {
     for (name, item) in table.iter() {
-        let inherited = item
-            .get("workspace")
-            .and_then(toml_edit::Item::as_bool)
+        let item_table = item.as_table();
+        let inherited = item_table
+            .and_then(|table| table.get("workspace"))
+            .and_then(toml::Value::as_bool)
             .unwrap_or(false);
         let dependency = if inherited {
             workspace_dependencies.get(name).cloned()
@@ -259,9 +262,9 @@ pub(super) fn static_add_dependency_table(
             manifest_directory
         };
         let optional = dependency.optional
-            || item
-                .get("optional")
-                .and_then(toml_edit::Item::as_bool)
+            || item_table
+                .and_then(|table| table.get("optional"))
+                .and_then(toml::Value::as_bool)
                 .unwrap_or(false);
         dependencies.push(MetadataDependency {
             path: Some(AbsoluteSystemPathBuf::from_unknown(base, dependency.path).to_string()),
@@ -279,7 +282,7 @@ pub(super) fn static_add_dependency_table(
 /// selector's dependency tables — may be spelled as a table or an inline
 /// table, so all of them are read through `TableLike`.
 pub(super) fn static_manifest_dependencies(
-    document: &toml_edit::DocumentMut,
+    document: &toml::Table,
     manifest_path: &AbsoluteSystemPath,
     repo_root: &AbsoluteSystemPath,
     workspace_dependencies: &HashMap<String, StaticPathDependency>,
@@ -293,10 +296,7 @@ pub(super) fn static_manifest_dependencies(
         ("dev-dependencies", Some("dev")),
         ("build-dependencies", Some("build")),
     ] {
-        if let Some(table) = document
-            .get(table_name)
-            .and_then(toml_edit::Item::as_table_like)
-        {
+        if let Some(table) = document.get(table_name).and_then(toml::Value::as_table) {
             static_add_dependency_table(
                 &mut dependencies,
                 table,
@@ -307,12 +307,9 @@ pub(super) fn static_manifest_dependencies(
             );
         }
     }
-    if let Some(targets) = document
-        .get("target")
-        .and_then(toml_edit::Item::as_table_like)
-    {
+    if let Some(targets) = document.get("target").and_then(toml::Value::as_table) {
         for (_, target) in targets.iter() {
-            let Some(target) = target.as_table_like() else {
+            let Some(target) = target.as_table() else {
                 continue;
             };
             for (table_name, kind) in [
@@ -320,10 +317,7 @@ pub(super) fn static_manifest_dependencies(
                 ("dev-dependencies", Some("dev")),
                 ("build-dependencies", Some("build")),
             ] {
-                if let Some(table) = target
-                    .get(table_name)
-                    .and_then(toml_edit::Item::as_table_like)
-                {
+                if let Some(table) = target.get(table_name).and_then(toml::Value::as_table) {
                     static_add_dependency_table(
                         &mut dependencies,
                         table,
@@ -345,12 +339,12 @@ pub(super) fn static_metadata_package(
     workspace_dependencies: &HashMap<String, StaticPathDependency>,
 ) -> Result<Option<MetadataPackage>, Error> {
     let document = static_manifest_document(manifest_path)?;
-    let Some(package) = document.get("package").and_then(toml_edit::Item::as_table) else {
+    let Some(package) = document.get("package").and_then(toml::Value::as_table) else {
         return Ok(None);
     };
     let Some(name) = package
         .get("name")
-        .and_then(toml_edit::Item::as_str)
+        .and_then(toml::Value::as_str)
         .map(str::to_string)
     else {
         return Ok(None);
@@ -418,10 +412,10 @@ pub(super) fn discover_crates_from_manifests(
     let root_document = static_manifest_document(&root_manifest_path)?;
     let workspace = root_document
         .get("workspace")
-        .and_then(toml_edit::Item::as_table);
+        .and_then(toml::Value::as_table);
     let root_is_package = root_document
         .get("package")
-        .and_then(toml_edit::Item::as_table)
+        .and_then(toml::Value::as_table)
         .is_some();
     if workspace.is_none() && !root_is_package {
         return Err(Error::NotAWorkspace);

@@ -321,16 +321,18 @@ pub(super) fn manifest_alters_profile_dirs(repo_root: &AbsoluteSystemPath) -> bo
     let Ok(contents) = repo_root.join_component(CARGO_TOML).read_to_string() else {
         return true;
     };
-    let Ok(manifest) = contents.parse::<toml_edit::DocumentMut>() else {
+    let Ok(manifest) = contents.parse::<toml::Table>() else {
         return true;
     };
     manifest
         .get("profile")
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|(_, profile)| profile.get("dir-name").is_some())
+            profiles.values().any(|profile| {
+                profile
+                    .as_table()
+                    .is_some_and(|profile| profile.contains_key("dir-name"))
+            })
         })
 }
 
@@ -383,27 +385,29 @@ fn config_alters_output_layout(
         Ok(contents) => contents,
         Err(_) => return Some((true, has_symlink)),
     };
-    let config = match contents.parse::<toml_edit::DocumentMut>() {
+    let config = match contents.parse::<toml::Table>() {
         Ok(config) => config,
         Err(_) => return Some((true, has_symlink)),
     };
-    let build = config.get("build");
+    let build = config.get("build").and_then(toml::Value::as_table);
     // Cargo metadata reports the effective target-dir as an absolute path, so
     // that key is resolved separately with repository containment checks.
     let profile_dir_name = config
         .get("profile")
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|(_, profile)| profile.get("dir-name").is_some())
+            profiles.values().any(|profile| {
+                profile
+                    .as_table()
+                    .is_some_and(|profile| profile.contains_key("dir-name"))
+            })
         });
-    let includes = config.get("include").is_some();
+    let includes = config.contains_key("include");
     Some((
         build.is_some_and(|build| {
             ["target", "rustc", "artifact-dir"]
                 .iter()
-                .any(|key| build.get(key).is_some())
+                .any(|key| build.contains_key(*key))
         }) || profile_dir_name
             || includes,
         has_symlink || includes,

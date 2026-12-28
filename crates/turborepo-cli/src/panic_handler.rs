@@ -1,9 +1,8 @@
 use std::{backtrace::Backtrace, io::Write, path::PathBuf};
 
 use serde::Serialize;
-use sysinfo::{System, SystemExt};
 
-use crate::get_version;
+use crate::{get_version, host_info};
 
 const OPEN_ISSUE_MESSAGE: &str =
     "Please open an issue at https://github.com/vercel/turborepo/issues/new/choose";
@@ -55,9 +54,8 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
         None => "unknown.".to_string(),
     };
 
-    let operating_system = System::new()
-        .long_os_version()
-        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let operating_system =
+        host_info::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_owned());
     let report = toml::to_string_pretty(&CrashReport {
         name: "turbo",
         operating_system,

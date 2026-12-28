@@ -6,10 +6,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use turborepo_toml::TomlEditor;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Unable to parse uv.lock: {0}")]
-    ParseDocument(#[from] Box<toml_edit::TomlError>),
+    ParseDocument(#[from] Box<toml::de::Error>),
     #[error("uv.lock is malformed: the [[package]] entries are not a valid array of tables.")]
     MalformedPackageArray,
     #[error("uv.lock package entry is missing a string name")]
@@ -42,21 +44,21 @@ pub struct PrunedUvLock {
 /// pinned package records changed between two lockfiles.
 pub fn changed_package_names(previous: &str, current: &str) -> Result<HashSet<String>, Error> {
     fn packages(contents: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
-        let document: toml_edit::DocumentMut = contents.parse().map_err(Box::new)?;
-        let packages = document
-            .get("package")
-            .and_then(|item| item.as_array_of_tables())
+        let editor = TomlEditor::new(contents).map_err(Box::new)?;
+        let packages = editor
+            .array_of_tables("package")
             .ok_or(Error::MalformedPackageArray)?;
         let mut by_name = BTreeMap::<String, Vec<String>>::new();
         for package in packages {
             let name = package
+                .table
                 .get("name")
-                .and_then(|item| item.as_str())
+                .and_then(toml::Value::as_str)
                 .ok_or(Error::MissingPackageName)?;
             by_name
                 .entry(name.to_string())
                 .or_default()
-                .push(package.to_string());
+                .push(package.raw);
         }
         for entries in by_name.values_mut() {
             entries.sort();
@@ -77,23 +79,24 @@ pub fn changed_package_names(previous: &str, current: &str) -> Result<HashSet<St
 /// Return every package identity present in a syntactically valid uv.lock.
 /// Used by conservative prune fallback when uv metadata is unavailable.
 pub fn uv_package_keys(contents: &str) -> Result<HashSet<UvPackageKey>, Error> {
-    let document: toml_edit::DocumentMut = contents.parse().map_err(Box::new)?;
-    let packages = document
-        .get("package")
-        .and_then(|item| item.as_array_of_tables())
+    let editor = TomlEditor::new(contents).map_err(Box::new)?;
+    let packages = editor
+        .array_of_tables("package")
         .ok_or(Error::MalformedPackageArray)?;
     packages
         .iter()
         .map(|package| {
             let name = package
+                .table
                 .get("name")
-                .and_then(|item| item.as_str())
+                .and_then(toml::Value::as_str)
                 .ok_or(Error::MissingPackageName)?;
             Ok(UvPackageKey {
                 name: name.to_string(),
                 version: package
+                    .table
                     .get("version")
-                    .and_then(|item| item.as_str())
+                    .and_then(toml::Value::as_str)
                     .map(str::to_string),
             })
         })
@@ -107,45 +110,37 @@ pub fn uv_prune_lock(
     kept_packages: &HashSet<UvPackageKey>,
     members: &HashSet<String>,
 ) -> Result<PrunedUvLock, Error> {
-    let mut document: toml_edit::DocumentMut = contents.parse().map_err(Box::new)?;
-    let packages = document
-        .get_mut("package")
-        .and_then(|item| item.as_array_of_tables_mut())
-        .ok_or(Error::MalformedPackageArray)?;
-
+    let mut editor = TomlEditor::new(contents).map_err(Box::new)?;
     let mut malformed = false;
-    packages.retain(|package| {
-        let Some(name) = package.get("name").and_then(|item| item.as_str()) else {
-            malformed = true;
-            return false;
-        };
-        let version = package
-            .get("version")
-            .and_then(|item| item.as_str())
-            .map(str::to_string);
-        kept_packages.contains(&UvPackageKey {
-            name: name.to_string(),
-            version,
+    editor
+        .retain_array_of_tables("package", |package| {
+            let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
+                malformed = true;
+                return false;
+            };
+            let version = package
+                .get("version")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string);
+            kept_packages.contains(&UvPackageKey {
+                name: name.to_string(),
+                version,
+            })
         })
-    });
+        .ok_or(Error::MalformedPackageArray)?;
     if malformed {
         return Err(Error::MissingPackageName);
     }
 
-    if let Some(manifest_members) = document
-        .get_mut("manifest")
-        .and_then(|item| item.as_table_like_mut())
-        .and_then(|manifest| manifest.get_mut("members"))
-        .and_then(|item| item.as_array_mut())
-    {
-        manifest_members.retain(|entry| entry.as_str().is_some_and(|name| members.contains(name)));
-    }
+    editor.retain_array(&["manifest"], "members", |entry| {
+        entry.as_str().is_some_and(|name| members.contains(name))
+    });
 
     let mut members = members.iter().cloned().collect::<Vec<_>>();
     members.sort();
     Ok(PrunedUvLock {
         members,
-        lockfile: document.to_string(),
+        lockfile: editor.into_string(),
     })
 }
 

@@ -6,24 +6,21 @@
 //! scalars, and the occasional folded (`>-`) scalar for `deprecated:`
 //! messages. A general YAML scanner spends most of lockfile parsing in its
 //! state machine; this scanner instead walks the input line by line with
-//! `memchr`, emitting the same [`saphyr_parser::Event`] stream the semantic
-//! layer in `data_fast_parse` already consumes.
+//! `memchr`, emitting the compact event stream the semantic layer in
+//! `data_fast_parse` consumes.
 //!
 //! Correctness strategy is inherited from the fast-parse tier: anything
 //! outside the shapes this scanner fully understands returns
-//! [`Unsupported`], and the caller falls back to the saphyr event parser
-//! (and from there to serde). The scanner must never *accept* input with a
-//! different meaning than saphyr would assign — differential tests enforce
-//! scanner == saphyr == serde on everything the scanner accepts. Notably,
-//! anything saphyr would *reject* (e.g. `a: b: c`) must be rejected here
-//! too, since accepting it would fabricate a lockfile where the serde path
-//! reports an error.
+//! [`Unsupported`], and the caller falls back to serde. The scanner must
+//! never *accept* input with a different meaning than serde would assign —
+//! differential tests enforce scanner == serde on everything the scanner
+//! accepts. Notably, anything serde would *reject* (e.g. `a: b: c`) must be
+//! rejected here too, since accepting it would fabricate a lockfile where the
+//! serde path reports an error.
 
 use std::borrow::Cow;
 
-use saphyr_parser::{Event, ScalarStyle};
-
-use super::Unsupported;
+use super::{Event, ScalarStyle, Unsupported};
 
 type FResult<T> = Result<T, Unsupported>;
 
@@ -124,7 +121,7 @@ impl<'a> LineScanner<'a> {
                 return Err(Unsupported::here());
             }
             self.queue.push_back(Event::StreamStart);
-            self.queue.push_back(Event::DocumentStart(false));
+            self.queue.push_back(Event::DocumentStart);
             self.queue.push_back(Event::MappingStart(0, None));
             self.stack.push((0, Kind::Mapping));
             self.state = State::Body;
@@ -347,19 +344,27 @@ impl<'a> LineScanner<'a> {
         Ok(())
     }
 
-    /// Block scalar (`>`, `>-`, `|`, `|-`), the shapes pnpm emits for long
-    /// `deprecated:` messages. Folded (`>`) blocks fold line breaks into
-    /// spaces; literal (`|`) blocks keep them. Explicit indentation
-    /// indicators, `keep` (`+`) chomping, leading/trailing blank lines, and
-    /// more-indented lines under folding all bail: their rules are subtle
-    /// enough that the general parser should decide. (Literal blocks keep
-    /// more-indented lines verbatim, so those are safe to accept.)
+    /// Block scalar (`>`, `>-`, `>+`, `|`, `|-`, `|+`), the shapes pnpm emits
+    /// for long `deprecated:` messages. Folded (`>`) blocks fold line breaks
+    /// into spaces; literal (`|`) blocks keep them. Explicit indentation
+    /// indicators, leading blank lines, and more-indented lines under folding
+    /// all bail: their rules are subtle enough that the general parser should
+    /// decide. (Literal blocks keep more-indented lines verbatim, so those are
+    /// safe to accept.)
     fn block_scalar(&mut self, key_indent: usize, value: &'a str) -> FResult<()> {
-        let (literal, chomp_strip) = match value {
-            ">" => (false, false),
-            ">-" => (false, true),
-            "|" => (true, false),
-            "|-" => (true, true),
+        #[derive(Clone, Copy)]
+        enum Chomp {
+            Strip,
+            Clip,
+            Keep,
+        }
+        let (literal, chomp) = match value {
+            ">" => (false, Chomp::Clip),
+            ">-" => (false, Chomp::Strip),
+            ">+" => (false, Chomp::Keep),
+            "|" => (true, Chomp::Clip),
+            "|-" => (true, Chomp::Strip),
+            "|+" => (true, Chomp::Keep),
             _ => return Err(Unsupported::here()),
         };
 
@@ -439,14 +444,17 @@ impl<'a> LineScanner<'a> {
         }
 
         if !saw_content {
-            // Empty blocks hit chomping subtleties; bail. Trailing blank
-            // lines (`pending_breaks` left over) are safe: both strip and
-            // clip chomping discard trailing breaks, and `keep` (`+`)
-            // already bailed at the indicator.
+            // Empty blocks hit chomping subtleties; bail.
             return Err(Unsupported::here());
         }
-        if !chomp_strip {
-            result.push('\n');
+        match chomp {
+            Chomp::Strip => {}
+            Chomp::Clip => result.push('\n'),
+            Chomp::Keep => {
+                for _ in 0..=pending_breaks {
+                    result.push('\n');
+                }
+            }
         }
         let style = if literal {
             ScalarStyle::Literal
@@ -488,7 +496,7 @@ fn is_sequence_item(content: &str) -> bool {
 }
 
 fn null_scalar() -> Event<'static> {
-    // What saphyr emits for a key with no value.
+    // The null scalar for a key with no value.
     Event::Scalar(Cow::Borrowed("~"), ScalarStyle::Plain, 0, None)
 }
 
