@@ -1353,7 +1353,7 @@ impl BerryLockfile {
         }
         // Merged entries share one interned locator allocation, so group by
         // pointer and format it once instead of copying it per descriptor.
-        let mut shared_ids: FxHashMap<*const Locator<'static>, Arc<str>> = FxHashMap::default();
+        let mut shared_ids: HashMap<*const Locator<'static>, Arc<str>> = HashMap::default();
         let descriptors = self
             .resolutions
             .iter()
