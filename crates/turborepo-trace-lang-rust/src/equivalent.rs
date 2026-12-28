@@ -142,7 +142,13 @@ fn sensitive(src: &[u8], t: &[Tok]) -> bool {
             );
         }
         if token.is_punct(b'(') {
-            let prev_word = i.checked_sub(1).and_then(|j| word(j));
+            let prev_word = i.checked_sub(1).and_then(word);
+            if prev_word.is_some_and(|word| {
+                word == b"derive"
+                    || std::str::from_utf8(word).is_ok_and(|word| has_word(BUILTINS, word))
+            }) {
+                return false;
+            }
             let fn_definition = prev_word.is_some() && i >= 2 && word(i - 2) == Some(b"fn");
             if fn_definition {
                 return false;
@@ -446,9 +452,14 @@ mod tests {
     }
 
     #[test]
-    fn doc_filtering_among_macro_calls_stays_linear() {
-        let before = "m!(); /// prose\n".repeat(100_000);
-        let after = "m!(); /// other\n".repeat(100_000);
+    fn macro_calls_are_never_text_only() {
+        assert!(!runtime_equivalent("m!(); /// old\n", "m!(); /// new\n"));
+    }
+
+    #[test]
+    fn doc_filtering_among_statements_stays_linear() {
+        let before = "const X: u32 = 1; /// prose\n".repeat(100_000);
+        let after = "const X: u32 = 1; /// other\n".repeat(100_000);
         let start = std::time::Instant::now();
         assert!(runtime_equivalent(&before, &after));
         assert!(
