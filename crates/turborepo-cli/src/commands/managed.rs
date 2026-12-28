@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::{ffi::OsStr, sync::Arc};
 
+use turborepo_repository::toolchain::ToolchainId;
 use turborepo_run::ManagedRun;
 use turborepo_setup_engine::managed::HostEnvironment;
 pub(crate) use turborepo_setup_engine::managed::{
@@ -91,7 +92,13 @@ pub(crate) fn select_tools(
     let has_enabled_native_manifest = turborepo_ecosystems::ecosystem_descriptors()
         .iter()
         .filter(|descriptor| enabled.is_enabled(&descriptor.id()))
-        .any(|descriptor| descriptor.has_any_manifest(&base.repo_root));
+        .any(|descriptor| {
+            descriptor.defines_root(&base.repo_root)
+                || (descriptor.id() == ToolchainId::GO
+                    && descriptor.package_manifests().iter().any(|manifest| {
+                        base.repo_root.join_component(manifest.file_name()).exists()
+                    }))
+        });
     if has_enabled_native_manifest && clone_local() {
         return Err(turborepo_run::Error::ManagedTools(
             ManagedError::UnsupportedRepository,
