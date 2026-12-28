@@ -27,6 +27,7 @@ test("produces installable archive", async () => {
   const arch = osArch() as SupportedArch;
   const humanArch = native.archToHuman[arch];
 
+  // make a fake turbo binary
   const platformPath = `dist-${os}-${arch}`;
   await mkdir(path.join(tempDir, platformPath));
   await writeFile(
@@ -57,6 +58,7 @@ test("produces installable archive", async () => {
     .digest("base64");
   assert.equal(rebuiltIntegrity, firstIntegrity);
 
+  // Make a fake repo to install the tarball in
   const fakeRepo = path.join(tempDir, "fake-repo");
   await mkdir(fakeRepo);
   await writeFile(
@@ -65,6 +67,8 @@ test("produces installable archive", async () => {
   );
   execFileSync("npm", ["install", artifact.tarball], { cwd: fakeRepo });
 
+  // The scoped platform package installs the binary at a known path.
+  // In production, the main `turbo` package resolves it via require.resolve.
   const binaryPath = path.join(
     fakeRepo,
     "node_modules",
