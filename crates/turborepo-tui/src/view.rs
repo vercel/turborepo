@@ -17,7 +17,6 @@ pub(super) fn view<W>(app: &mut App<W>, f: &mut Frame) {
     let horizontal = if app.preferences.is_task_list_visible() {
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(cols)])
     } else {
-        // When sidebar is hidden, let the pane fill the entire width
         Layout::horizontal([Constraint::Max(0), Constraint::Fill(1)])
     };
     let [table, pane] = horizontal.areas(f.area());

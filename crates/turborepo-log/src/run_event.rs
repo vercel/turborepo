@@ -240,8 +240,6 @@ mod tests {
 
     use super::*;
 
-    // The backend aggregates on these exact values, so renaming one is a wire
-    // change rather than a local edit.
     #[test]
     fn tracked_error_names_are_stable() {
         use super::TrackedErrors;
@@ -274,8 +272,6 @@ mod tests {
                 "invalid_package_discovery",
             ]
         );
-        // No run path talks to a daemon any more: the output watcher that
-        // produces these two errors lives in process.
         assert!(names.iter().all(|name| !name.contains("daemon")));
     }
 

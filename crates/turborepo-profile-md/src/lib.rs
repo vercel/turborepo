@@ -69,7 +69,6 @@ mod tests {
 
         let md = trace_contents_to_markdown(json).unwrap();
 
-        // Verify structure
         assert!(md.contains("# CPU Profile"));
         assert!(md.contains("| Duration | Spans | Functions |"));
         assert!(md.contains("1.0ms")); // total duration ~1000us
