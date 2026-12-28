@@ -34,6 +34,31 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn lock_anchor(root: &Path) -> io::Result<Directory> {
+    use std::os::unix::fs::MetadataExt;
+
+    let store = turborepo_tool_install::UserStore::locate(root).map_err(io::Error::other)?;
+    let store_root = Directory::root(store.root())?;
+    let repos = store_root.child("repos")?;
+    let metadata = repos.file.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("unsafe setup lock store"));
+    }
+    let name = store
+        .repo(root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid setup lock name"))?
+        .to_owned();
+    let anchor = repos.child(&name)?;
+    let metadata = anchor.file.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("setup lock directory is not private"));
+    }
+    Ok(anchor)
+}
+
 impl Directory {
     fn root(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
@@ -163,13 +188,15 @@ pub struct WriterStorage {
     root: Directory,
     _cache: Directory,
     storage: Directory,
+    #[cfg(unix)]
+    anchor: Directory,
     _guard: File,
     writer_owner_pid: u32,
     #[cfg(unix)]
-    root_owner_pid: u32,
+    anchor_owner_pid: u32,
 }
 
-// Own cleanup only after lock succeeds. Local guards unwind writer-before-root
+// Own cleanup only after lock succeeds. Local guards unwind writer-before-anchor
 // on every fallible acquire path, then transfer ownership to WriterStorage.
 struct AcquiredLock<'a> {
     file: Option<&'a File>,
@@ -211,15 +238,15 @@ impl Drop for AcquiredLock<'_> {
 
 impl Drop for WriterStorage {
     fn drop(&mut self) {
-        // Keep the stable root excluded until the writer inode is released.
+        // Keep the stable anchor excluded until the writer inode is released.
         // Fork copies only close File fields, not the acquirer's shared locks.
         let pid = std::process::id();
         if self.writer_owner_pid == pid {
             let _ = self._guard.unlock();
         }
         #[cfg(unix)]
-        if self.root_owner_pid == pid {
-            let _ = self.root.file.unlock();
+        if self.anchor_owner_pid == pid {
+            let _ = self.anchor.file.unlock();
         }
     }
 }
@@ -235,13 +262,18 @@ impl WriterStorage {
     ) -> io::Result<Self> {
         let root_path = root.canonicalize()?;
         let root = Directory::root(&root_path)?;
-        // Unix permits renaming an open cache directory. Lock the stable root
-        // inode first so a recreated cache cannot split concurrent writers.
-        // Windows directory handles already deny deletion of the pinned chain.
+        // Unix permits renaming an open cache directory. Serialize writers on
+        // an owner-private directory in the user's tool store, keyed to the
+        // canonical root, so a recreated cache cannot split concurrent writers
+        // and a read-only local user cannot lock the repository directory to
+        // block them. Windows directory handles already deny deletion of the
+        // pinned chain.
         #[cfg(unix)]
-        let mut root_lock = AcquiredLock::acquire(&root.file)?;
+        let anchor = lock_anchor(&root_path)?;
         #[cfg(unix)]
-        after_lock(&mut root_lock)?;
+        let mut anchor_lock = AcquiredLock::acquire(&anchor.file)?;
+        #[cfg(unix)]
+        after_lock(&mut anchor_lock)?;
         let cache = root.child(".turbo")?;
         let storage = cache.child("setup-lock")?;
         #[cfg(unix)]
@@ -265,15 +297,17 @@ impl WriterStorage {
         // No fallible work remains: the returned owner now releases both locks.
         let writer_owner_pid = writer_lock.transfer();
         #[cfg(unix)]
-        let root_owner_pid = root_lock.transfer();
+        let anchor_owner_pid = anchor_lock.transfer();
         Ok(Self {
             root,
             _cache: cache,
             storage,
+            #[cfg(unix)]
+            anchor,
             _guard: guard,
             writer_owner_pid,
             #[cfg(unix)]
-            root_owner_pid,
+            anchor_owner_pid,
         })
     }
 

@@ -7,9 +7,16 @@ use std::{
 
 use super::{inherited_child::InheritedChild, *};
 
+fn anchor(root: &Path) -> std::path::PathBuf {
+    let root = root.canonicalize().unwrap();
+    turborepo_tool_install::UserStore::locate(&root)
+        .unwrap()
+        .repo(&root)
+}
+
 fn probes(root: &Path) -> (File, File) {
     (
-        File::open(root).unwrap(),
+        File::open(anchor(root)).unwrap(),
         fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -33,20 +40,21 @@ fn owner_drop_releases_inherited_locks_before_child_exec() {
     let root = repository();
     let owner = WriterStorage::acquire(root.path()).unwrap();
     let inode = fs::metadata(state(root.path(), WRITER)).unwrap().ino();
-    let mut child = InheritedChild::spawn(&[owner.root.file.as_raw_fd(), owner._guard.as_raw_fd()]);
-    let (root_probe, writer_probe) = probes(root.path());
-    excluded(&root_probe);
+    let mut child =
+        InheritedChild::spawn(&[owner.anchor.file.as_raw_fd(), owner._guard.as_raw_fd()]);
+    let (anchor_probe, writer_probe) = probes(root.path());
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(owner);
     child.assert_open();
-    released(&root_probe);
+    released(&anchor_probe);
     released(&writer_probe);
     let next = WriterStorage::acquire(root.path()).unwrap();
     child.assert_open();
-    excluded(&root_probe);
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(child);
-    excluded(&root_probe);
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(next);
     assert_eq!(
@@ -59,16 +67,16 @@ fn owner_drop_releases_inherited_locks_before_child_exec() {
 fn fork_copy_drop_cannot_unlock_surviving_parent() {
     let root = repository();
     let mut owner = WriterStorage::acquire(root.path()).unwrap();
-    let retained_root = owner.root.file.try_clone().unwrap();
+    let retained_anchor = owner.anchor.file.try_clone().unwrap();
     let retained_writer = owner._guard.try_clone().unwrap();
-    let closed = [owner.root.file.as_raw_fd(), owner._guard.as_raw_fd()];
+    let closed = [owner.anchor.file.as_raw_fd(), owner._guard.as_raw_fd()];
     let address = std::ptr::addr_of_mut!(owner) as usize;
-    let (root_probe, writer_probe) = probes(root.path());
+    let (anchor_probe, writer_probe) = probes(root.path());
     // SAFETY: Unix WriterStorage contains only File handles, no heap fields.
     // The fork copy alone is destroyed, allocation-free, before acknowledgement.
     let mut child = unsafe {
         InheritedChild::spawn_with(
-            &[retained_root.as_raw_fd(), retained_writer.as_raw_fd()],
+            &[retained_anchor.as_raw_fd(), retained_writer.as_raw_fd()],
             move || {
                 std::ptr::drop_in_place(address as *mut WriterStorage);
                 for fd in closed {
@@ -81,22 +89,22 @@ fn fork_copy_drop_cannot_unlock_surviving_parent() {
         )
     };
     child.assert_open();
-    drop((retained_root, retained_writer));
-    let root_result = root_probe.try_lock();
+    drop((retained_anchor, retained_writer));
+    let anchor_result = anchor_probe.try_lock();
     let writer_result = writer_probe.try_lock();
     assert!(
-        matches!(root_result, Err(fs::TryLockError::WouldBlock))
+        matches!(anchor_result, Err(fs::TryLockError::WouldBlock))
             && matches!(writer_result, Err(fs::TryLockError::WouldBlock)),
-        "fork copy released parent's locks: root={root_result:?}, writer={writer_result:?}"
+        "fork copy released parent's locks: anchor={anchor_result:?}, writer={writer_result:?}"
     );
     drop(owner);
     child.assert_open();
-    released(&root_probe);
+    released(&anchor_probe);
     released(&writer_probe);
     let next = WriterStorage::acquire(root.path()).unwrap();
     child.assert_open();
     drop(child);
-    excluded(&root_probe);
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(next);
 }
@@ -105,7 +113,7 @@ fn fork_copy_drop_cannot_unlock_surviving_parent() {
 fn fork_copy_of_failed_acquisition(stop_after: usize) {
     let root = repository();
     drop(WriterStorage::acquire(root.path()).unwrap());
-    let (root_probe, writer_probe) = probes(root.path());
+    let (anchor_probe, writer_probe) = probes(root.path());
     let mut descriptors = Vec::new();
     let mut addresses = Vec::new();
     let mut child = None;
@@ -118,7 +126,7 @@ fn fork_copy_of_failed_acquisition(stop_after: usize) {
         let copied_addresses = addresses.clone();
         // SAFETY: acquired guards borrow File handles and own no heap fields.
         // Addresses stay in place until this callback returns in the parent;
-        // the child only drops copies in writer-before-root order.
+        // the child only drops copies in writer-before-anchor order.
         child = Some(unsafe {
             InheritedChild::spawn_with(&descriptors, move || {
                 for address in copied_addresses.iter().rev() {
@@ -128,10 +136,10 @@ fn fork_copy_of_failed_acquisition(stop_after: usize) {
             })
         });
         child.as_mut().unwrap().assert_open();
-        let root_result = root_probe.try_lock();
+        let anchor_result = anchor_probe.try_lock();
         assert!(
-            matches!(root_result, Err(fs::TryLockError::WouldBlock)),
-            "fork cleanup released parent's root: {root_result:?}"
+            matches!(anchor_result, Err(fs::TryLockError::WouldBlock)),
+            "fork cleanup released parent's anchor: {anchor_result:?}"
         );
         if stop_after == 2 {
             excluded(&writer_probe);
@@ -142,12 +150,12 @@ fn fork_copy_of_failed_acquisition(stop_after: usize) {
     .unwrap();
     assert_eq!(error.raw_os_error(), Some(libc::EIO));
     child.as_mut().unwrap().assert_open();
-    released(&root_probe);
+    released(&anchor_probe);
     released(&writer_probe);
 }
 
 #[test]
-fn fork_copy_of_failed_acquisition_root() {
+fn fork_copy_of_failed_acquisition_anchor() {
     fork_copy_of_failed_acquisition(1);
 }
 
@@ -183,7 +191,7 @@ fn fork_copy_transfer_preserves_acquiring_pid() {
 }
 
 #[test]
-fn failed_storage_open_releases_inherited_root_lock() {
+fn failed_storage_open_releases_inherited_anchor_lock() {
     let root = repository();
     fs::write(root.path().join(".turbo"), "not a directory").unwrap();
     let mut child = None;
@@ -197,12 +205,12 @@ fn failed_storage_open_releases_inherited_root_lock() {
     );
     child.as_mut().unwrap().assert_open();
     assert!(root.path().join(".turbo").is_file());
-    released(&File::open(root.path()).unwrap());
+    released(&File::open(anchor(root.path())).unwrap());
     fs::remove_file(root.path().join(".turbo")).unwrap();
     let next = WriterStorage::acquire(root.path()).unwrap();
     drop(child);
-    let (root_probe, writer_probe) = probes(root.path());
-    excluded(&root_probe);
+    let (anchor_probe, writer_probe) = probes(root.path());
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(next);
 }
@@ -230,13 +238,13 @@ fn failed_recovery_releases_both_inherited_locks() {
     );
     child.as_mut().unwrap().assert_open();
     let inode = fs::metadata(state(root.path(), WRITER)).unwrap().ino();
-    let (root_probe, writer_probe) = probes(root.path());
-    released(&root_probe);
+    let (anchor_probe, writer_probe) = probes(root.path());
+    released(&anchor_probe);
     released(&writer_probe);
     fs::remove_dir(state(root.path(), STAGED)).unwrap();
     let next = WriterStorage::acquire(root.path()).unwrap();
     drop(child);
-    excluded(&root_probe);
+    excluded(&anchor_probe);
     excluded(&writer_probe);
     drop(next);
     assert_eq!(
@@ -249,8 +257,8 @@ fn failed_recovery_releases_both_inherited_locks() {
 fn failed_acquisition_never_unlocks_shared_owner_descriptors() {
     let root = repository();
     let owner = WriterStorage::acquire(root.path()).unwrap();
-    let (root_probe, writer_probe) = probes(root.path());
-    for file in [&owner.root.file, &owner._guard] {
+    let (anchor_probe, writer_probe) = probes(root.path());
+    for file in [&owner.anchor.file, &owner._guard] {
         // Inject a failed syscall result on the same open-file description.
         // Err must never construct cleanup that unlocks someone else's owner.
         let shared = file.try_clone().unwrap();
@@ -262,11 +270,11 @@ fn failed_acquisition_never_unlocks_shared_owner_descriptors() {
         .err()
         .unwrap();
         assert_eq!(error.to_string(), "lock failed");
-        excluded(&root_probe);
+        excluded(&anchor_probe);
         excluded(&writer_probe);
     }
     drop(owner);
-    released(&root_probe);
+    released(&anchor_probe);
     released(&writer_probe);
 }
 
