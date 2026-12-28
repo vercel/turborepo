@@ -281,6 +281,8 @@ CI workers can share the archive across different checkout paths. Turborepo tell
 
 This applies to inferred, cacheable `build` and `test` commands on x64 and Arm64 macOS and Linux. Turborepo uses the default `target/` directory and skips the compiler cache if the profile already exists or you configured a compiler wrapper. It downloads a pinned sccache release into the user tool store on first use and verifies its checksum. If the tool is unavailable, Cargo runs normally.
 
+On Linux CI workers where Turborepo can identify glibc, it also enables [procedural macro caching](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md). These archives are separate for each glibc version. Share them only between workers with the same system toolchain. sccache checks the linker itself, but not every library or setting it uses. Explicit `-C link-arg` flags prevent sccache from caching procedural macros.
+
 Compiler archives use your task cache settings. Only share a cache with trusted writers. Restoring a large archive over a slow connection can take longer than compiling locally.
 
 #### Layouts

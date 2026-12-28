@@ -1686,7 +1686,10 @@ fn check_compiler_reuse(incremental: &str) {
                 "-vv",
             ],
             &[
-                ("TURBO_TOOL_STORE", store.path().to_str().unwrap()),
+                (
+                    "TURBO_TOOL_STORE",
+                    store.path().join("tools").to_str().unwrap(),
+                ),
                 ("CI", "true"),
                 ("CARGO_INCREMENTAL", incremental),
                 ("CARGO_NET_OFFLINE", "false"),
@@ -1742,6 +1745,76 @@ fn check_compiler_reuse(incremental: &str) {
     assert!(!hit.contains("restored compiler cache"));
     assert!(binary.is_file());
     assert!(!dir.join("target/debug/deps").exists());
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+#[ignore = "downloads the pinned sccache release into an isolated store"]
+fn cargo_reuses_proc_macros_in_ci_and_rebuilds_after_a_macro_edit() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    configure_build_without_outputs(dir);
+    let store = tempfile::tempdir().unwrap();
+    let lib = dir.join("crates/lib-a");
+    let manifest = lib.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, format!("{original}\n[lib]\nproc-macro = true\n")).unwrap();
+    let build = |edit: &str, value: u32, hits: u32| {
+        fs::write(
+            lib.join("src/lib.rs"),
+            format!(
+                r#"
+            use proc_macro::TokenStream;
+            #[proc_macro]
+            pub fn answer(_: TokenStream) -> TokenStream {{ "{value}".parse().unwrap() }}
+        "#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/app/src/main.rs"),
+            format!(r#"fn main() {{ println!("{edit} {{}}", lib_a::answer!()); }}"#),
+        )
+        .unwrap();
+        let output = run_turbo_with_env(
+            dir,
+            &["run", "app#build", "--only", "--cache=local:rw", "-vv"],
+            &[
+                (
+                    "TURBO_TOOL_STORE",
+                    store.path().join("tools").to_str().unwrap(),
+                ),
+                ("CI", "true"),
+                ("CARGO_NET_OFFLINE", "false"),
+                ("CARGO_INCREMENTAL", "0"),
+            ],
+        );
+        assert_command_success(&output, "proc macro build");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.contains(&format!("sccache cache hits: {hits}")),
+            "{log}"
+        );
+        let binary = cargo_binary(dir, &["target", "debug"]);
+        let output = std::process::Command::new(binary).output().unwrap();
+        assert_command_success(&output, "run macro expansion");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("{edit} {value}")
+        );
+        fs::remove_dir_all(dir.join("target")).unwrap();
+    };
+    let glibc = matches!(
+        turborepo_platform::host_libc(),
+        Ok(Some(turborepo_platform::Libc::Glibc { .. }))
+    );
+    build("cold", 42, 0);
+    build("edited", 42, u32::from(glibc));
+    build("edited", 43, 0);
 }
 
 #[test]

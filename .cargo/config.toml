@@ -26,7 +26,9 @@ linker = "rust-lld"
 [target.'cfg(target_os = "macos")']
 linker = "rust-lld"
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+# x86_64-unknown-linux-gnu already defaults to LLD. An explicit link-arg
+# makes sccache skip every proc macro, even when the linker is unchanged.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", not(target_arch = "x86_64")))']
 rustflags = [
   "--cfg",
   "tokio_unstable",

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_blocking::block_in_place;
+use turborepo_platform::Libc;
 use turborepo_setup::artifact_provision::sccache;
 
 use super::TaskCache;
@@ -59,6 +60,19 @@ impl Seed {
     }
 }
 
+// rustc loads proc macros as host libraries. sccache hashes the linker but not
+// the C library it links against. The CLI's own target can be static musl even
+// when the worker runs glibc.
+fn proc_macro_key(key: &str, ci: bool, libc: Option<Libc>) -> Option<String> {
+    match (ci, libc) {
+        (true, Some(Libc::Glibc { version })) => {
+            let digest = Sha256::digest(format!("sccache-proc-macros-v1\0{version}\0{key}"));
+            Some(format!("{digest:x}"))
+        }
+        _ => None,
+    }
+}
+
 impl TaskCache {
     pub async fn compiler_cache(
         &mut self,
@@ -88,11 +102,24 @@ impl TaskCache {
         else {
             return Ok(None);
         };
-        let Some(seed) = self.load_seed(key).await? else {
+        let scoped_key = block_in_place(|| {
+            proc_macro_key(
+                &key,
+                turborepo_ci::is_ci(),
+                turborepo_platform::host_libc().ok().flatten(),
+            )
+        });
+        let cache_proc_macros = scoped_key.is_some();
+        let Some(seed) = self.load_seed(scoped_key.unwrap_or(key)).await? else {
             return Ok(None);
         };
         block_in_place(|| {
-            CompilerCache::start(binary, seed, self.run_cache.repo_root.as_std_path())
+            CompilerCache::start(
+                binary,
+                seed,
+                self.run_cache.repo_root.as_std_path(),
+                cache_proc_macros,
+            )
         })
         .map(Some)
     }
@@ -191,10 +218,16 @@ pub struct CompilerCache {
     basedirs: OsString,
     control: TempDir,
     seed: Option<Seed>,
+    cache_proc_macros: bool,
 }
 
 impl CompilerCache {
-    fn start(binary: PathBuf, seed: Seed, repo: &Path) -> Result<Self, Error> {
+    fn start(
+        binary: PathBuf,
+        seed: Seed,
+        repo: &Path,
+        cache_proc_macros: bool,
+    ) -> Result<Self, Error> {
         let control = private_dir()?;
         fs::write(control.path().join("config"), b"")?;
         let server = Self {
@@ -204,6 +237,7 @@ impl CompilerCache {
             basedirs: std::env::join_paths([fs::canonicalize(repo)?])?,
             control,
             seed: Some(seed),
+            cache_proc_macros,
         };
         if !server.control("--start-server")? {
             return Err(io::Error::other("sccache failed to start").into());
@@ -238,6 +272,9 @@ impl CompilerCache {
             ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1".into()),
             ("SCCACHE_IDLE_TIMEOUT", "60".into()),
         ];
+        if self.cache_proc_macros {
+            vars.push(("SCCACHE_CACHE_PROC_MACROS", "1".into()));
+        }
         if let Some(seed) = &self.seed {
             vars.push(("SCCACHE_DIR", seed.directory.path().as_os_str().to_owned()));
         }
@@ -336,6 +373,31 @@ fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
     Ok(files)
 }
 
+#[test]
+fn proc_macro_archives_require_matching_ci_glibc() {
+    let glibc = |version: &str| {
+        Some(Libc::Glibc {
+            version: version.into(),
+        })
+    };
+    let key = proc_macro_key("task", true, glibc("2.39")).unwrap();
+    assert_ne!(key, "task");
+    assert_ne!(key, proc_macro_key("other", true, glibc("2.39")).unwrap());
+    assert_ne!(key, proc_macro_key("task", true, glibc("2.40")).unwrap());
+    assert_eq!(proc_macro_key("task", false, glibc("2.39")), None);
+    assert_eq!(proc_macro_key("task", true, None), None);
+    assert_eq!(
+        proc_macro_key(
+            "task",
+            true,
+            Some(Libc::Musl {
+                version: "1.2.5".into()
+            })
+        ),
+        None
+    );
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn failed_stop_preserves_entries_only_after_the_server_exits() {
@@ -355,6 +417,7 @@ async fn failed_stop_preserves_entries_only_after_the_server_exits() {
             basedirs: repo.path().into(),
             control: private_dir().unwrap(),
             seed: Some(seed),
+            cache_proc_macros: false,
         };
         let listener = UnixListener::bind(cache.socket()).unwrap();
         let _live = running.then_some(listener);
