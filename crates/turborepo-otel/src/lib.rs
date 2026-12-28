@@ -314,7 +314,7 @@ impl Handle {
         tracing::debug!(
             target: "turborepo_otel",
             "initialized otel exporter: endpoint={} protocol={:?} run_summary={} task_details={}",
-            config.endpoint,
+            loggable_endpoint(&config.endpoint),
             config.protocol,
             config.metrics.run_summary,
             config.metrics.task_details
@@ -447,6 +447,22 @@ impl Instruments {
     }
 }
 
+/// Formats an endpoint for diagnostics: scheme, host, and port only, dropping
+/// userinfo, path, query, and fragment. Falls back to a placeholder when the
+/// endpoint cannot be parsed.
+fn loggable_endpoint(endpoint: &str) -> String {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return "<configured otel endpoint>".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "<configured otel endpoint>".to_string();
+    };
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
 /// Validates that the endpoint is non-empty and uses a secure OTLP transport
 /// URL scheme.
 ///
@@ -463,7 +479,7 @@ fn validate_endpoint(endpoint: &str) -> Result<(), Error> {
     }
 
     if lower.starts_with("http://") {
-        return Err(Error::InsecureTransport(endpoint.to_string()));
+        return Err(Error::InsecureTransport(loggable_endpoint(endpoint)));
     }
 
     // Extract the scheme portion for a helpful error message.
@@ -737,6 +753,43 @@ mod tests {
             validate_endpoint("Http://localhost:4318"),
             Err(Error::InsecureTransport(_))
         ));
+    }
+
+    #[test]
+    fn test_loggable_endpoint_strips_credentials_and_path() {
+        let endpoint =
+            "https://otel-user:otel-pass@collector.example.com:4318/v1/metrics?token=query-secret#fragment-secret";
+        let formatted = loggable_endpoint(endpoint);
+        assert_eq!(formatted, "https://collector.example.com:4318");
+        for secret in [
+            "otel-user",
+            "otel-pass",
+            "v1/metrics",
+            "query-secret",
+            "fragment-secret",
+        ] {
+            assert!(!formatted.contains(secret), "{formatted}");
+        }
+    }
+
+    #[test]
+    fn test_loggable_endpoint_falls_back_for_unparseable_url() {
+        assert_eq!(
+            loggable_endpoint("not a url ?token=query-secret"),
+            "<configured otel endpoint>"
+        );
+    }
+
+    #[test]
+    fn test_validate_endpoint_rejects_http_without_leaking_query_token() {
+        let result = validate_endpoint("http://localhost:4318?token=synthetic-otel-token");
+        match result.unwrap_err() {
+            Error::InsecureTransport(endpoint) => {
+                assert_eq!(endpoint, "http://localhost:4318");
+                assert!(!endpoint.contains("synthetic-otel-token"));
+            }
+            _ => panic!("Expected InsecureTransport error"),
+        }
     }
 
     #[test]

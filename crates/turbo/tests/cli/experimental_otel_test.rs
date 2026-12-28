@@ -83,6 +83,50 @@ fn test_otel_cli_flags_do_not_break_run() {
 }
 
 #[test]
+fn test_otel_verbose_initialization_redacts_endpoint_credentials() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_otel_fixture(tempdir.path());
+
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["run", "build", "--filter=my-app", "-vv"],
+        &[
+            ("TURBO_EXPERIMENTAL_OTEL_ENABLED", "1"),
+            (
+                "TURBO_EXPERIMENTAL_OTEL_ENDPOINT",
+                "https://localhost:4318/collector-secret-path?token=synthetic-otel-token#synthetic-otel-fragment",
+            ),
+            ("TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_SUMMARY", "0"),
+            ("TURBO_EXPERIMENTAL_OTEL_TIMEOUT_MS", "1000"),
+            ("TURBO_CACHE_DIR", ".turbo/cache-experimental-otel"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {stderr}");
+
+    let debug_dir = tempdir.path().join(".turbo").join("debug-logs");
+    let debug_logs: String = fs::read_dir(&debug_dir)
+        .expect("debug-logs directory should exist after a verbose run")
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        debug_logs.contains("initialized otel exporter: endpoint=https://localhost:4318"),
+        "missing sanitized initialization log: {debug_logs}"
+    );
+    for secret in [
+        "collector-secret-path",
+        "synthetic-otel-token",
+        "synthetic-otel-fragment",
+    ] {
+        assert!(
+            !debug_logs.contains(secret),
+            "debug log leaked {secret}: {debug_logs}"
+        );
+        assert!(!stderr.contains(secret), "stderr leaked {secret}: {stderr}");
+    }
+}
+
+#[test]
 fn test_otel_origin_mismatch_warning_redacts_endpoint_credentials() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_otel_fixture(tempdir.path());
