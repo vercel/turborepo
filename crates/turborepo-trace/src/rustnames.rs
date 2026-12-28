@@ -68,6 +68,34 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         .iter()
         .map(|(_, n, _)| g.package(*n))
         .collect::<std::collections::HashSet<_>>();
+    let edited: Vec<_> = candidates.iter().map(|(_, n, _)| *n).collect();
+    let panic_observer = std::cell::LazyCell::new(|| {
+        // Follow compiled dependencies only. Task input globs are not Rust callers.
+        let mut pending = edited;
+        let mut visited = engine.empty();
+        let mut budget = MAX_CONFIG_FILE_BYTES;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) || g.is_external(id) {
+                continue;
+            }
+            if g.lang(id) == Some("rust") {
+                let Ok(source) = read_regular_file_bounded(root.join(g.path(id)), budget) else {
+                    return true;
+                };
+                budget -= source.len() as u64;
+                if turborepo_trace_lang_rust::names::observes_panic_location(&source) {
+                    return true;
+                }
+            }
+            let (readers, attrs) = engine.reverse().neighbors(id);
+            for (&reader, attr) in readers.iter().zip(attrs) {
+                if matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
+                    pending.push(NodeId(reader));
+                }
+            }
+        }
+        false
+    });
     // Ordinary calls can expose a caller location through another module.
     // Only inspect packages with a candidate edit; never read task pseudo-paths.
     let position_sensitive = std::cell::LazyCell::new(|| {
@@ -108,7 +136,8 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         let effect = if old != text
             && (runtime_equivalent(&old, &text)
                 || (!position_sensitive.contains(&g.package(n))
-                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)))
+                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)
+                    && !*panic_observer))
         {
             // A test-only reader observes the bytes in its test build; keep
             // that seed in test scope instead of promoting it to production.

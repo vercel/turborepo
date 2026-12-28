@@ -61,6 +61,21 @@ pub fn observes_position(src: &str) -> bool {
         })
 }
 
+/// A consumer can observe a dependency's panic site without using `line!`
+/// or `Location::caller()` in the changed package.
+pub fn observes_panic_location(src: &str) -> bool {
+    if !src.contains("location")
+        || !(src.contains("set_hook") || src.contains("PanicHookInfo") || src.contains("PanicInfo"))
+    {
+        return false;
+    }
+    let (mut tokens, mut issues) = (Vec::new(), Vec::new());
+    crate::lexer::tokenize(src.as_bytes(), &mut tokens, &mut issues);
+    let has = |name: &str| tokens.iter().any(|tok| tok.is_ident(src.as_bytes(), name));
+    !issues.is_empty()
+        || (has("location") && (has("set_hook") || has("PanicHookInfo") || has("PanicInfo")))
+}
+
 fn ordinary_attribute(src: &[u8], attr: &[Tok]) -> bool {
     let Some(head) = attr.first().and_then(|tok| ident_word(src, tok)) else {
         return false;
