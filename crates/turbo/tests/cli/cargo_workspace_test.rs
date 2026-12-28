@@ -2081,6 +2081,57 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_comment_selection_matches_ci_and_preserves_real_edits() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces":true,"experimentalTraceTestSelection":true},
+        "tasks": {"acme#test":{"tags":["ci"]}, "app#build":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let file = dir.join("crates/app/src/main.rs");
+    let fixture = dir.join("crates/app/tests/fixtures/input.rs");
+    fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+    fs::write(&fixture, "// data\n").unwrap();
+    fs::write(&file, "// old\nfn main() {}\n").unwrap();
+    commit_changes(dir);
+    let selected = || {
+        let output = run_turbo(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+        );
+        assert_command_success(&output, "query CI entrypoints");
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        data["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["fullName"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    fs::write(&file, "fn main() {}\n").unwrap();
+    assert_eq!(selected(), ["app#build"]);
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    fs::write(&fixture, "// new data\n").unwrap();
+    assert!(selected().iter().any(|t| t.starts_with("acme#test")));
+    fs::write(&fixture, "// data\n").unwrap();
+    fs::write(&file, "// new\nfn main() { panic!() }\n").unwrap();
+    assert!(selected().iter().any(|t| t.starts_with("acme#test")));
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let lib = dir.join("crates/lib-a/src/lib.rs");
+    let source = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, format!("/// ```\n/// panic!()\n/// ```\n{source}")).unwrap();
+    assert!(selected().iter().any(|t| t.starts_with("acme#test")));
+}
+
+#[test]
 fn workspace_test_inputs_follow_harnesses() {
     let temp = cargo_tempdir();
     let dir = temp.path();

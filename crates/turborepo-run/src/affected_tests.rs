@@ -19,6 +19,7 @@ pub struct AffectedTestsContext<'a> {
     pub scm: &'a SCM,
     pub root_turbo_json: &'a AbsoluteSystemPath,
     pub cache_dir: &'a AbsoluteSystemPath,
+    pub trace_test_selection: bool,
     pub scm_base: Option<&'a str>,
     pub scm_head: Option<&'a str>,
     pub probe_env: &'a ProbeEnv,

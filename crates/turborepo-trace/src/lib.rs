@@ -30,6 +30,8 @@ mod api;
 mod barrel;
 #[cfg(feature = "rust")]
 mod cargodiff;
+#[cfg(feature = "rust")]
+pub mod comments;
 mod configdiff;
 mod confignames;
 mod cycles;

@@ -984,6 +984,9 @@ impl RunBuilder {
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
+                    trace_test_selection: root_turbo_json
+                        .future_flags
+                        .experimental_trace_test_selection,
                     scm_base: self.opts.scm_base(),
                     scm_head: self.opts.scm_head(),
                     probe_env,

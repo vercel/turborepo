@@ -883,7 +883,7 @@ impl RepositoryQuery {
         if !task_level_affected {
             let affected_packages: HashSet<_> = self
                 .run
-                .calculate_affected_packages(base, head)?
+                .calculate_affected_packages(base.clone(), head.clone())?
                 .into_keys()
                 .collect();
             for task_id in self.run.task_ids().into_iter().filter(|task_id| {
@@ -897,7 +897,7 @@ impl RepositoryQuery {
             }
         }
 
-        let selected: HashSet<_> = reasons
+        let mut selected: HashSet<_> = reasons
             .keys()
             .filter(|task_id| !omit.contains(*task_id))
             .filter(|task_id| {
@@ -920,6 +920,21 @@ impl RepositoryQuery {
             })
             .collect();
 
+        // Only remove entrypoints. A retained task still gets every prerequisite.
+        let workspace = self.run.workspace();
+        if workspace
+            .root_turbo_json()
+            .future_flags
+            .experimental_trace_test_selection
+            && let Some(edit) = turborepo_trace::comments::rust_only(
+                workspace.pkg_dep_graph(),
+                workspace.repo_root(),
+                base.as_deref(),
+                head.as_deref(),
+            )
+        {
+            selected.retain(|id| !edit.skips(workspace.pkg_dep_graph(), &id.package, &id.task));
+        }
         let mut scheduled = selected.clone();
         scheduled.extend(self.run.collect_task_dependencies(&selected));
 

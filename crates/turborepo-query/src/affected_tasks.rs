@@ -2369,7 +2369,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 names,
-                expected.iter().map(|(name, _)| *name).collect(),
+                expected
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<HashSet<_>>(),
                 "{package}"
             );
             for (name, command) in expected {

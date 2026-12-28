@@ -202,6 +202,11 @@ future_flags! {
     #[schemars(skip)]
     experimental_task_command,
 
+    /// Allow trace to omit test entrypoints for Rust line-comment edits.
+    /// Only for suites that do not observe raw sources, docs or source positions.
+    #[schemars(skip)]
+    experimental_trace_test_selection,
+
     /// Opt into experimental setup features that are still in progress.
     ///
     /// All future setup surfaces must require this flag. Setup invocation

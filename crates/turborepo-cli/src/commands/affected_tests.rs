@@ -33,6 +33,26 @@ impl AffectedTests for CargoAffectedTests {
                 return HashMap::new();
             }
 
+            if cx.trace_test_selection
+                && let Some(edit) = turborepo_trace::comments::rust_only(
+                    cx.package_graph,
+                    cx.repo_root,
+                    cx.scm_base,
+                    cx.scm_head,
+                )
+                && cargo
+                    .iter()
+                    .all(|task| edit.skips(cx.package_graph, task.id.package(), task.id.task()))
+            {
+                note(
+                    "affected tests: only Rust comments changed; no workspace tests selected"
+                        .into(),
+                );
+                return cargo
+                    .into_iter()
+                    .map(|task| (task.id.clone(), Narrowed::Skip))
+                    .collect();
+            }
             let packages = Packages::new(cx.package_graph);
             let repo = Repo {
                 root: cx.repo_root,

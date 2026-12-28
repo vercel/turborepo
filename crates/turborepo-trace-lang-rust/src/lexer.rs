@@ -153,9 +153,56 @@ fn utf8_len(b: u8) -> usize {
     }
 }
 
+/// Whether only line comments changed, and if so whether that includes Rustdoc.
+/// Keep raw bytes between comments, including whitespace inside literals and
+/// joint punctuation. Only blank lines next to a removed comment can disappear.
+pub fn comment_edit(before: &str, after: &str) -> Option<bool> {
+    fn split(src: &str) -> Option<(String, Vec<&str>)> {
+        let mut code = String::new();
+        let mut docs = Vec::new();
+        let mut issues = Vec::new();
+        let mut cursor = 0;
+        let mut tokens = Vec::new();
+        scan(src.as_bytes(), &mut tokens, &mut issues, |start, end| {
+            let comment = &src[start..end];
+            if comment.starts_with("//!")
+                || (comment.starts_with("///") && !comment.starts_with("////"))
+            {
+                docs.push(comment);
+            }
+            let prefix = src[cursor..start].trim_end_matches([' ', '\t']);
+            code.push_str(prefix);
+            cursor = end;
+            if prefix.is_empty() || prefix.ends_with('\n') {
+                cursor += usize::from(end < src.len());
+                if code.is_empty() || code.ends_with("\n\n") {
+                    cursor += src[cursor..].bytes().take_while(|b| *b == b'\n').count();
+                }
+            }
+        });
+        code.push_str(&src[cursor..]);
+        let position_sensitive = tokens.windows(2).any(|pair| {
+            pair[1].is_punct(b'!') && matches!(pair[0].bytes(src.as_bytes()), b"line" | b"column")
+        });
+        (issues.is_empty() && !position_sensitive).then_some((code, docs))
+    }
+    let (old, old_docs) = split(before)?;
+    let (new, new_docs) = split(after)?;
+    (before != after && old == new).then_some(old_docs != new_docs)
+}
+
 /// Tokenizes `src` into `out` (cleared first) and reports unterminated
 /// constructs.
 pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
+    scan(src, out, issues, |_, _| {});
+}
+
+fn scan(
+    src: &[u8],
+    out: &mut Vec<Tok>,
+    issues: &mut Vec<LexIssue>,
+    mut line_comment: impl FnMut(usize, usize),
+) {
     out.clear();
     let n = src.len();
     let mut i = 0usize;
@@ -188,7 +235,9 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
         }
         match b {
             b'/' if src.get(i + 1) == Some(&b'/') => {
-                i = memchr(b'\n', &src[i..]).map_or(n, |p| i + p);
+                let end = memchr(b'\n', &src[i..]).map_or(n, |p| i + p);
+                line_comment(i, end);
+                i = end;
             }
             b'/' if src.get(i + 1) == Some(&b'*') => {
                 let start = i;
@@ -508,6 +557,29 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn only_line_comments_are_erasable() {
+        let code = "fn f() {}\n";
+        assert_eq!(comment_edit("// note\n\nfn f() {}\n", code), Some(false));
+        assert_eq!(comment_edit("fn f() {} // note\n", code), Some(false));
+        assert_eq!(comment_edit("/// docs\nfn f() {}\n", code), Some(true));
+        assert_eq!(comment_edit("//! docs\nfn f() {}\n", code), Some(true));
+        assert_eq!(comment_edit("fn f() { 1 } // note\n", code), None);
+        for src in [
+            "r#\"\n// text\n\"#",
+            "\"\n// text\n\"",
+            "/*\n// text\n*/",
+            "/*\n// text\n",
+            "line!()\n// text\n",
+        ] {
+            assert_eq!(
+                comment_edit(src, &src.replace("// text\n", "")),
+                None,
+                "{src}"
+            );
+        }
     }
 
     #[test]
