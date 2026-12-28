@@ -12,7 +12,10 @@ use turborepo_task_graph::task_participates;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_watch as watch;
 
-use crate::commands::{RunCtx, bin, docs, generate, get_mfe_port, link, login, ls, prune};
+use crate::{
+    cli::picker::escape_terminal_controls,
+    commands::{RunCtx, bin, docs, generate, get_mfe_port, link, login, ls, prune},
+};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -175,6 +178,7 @@ pub(crate) fn print_potential_tasks(
         .into_iter()
         .sorted_by(|(_, a), (_, b)| b.len().cmp(&a.len()))
     {
+        let task = escape_terminal_controls(&task);
         let task = color!(color_config, BOLD, "{}", task);
         let mut line_length = 0;
 
@@ -188,11 +192,12 @@ pub(crate) fn print_potential_tasks(
                 break;
             }
 
+            let package = escape_terminal_controls(package);
             line_length += package.len() + 2;
             if idx != 0 {
                 packages_str.push_str(", ");
             }
-            packages_str.push_str(package);
+            packages_str.push_str(&package);
         }
 
         let packages = color!(color_config, GREY, "{}", packages_str);

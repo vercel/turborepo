@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+use std::fs;
+
 use crate::common::{run_turbo, run_turbo_with_env, setup, turbo_output_filters};
 
 #[test]
@@ -30,6 +32,32 @@ fn test_run_no_tasks_shows_potential_tasks() {
     insta::with_settings!({ filters => turbo_output_filters() }, {
         insta::assert_snapshot!("run_no_tasks", stdout.to_string());
     });
+}
+
+#[test]
+fn test_run_no_tasks_escapes_terminal_controls_in_script_names() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+    let package_json = tempdir.path().join("apps/my-app/package.json");
+    let mut package: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&package_json).unwrap()).unwrap();
+    package["scripts"]["\u{1b}[2Kspoofed"] = serde_json::json!("echo spoofed");
+    fs::write(
+        &package_json,
+        serde_json::to_string_pretty(&package).unwrap(),
+    )
+    .unwrap();
+
+    let output = run_turbo(tempdir.path(), &["run"]);
+    assert!(!output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "raw control character in: {stdout:?}"
+    );
+    assert!(stdout.contains(r"\u{1b}[2Kspoofed"), "{stdout:?}");
 }
 
 #[test]
