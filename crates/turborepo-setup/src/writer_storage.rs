@@ -196,8 +196,9 @@ pub struct WriterStorage {
     anchor_owner_pid: u32,
 }
 
-// Own cleanup only after lock succeeds. Local guards unwind writer-before-anchor
-// on every fallible acquire path, then transfer ownership to WriterStorage.
+// Own cleanup only after lock succeeds. Local guards unwind
+// writer-before-anchor on every fallible acquire path, then transfer ownership
+// to WriterStorage.
 struct AcquiredLock<'a> {
     file: Option<&'a File>,
     owner_pid: u32,
