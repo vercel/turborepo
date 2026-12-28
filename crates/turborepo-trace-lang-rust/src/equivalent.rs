@@ -2,8 +2,6 @@
 //! simple doc prose; keep tokens, runnable doctests, and macro-visible
 //! doc comments. Malformed or position-sensitive files never match.
 
-use std::collections::HashSet;
-
 use turborepo_trace_core::lexkit::brackets::Matches;
 
 use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
@@ -132,50 +130,30 @@ fn ident_word<'a>(src: &'a [u8], tok: &Tok) -> Option<&'a [u8]> {
 
 fn sensitive(src: &[u8], t: &[Tok]) -> bool {
     let word = |i: usize| t.get(i).and_then(|x| ident_word(src, x));
-    let mut aliases: HashSet<&[u8]> = HashSet::new();
-    let mut location_aliases: HashSet<&[u8]> = HashSet::new();
-    let mut in_use = false;
-    for (i, token) in t.iter().enumerate() {
-        if token.is_punct(b';') || token.is_punct(b'}') {
-            in_use = false;
-            continue;
-        }
-        if word(i) == Some(b"use") {
-            in_use = true;
-            continue;
-        }
-        if in_use
-            && word(i + 1).is_some_and(|w| w == b"as")
-            && let Some(alias) = word(i + 2)
-            && alias != b"_"
-        {
-            match word(i) {
-                Some(b"line" | b"column") => {
-                    aliases.insert(alias);
-                }
-                Some(b"Location") => {
-                    location_aliases.insert(alias);
-                }
-                _ => {}
-            }
-        }
-    }
-    t.iter().enumerate().any(|(i, _)| {
+    t.iter().enumerate().any(|(i, token)| {
         let name = word(i);
-        let positional = matches!(name, Some(b"line") | Some(b"column"))
-            || name.is_some_and(|name| aliases.contains(name));
-        let location =
-            name == Some(b"Location") || name.is_some_and(|name| location_aliases.contains(name));
-        name == Some(b"track_caller")
-            || (positional
-                && t.get(i + 1).is_some_and(|y| y.is_punct(b'!'))
-                && !t
-                    .get(i + 2)
-                    .is_some_and(|y| y.is_punct(b'=') && t[i + 1].end == y.start))
-            || (location
-                && t.get(i + 1).is_some_and(|y| y.is_punct(b':'))
-                && t.get(i + 2).is_some_and(|y| y.is_punct(b':'))
-                && word(i + 3) == Some(b"caller"))
+        if name == Some(b"track_caller") {
+            return true;
+        }
+        if token.is_punct(b'!') {
+            return matches!(
+                t.get(i + 1).map(|next| next.kind),
+                Some(TokKind::Punct(b'(' | b'[' | b'{'))
+            );
+        }
+        if token.is_punct(b'(') {
+            let prev_word = i.checked_sub(1).and_then(|j| word(j));
+            let fn_definition = prev_word.is_some() && i >= 2 && word(i - 2) == Some(b"fn");
+            if fn_definition {
+                return false;
+            }
+            let previous = i.checked_sub(1).and_then(|j| t.get(j));
+            return prev_word.is_some()
+                || previous.is_some_and(|prev| {
+                    prev.is_punct(b')') || prev.is_punct(b']') || prev.is_punct(b'>')
+                });
+        }
+        false
     })
 }
 
