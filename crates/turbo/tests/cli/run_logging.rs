@@ -266,3 +266,66 @@ fn test_no_color_strips_task_output_live_and_replayed() {
     assert!(!hit);
     assert_eq!(line, "app-a:paint: color=red");
 }
+
+#[test]
+fn remote_cache_warning_redacts_api_url_credentials_in_stream_and_json_output() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "run_logging", "npm@10.5.0", false).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("read listener addr").port();
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let api_url = format!(
+        "http://cache-user:cache-password@127.0.0.1:{port}/team-secret/artifacts?token=query-secret"
+    );
+    let env = [
+        ("TURBO_API", api_url.as_str()),
+        ("TURBO_TOKEN", "test-token"),
+        ("TURBO_TEAM", "test-team"),
+    ];
+
+    for args in [
+        &[
+            "run",
+            "build",
+            "--filter=app-a",
+            "--cache=local:rw,remote:r",
+            "--ui=stream",
+        ][..],
+        &[
+            "run",
+            "build",
+            "--filter=app-a",
+            "--cache=local:rw,remote:r",
+            "--json",
+        ][..],
+    ] {
+        let output = run_turbo_with_env(tempdir.path(), args, &env);
+        assert!(output.status.success(), "{output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("Remote caching unavailable (Could not connect to")
+                && text.contains(&format!("http://127.0.0.1:{port}")),
+            "expected sanitized remote cache warning, got: {text}"
+        );
+        for secret in [
+            "cache-user",
+            "cache-password",
+            "team-secret",
+            "query-secret",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret}: {text}");
+        }
+    }
+}
