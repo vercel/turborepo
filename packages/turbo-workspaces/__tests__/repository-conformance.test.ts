@@ -6,11 +6,6 @@ import { ConvertError } from "../src/errors";
 import { getWorkspaceDetails } from "../src/get-workspace-details";
 import type { PackageManager } from "../src/types";
 
-// The table lives beside the Rust crate that owns repository facts, and the Rust
-// test in `crates/turborepo-repository/tests/repository_conformance.rs` runs the
-// same rows through `PackageManager::read_or_detect_package_manager`. A row
-// states one answer for both sides; where they differ today it names one of the
-// table's `policies` and records both answers.
 const TABLE = path.join(
   __dirname,
   "../../../crates/turborepo-repository/tests/fixtures/repository-conformance/cases.json"
@@ -43,9 +38,6 @@ function readCases(): TestCase[] {
   };
 
   return table.cases.map((rawCase) => {
-    // Both languages read one table, so a row may not carry a shared answer and
-    // a divergence at once: that would let one side assert an answer the other
-    // side never agreed to.
     const expected = rawCase.expected ?? rawCase.divergence?.typescript;
     if (expected === undefined) {
       throw new Error(
@@ -82,8 +74,6 @@ async function resolveTypescript(root: string): Promise<Answer> {
     const project = await getWorkspaceDetails({ root });
     return project.packageManager;
   } catch (error) {
-    // A repository the package cannot name is the answer this table records.
-    // Any other failure is a bug and belongs in the test output.
     if (
       error instanceof ConvertError &&
       error.type === "package_manager-unable_to_detect"

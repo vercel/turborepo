@@ -8,7 +8,6 @@ const meta = {
   name: "git-ignore"
 };
 
-// eslint-disable-next-line @typescript-eslint/require-await -- must match transform function signature
 export async function transform(args: TransformInput): TransformResult {
   const { prompts } = args;
   const ignorePath = path.join(prompts.root, ".gitignore");
@@ -19,8 +18,6 @@ export async function transform(args: TransformInput): TransformResult {
       return { result: "not-applicable", ...meta };
     }
   } catch (err) {
-    // existsSync cannot throw, so we don't need to narrow here and can
-    // assume this came from writeFileSync
     throw new TransformError("Unable to write .gitignore", {
       transform: meta.name,
       fatal: false

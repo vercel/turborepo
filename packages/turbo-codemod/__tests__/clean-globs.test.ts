@@ -25,18 +25,15 @@ describe("clean-globs", () => {
   });
 
   it("basic", () => {
-    // load the fixture for the test
     const { root } = useFixture({
       fixture: "clean-globs"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
     });
 
-    // result should be correct
     expect(result.fatalError).toBeUndefined();
     expect(result.changes).toMatchInlineSnapshot(`
       {
@@ -81,14 +78,12 @@ describe("clean-globs", () => {
       ["**/foo/**/**/**/**/bar/**/**/**", "**/foo/**/bar/**"]
     ];
 
-    // Now let's test the function
     for (const [input, output] of badGlobPatterns) {
       expect(fixGlobPattern(input)).toBe(output);
     }
   });
 
   it("doesn't update valid globs and prints a message", () => {
-    // Now let's test the function
     expect(fixGlobPattern("a/b/c/*")).toBe("a/b/c/*");
   });
 
@@ -103,7 +98,6 @@ describe("clean-globs", () => {
       ["**html", "**/*html"]
     ];
 
-    // Now let's test the function
     for (const [input, output] of badGlobPatterns) {
       expect(fixGlobPattern(input)).toBe(output);
     }
@@ -118,7 +112,6 @@ describe("clean-globs", () => {
       ["pre**/foo/bar/baz/qux", "pre*/**/foo/bar/baz/qux"]
     ];
 
-    // Now let's test the function
     for (const [input, output] of badGlobPatterns) {
       expect(fixGlobPattern(input)).toBe(output);
     }

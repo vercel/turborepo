@@ -25,7 +25,6 @@ export function onlyWorkspaceCommits({ workspace }: { workspace: string }) {
 }
 
 export function getCommitDetails() {
-  // if we're on Vercel, use the provided commit message
   if (process.env.VERCEL === "1") {
     if (process.env.VERCEL_GIT_COMMIT_MESSAGE) {
       return process.env.VERCEL_GIT_COMMIT_MESSAGE;
@@ -42,7 +41,6 @@ export function checkCommit({ workspace }: { workspace: string }): {
   const commitMessage = getCommitDetails();
   const findInCommit = (commit: string) => commitMessage.includes(commit);
 
-  // only mode first
   const onlyWorkspaceDeployMatch = onlyWorkspaceRegex.exec(commitMessage)?.[0];
   if (onlyWorkspaceDeployMatch) {
     if (
@@ -63,7 +61,6 @@ export function checkCommit({ workspace }: { workspace: string }): {
     };
   }
 
-  // check other workspace specific messages
   const forceWorkspaceDeploy = forceWorkspaceCommits({ workspace }).find(
     findInCommit
   );
@@ -95,7 +92,6 @@ export function checkCommit({ workspace }: { workspace: string }): {
     };
   }
 
-  // check global messages last
   const forceDeploy = forceAllCommits.find(findInCommit);
   const forceSkip = skipAllCommits.find(findInCommit);
 

@@ -156,8 +156,6 @@ describe("replacePackageManagerReferences", () => {
         "pnpm exec turbo build",
         "```"
       ].join("\n");
-      // npx is a separate binary, not in the replacement list.
-      // yarn/pnpm are bare matches and get replaced with the target PM.
       const result = replacePackageManagerReferences("pnpm", input);
       expect(result).toBe(
         [

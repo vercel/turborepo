@@ -1,7 +1,6 @@
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../../runner";
 
-// transformer details
 const TRANSFORMER = "set-default-outputs";
 const DESCRIPTION =
   'Add the "outputs" key with defaults where it is missing in `turbo.json`';

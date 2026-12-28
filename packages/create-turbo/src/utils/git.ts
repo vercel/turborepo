@@ -71,18 +71,9 @@ function isInMercurialRepository(root: string): boolean {
   }
 }
 
-/**
- * Initialize a git repository in the given directory with a single commit.
- * This should be called once at the end of the create process, after all
- * files have been created and transforms have been applied.
- *
- * @param root - The absolute path to the directory where the git repository should be initialized
- * @returns true if the repository was initialized successfully, false otherwise
- */
 export function tryGitInit(root: string): boolean {
   assertSafeDirectory(root);
 
-  // Skip if already in a git or mercurial repository
   if (isInGitRepository(root) || isInMercurialRepository(root)) {
     return false;
   }

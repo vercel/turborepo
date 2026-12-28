@@ -7,17 +7,10 @@ import type { NpmPackageArtifact, Platform } from "./types";
 export interface PackOptions {
   platform: Platform;
   version: string;
-  // Directory where prebuilt binaries are located.
-  // It will also be where `dist` is created and tarballs are put.
-  // Defaults to cwd
   srcDir?: string;
-  // Package name prefix (e.g., "turbo" for turbo-darwin-arm64, "@turbo/gen" for @turbo/gen-darwin-arm64)
   packagePrefix?: string;
-  // Binary name (e.g., "turbo" or "turbo-gen")
   binaryName?: string;
-  // Prefix for source binary directories (e.g., "dist" → "dist-darwin-arm64", "dist-gen" → "dist-gen-darwin-arm64")
   srcDirPrefix?: string;
-  // Description override for the generated package.json
   description?: string;
 }
 

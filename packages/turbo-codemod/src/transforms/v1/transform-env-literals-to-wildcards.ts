@@ -2,7 +2,6 @@ import type { EnvWildcard } from "@turbo/types";
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../../runner";
 
-// transformer details
 const TRANSFORMER = "transform-env-literals-to-wildcards";
 const DESCRIPTION = "Rewrite env fields to distinguish wildcards from literals";
 const INTRODUCED_IN = "1.10.0";
@@ -18,19 +17,15 @@ interface EnvConfig {
   pipeline?: Record<string, EnvTaskConfig>;
 }
 
-// Rewriting of environment variable names.
 function transformEnvVarName(envVarName: string): EnvWildcard {
   let output = envVarName;
 
-  // Escape existing backslashes
   output = output.replace(/\\/g, "\\\\");
 
-  // Transform leading !
   if (envVarName.startsWith("!")) {
     output = `\\${output}`;
   }
 
-  // Transform literal asterisks
   output = output.replace(/\*/g, "\\*");
 
   return output;

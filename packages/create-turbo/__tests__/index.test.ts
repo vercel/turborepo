@@ -5,7 +5,6 @@ import picocolors from "picocolors";
 import { setupTestFixtures, spyConsole, spyExit } from "@turbo/test-utils";
 import * as logger from "@turbo/utils/logger";
 import type { PackageManager } from "@turbo/utils/types";
-// imports for mocks
 import * as turboWorkspaces from "@turbo/workspaces";
 import { CreateTurboTelemetry, TelemetryConfig } from "@turbo/telemetry";
 import * as managers from "@turbo/utils/managers";
@@ -150,8 +149,6 @@ describe("create-turbo", () => {
         "- Run a command twice to hit cache"
       );
 
-      // Package-manager detection is shared between the create flow and the
-      // package-manager prompt, so the version checks run exactly once.
       expect(mockAvailablePackageManagers).toHaveBeenCalledTimes(1);
       mockAvailablePackageManagers.mockRestore();
       mockCreateProject.mockRestore();
@@ -252,8 +249,6 @@ describe("create-turbo", () => {
       expect(mockConsole.log).toHaveBeenCalledWith(
         "- Run a command twice to hit cache"
       );
-      // Package-manager detection is shared between the create flow and the
-      // package-manager prompt, so the version checks run exactly once.
       expect(mockAvailablePackageManagers).toHaveBeenCalledTimes(1);
       mockAvailablePackageManagers.mockRestore();
       mockCreateProject.mockRestore();

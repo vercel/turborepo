@@ -8,7 +8,6 @@ const cwd = process.cwd();
 let platform = process.argv[process.argv.length - 1];
 
 if (platform.endsWith("publish.mjs")) {
-  // No platform was passed, default to dev platform
   platform = "darwin-arm64";
 }
 console.log("platform", platform);
@@ -19,7 +18,6 @@ console.log("platform", platform);
       await fs.readFile(path.join(cwd, "js", "package.json"))
     ).version;
 
-    // Copy binaries to package folders, update version, and publish
     let nativePackagesDir = path.join(cwd, "npm");
 
     try {
@@ -46,7 +44,6 @@ console.log("platform", platform);
         }
       );
     } catch (err) {
-      // don't block publishing other versions on single platform error
       console.error(`Failed to publish`, platform, err);
 
       if (

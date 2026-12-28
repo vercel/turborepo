@@ -26,8 +26,6 @@ export function getWorkspaceStructure({
 }: {
   project: Project;
 }): WorkspaceStructure {
-  // get the workspace roots first, any assumptions we make
-  // should at least be based around configured workspaces
   const roots = getWorkspaceRoots({ project });
   const hasRootApps = roots.includes("apps");
   const hasRootPackages = roots.includes("packages");
@@ -40,7 +38,6 @@ export function getWorkspaceStructure({
       nonAppWorkspaces.push(w);
     }
 
-    // add to group
     if (!(group in workspacesByGroup)) {
       workspacesByGroup[group] = [];
     }

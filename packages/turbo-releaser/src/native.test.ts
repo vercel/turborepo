@@ -34,18 +34,15 @@ describe("generateNativePackage", () => {
       packagePrefix: "@turbo"
     });
 
-    // Assert rm was called correctly
     assert.equal(mockRm.mock.calls.length, 1);
     assert.equal(mockRm.mock.calls[0].arguments[0], outputDir);
 
-    // Assert mkdir was called correctly
     assert.equal(mockMkdir.mock.calls.length, 1);
     assert.equal(
       mockMkdir.mock.calls[0].arguments[0],
       path.join(outputDir, "bin")
     );
 
-    // Assert copyFile was called correctly
     assert.equal(mockCopyFile.mock.calls.length, 2);
     assert.ok(
       mockCopyFile.mock.calls[0].arguments[0].endsWith("template/README.md")
@@ -62,7 +59,6 @@ describe("generateNativePackage", () => {
       path.join(outputDir, "LICENSE")
     );
 
-    // Assert writeFile was called correctly
     assert.equal(mockWriteFile.mock.calls.length, 1);
     const [filePath, content] = mockWriteFile.mock.calls[0].arguments;
     assert.equal(filePath, path.join(outputDir, "package.json"));

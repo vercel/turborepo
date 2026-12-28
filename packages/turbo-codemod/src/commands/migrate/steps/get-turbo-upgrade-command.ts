@@ -69,9 +69,7 @@ function getLocalUpgradeCommand({
     command: Array<string | boolean | undefined>
   ): string => command.filter(Boolean).join(" ");
   switch (packageManager) {
-    // yarn command differs depending on the version
     case "yarn": {
-      // yarn 2.x and 3.x (berry)
       if (gte(packageManagerVersion, "2.0.0")) {
         return renderCommand([
           "yarn",
@@ -80,7 +78,6 @@ function getLocalUpgradeCommand({
           installType === "devDependencies" && "--dev"
         ]);
       }
-      // yarn 1.x
       return renderCommand([
         "yarn",
         "add",
@@ -176,7 +173,6 @@ function getInstallCommand({
 }
 
 function getInstallType({ root }: { root: string }): InstallType | undefined {
-  // read package.json to make sure we have a reference to turbo
   const packageJsonPath = path.join(root, "package.json");
   if (!fs.existsSync(packageJsonPath)) {
     logger.error(`Unable to find package.json at ${packageJsonPath}`);
@@ -196,18 +192,6 @@ function getInstallType({ root }: { root: string }): InstallType | undefined {
   return undefined;
 }
 
-/**
-  Finding the correct command to upgrade depends on two things:
-  1. The package manager
-  2. The install method (local or global)
-
-  We try global first to let turbo handle the inference, then we try local.
-
-  When turbo uses a catalog reference (e.g. `"turbo": "catalog:"`), the version
-  lives in a catalog file (pnpm-workspace.yaml or .yarnrc.yml) rather than
-  package.json. In that case the caller is responsible for updating the catalog
-  file first, and we return a plain install command to sync the lockfile.
-**/
 export async function getTurboUpgradeCommand({
   project,
   to,
@@ -217,8 +201,6 @@ export async function getTurboUpgradeCommand({
   to?: string;
   catalogInfo?: CatalogInfo;
 }) {
-  // When the catalog file has already been updated, all we need is an install
-  // to sync the lockfile.
   if (catalogInfo) {
     return getInstallCommand({
       packageManager: project.packageManager

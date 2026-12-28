@@ -16,10 +16,6 @@ describe("Workspace", () => {
     assert.equal(packageManager.name, "pnpm9");
   });
 
-  // The CLI requires a declared package manager, but this library analyzes
-  // repositories it doesn't control, so it must fall back to lockfile-based
-  // detection when neither `packageManager` nor `devEngines.packageManager`
-  // is present.
   it("detects the package manager from the lockfile when undeclared", async () => {
     const dir = path.resolve(__dirname, "./fixtures/npm-monorepo-no-pm");
     const workspace = await Workspace.find(dir);

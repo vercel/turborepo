@@ -21,8 +21,6 @@ afterEach(async () => {
   );
 });
 
-// Packs a release whose build tools are replaced by ones that write a small
-// file wherever the real tool would leave a tarball.
 async function packFixture(versionFile = "1.2.3\ncanary\n") {
   const root = await mkdtemp(path.join(tmpdir(), "turbo-releaser-publish-"));
   tempDirectories.push(root);
@@ -160,8 +158,6 @@ describe("publishRelease", () => {
         ({ version, npmTag }) => version === "1.2.3" && npmTag === "canary"
       )
     );
-    // Native packages are scoped and need public access; the rest keep the
-    // access their package.json asks for.
     assert.deepEqual(
       published.map(({ accessPublic }) => accessPublic),
       releasePackageNames().map((_, index) => index < supportedPlatforms.length)

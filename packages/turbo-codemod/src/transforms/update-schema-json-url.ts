@@ -1,6 +1,5 @@
 import { defineTurboJsonTransform } from "../runner";
 
-// transformer details
 const TRANSFORMER = "update-schema-json-url";
 const DESCRIPTION =
   'Update the "$schema" property in turbo.json from "https://turborepo.dev/schema.v1.json" to "https://turborepo.dev/schema.v2.json"';

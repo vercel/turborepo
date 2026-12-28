@@ -399,7 +399,6 @@ describe("update-versioned-schema-json", () => {
       options: { force: false, dryRun: false, print: false, toVersion: "2.7.5" }
     });
 
-    // Root turbo.json should be updated
     expect(JSON.parse(read("turbo.json"))).toStrictEqual({
       $schema: "https://v2-7-5.turborepo.dev/schema.json",
       tasks: {
@@ -409,7 +408,6 @@ describe("update-versioned-schema-json", () => {
       }
     });
 
-    // Workspace turbo.json files should also be updated
     expect(JSON.parse(read("apps/web/turbo.json"))).toStrictEqual({
       $schema: "https://v2-7-5.turborepo.dev/schema.json",
       extends: ["//"],
@@ -431,7 +429,6 @@ describe("update-versioned-schema-json", () => {
     });
 
     expect(result.fatalError).toBeUndefined();
-    // Should have 3 modified files
     expect(Object.keys(result.changes)).toHaveLength(3);
     expect(result.changes["turbo.json"].action).toBe("modified");
   });
@@ -448,7 +445,6 @@ describe("update-versioned-schema-json", () => {
       options: { force: false, dryRun: true, print: false, toVersion: "2.7.5" }
     });
 
-    // File should be unchanged
     expect(read("turbo.json")).toBe(originalContent);
     expect(result.fatalError).toBeUndefined();
     expect(result.changes["turbo.json"].action).toBe("skipped");
@@ -509,10 +505,8 @@ describe("update-versioned-schema-json", () => {
 
     const content = read("turbo.jsonc") as string;
 
-    // Schema URL should be updated
     expect(content).toContain("https://v2-7-5.turborepo.dev/schema.json");
     expect(content).not.toContain("https://turborepo.dev/schema.json");
-    // Comments should be preserved
     expect(content).toContain("// Schema for IDE support");
 
     expect(result.fatalError).toBeUndefined();

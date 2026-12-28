@@ -12,9 +12,6 @@ import {
   type NpmSpawn
 } from "./npm";
 
-// Skipping gets one stopped release out of the way. Several in a row mean
-// publishing keeps failing, and each further attempt would strand another
-// version on npm.
 const MAX_SKIPPED_VERSIONS = 3;
 
 export interface ReleaseStateDependencies {
@@ -22,8 +19,6 @@ export interface ReleaseStateDependencies {
   tagExists: (tag: string) => boolean;
 }
 
-// Every package a release publishes, in publish order. `turbo` is last so an
-// interrupted release never exposes itself through the main package.
 export function releasePackageNames(): Array<string> {
   return [
     ...supportedPlatforms.map((platform) =>
@@ -33,7 +28,6 @@ export function releasePackageNames(): Array<string> {
   ];
 }
 
-// Returns undefined when the package has never been published.
 function publishedVersions(
   packageName: string,
   spawn: NpmSpawn

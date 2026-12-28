@@ -11,7 +11,6 @@ export function getCurrentVersion(
     return from;
   }
 
-  // try global first
   const turboVersionFromGlobal = exec(`turbo --version`, {
     cwd: project.paths.root
   });
@@ -28,7 +27,6 @@ export function getCurrentVersion(
     return exec(`pnpm turbo --version`, { cwd: project.paths.root });
   }
   if (packageManager === "vlt") {
-    // vlt reads flags as its own until a `--`
     return exec(`vlt exec-local -- turbo --version`, {
       cwd: project.paths.root
     });

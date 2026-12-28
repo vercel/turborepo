@@ -32,7 +32,6 @@ export async function getLatestVersion({
   const { "dist-tags": tags, versions } = packageDetails;
 
   if (to) {
-    // If 'to' is a dist-tag (e.g. "latest", "canary"), resolve to the concrete version
     if (tags[to]) {
       return tags[to];
     }

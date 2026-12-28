@@ -3,8 +3,6 @@ import { describe, it } from "node:test";
 import type { NpmSpawn } from "./npm";
 import { releasePackageNames, selectReleaseVersion } from "./release-state";
 
-// A registry where every release package has `everywhere`, plus whatever
-// `overrides` says for individual packages. `null` means never published.
 function registry(
   overrides: Record<string, Array<string> | string | null> = {},
   everywhere: Array<string> = ["1.2.2"]

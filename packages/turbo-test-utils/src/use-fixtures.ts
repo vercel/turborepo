@@ -56,10 +56,8 @@ export function setupTestFixtures({
     if (!existsSync(testDirectory)) {
       mkdirSync(testDirectory, { recursive: true });
     }
-    // keep track of it
     fixtures.push(testDirectory);
 
-    // copy fixture to test directory
     if (!options.emptyFixture) {
       const fixturePath = path.join(directory, "__fixtures__", test, fixture);
       copySync(fixturePath, testDirectory, {

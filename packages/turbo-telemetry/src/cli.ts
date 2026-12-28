@@ -51,9 +51,6 @@ function telemetry(action: TelemetryCLIAction, options: TelemetryCLIOptions) {
   status(options);
 }
 
-/**
- * Adds a fully functional telemetry command to a CLI
- */
 export function withTelemetryCommand(command: Command) {
   command
     .command("telemetry")

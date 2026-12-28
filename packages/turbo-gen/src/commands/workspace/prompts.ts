@@ -79,12 +79,10 @@ export async function location({
   destination?: string;
   project: Project;
 }): Promise<{ absolute: string; relative: string }> {
-  // handle names with scopes
   const nameAsPath = workspaceName.includes("/")
     ? workspaceName.split("/")[1]
     : workspaceName;
 
-  // handle destination option (NOTE: this intentionally allows adding packages to non workspace directories)
   if (destination) {
     const { valid, root } = validateDirectory(destination);
     if (valid) {
@@ -95,7 +93,6 @@ export async function location({
     }
   }
 
-  // build default name based on what is being added
   let newWorkspaceLocation: string | undefined;
   const workspaceStructure = getWorkspaceStructure({ project });
 
@@ -214,7 +211,6 @@ export async function dependencies({
     ]
   });
 
-  // supported workspace dependencies (apps can never be dependencies)
   const depChoices = getWorkspaceList({
     project,
     type: "package",

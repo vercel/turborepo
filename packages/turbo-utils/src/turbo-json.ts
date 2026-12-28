@@ -7,30 +7,16 @@ import {
 } from "jsonc-parser";
 import { readRegularFile } from "./regular-file";
 
-/**
- * The grammar `turbo` parses `turbo.json` and `turbo.jsonc` with: JSON, with
- * comments and trailing commas allowed in either file name.
- */
 const PARSE_OPTIONS = Object.freeze({
   allowTrailingComma: true,
   disallowComments: false
 });
 
 export interface TurboJson<T = Schema> {
-  /**
-   * The file's text, comments and formatting included, without a leading
-   * byte-order mark, so it can be written back as it was read.
-   */
   readonly text: string;
-  /** `text` parsed with the grammar the CLI accepts, in the shape `T` names. */
   readonly value: T;
 }
 
-/**
- * Read the config file at `filePath` the way the CLI reads it. Throws when the
- * file cannot be read, when the CLI would refuse to parse its text, and when
- * its root is not an object.
- */
 export function readTurboJson<T = Schema>(filePath: string): TurboJson<T> {
   const text = stripByteOrderMark(readRegularFile(filePath).toString("utf8"));
   return { text, value: parseTurboJson(text, filePath) as T };
@@ -39,18 +25,12 @@ export function readTurboJson<T = Schema>(filePath: string): TurboJson<T> {
 export type TurboJsonPath = ReadonlyArray<string | number>;
 
 export type TurboJsonEdit =
-  /** Set the value at `path`, creating the path when the file does not have it. */
   | {
       readonly kind: "set";
       readonly path: TurboJsonPath;
       readonly value: unknown;
     }
-  /**
-   * Remove the value at `path`, with the comment lines that sit above it.
-   * Comments that belong to the keys around it stay.
-   */
   | { readonly kind: "delete"; readonly path: TurboJsonPath }
-  /** Rename the key at `path` to `to`, leaving it where it is. */
   | {
       readonly kind: "rename";
       readonly path: TurboJsonPath;

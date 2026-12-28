@@ -1,7 +1,6 @@
 import type { Schema, SchemaV1 } from "@turbo/types";
 import { defineTurboJsonTransform } from "../runner";
 
-// transformer details
 const TRANSFORMER = "rename-pipeline";
 const DESCRIPTION = 'Rename the "pipeline" key to "tasks" in `turbo.json`';
 const INTRODUCED_IN = "2.0.0-canary.0";

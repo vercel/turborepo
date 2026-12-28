@@ -58,12 +58,10 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("migrates wildcards has-empty", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "has-empty"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -94,12 +92,10 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("migrates env-mode has-nothing", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "has-nothing"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -125,12 +121,10 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("migrates env-mode needs-rewriting", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "needs-rewriting"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -161,12 +155,10 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("migrates env-mode workspace-configs", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "workspace-configs"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -446,14 +438,12 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("errors if no turbo.json can be found", () => {
-    // load the fixture for the test
     const { root, readOptional } = useFixture({
       fixture: "no-turbo-json"
     });
 
     expect(readOptional("turbo.json")).toBeUndefined();
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -467,12 +457,10 @@ describe("transform-env-literals-to-wildcards", () => {
   });
 
   it("errors if package.json config exists and has not been migrated", () => {
-    // load the fixture for the test
     const { root } = useFixture({
       fixture: "old-config"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }

@@ -31,8 +31,6 @@ export async function updateVersion({
   versionPath: string;
   increment: semver.ReleaseType;
   tagOverride?: string;
-  // Verify the release against npm and the release tags before choosing the
-  // version. Only the release itself wants this, not later version bumps.
   checkRegistry?: boolean;
   dependencies?: ReleaseStateDependencies;
 }) {

@@ -26,7 +26,6 @@ export async function transform(
     return process.exit(0);
   }
 
-  // check git status
   if (!options.dryRun) {
     checkGitStatus({ directory, force: options.force });
   }

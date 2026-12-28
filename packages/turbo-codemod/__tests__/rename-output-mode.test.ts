@@ -22,12 +22,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - basic", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "old-output-mode"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -59,12 +57,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - workspace configs", () => {
-    // load the fixture for the test
     const { root, readJson } = useFixture({
       fixture: "workspace-configs"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -357,20 +353,17 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - dry", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "old-output-mode"
     });
 
     const turboJson = JSON.parse(read("turbo.json")) as Schema;
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: true, print: false }
     });
 
-    // make sure it didn't change
     expect(JSON.parse(read("turbo.json"))).toEqual(turboJson);
 
     expect(result.fatalError).toBeUndefined();
@@ -386,12 +379,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - print", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "old-output-mode"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: true }
@@ -423,20 +414,17 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - dry & print", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "old-output-mode"
     });
 
     const turboJson = JSON.parse(read("turbo.json")) as Schema;
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: true, print: false }
     });
 
-    // make sure it didn't change
     expect(JSON.parse(read("turbo.json"))).toEqual(turboJson);
 
     expect(result.fatalError).toBeUndefined();
@@ -452,12 +440,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - invalid", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "invalid-output-mode"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -513,12 +499,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - config with no pipeline", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "no-pipeline"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -543,12 +527,10 @@ describe("rename-output-mode", () => {
   });
 
   it("migrates turbo.json outputs - config with no output mode", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "no-output-mode"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -582,14 +564,12 @@ describe("rename-output-mode", () => {
   });
 
   it("errors if no turbo.json can be found", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "no-turbo-json"
     });
 
     expect(readOptional("turbo.json")).toBeUndefined();
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -603,12 +583,10 @@ describe("rename-output-mode", () => {
   });
 
   it("errors if package.json config exists and has not been migrated", () => {
-    // load the fixture for the test
     const { root } = useFixture({
       fixture: "old-config"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
