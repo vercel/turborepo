@@ -1313,14 +1313,10 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 }
             }
             lockdiff::ChangeScope::Only(importers) => {
-                if change.packages.len().saturating_mul(importers.len()) <= 4096 {
-                    for &p in &change.packages {
-                        cs.push_scoped(p, importers.clone());
-                    }
-                } else {
-                    for &p in &change.packages {
-                        cs.push_package(p);
-                    }
+                let shared: std::sync::Arc<[turborepo_trace_graph::PackageId]> =
+                    importers.as_slice().into();
+                for &p in &change.packages {
+                    cs.push_scoped_shared(p, std::sync::Arc::clone(&shared));
                 }
             }
         }

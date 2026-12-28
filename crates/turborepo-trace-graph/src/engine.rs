@@ -940,15 +940,34 @@ impl<'g, G: GraphView> Engine<'g, G> {
             // seeded only when it is traced (more than its opaque node); otherwise the
             // linking files of the listed importers are.
             let np = g.package_count() as usize;
-            let mut scope: Vec<Option<std::collections::HashSet<u32>>> = vec![None; np];
+            let mut scope: Vec<Option<usize>> = vec![None; np];
+            let mut sets: Vec<std::collections::HashSet<u32>> = Vec::new();
+            let mut set_by_ptr: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
             for s in &changes.scoped {
+                let ptr = s.importers.as_ptr() as usize;
+                let idx = match set_by_ptr.get(&ptr) {
+                    Some(&idx) => idx,
+                    None => {
+                        let set = s.importers.iter().map(|i| i.0).collect();
+                        sets.push(set);
+                        let idx = sets.len() - 1;
+                        set_by_ptr.insert(ptr, idx);
+                        idx
+                    }
+                };
                 let Some(slot) = scope.get_mut(s.package.0 as usize) else {
                     continue;
                 };
-                let set = slot.get_or_insert_with(std::collections::HashSet::new);
-                for i in &s.importers {
-                    set.insert(i.0);
-                }
+                *slot = Some(match *slot {
+                    None => idx,
+                    Some(prev) if prev == idx => prev,
+                    Some(prev) => {
+                        let merged = sets[prev].union(&sets[idx]).copied().collect();
+                        sets.push(merged);
+                        sets.len() - 1
+                    }
+                });
             }
             let mut members: Vec<Vec<NodeId>> = vec![Vec::new(); np];
             for i in 0..g.node_count() {
@@ -959,8 +978,9 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
             let rev = self.reverse();
-            for (p, importers) in scope.iter().enumerate() {
-                let Some(importers) = importers else { continue };
+            for (p, slot) in scope.iter().enumerate() {
+                let Some(idx) = slot else { continue };
+                let importers = &sets[*idx];
                 let package = PackageId(p as u32);
                 let traced = members[p].iter().any(|&n| g.lang(n).is_some());
                 for &n in &members[p] {

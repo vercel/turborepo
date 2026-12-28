@@ -567,7 +567,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
             for s in &changes.scoped {
-                for i in &s.importers {
+                for i in s.importers.iter() {
                     if let Some(w) = why.get_mut(i.0 as usize) {
                         w.get_or_insert(Why::Package);
                     }
