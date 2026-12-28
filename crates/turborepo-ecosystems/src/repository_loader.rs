@@ -332,7 +332,6 @@ mod tests {
             })),
             ..RepositoryLoader::default()
         };
-        // Neither a package.json nor a real native manifest is a prerequisite.
         let observation = features.observe_root(root).unwrap();
         assert!(observation.root_package_json().is_none());
         features
@@ -340,7 +339,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // Observing again is an explicit generation boundary, not a stale cache hit.
         features.observe_root(root).unwrap();
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }

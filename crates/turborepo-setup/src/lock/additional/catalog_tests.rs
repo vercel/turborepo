@@ -491,8 +491,6 @@ fn an_entry_from_a_declared_repository_registry_is_reused() {
         assert_eq!(lock["tools"][id]["options"], json!({"source": [source]}));
     }
 
-    // Neither the order of the registries nor a new one in front moves a
-    // tool that is already locked.
     for registries in [
         json!([acme(), "aqua"]),
         json!(["aqua", acme()]),
@@ -545,7 +543,6 @@ fn an_entry_whose_registry_is_no_longer_declared_is_unresolved_and_drift_when_fr
         assert_eq!(lock_bytes(root.path()), bytes, "{registries}");
     }
 
-    // Without `setup.registries`, only the built-in registry is declared.
     config(root.path(), "turbo.json", &tools);
     let unresolved = requests(&capture(root.path()));
     assert_eq!(unresolved.keys().collect::<Vec<_>>(), ["acme-cli"]);

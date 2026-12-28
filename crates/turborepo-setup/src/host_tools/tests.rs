@@ -371,8 +371,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
             .contains_key("cargo")
     );
 
-    // Inventory tool for Go exports GOTOOLCHAIN=local and no GOROOT;
-    // Rust exports CARGO_HOME and no RUSTUP_TOOLCHAIN/RUSTUP_HOME.
     let go_tool = probed
         .get("go")
         .unwrap()
@@ -396,15 +394,12 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     assert!(!rust_tool.vars.contains_key(&ManagedVar::RustupToolchain));
     assert!(!rust_tool.vars.contains_key(&ManagedVar::RustupHome));
 
-    // Re-verification succeeds while binaries match.
     probed.verify_all().unwrap();
 
-    // A bundled npm mismatch only disqualifies Node, not the other host tools.
     write_stub(bin.path(), "npm", "echo 10.9.3");
     let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
     assert!(!mixed.contains("node"));
     assert!(mixed.contains("go") && mixed.contains("python") && mixed.contains("rust"));
-    // Re-verification notices npm upgraded in place, too.
     assert!(matches!(
         probed.verify_all(),
         Err(Error::RecordedDrifted {
@@ -416,7 +411,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     write_stub(bin.path(), "npm", "echo 10.9.2");
     probed.verify_all().unwrap();
 
-    // Upgrading host node binary without re-running setup triggers drift.
     write_stub(bin.path(), "node", "echo v22.15.0");
     assert!(matches!(
         probed.verify_all(),
@@ -426,7 +420,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
         })
     ));
 
-    // Deleting host node binary fails closed.
     fs::remove_file(&node).unwrap();
     assert!(matches!(
         probed.verify_all(),
@@ -549,7 +542,6 @@ fn incompatible_missing_and_unusable_hosts_leave_tools_managed() {
             .is_empty()
     );
 
-    // A rustup proxy can be present without the requested nightly installed.
     write_stub(bin.path(), "rustc", "exit 1");
     fs::remove_file(bin.path().join("python3")).unwrap();
     write_stub(bin.path(), "node", "echo v22.12.0");

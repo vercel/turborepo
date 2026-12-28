@@ -131,7 +131,6 @@ fn edit(file: &str) -> &'static str {
     if file == GO_WORK { "work" } else { "mod" }
 }
 
-// One line's tokens outside `//` comments; quoted strings stay whole.
 fn tokens(line: &str) -> Option<Vec<&str>> {
     let bytes = line.as_bytes();
     let comment = |i: usize| bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/');
@@ -251,7 +250,6 @@ fn minimum(file: &'static str, raw: &str) -> Result<GoVersion, GoDiscoveryError>
 
 fn toolchain(file: &'static str, raw: &str) -> Result<Option<GoVersion>, GoDiscoveryError> {
     if raw == "default" {
-        // No preference beyond the default (managed) toolchain.
         return Ok(None);
     }
     let unsupported = |reason| GoDiscoveryError::Unsupported {

@@ -108,9 +108,6 @@ async fn test_cargo_toolchain_packages_in_graph() {
     let (_tmp, root) = canonical_tempdir();
     write_cargo_workspace_fixture(&root);
 
-    // Several iterations: the closure-attribution regression this guards
-    // was decided by HashMap iteration order, roughly a coin flip per
-    // process/build.
     for iteration in 0..8 {
         let _defer_resolution = iteration % 2 == 1;
         let pkg_graph = turborepo_javascript::graph_builder(
@@ -146,7 +143,6 @@ async fn test_cargo_toolchain_packages_in_graph() {
             &app_name
         );
 
-        // All packages are present with knowledge-backed provenance.
         assert_eq!(
             pkg_graph.package_toolchain(&PackageName::from("app")),
             Some(&ToolchainId::RUST)
@@ -225,7 +221,6 @@ async fn test_cargo_toolchain_packages_in_graph() {
         );
         assert_eq!(cargo_workspace_view.toolchain(), Some(&ToolchainId::RUST));
 
-        // Crate path dependencies became graph edges.
         let app_deps = pkg_graph
             .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
             .unwrap();
@@ -256,9 +251,6 @@ async fn test_cargo_toolchain_packages_in_graph() {
             "workspace package should depend on every crate, got {workspace_deps:?}"
         );
 
-        // The root's JS resolution identities are attributed to the root
-        // package, not stolen by the Cargo workspace package sharing its
-        // directory.
         let root_identities =
             pkg_graph.external_package_identities_for_packages([&PackageName::Root]);
         assert_eq!(
@@ -268,8 +260,6 @@ async fn test_cargo_toolchain_packages_in_graph() {
                 .collect::<Vec<_>>(),
             vec![("key:a", "1"), ("key:c", "1")],
         );
-        // Cargo packages contribute identities through the Rust resolution
-        // domain, never JS lockfile entries.
 
         assert!(
             pkg_graph
@@ -407,7 +397,6 @@ async fn test_pure_cargo_workspace_has_no_javascript() {
         "existing workspace-scoped Cargo behavior is represented as an aggregate"
     );
 
-    // No JavaScript project: no package manager or root JavaScript scope.
     assert!(
         pkg_graph.javascript().package_manager().is_none(),
         "a pure Cargo workspace has no JavaScript package manager"
@@ -422,7 +411,6 @@ async fn test_pure_cargo_workspace_has_no_javascript() {
     );
     assert!(!pkg_graph.has_root_javascript_scope());
 
-    // The Cargo crates and workspace aggregate populate the graph.
     assert_eq!(
         pkg_graph.package_toolchain(&PackageName::from("app")),
         Some(&ToolchainId::RUST)
@@ -455,8 +443,6 @@ async fn test_pure_cargo_workspace_has_no_javascript() {
             .is_empty(),
         "an unclassified root candidate must not activate Cargo exclusions"
     );
-    // Crate path dependencies still become graph edges without a package
-    // manager: the `workspace:*` protocol resolves internally regardless.
     let app_deps = pkg_graph
         .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
         .unwrap();
@@ -887,9 +873,6 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
         turborepo_repository::change_mapper::DefaultPackageChangeMapperWithLockfile::new(&graph);
     let global_mapper = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
 
-    // Active resolution files from every ecosystem share the same conservative
-    // root lockfile mapping instead of falling through to a global change or
-    // plain root FileChanged.
     for file in ["package-lock.json", "Cargo.lock"] {
         let path = AnchoredSystemPathBuf::try_from(file)?;
         let expected = vec![(
@@ -906,8 +889,6 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
         assert_eq!(with_global, expected, "global deps mapper for {file}");
     }
 
-    // An inactive JavaScript lockfile name is not a resolution file of this
-    // npm repository, so it is treated as an ordinary root-level file.
     let inactive = AnchoredSystemPathBuf::try_from("yarn.lock")?;
     assert!(matches!(
         lockfile_mapper.detect_package(&inactive),
@@ -925,7 +906,6 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
         )]
     );
 
-    // Explicit globalDependencies still take precedence over native lockfiles.
     let global_cargo = GlobalDepsPackageChangeMapper::new(&graph, ["Cargo.lock"].into_iter())?;
     let cargo_lock = AnchoredSystemPathBuf::try_from("Cargo.lock")?;
     assert!(matches!(
@@ -972,9 +952,6 @@ async fn configuration_matches_without_javascript_package_manager() {
         .await
         .unwrap();
     assert!(graph.javascript().package_manager().is_none());
-    // Even a head ref that lacks every file cannot differ in JavaScript
-    // configuration, so an explicit head on a clean checkout keeps native
-    // lockfile changes scoped.
     assert!(graph.dependency_configuration_matches(|_| None));
 }
 
@@ -1059,9 +1036,6 @@ async fn snapshot_comparison_accepts_only_javascript_owned_resolution_files() {
         ["a"]
     );
 
-    // Native-owned resolution files and inactive lockfile names must fail
-    // closed with ResolutionUnavailable instead of comparing against the
-    // JavaScript snapshot adapter.
     for rejected in ["Cargo.lock", "yarn.lock"] {
         let err = graph
             .changed_packages_from_lockfile_snapshots(
@@ -1102,8 +1076,6 @@ fn native_root_only_omits_incidental_javascript(contents: &str, participates: bo
     assert_eq!(javascript.is_some(), participates);
     assert_eq!(plan.native_workspaces().len(), 1);
 
-    // Omitting metadata is permitted only when another ecosystem recognizes
-    // the root; JS-only repositories retain their legacy validation path.
     let (javascript, _) = RepositoryBootstrap::default()
         .observe(root)
         .unwrap()

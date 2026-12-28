@@ -12,8 +12,6 @@ workspace = true
 
 [features]
 default = ["rustls-tls"]
-# Test-only: the Go crate has no network features of its own, but its
-# test-support dependency needs a TLS backend selected.
 native-tls = ["turborepo-testkit/native-tls"]
 rustls-tls = ["turborepo-testkit/rustls-tls"]
 

@@ -2,8 +2,6 @@
 //! trusted installation records, strict run authorization, the managed
 //! execution environment, and setup's provisioning, planning, and checks.
 
-// Setup flow returns one shared structured error through its phases, like the
-// CLI command dispatch it moved from; keep the error layout stable.
 #![allow(clippy::result_large_err)]
 
 #[cfg(target_os = "macos")]

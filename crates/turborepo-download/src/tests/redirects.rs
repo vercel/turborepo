@@ -45,7 +45,6 @@ async fn approved_hops_reach_digest_verified_final_bytes() -> TestResult {
             .err(),
         Some(Error::DigestMismatch)
     );
-    // Byte limits still apply to the final response.
     assert_eq!(
         client(&source, &[&target])?
             .read_metadata(&source.url(), limits(2)?)
@@ -67,7 +66,6 @@ async fn unapproved_malformed_or_unbounded_redirects_are_rejected() -> TestResul
         target.url().replacen("http://", "https://", 1),
     ] {
         let source = Fixture::new(&redirect(302, &location), "", Duration::ZERO).await?;
-        // Approving `other` never approves an unrelated or credentialed target.
         let client = client(&source, &[&other])?;
         assert_eq!(
             client.read_metadata(&source.url(), limits(3)?).await,
@@ -83,8 +81,6 @@ async fn unapproved_malformed_or_unbounded_redirects_are_rejected() -> TestResul
             .await,
         Err(Error::RedirectRejected)
     );
-    // A relative self-redirect resolves against the current URL; only explicit
-    // approval permits it, and then the hop limit ends the loop.
     let source = Fixture::new(&redirect(307, "/again"), "", Duration::ZERO).await?;
     assert_eq!(
         source
@@ -125,7 +121,6 @@ async fn https_redirect_mode_keeps_the_hop_limit_and_loopback_fixtures_on_loopba
         Some(Error::RedirectRejected)
     );
     assert_eq!(looping.hits(), 1 + MAX_REDIRECTS);
-    // An HTTP fixture request may never leave literal loopback addresses.
     let port = Url::parse(&target.origin)?.port().ok_or("fixture port")?;
     let source = Fixture::new(
         &redirect(302, &format!("http://localhost:{port}/artifact")),

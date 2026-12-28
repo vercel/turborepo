@@ -90,7 +90,6 @@ pub enum Error {
 
 pub struct ArtifactTransport {
     client: DownloadClient,
-    // Test transport changes only the origin; lock provenance is unchanged.
     loopback: Option<String>,
     /// Serves `<base>/<host>/<path>` for each locked URL.
     mirror: Option<String>,
@@ -306,7 +305,6 @@ impl ArtifactPlan {
         transport: &ArtifactTransport,
         preparation: Preparation,
     ) -> Result<Option<PreparedArtifact>, Error> {
-        // Windows arm64 is unqualified, as for every other setup adapter.
         let qualified = match self.platform {
             Platform::WindowsX64 | Platform::WindowsArm64 => {
                 self.platform == Platform::WindowsX64 && cfg!(windows)
@@ -319,7 +317,6 @@ impl ArtifactPlan {
         if !desired.contains(&self.tool) {
             return Err(Error::InventoryMismatch);
         }
-        // Validate the full cohort before any download.
         if store.reusable_tree(&self.tool, desired)?.is_some()
             && preparation == Preparation::IfNeeded
         {
@@ -424,7 +421,6 @@ pub fn check_exports<'a>(
     additional: impl IntoIterator<Item = &'a Tool>,
 ) -> Result<(), Error> {
     let mut owners = std::collections::BTreeMap::new();
-    // Built-in exports first, so a collision always names the additional tool.
     let builtin = builtin.into_iter().map(|tool| (tool, false));
     for (tool, extra) in builtin.chain(additional.into_iter().map(|tool| (tool, true))) {
         let windows = tool.platform.starts_with("windows-");

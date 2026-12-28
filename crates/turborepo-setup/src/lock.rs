@@ -238,7 +238,6 @@ impl Lock {
         if bytes.len() > MAX_LOCK_BYTES {
             return Err(Error::TooLarge);
         }
-        // The recursive duplicate-key visitor keeps serde_json's depth limit.
         let UniqueJson(value) = serde_json::from_slice(bytes).map_err(|_| Error::Json)?;
         if value
             .get("tools")
@@ -274,8 +273,6 @@ impl Lock {
             {
                 return Err(Error::Invalid("expected exact release identity"));
             }
-            // Current builtins share npm exact identity. Other adapters own their
-            // normalization (Rust nightlies and Go prereleases are not npm ranges).
             if matches!(
                 AdapterId::parse(&tool.adapter),
                 Some(
@@ -295,7 +292,6 @@ impl Lock {
                     return Err(Error::Invalid("expected canonical exact builtin version"));
                 }
             }
-            // uv and CPython releases share canonical `X.Y.Z` identities.
             if matches!(
                 AdapterId::parse(&tool.adapter),
                 Some(AdapterId::Uv | AdapterId::Python)
@@ -355,7 +351,6 @@ impl Lock {
                             return Err(Error::Invalid("invalid artifact part name"));
                         }
                         validate_artifact(artifact)?;
-                        // Every other part keeps the SHA-256 its adapter verifies.
                         if artifact.sha512.is_some()
                             && (tool.adapter != AdapterId::Pnpm.as_str() || part != "native")
                         {
@@ -401,7 +396,6 @@ impl Lock {
                 }
             }
         }
-        // Constructors obey the same raw document bound as parsing.
         if serde_json::to_vec(&document)
             .map_err(|_| Error::Json)?
             .len()
@@ -456,8 +450,6 @@ fn declarations(values: &[Declaration]) -> Result<(), Error> {
     Ok(())
 }
 pub fn validate_source(source: &str) -> Result<(), Error> {
-    // Never echo source metadata in diagnostics. Query parameters can carry
-    // secrets.
     let authority = source
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
@@ -553,7 +545,6 @@ pub fn validate_artifact(value: &Artifact) -> Result<(), Error> {
     Ok(())
 }
 
-// Conservative root-relative ASCII paths, portable across every supported OS.
 fn portable_path(value: &str) -> bool {
     if value.is_empty() || value.len() > 1024 || value.split('/').count() > 32 {
         return false;

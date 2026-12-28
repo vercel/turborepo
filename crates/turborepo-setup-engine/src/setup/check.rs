@@ -12,14 +12,11 @@ use turborepo_setup::{
 use super::{Error, Unsupported, root::Discovery};
 
 pub fn context() -> Result<ExecutionContext, Error> {
-    // Share provisioning's qualification: notably no Windows/musl fallback.
     let platform = super::provision::platform()?;
     let libc = match platform {
         Platform::LinuxX64Gnu | Platform::LinuxArm64Gnu => Libc::Gnu { abi: "gnu".into() },
         _ => Libc::None,
     };
-    // These labels are for read-only readiness, not runtime ABI/CPU probing or
-    // a task-cache identity. Nothing here may authorize or launch a process.
     ExecutionContext::new(
         turborepo_platform::Platform::current(),
         libc,
@@ -41,8 +38,6 @@ pub fn run(
     preflight()?;
     let root = discovery.snapshot_root()?.as_std_path();
     let Some(lock) = sources.previous_lock() else {
-        // Preserve MissingLock / declaration-drift diagnostics before touching the user
-        // store.
         let _ = ActivationPlan::captured(&sources, context)?;
         unreachable!("captured requires a lock");
     };
@@ -83,11 +78,8 @@ pub fn run(
     } else {
         HostTools::empty()
     };
-    // Keep the original captured sources and their workspace-flag gating.
     let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
     super::trust::user_store(tool_store, root)?.check(plan.selection())?;
-    // Recheck policy as well as original invocation/root and source bytes. Do
-    // not recapture discovery after drift or acquire locks.
     preflight()?;
     if !discovery.revalidate()? {
         return Err(Error::Unsupported(Unsupported::DiscoveryChangedDuringCheck));
@@ -119,8 +111,6 @@ pub fn run(
             turborepo_stdio::stdoutln!("npm {}: ready (bundled with managed Node)", npm.version);
         }
     }
-    // The activation plan above already required turbo.lock. Dependency
-    // readiness is never claimed.
     if let Some(lock) = sources.previous_lock() {
         for line in dependencies.check(root, lock)? {
             turborepo_stdio::stdoutln!("{line}");
