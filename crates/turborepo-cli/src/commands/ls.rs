@@ -329,6 +329,35 @@ fn parse_package_detail(detail: &QueryPackageDetail) -> PackageDetailsDisplay {
     }
 }
 
+/// Visibly escapes terminal control, line-separator, and bidi override
+/// characters in untrusted repository text so crafted names, paths, and task
+/// text cannot inject escape sequences into human-readable output.
+fn escape_terminal_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe_terminal_char(c) {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn print_repo_details(
     out: &mut impl Write,
     repo: &RepositoryDetailsDisplay,
@@ -362,19 +391,33 @@ fn print_repo_details(
                 operation: "print_repo_details",
                 source,
             })?;
-            cwriteln!(out, color_config, GREY, "({})\n", repo.package_manager).map_err(
-                |source| crate::cli::Error::QueryOutput {
-                    operation: "print_repo_details",
-                    source,
-                },
-            )?;
+            cwriteln!(
+                out,
+                color_config,
+                GREY,
+                "({})\n",
+                escape_terminal_controls(&repo.package_manager)
+            )
+            .map_err(|source| crate::cli::Error::QueryOutput {
+                operation: "print_repo_details",
+                source,
+            })?;
 
             for pkg in &repo.packages.items {
-                writeln!(out, "  {} {}", pkg.name, GREY.apply_to(&pkg.path)).map_err(|source| {
-                    crate::cli::Error::QueryOutput {
-                        operation: "print_repo_details",
-                        source,
-                    }
+                writeln!(
+                    out,
+                    "  {} {}",
+                    escape_terminal_controls(&pkg.name),
+                    color!(
+                        color_config,
+                        GREY,
+                        "{}",
+                        escape_terminal_controls(&pkg.path)
+                    )
+                )
+                .map_err(|source| crate::cli::Error::QueryOutput {
+                    operation: "print_repo_details",
+                    source,
                 })?;
             }
         }
@@ -403,15 +446,31 @@ fn print_package_detail(
     detail: &PackageDetailsDisplay,
     color_config: ColorConfig,
 ) -> io::Result<()> {
-    let name = color!(color_config, BOLD_GREEN, "{}", detail.name);
+    let name = color!(
+        color_config,
+        BOLD_GREEN,
+        "{}",
+        escape_terminal_controls(&detail.name)
+    );
     let depends_on = color!(color_config, BOLD, "depends on");
     let dependencies = if detail.dependencies.is_empty() {
         "<no packages>".to_string()
     } else {
-        detail.dependencies.join(", ")
+        detail
+            .dependencies
+            .iter()
+            .map(|dependency| escape_terminal_controls(dependency))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
 
-    cwriteln!(out, color_config, GREY, "{} ", detail.path)?;
+    cwriteln!(
+        out,
+        color_config,
+        GREY,
+        "{} ",
+        escape_terminal_controls(&detail.path)
+    )?;
     writeln!(
         out,
         "{} {}: {}",
@@ -431,9 +490,114 @@ fn print_package_detail(
         writeln!(
             out,
             "  {}: {}",
-            task.name,
-            color!(color_config, GREY, "{}", task.command)
+            escape_terminal_controls(&task.name),
+            color!(
+                color_config,
+                GREY,
+                "{}",
+                escape_terminal_controls(&task.command)
+            )
         )?;
     }
     writeln!(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use turborepo_style::ColorConfig;
+
+    use super::{
+        ItemsWithCount, PackageDetailDisplay, PackageDetailsDisplay, PackageTask,
+        RepositoryDetailsDisplay, is_unsafe_terminal_char, print_package_details,
+        print_repo_details,
+    };
+    use crate::cli::OutputFormat;
+
+    fn evil() -> &'static str {
+        "web\u{1b}[2K\r\n\u{009b}31m\u{202e}safe\u{1b}]0;spoof\u{7}"
+    }
+
+    #[test]
+    fn repo_listing_escapes_terminal_controls() {
+        let repo = RepositoryDetailsDisplay {
+            package_manager: "npm\u{1b}[2J".to_string(),
+            packages: ItemsWithCount {
+                count: 1,
+                items: vec![PackageDetailDisplay {
+                    name: evil().to_string(),
+                    path: "packages/\u{1b}[31mevil\u{7}".to_string(),
+                }],
+            },
+        };
+        let mut out = Vec::new();
+        print_repo_details(&mut out, &repo, ColorConfig::new(true), None).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && is_unsafe_terminal_char(c)),
+            "escaped listing still contained unsafe chars: {text:?}"
+        );
+        assert!(text.contains("web\\u{1b}[2K\\r\\n\\u{9b}31m\\u{202e}safe"));
+        assert!(text.contains("packages/\\u{1b}[31mevil\\u{7}"));
+        assert!(text.contains("(npm\\u{1b}[2J)"));
+    }
+
+    #[test]
+    fn package_details_escape_terminal_controls() {
+        let detail = PackageDetailsDisplay {
+            name: evil().to_string(),
+            path: "packages/\u{1b}[31mevil\u{7}".to_string(),
+            tasks: ItemsWithCount {
+                count: 1,
+                items: vec![PackageTask {
+                    name: "build\u{1b}[2K".to_string(),
+                    command: "echo \u{1b}[31mevil\u{7}".to_string(),
+                }],
+            },
+            dependencies: vec!["dep\u{1b}[2J".to_string()],
+            dependents: vec![],
+        };
+        let mut out = Vec::new();
+        print_package_details(&mut out, &[detail], ColorConfig::new(true)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && is_unsafe_terminal_char(c)),
+            "escaped details still contained unsafe chars: {text:?}"
+        );
+        assert!(text.contains("web\\u{1b}[2K\\r\\n\\u{9b}31m"));
+        assert!(text.contains("dep\\u{1b}[2J"));
+        assert!(text.contains("build\\u{1b}[2K: echo \\u{1b}[31mevil\\u{7}"));
+    }
+
+    #[test]
+    fn json_keeps_original_names_and_paths() {
+        let repo = RepositoryDetailsDisplay {
+            package_manager: "npm".to_string(),
+            packages: ItemsWithCount {
+                count: 1,
+                items: vec![PackageDetailDisplay {
+                    name: "web\u{1b}[2K".to_string(),
+                    path: "packages/\u{1b}[31mevil".to_string(),
+                }],
+            },
+        };
+        let mut out = Vec::new();
+        print_repo_details(
+            &mut out,
+            &repo,
+            ColorConfig::new(true),
+            Some(OutputFormat::Json),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["packages"]["items"][0]["name"], "web\u{1b}[2K");
+        assert_eq!(
+            value["packages"]["items"][0]["path"],
+            "packages/\u{1b}[31mevil"
+        );
+    }
 }
