@@ -249,7 +249,7 @@ async fn run_with_ui(
 
     frontend.finish().await;
 
-    std::mem::forget(run);
+    run.leak_for_exit();
 
     result
 }

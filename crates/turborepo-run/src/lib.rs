@@ -421,6 +421,13 @@ impl Run {
         self.plan.clone()
     }
 
+    /// Intentionally skips dropping this `Run` when the process is about to
+    /// exit. Callers must have already shut down child processes, caches,
+    /// analytics, and the UI explicitly before calling this method.
+    pub fn leak_for_exit(self: Arc<Self>) {
+        std::mem::forget(self);
+    }
+
     /// The run session a caller can reuse to plan another change.
     pub fn session(&self) -> &RunSession {
         &self.session

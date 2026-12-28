@@ -3,9 +3,11 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import {
+  mainReleasePackage,
   nativePackagePrefix,
   releaseBuildFilters,
   releasePackages,
+  supportingReleasePackages,
   supportedPlatforms
 } from "./config";
 import { getVersionInfo } from "./version";
@@ -14,21 +16,98 @@ import operations, { validateNpmTag } from "./operations";
 
 const MANIFEST_FILE = "manifest.json";
 
-// Describes the tarballs of one release, in publish order. Packing writes it
-// and publishing reads it, so a publish that is run again sends the same
-// bytes as the first attempt.
-interface ReleaseManifest {
+export interface ReleaseManifest {
   version: string;
   npmTag: string;
-  packages: Array<ManifestPackage>;
+  packages: readonly [
+    ...Array<ManifestPackage>,
+    ManifestPackage & { packageName: typeof mainReleasePackage.name }
+  ];
 }
 
-interface ManifestPackage {
+export interface ManifestPackage {
   packageName: string;
-  // File name inside the tarballs directory.
   tarball: string;
   integrity: string;
   accessPublic: boolean;
+}
+
+function isManifestPackage(value: unknown): value is ManifestPackage {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.packageName === "string" &&
+    typeof candidate.tarball === "string" &&
+    typeof candidate.integrity === "string" &&
+    typeof candidate.accessPublic === "boolean"
+  );
+}
+
+export function parseReleaseManifest(raw: unknown): ReleaseManifest {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error("Release manifest must be a JSON object");
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.version !== "string" ||
+    typeof candidate.npmTag !== "string" ||
+    !Array.isArray(candidate.packages) ||
+    candidate.packages.length === 0 ||
+    !candidate.packages.every(isManifestPackage)
+  ) {
+    throw new Error("Release manifest is missing required release metadata");
+  }
+
+  const packages = candidate.packages as Array<ManifestPackage>;
+  const last = packages.at(-1);
+  if (!last || last.packageName !== mainReleasePackage.name) {
+    throw new Error(
+      `Release manifest must publish ${mainReleasePackage.name} last (found ${last?.packageName ?? "none"})`
+    );
+  }
+  const preceding = packages.slice(0, -1);
+  if (
+    preceding.some(({ packageName }) => packageName === mainReleasePackage.name)
+  ) {
+    throw new Error(
+      `Release manifest lists ${mainReleasePackage.name} more than once`
+    );
+  }
+
+  const mainEntry: ManifestPackage & {
+    packageName: typeof mainReleasePackage.name;
+  } = {
+    ...last,
+    packageName: mainReleasePackage.name
+  };
+
+  return {
+    version: candidate.version,
+    npmTag: candidate.npmTag,
+    packages: [...preceding, mainEntry]
+  };
+}
+
+export async function writeReleaseManifest(
+  tarballsDir: string,
+  manifest: ReleaseManifest
+): Promise<void> {
+  const validated = parseReleaseManifest(manifest);
+  await writeFile(
+    path.join(tarballsDir, MANIFEST_FILE),
+    `${JSON.stringify(validated, null, 2)}\n`
+  );
+}
+
+export async function readReleaseManifest(
+  tarballsDir: string
+): Promise<ReleaseManifest> {
+  const raw: unknown = JSON.parse(
+    await readFile(path.join(tarballsDir, MANIFEST_FILE), "utf8")
+  );
+  return parseReleaseManifest(raw);
 }
 
 interface PackReleaseDependencies {
@@ -114,7 +193,7 @@ export async function packRelease({
       source: tarball,
       accessPublic: true
     })),
-    ...releasePackages.map((releasePackage) => ({
+    ...supportingReleasePackages.map((releasePackage) => ({
       packageName: releasePackage.name,
       source: path.join(root, `${releasePackage.tarball}-${version}.tgz`),
       accessPublic: false
@@ -123,11 +202,11 @@ export async function packRelease({
 
   await rm(tarballsDir, { recursive: true, force: true });
   await mkdir(tarballsDir, { recursive: true });
-  const packages: Array<ManifestPackage> = [];
+  const supportingEntries: Array<ManifestPackage> = [];
   for (const { packageName, source, accessPublic } of tarballs) {
     const tarball = path.basename(source);
     await copyFile(source, path.join(tarballsDir, tarball));
-    packages.push({
+    supportingEntries.push({
       packageName,
       tarball,
       integrity: integrityOf(new Uint8Array(await readFile(source))),
@@ -135,12 +214,30 @@ export async function packRelease({
     });
   }
 
-  const manifest: ReleaseManifest = { version, npmTag, packages };
-  await writeFile(
-    path.join(tarballsDir, MANIFEST_FILE),
-    `${JSON.stringify(manifest, null, 2)}\n`
+  const mainSource = path.join(
+    root,
+    `${mainReleasePackage.tarball}-${version}.tgz`
   );
-  console.log(`Packed ${packages.length} tarballs into ${tarballsDir}`);
+  const mainTarball = path.basename(mainSource);
+  await copyFile(mainSource, path.join(tarballsDir, mainTarball));
+  const mainEntry: ManifestPackage & {
+    packageName: typeof mainReleasePackage.name;
+  } = {
+    packageName: mainReleasePackage.name,
+    tarball: mainTarball,
+    integrity: integrityOf(new Uint8Array(await readFile(mainSource))),
+    accessPublic: false
+  };
+
+  const manifest: ReleaseManifest = {
+    version,
+    npmTag,
+    packages: [...supportingEntries, mainEntry]
+  };
+  await writeReleaseManifest(tarballsDir, manifest);
+  console.log(
+    `Packed ${manifest.packages.length} tarballs into ${tarballsDir}`
+  );
   return manifest;
 }
 
@@ -154,9 +251,7 @@ export async function publishRelease({
   dependencies?: PublishReleaseDependencies;
 }) {
   const directory = path.resolve(tarballsDir);
-  const { version, npmTag, packages }: ReleaseManifest = JSON.parse(
-    await readFile(path.join(directory, MANIFEST_FILE), "utf8")
-  );
+  const { version, npmTag, packages } = await readReleaseManifest(directory);
 
   // Check every tarball before publishing any, so a damaged download stops
   // the release while npm is still untouched.

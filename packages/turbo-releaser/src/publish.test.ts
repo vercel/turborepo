@@ -195,4 +195,26 @@ describe("publishRelease", () => {
     );
     assert.equal(publish.mock.callCount(), 0);
   });
+
+  it("rejects a manifest that does not publish turbo last", async () => {
+    const { tarballsDir, manifest } = await packFixture();
+    const publish = recordPublishes();
+    const reordered = {
+      ...manifest,
+      packages: manifest.packages.toReversed()
+    };
+    await writeFile(
+      path.join(tarballsDir, "manifest.json"),
+      JSON.stringify(reordered)
+    );
+
+    await assert.rejects(
+      publishRelease({
+        tarballsDir,
+        dependencies: { publishWithRetries: publish }
+      }),
+      /Release manifest must publish turbo last/
+    );
+    assert.equal(publish.mock.callCount(), 0);
+  });
 });
