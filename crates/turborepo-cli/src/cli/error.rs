@@ -92,8 +92,8 @@ pub enum Error {
     Opts(#[from] turborepo_run::opts::Error),
     #[error(transparent)]
     SignalListener(#[from] turborepo_signals::listeners::Error),
-    #[error(transparent)]
-    Dialoguer(#[from] dialoguer::Error),
+    #[error("Failed to read user input. {0}")]
+    UserInput(#[from] std::io::Error),
     #[error("Task picker failed: {0}")]
     Picker(#[source] std::io::Error),
     #[error("Failed to write query output: {source}")]

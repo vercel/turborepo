@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use dialoguer::{Confirm, Input};
 use miette::{Report, SourceSpan};
 use turbopath::AbsoluteSystemPath;
 use turborepo_boundaries::{BoundariesChecker, BoundariesContext};
@@ -9,7 +8,7 @@ use turborepo_style::{BOLD_GREEN, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    cli::{self, BoundariesIgnore, CliCommand},
+    cli::{self, BoundariesIgnore, CliCommand, prompt},
     commands::RunCtx,
 };
 
@@ -66,19 +65,11 @@ impl CliCommand for Boundaries {
                             "Ignore this error by adding a {} comment?",
                             color!(run.color_config(), BOLD_GREEN, "@boundaries-ignore"),
                         );
-                        if Confirm::new()
-                            .with_prompt(prompt)
-                            .default(false)
-                            .interact()?
-                        {
+                        if prompt::confirm(&prompt, Some(false))? {
                             if let Some(reason) = reason.clone() {
                                 Some(reason)
                             } else {
-                                Some(
-                                    Input::new()
-                                        .with_prompt("Reason for ignoring this error")
-                                        .interact_text()?,
-                                )
+                                Some(prompt::input("Reason for ignoring this error")?)
                             }
                         } else {
                             None

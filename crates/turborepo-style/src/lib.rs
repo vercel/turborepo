@@ -254,8 +254,6 @@ pub static BOLD_RED: LazyLock<Style> = LazyLock::new(|| Style::new().red().bold(
 
 pub const RESET: &str = "\x1b[0m";
 
-pub use dialoguer::theme::ColorfulTheme as DialoguerTheme;
-
 #[cfg(test)]
 mod test {
     use super::*;
