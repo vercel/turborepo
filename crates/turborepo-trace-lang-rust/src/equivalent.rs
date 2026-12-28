@@ -483,6 +483,10 @@ mod tests {
             "pub fn at(v: &[u32], i: usize) -> u32 { v[i] }",
             "pub fn at(v: &[u32], i: usize) -> u32 {\n    v[i]\n}"
         ));
+        assert!(runtime_equivalent(
+            "#[allow(unused)]\n/// old\nfn f() {}",
+            "#[allow(unused)]\n/// new\nfn f() {}"
+        ));
     }
 
     #[test]
