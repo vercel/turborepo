@@ -185,6 +185,12 @@ fn sensitive(src: &[u8], t: &[Tok], mates: &Matches) -> bool {
                 return true;
             }
         }
+        if token.is_punct(b'[')
+            && (i > 0
+                && (word(i - 1).is_some() || t[i - 1].is_punct(b')') || t[i - 1].is_punct(b']')))
+        {
+            return true;
+        }
         i += 1;
     }
     false
@@ -472,6 +478,10 @@ mod tests {
         assert!(!runtime_equivalent(
             "#[export_name = concat!(\"a\", line!())]\npub fn f() {}",
             "#[export_name = concat!(\"a\",  line!())]\npub fn f() {}"
+        ));
+        assert!(!runtime_equivalent(
+            "pub fn at(v: &[u32], i: usize) -> u32 { v[i] }",
+            "pub fn at(v: &[u32], i: usize) -> u32 {\n    v[i]\n}"
         ));
     }
 
