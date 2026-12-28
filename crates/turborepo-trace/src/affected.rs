@@ -1217,16 +1217,16 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 )
             })
             .collect();
-        let scoped: Vec<_> = fx
+        let mut scoped: Vec<_> = fx
             .packages
             .iter()
             .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
-            .chain(
-                fx.unscoped_packages
-                    .iter()
-                    .map(|p| (*p, all_importers.as_slice(), fx.unscoped_source.as_str())),
-            )
             .collect();
+        for change in &fx.unscoped {
+            for p in &change.packages {
+                scoped.push((*p, all_importers.as_slice(), change.source.as_str()));
+            }
+        }
         crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
     }
     fx.notes.extend(cfx.notes.iter().cloned());
@@ -1261,12 +1261,11 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
                 cause: turborepo_trace_graph::Cause::Package { package: p.package },
             })
             .chain(
-                fx.unscoped_packages
-                    .iter()
+                fx.unscoped_packages()
                     .map(|p| crate::tsgovern::ChangedPackage {
-                        name: g.package_info(*p).name,
+                        name: g.package_info(p).name,
                         relinked: false,
-                        cause: turborepo_trace_graph::Cause::Package { package: *p },
+                        cause: turborepo_trace_graph::Cause::Package { package: p },
                     }),
             )
             .chain(
@@ -1316,8 +1315,8 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     for p in &fx.packages {
         cs.push_scoped(p.package, p.importers.clone());
     }
-    for p in &fx.unscoped_packages {
-        cs.push_package(*p);
+    for p in fx.unscoped_packages() {
+        cs.push_package(p);
     }
     // Directories the change made or removed: no file of the diff names them, and a
     // lookup that asked for one by name has another answer (crate::dirchange). Of
@@ -2213,7 +2212,17 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                     .filter(|n| !hit.contains(*n))
                     .map(|n| g.path(n))
                     .collect();
-                let packages: Vec<serde_json::Value> = fx
+                let all_importer_roots: Vec<&str> = (0..g.package_count())
+                    .map(turborepo_trace_graph::PackageId)
+                    .filter(|&p| {
+                        matches!(
+                            g.package_info(p).version,
+                            turborepo_trace_graph::PackageVersion::Workspace
+                        )
+                    })
+                    .map(|p| g.package_info(p).root)
+                    .collect();
+                let mut packages: Vec<serde_json::Value> = fx
                     .packages
                     .iter()
                     .map(|p| {
@@ -2227,6 +2236,18 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                         })
                     })
                     .collect();
+                for change in &fx.unscoped {
+                    for p in &change.packages {
+                        let info = g.package_info(*p);
+                        packages.push(serde_json::json!({
+                            "name": info.name,
+                            "version": info.version.as_str(),
+                            "importers": all_importer_roots,
+                            "source": change.source,
+                            "reason": change.reason,
+                        }));
+                    }
+                }
                 let v = serde_json::json!({
                     "policy": report.policy,
                     "base": git.as_ref().map(|g| serde_json::json!({
@@ -2593,7 +2614,7 @@ fn affected<H: HarnessOptions + ?Sized>(
              ms, total {} ms",
             changes.len(),
             fx.drop.len() - wf.drop.len(),
-            fx.packages.len(),
+            fx.package_change_count(),
             report.entry_count + entries.missing.len(),
             report.seed_count,
             report.reached_count,

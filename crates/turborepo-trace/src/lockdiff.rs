@@ -100,16 +100,26 @@ pub(crate) struct PackageChange {
     pub reason: &'static str,
 }
 
+/// Packages changed for every workspace importer, grouped by the lockfile
+/// change that produced them so no importer list is materialized per package.
+#[derive(Clone, Debug)]
+pub(crate) struct UnscopedChange {
+    /// Changed packages.
+    pub packages: Vec<PackageId>,
+    /// The file that caused it.
+    pub source: String,
+    /// `lockfile diff`, `lockfile changed, no base`, `lockfile changed,
+    /// governance uncertain`, `lockfile changed, external graph unavailable`.
+    pub reason: &'static str,
+}
+
 /// Everything derived from lockfile and manifest changes.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
-    /// Changed packages.
+    /// Changed packages for specific importers.
     pub packages: Vec<PackageChange>,
-    /// First-party packages changed for every importer without materializing
-    /// an importers vector per package.
-    pub unscoped_packages: Vec<PackageId>,
-    /// Source path for unscoped package changes.
-    pub unscoped_source: String,
+    /// Packages changed for every workspace importer.
+    pub unscoped: Vec<UnscopedChange>,
     /// File changes to drop (lockfiles diffed precisely).
     pub drop: BTreeSet<String>,
     /// Readable notes for `--format json` and `--stats`.
@@ -121,6 +131,20 @@ pub(crate) struct Effects {
     /// importer that link the name are affected, also when the package they
     /// now link did not change itself.
     pub importer_deps: Vec<ImporterDep>,
+}
+
+impl Effects {
+    /// Every package changed for every workspace importer.
+    pub(crate) fn unscoped_packages(&self) -> impl Iterator<Item = PackageId> + '_ {
+        self.unscoped
+            .iter()
+            .flat_map(|change| change.packages.iter().copied())
+    }
+
+    /// Number of changed package links reported by `--stats`.
+    pub(crate) fn package_change_count(&self) -> usize {
+        self.packages.len() + self.unscoped_packages().count()
+    }
 }
 
 /// A direct dependency whose resolution changed for one importer
@@ -340,13 +364,13 @@ pub(crate) fn effects(
     for c in changes {
         let (dir, name) = split(&c.path);
         let Some(eco) = ecosystem(name) else { continue };
-        fx.unscoped_source = c.path.clone();
         if !governing_boundary(&c.path) {
             // Not a lockfile the package manager resolves. Do not narrow the
             // root scope (already excluded from `lock_dirs`). Governance is
             // uncertain, so every package of this ecosystem changes for every
             // importer and the file stays a change.
             let mut n = 0usize;
+            let mut unscoped = Vec::new();
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
@@ -354,7 +378,7 @@ pub(crate) fn effects(
                 for (_, p) in list {
                     n += 1;
                     if eco == "npm" {
-                        fx.unscoped_packages.push(*p);
+                        unscoped.push(*p);
                     } else {
                         fx.packages.push(PackageChange {
                             package: *p,
@@ -364,6 +388,13 @@ pub(crate) fn effects(
                         });
                     }
                 }
+            }
+            if !unscoped.is_empty() {
+                fx.unscoped.push(UnscopedChange {
+                    packages: unscoped,
+                    source: c.path.clone(),
+                    reason: "lockfile changed, governance uncertain",
+                });
             }
             fx.notes.push(format!(
                 "{}: not a governing lockfile: all {n} {eco} package(s) changed for every importer",
@@ -477,6 +508,7 @@ pub(crate) fn effects(
                 _ => Vec::new(),
             };
             let mut n = 0usize;
+            let mut unscoped = Vec::new();
             for id in &ids {
                 let Some((name, version)) = new.package_name_version(id) else {
                     continue;
@@ -489,7 +521,7 @@ pub(crate) fn effects(
                     {
                         n += 1;
                         if eco == "npm" {
-                            fx.unscoped_packages.push(*p);
+                            unscoped.push(*p);
                         } else {
                             fx.packages.push(PackageChange {
                                 package: *p,
@@ -500,6 +532,13 @@ pub(crate) fn effects(
                         }
                     }
                 }
+            }
+            if !unscoped.is_empty() {
+                fx.unscoped.push(UnscopedChange {
+                    packages: unscoped,
+                    source: c.path.clone(),
+                    reason: "lockfile diff",
+                });
             }
             fx.notes.push(format!(
                 "{}: {} package(s) with a changed closure, {} in the graph",
@@ -516,6 +555,7 @@ pub(crate) fn effects(
             }
         } else {
             let mut n = 0usize;
+            let mut unscoped = Vec::new();
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
@@ -523,7 +563,7 @@ pub(crate) fn effects(
                 for (_, p) in list {
                     n += 1;
                     if eco == "npm" {
-                        fx.unscoped_packages.push(*p);
+                        unscoped.push(*p);
                     } else {
                         fx.packages.push(PackageChange {
                             package: *p,
@@ -533,6 +573,13 @@ pub(crate) fn effects(
                         });
                     }
                 }
+            }
+            if !unscoped.is_empty() {
+                fx.unscoped.push(UnscopedChange {
+                    packages: unscoped,
+                    source: c.path.clone(),
+                    reason: "lockfile changed, no base",
+                });
             }
             // With a base revision, the cause is a side that is missing or does not parse.
             let why = match (git.is_some(), old.is_some(), new.is_some()) {
@@ -544,7 +591,11 @@ pub(crate) fn effects(
             if eco == "npm" {
                 if new.is_none() || (git.is_some() && old.is_none()) {
                     n += all_first.len();
-                    fx.unscoped_packages.extend_from_slice(&all_first);
+                    fx.unscoped.push(UnscopedChange {
+                        packages: all_first.clone(),
+                        source: c.path.clone(),
+                        reason: "lockfile changed, external graph unavailable",
+                    });
                 } else if let Some(LockSide::Js(view)) = &new {
                     let mut linked = std::collections::BTreeSet::new();
                     let mut root_linked = false;
@@ -568,12 +619,19 @@ pub(crate) fn effects(
                             linked.insert(*id);
                         }
                     }
-                    if root_linked {
+                    let packages = if root_linked {
                         n += all_first.len();
-                        fx.unscoped_packages.extend_from_slice(&all_first);
+                        all_first.clone()
                     } else {
                         n += linked.len();
-                        fx.unscoped_packages.extend(linked);
+                        linked.into_iter().collect()
+                    };
+                    if !packages.is_empty() {
+                        fx.unscoped.push(UnscopedChange {
+                            packages,
+                            source: c.path.clone(),
+                            reason: "lockfile changed, no base",
+                        });
                     }
                 }
             }
