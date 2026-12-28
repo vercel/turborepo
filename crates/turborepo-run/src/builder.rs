@@ -156,7 +156,6 @@ pub struct RunBuilder {
     // that are already on disk. Without this, cache restores write files
     // that trigger the file watcher, causing an infinite rebuild loop.
     output_watcher: Option<Arc<dyn turborepo_run_cache::OutputWatcher>>,
-    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     // In watch mode with `watchUsingTaskInputs`, the file watcher provides
     // the set of changed files that triggered the rebuild. Used to filter
     // the engine down to only tasks whose declared inputs match.
@@ -234,7 +233,6 @@ impl RunBuilder {
             should_validate_engine: true,
             add_all_tasks: false,
             output_watcher: None,
-            query_server: None,
             changed_files_for_watch: None,
             skip_repo_index_and_scm_state: false,
             skip_external_dependencies: false,
@@ -304,11 +302,6 @@ impl RunBuilder {
         watcher: Arc<dyn turborepo_run_cache::OutputWatcher>,
     ) -> Self {
         self.output_watcher = Some(watcher);
-        self
-    }
-
-    pub fn with_query_server(mut self, server: Arc<dyn turborepo_query_api::QueryServer>) -> Self {
-        self.query_server = Some(server);
         self
     }
 
@@ -1293,7 +1286,6 @@ impl RunBuilder {
             start_at,
             observability_enabled,
             report_requested,
-            held_cache: None,
         })
     }
 
@@ -1318,7 +1310,7 @@ impl RunBuilder {
         } else {
             None
         };
-        let mut plan = builder
+        let plan = builder
             .finish_plan(
                 discovery,
                 start_at,
@@ -1330,7 +1322,6 @@ impl RunBuilder {
             .await?;
         if let Some(cache) = &mut cache {
             let _ = cache.resolve_remote_cache_status().await;
-            plan.held_cache = Some(cache.async_cache().clone());
         }
         Ok(plan)
     }
@@ -1446,7 +1437,6 @@ impl RunBuilder {
             untracked_scan_scope_tx,
         };
         let processes = self.processes.clone();
-        let query_server = self.query_server.clone();
         let plan = self
             .finish_plan(
                 discovery,
@@ -1465,7 +1455,6 @@ impl RunBuilder {
             services: RunServices {
                 processes,
                 signal_handler: signal_handler.clone(),
-                query_server,
                 shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             report_requested,
@@ -1528,7 +1517,6 @@ impl RunBuilder {
         let capture_scm_state =
             !builder.skip_repo_index_and_scm_state && builder.will_execute_tasks();
         let processes = builder.processes.clone();
-        let query_server = builder.query_server.clone();
         let output_watcher = builder.output_watcher.clone();
         let api_auth = builder.api_auth.clone();
         let credential_provider = builder.credential_provider.clone();
@@ -1567,7 +1555,6 @@ impl RunBuilder {
                 services: RunServices {
                     processes,
                     signal_handler: signal_handler.clone(),
-                    query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
                 report_requested,

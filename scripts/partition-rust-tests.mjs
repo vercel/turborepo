@@ -23,7 +23,7 @@ const TRACE_CRATE = /^turborepo-trace(?:-|$)/;
 // balance heavy crates instead of putting all slow crates on one runner.
 // When selected, `turbo` has the highest weight, so shard 1 seeds the
 // Cargo library cache with the CLI dependency graph.
-const CRATE_WEIGHTS = new Map([
+const MACOS_CRATE_WEIGHTS = new Map([
   ["turbo", 190],
   ["turborepo-trace-lang-js", 150],
   ["turborepo-trace", 130],
@@ -40,6 +40,23 @@ const CRATE_WEIGHTS = new Map([
   ["turborepo-scm", 7],
   ["turborepo-api-client", 6],
   ["turborepo-lsp", 5]
+]);
+
+// Rounded median test seconds on Windows (runs 52199980452 through
+// 52200984659), including integration binaries. Keep the CLI seed weight
+// when the two dedicated CLI shards aren't in use.
+const WINDOWS_CRATE_WEIGHTS = new Map([
+  ["turbo", 190],
+  ["turborepo-cli", 111],
+  ["turborepo-repository", 95],
+  ["turborepo-shim", 55],
+  ["turborepo-go", 26],
+  ["turborepo-setup-catalog", 24],
+  ["turborepo-run", 20],
+  ["turborepo-scm", 20],
+  ["turborepo-spanned", 18],
+  ["turborepo-lockfiles", 16],
+  ["turborepo-repository-watcher", 15]
 ]);
 
 const DEFAULT_WEIGHT = 2;
@@ -76,13 +93,14 @@ export function cratesFromDryRun(dryRun, allCrates) {
 
 // Greedy longest-processing-time-first partitioning across `total` shards.
 // Returns the sorted crate list assigned to 1-based `shard`.
-export function partitionCrates(crates, shard, total) {
+export function partitionCrates(crates, shard, total, platform) {
+  const estimates =
+    platform === "win32" ? WINDOWS_CRATE_WEIGHTS : MACOS_CRATE_WEIGHTS;
+  const weight = (name) => estimates.get(name) ?? DEFAULT_WEIGHT;
   const weights = new Array(total).fill(0);
   const buckets = Array.from({ length: total }, () => []);
   const sorted = [...crates].sort((a, b) => {
-    const diff =
-      (CRATE_WEIGHTS.get(b) ?? DEFAULT_WEIGHT) -
-      (CRATE_WEIGHTS.get(a) ?? DEFAULT_WEIGHT);
+    const diff = weight(b) - weight(a);
     return diff !== 0 ? diff : a.localeCompare(b);
   });
   for (const name of sorted) {
@@ -93,7 +111,7 @@ export function partitionCrates(crates, shard, total) {
       }
     }
     buckets[best].push(name);
-    weights[best] += CRATE_WEIGHTS.get(name) ?? DEFAULT_WEIGHT;
+    weights[best] += weight(name);
   }
   return buckets[shard - 1].sort();
 }
@@ -175,13 +193,14 @@ function cargoInvocations({
         : partitionCrates(
             runnable.filter((name) => name !== "turbo"),
             shard - 2,
-            total - 2
+            total - 2,
+            platform
           );
   } else {
     assigned =
       shard === undefined
         ? [...runnable].sort()
-        : partitionCrates(runnable, shard, total);
+        : partitionCrates(runnable, shard, total, platform);
   }
   // Cargo applies --test to every package in an invocation. Keep full crates
   // separate so they still run unit tests, examples, and doctests.
