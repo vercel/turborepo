@@ -83,6 +83,7 @@ pub(super) struct ModuleImports {
     pub(super) production: HashSet<String>,
     pub(super) tests: HashSet<String>,
     pub(super) providers: HashMap<String, String>,
+    pub(super) incomplete: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -559,13 +560,15 @@ pub(super) fn module_imports(
     let mut production = HashSet::new();
     let mut tests = HashSet::new();
     let mut providers = HashMap::new();
+    let mut incomplete = false;
     for package in packages {
         let package = package.ok()?;
         // `go list -deps` emits an error-bearing placeholder for a dependency
-        // that has not been generated yet. The importing package still reports
-        // that import path, so only errors on matched packages are incomplete.
+        // that has not been generated yet. Keep imports from healthy packages
+        // and mark the module incomplete for the conservative fallback.
         if package.error.is_some() {
-            return None;
+            incomplete = true;
+            continue;
         }
         let synthetic_test = package.for_test.is_some() || package.import_path.contains(" [");
         if synthetic_test {
@@ -595,6 +598,7 @@ pub(super) fn module_imports(
         production,
         tests,
         providers,
+        incomplete,
     })
 }
 
@@ -1222,6 +1226,7 @@ pub(super) fn discover_workspace_with_env(
                     production,
                     tests,
                     providers,
+                    incomplete,
                 } = imports;
                 let resolve_import = |import: &str| -> Option<String> {
                     if let Some(provider) = providers.get(import) {
@@ -1281,6 +1286,24 @@ pub(super) fn discover_workspace_with_env(
                         ));
                     }
                 }
+                if incomplete {
+                    for other in &member_paths {
+                        if other == &module.module_path {
+                            continue;
+                        }
+                        let name = package_name(other).to_string();
+                        if seen.insert(name.clone()) {
+                            if synthetic_remaining == 0 {
+                                break;
+                            }
+                            synthetic_remaining -= 1;
+                            relationships.push(Relationship::internal_input(
+                                name,
+                                DependencyKind::Production,
+                            ));
+                        }
+                    }
+                }
             }
             ImportsProbe::Incomplete => {
                 // Without a complete import list, treat every other member as
@@ -1294,9 +1317,7 @@ pub(super) fn discover_workspace_with_env(
                     let name = package_name(other).to_string();
                     if seen.insert(name.clone()) {
                         if synthetic_remaining == 0 {
-                            return Err(Error::IncompleteModuleImports {
-                                path: module.manifest_path.to_string(),
-                            });
+                            break;
                         }
                         synthetic_remaining -= 1;
                         relationships.push(Relationship::internal_input(
