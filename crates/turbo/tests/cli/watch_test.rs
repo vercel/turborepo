@@ -11,8 +11,6 @@ use std::{
 
 use crate::common::setup;
 
-/// Count the number of marker files in a package's `.markers` directory.
-/// Each run of the build script creates a new marker file.
 fn marker_count(test_dir: &Path, pkg: &str) -> usize {
     let marker_dir = test_dir.join("packages").join(pkg).join(".markers");
     if !marker_dir.exists() {
@@ -23,7 +21,6 @@ fn marker_count(test_dir: &Path, pkg: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Count marker files matching a given prefix (e.g. "build-" or "dev-").
 fn prefixed_marker_count(test_dir: &Path, pkg: &str, prefix: &str) -> usize {
     let marker_dir = test_dir.join("packages").join(pkg).join(".markers");
     if !marker_dir.exists() {
@@ -39,8 +36,6 @@ fn prefixed_marker_count(test_dir: &Path, pkg: &str, prefix: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Wait until the prefixed marker count for a package reaches at least
-/// `expected`, or timeout.
 fn wait_for_prefixed_markers(
     test_dir: &Path,
     pkg: &str,
@@ -55,8 +50,6 @@ fn wait_for_prefixed_markers(
     .unwrap_or_else(|| prefixed_marker_count(test_dir, pkg, prefix))
 }
 
-/// Read the timestamp from a marker file. Returns None if the file doesn't
-/// exist or can't be parsed.
 fn read_marker_timestamp(test_dir: &Path, pkg: &str, marker_name: &str) -> Option<u64> {
     let path = test_dir
         .join("packages")
@@ -66,8 +59,6 @@ fn read_marker_timestamp(test_dir: &Path, pkg: &str, marker_name: &str) -> Optio
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Wait until the marker count for a package reaches at least `expected`,
-/// or timeout. Returns the final marker count.
 fn wait_for_markers(test_dir: &Path, pkg: &str, expected: usize, timeout: Duration) -> usize {
     crate::common::wait_until(timeout, Duration::from_millis(200), || {
         let count = marker_count(test_dir, pkg);
@@ -76,7 +67,6 @@ fn wait_for_markers(test_dir: &Path, pkg: &str, expected: usize, timeout: Durati
     .unwrap_or_else(|| marker_count(test_dir, pkg))
 }
 
-/// Spawn `turbo watch` with the given tasks as a child process.
 fn spawn_turbo_watch_with_tasks(test_dir: &Path, tasks: &[&str]) -> Child {
     spawn_turbo_watch_with_tasks_and_stdio(test_dir, tasks, Stdio::null(), Stdio::null())
 }
@@ -130,12 +120,10 @@ fn spawn_turbo_watch_with_args_and_stdio(
         .expect("failed to spawn turbo watch")
 }
 
-/// Spawn `turbo watch build` as a child process.
 fn spawn_turbo_watch(test_dir: &Path) -> Child {
     spawn_turbo_watch_with_tasks(test_dir, &["build"])
 }
 
-/// Gracefully stop a turbo watch process.
 fn stop_watch(mut child: Child) {
     #[cfg(unix)]
     {
@@ -167,10 +155,6 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
     .is_some()
 }
 
-/// RAII guard that ensures `stop_watch` runs even if a test panics.
-/// Without this, a panic between `spawn_turbo_watch` and `stop_watch` would
-/// leak the turbo process and its descendants, causing resource contention for
-/// parallel tests.
 struct WatchGuard(Option<Child>);
 
 impl WatchGuard {
@@ -191,10 +175,6 @@ impl Drop for WatchGuard {
     }
 }
 
-/// Modify `packages/a/src.js`, commit, and wait for the marker count to
-/// increase. If the watcher doesn't pick up the change within 15 seconds,
-/// retry with different content up to `max_attempts` times. Returns the
-/// final marker count.
 fn retry_file_change(test_dir: &Path, pkg: &str, before: usize, max_attempts: usize) -> usize {
     let src_file = test_dir.join(format!("packages/{pkg}/src.js"));
     for attempt in 0..max_attempts {
@@ -278,9 +258,6 @@ fn setup_watch_test() -> (tempfile::TempDir, PathBuf) {
     setup::copy_fixture("watch_test", &test_dir).unwrap();
     setup::setup_git(&test_dir).unwrap();
 
-    // Add .markers to .gitignore so marker files don't appear in git-based
-    // hashes. Must be committed before turbo watch starts because the hash
-    // watcher operates on committed state.
     let gitignore = test_dir.join(".gitignore");
     let mut gi = fs::read_to_string(&gitignore).unwrap_or_default();
     gi.push_str(".markers/\n");
@@ -366,7 +343,6 @@ fn watch_initial_run_executes_tasks() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for the initial build to complete
     let a_count = wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     let b_count = wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
 
@@ -599,23 +575,13 @@ fn watch_file_change_reruns_affected_package() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for initial run
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
 
-    // Let the watcher fully settle after the initial build. The daemon's
-    // file watcher, hash watcher, and package changes watcher all process
-    // events asynchronously. Without this, the file modification below can
-    // race with the tail end of initial-build event processing, causing the
-    // filesystem event to be coalesced or the hash check to use stale state.
     std::thread::sleep(Duration::from_secs(2));
 
     let a_before = marker_count(&test_dir, "a");
 
-    // Modify a file in package a and commit. The hash watcher uses
-    // git-based hashing, so the change must be committed for the watcher
-    // to detect a different hash.
-    //
     // Retry up to 3 times: on macOS, FSEvents can occasionally coalesce
     // or delay events for files in temp directories, causing the watcher
     // to miss a change. Each retry writes new content and commits,
@@ -628,10 +594,6 @@ fn watch_file_change_reruns_affected_package() {
         a_after > a_before,
         "package a should have re-run after file change. before: {a_before}, after: {a_after}"
     );
-
-    // Package b depends on a, so it may or may not re-run depending on whether
-    // turbo detects the transitive dependency. We don't assert on b here since
-    // the dep-change propagation is tested at the engine level.
 }
 
 #[cfg(unix)]
@@ -645,19 +607,16 @@ fn watch_clean_shutdown_on_sigint() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Give it time to start
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
 
     let mut child = guard.take();
     let pid = Pid::from_raw(child.id() as i32);
     signal::kill(Pid::from_raw(-pid.as_raw()), Signal::SIGINT).expect("failed to send SIGINT");
 
-    // Wait for process to exit
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Process exited cleanly. SIGINT is a normal shutdown.
                 assert!(
                     status.success(),
                     "turbo watch should exit cleanly on SIGINT, got: {status}"
@@ -796,10 +755,6 @@ fn watch_shutdown_after_rebuild_emits_single_shutdown_banner() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Watch dependency ordering tests (watch_deps_test fixture)
-// ---------------------------------------------------------------------------
-
 fn setup_watch_deps_test() -> (tempfile::TempDir, PathBuf) {
     let tempdir = tempfile::tempdir().expect("failed to create tempdir");
     let test_dir = tempdir.path().to_path_buf();
@@ -821,21 +776,12 @@ fn setup_watch_deps_test() -> (tempfile::TempDir, PathBuf) {
     (tempdir, test_dir)
 }
 
-/// Verify that persistent tasks (dev) only start after non-persistent tasks
-/// (build) complete successfully. The `dev` task has `dependsOn: ["build"]`
-/// and `persistent: true` (non-interruptible by default), so the watch
-/// coordinator should gate it behind the build.
-///
-/// Skipped on Windows: the daemon/watch interaction has platform-specific
-/// timing differences that cause flaky results. Tracked for follow-up.
 #[test]
 #[cfg_attr(windows, ignore)]
 fn watch_persistent_tasks_wait_for_build() {
     let (_tempdir, test_dir) = setup_watch_deps_test();
     let guard = WatchGuard::new(spawn_turbo_watch_with_tasks(&test_dir, &["dev"]));
 
-    // Wait for dev markers to appear — this implies build already ran since
-    // dev depends on build and is gated behind its success.
     let dev_a = wait_for_prefixed_markers(&test_dir, "a", "dev-", 1, Duration::from_secs(60));
     let build_a = prefixed_marker_count(&test_dir, "a", "build-");
 
@@ -850,7 +796,6 @@ fn watch_persistent_tasks_wait_for_build() {
         "dev should have started after build, but dev ran {dev_a} times"
     );
 
-    // Verify ordering via timestamps: build must have started before dev
     let build_ts = read_marker_timestamp(&test_dir, "a", "build-0");
     let dev_ts = read_marker_timestamp(&test_dir, "a", "dev-0");
 
@@ -862,21 +807,11 @@ fn watch_persistent_tasks_wait_for_build() {
     }
 }
 
-/// Verify that when build fails, persistent dev tasks never start.
-///
-/// The build script writes a marker then sets `process.exitCode = 1`. The
-/// non-persistent run returns `Ok(non-zero)`, so the oneshot ready signal
-/// is never sent to the persistent task coordinator.
-///
-/// Skipped on Windows: exit code propagation through npm's shell layer
-/// behaves differently on Windows CI. Tracked for follow-up.
 #[test]
 #[cfg_attr(windows, ignore)]
 fn watch_persistent_tasks_skipped_on_build_failure() {
     let (_tempdir, test_dir) = setup_watch_deps_test();
 
-    // Create a dedicated fixture variant: replace the build script in both
-    // packages with one that writes a marker then exits non-zero.
     for pkg in &["a", "b"] {
         let build_js = test_dir.join(format!("packages/{pkg}/build.js"));
         fs::write(
@@ -895,11 +830,8 @@ fn watch_persistent_tasks_skipped_on_build_failure() {
 
     let guard = WatchGuard::new(spawn_turbo_watch_with_tasks(&test_dir, &["dev"]));
 
-    // Wait for at least one build to run and fail
     wait_for_prefixed_markers(&test_dir, "a", "build-", 1, Duration::from_secs(30));
 
-    // Give extra time to confirm dev does NOT start. On slower CI runners
-    // (especially Windows) the daemon may take longer to settle.
     std::thread::sleep(Duration::from_secs(8));
 
     let dev_a = prefixed_marker_count(&test_dir, "a", "dev-");
@@ -917,37 +849,19 @@ fn watch_persistent_tasks_skipped_on_build_failure() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Regression tests for daemon removal from watch
-//
-// These tests characterize behaviors that depend on the output watcher
-// (GlobWatcher) and hash-based deduplication. They must remain green after
-// the daemon is replaced with in-process file watching.
-// ---------------------------------------------------------------------------
-
-/// After the initial build completes and the watcher settles, no further
-/// rebuilds should occur. The output watcher tracks which files were written
-/// by the build; a cache hit for the same hash should detect that outputs
-/// are already on disk and skip the restore, avoiding file writes that
-/// would otherwise trigger the watcher in an infinite loop.
 #[test]
 fn watch_no_spurious_rebuild_after_settle() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for initial build
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
 
-    // Let everything settle: the file watcher, hash watcher, and output
-    // tracker all process events asynchronously.
     std::thread::sleep(Duration::from_secs(3));
 
     let a_settled = marker_count(&test_dir, "a");
     let b_settled = marker_count(&test_dir, "b");
 
-    // Wait a generous window with no file changes. If the output tracker
-    // is working, no rebuilds should fire.
     std::thread::sleep(Duration::from_secs(10));
 
     let a_after = marker_count(&test_dir, "a");
@@ -965,30 +879,22 @@ fn watch_no_spurious_rebuild_after_settle() {
     );
 }
 
-/// Writing the same content to a source file and committing should not
-/// trigger a rebuild. The hash watcher computes git content hashes; if the
-/// content hasn't changed, the PackageChangesWatcher suppresses the event.
 #[test]
 fn watch_same_content_write_does_not_rebuild() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for initial build
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
 
-    // Let the watcher fully settle
     std::thread::sleep(Duration::from_secs(3));
 
     let a_before = marker_count(&test_dir, "a");
 
-    // Read the current content and write it back (no content change)
     let src_file = test_dir.join("packages/a/src.js");
     let content = fs::read_to_string(&src_file).unwrap();
     fs::write(&src_file, &content).unwrap();
 
-    // Commit so git tracks the "change" — but since content is identical,
-    // git hash-object returns the same OID.
     let status = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(&test_dir)
@@ -998,9 +904,6 @@ fn watch_same_content_write_does_not_rebuild() {
         .expect("git add failed");
     assert!(status.success());
 
-    // git commit may fail with "nothing to commit" since content is the same.
-    // That's fine — the point is the file was written (triggering inotify/FSEvents)
-    // but the hash hasn't changed.
     let _ = std::process::Command::new("git")
         .args(["commit", "-m", "no-op write", "--allow-empty", "--quiet"])
         .current_dir(&test_dir)
@@ -1008,7 +911,6 @@ fn watch_same_content_write_does_not_rebuild() {
         .stderr(Stdio::null())
         .status();
 
-    // Wait and verify no rebuild occurred
     std::thread::sleep(Duration::from_secs(10));
 
     let a_after = marker_count(&test_dir, "a");
@@ -1022,12 +924,6 @@ fn watch_same_content_write_does_not_rebuild() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Regression tests for in-process watcher behavior
-// ---------------------------------------------------------------------------
-
-/// Create a fixture where package a's build takes ~3 seconds, giving us
-/// time to edit files while the build is running.
 fn setup_slow_build_test() -> (tempfile::TempDir, PathBuf) {
     let tempdir = tempfile::tempdir().expect("failed to create tempdir");
     let test_dir = tempdir.path().to_path_buf();
@@ -1040,7 +936,6 @@ fn setup_slow_build_test() -> (tempfile::TempDir, PathBuf) {
     gi.push_str(".markers/\n");
     fs::write(&gitignore, gi).unwrap();
 
-    // Make package a's build slow (3 seconds)
     let build_a = test_dir.join("packages/a/build.js");
     fs::write(
         &build_a,
@@ -1058,29 +953,19 @@ fn setup_slow_build_test() -> (tempfile::TempDir, PathBuf) {
     (tempdir, test_dir)
 }
 
-/// Editing a file while a build is running should trigger a rebuild after
-/// the current build finishes. The in-process watcher must not discard
-/// events that arrive during a run.
 #[test]
 fn watch_edit_during_build_triggers_rebuild() {
     let (_tempdir, test_dir) = setup_slow_build_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for both initial builds to complete. Since turbo.json has no
-    // dependsOn, a and b build independently — b's fast build may finish
-    // before a's slow build.
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
 
-    // Let the watcher fully settle after the initial build. The daemon's
-    // file watcher, hash watcher, and package changes watcher all process
-    // events asynchronously.
     std::thread::sleep(Duration::from_secs(2));
 
     let a_before = marker_count(&test_dir, "a");
     let b_before = marker_count(&test_dir, "b");
 
-    // Trigger a new slow build of `a` so we have a known in-progress build.
     let src_a = test_dir.join("packages/a/src.js");
     fs::write(&src_a, "module.exports = { a: 'trigger-slow-rebuild' };\n").unwrap();
     crate::common::git(&test_dir, &["add", "."]);
@@ -1089,11 +974,8 @@ fn watch_edit_during_build_triggers_rebuild() {
         &["commit", "-m", "trigger slow rebuild of a", "--quiet"],
     );
 
-    // Wait for a's slow rebuild to start (marker is written at the
-    // beginning of the 3-second build).
     wait_for_markers(&test_dir, "a", a_before + 1, Duration::from_secs(30));
 
-    // While a's slow build is still running, edit package b's source.
     // Retry up to 3 times: on macOS, FSEvents can occasionally coalesce
     // or delay events for files in temp directories.
     let b_after = retry_file_change(&test_dir, "b", b_before, 3);
@@ -1157,9 +1039,6 @@ fn watch_rapid_edits_produce_single_rebuild() {
 
     let a_before = prefixed_marker_count(&test_dir, "a", "run-");
 
-    // Wall-clock write spacing does not bound package-event spacing after
-    // filesystem delivery and async hashing. The paused-time
-    // pending_changes_coalesce_five_edits_until_quiet test covers 100ms events.
     let num_edits = 5;
     for i in 0..num_edits {
         fs::write(
@@ -1186,20 +1065,14 @@ fn watch_rapid_edits_produce_single_rebuild() {
     );
 }
 
-/// Verify that builds of the same package don't run concurrently. The watch
-/// coordinator waits for active runs to finish before starting new ones.
-/// We verify this by checking that marker timestamps are sequential (no
-/// overlap).
 #[test]
 fn watch_no_concurrent_builds_of_same_package() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for initial build and settle
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     std::thread::sleep(Duration::from_secs(3));
 
-    // Trigger two sequential rebuilds by editing twice with a gap
     let src_file = test_dir.join("packages/a/src.js");
 
     fs::write(&src_file, "module.exports = { a: 'first-edit' };\n").unwrap();
@@ -1215,8 +1088,6 @@ fn watch_no_concurrent_builds_of_same_package() {
 
     drop(guard);
 
-    // Read timestamps from markers. Each marker file contains a Date.now()
-    // timestamp. Sequential builds mean each timestamp is >= the previous.
     let marker_dir = test_dir.join("packages/a/.markers");
     let mut timestamps: Vec<u64> = fs::read_dir(&marker_dir)
         .unwrap()
@@ -1234,8 +1105,6 @@ fn watch_no_concurrent_builds_of_same_package() {
     }
 }
 
-/// Verify that Ctrl+C (SIGINT) produces a clean exit with code 0, not an
-/// error message.
 #[cfg(unix)]
 #[test]
 fn watch_sigint_exits_with_zero() {
@@ -1247,7 +1116,6 @@ fn watch_sigint_exits_with_zero() {
     let (_tempdir, test_dir) = setup_watch_test();
     let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
 
-    // Wait for the initial build to complete
     wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
     std::thread::sleep(Duration::from_secs(2));
 
@@ -1277,10 +1145,6 @@ fn watch_sigint_exits_with_zero() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Regression test for #12433: mixed interruptible persistent tasks
-// ---------------------------------------------------------------------------
-
 fn setup_watch_mixed_persistent_test() -> (tempfile::TempDir, PathBuf) {
     let tempdir = tempfile::tempdir().expect("failed to create tempdir");
     let test_dir = tempdir.path().to_path_buf();
@@ -1303,12 +1167,6 @@ fn setup_watch_mixed_persistent_test() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Regression test for https://github.com/vercel/turborepo/issues/12433
-///
-/// When a monorepo has a mix of interruptible and non-interruptible
-/// persistent tasks, `turbo watch` must start ALL of them. Previously the
-/// interruptible run (which included persistent-but-interruptible tasks)
-/// never completed, so the oneshot gate never fired and the non-interruptible
-/// persistent tasks never started.
 #[test]
 #[cfg_attr(windows, ignore)]
 fn watch_mixed_persistent_tasks_all_start() {
@@ -1331,27 +1189,19 @@ fn watch_mixed_persistent_tasks_all_start() {
 }
 
 /// Regression test for https://github.com/vercel/turborepo/issues/12505
-///
-/// When `turbo watch` is running an interruptible persistent task, editing
-/// a file in that package should kill and restart the task. This verifies
-/// the full file-change → stop → re-execute cycle works.
 #[test]
 #[cfg_attr(windows, ignore)]
 fn watch_interruptible_persistent_task_restarts_on_file_change() {
     let (_tempdir, test_dir) = setup_watch_mixed_persistent_test();
     let guard = WatchGuard::new(spawn_turbo_watch_with_tasks(&test_dir, &["dev"]));
 
-    // Wait for both tasks to start
     wait_for_prefixed_markers(&test_dir, "app-a", "dev-", 1, Duration::from_secs(60));
     wait_for_prefixed_markers(&test_dir, "app-b", "dev-", 1, Duration::from_secs(60));
 
-    // Let the watcher fully settle after the initial run.
     std::thread::sleep(Duration::from_secs(2));
 
     let a_before = prefixed_marker_count(&test_dir, "app-a", "dev-");
 
-    // Modify a file in app-a and commit. The hash watcher uses git-based
-    // hashing, so the change must be committed.
     let src_file = test_dir.join("packages/app-a/src.js");
     for attempt in 0..3 {
         let value = 42 + attempt;
@@ -1391,9 +1241,7 @@ fn watch_interruptible_persistent_task_restarts_on_file_change() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Regression test for #13347: watch task inputs must use watch graph semantics
-// ---------------------------------------------------------------------------
 
 #[test]
 #[cfg_attr(windows, ignore)]
@@ -1431,8 +1279,6 @@ fn watch_task_inputs_do_not_rerun_non_cacheable_dependencies_or_persistent_depen
     let app_observe_before = prefixed_marker_count(&test_dir, "app", "observe-");
     let observer_before = prefixed_marker_count(&test_dir, "observer", "observe-");
 
-    // A package change reruns its non-persistent task but must not restart the
-    // persistent app that depends on it.
     let pkg_observe_after_change =
         retry_observed_change(&test_dir, "pkg", "change package", pkg_observe_before, 3);
     assert!(
@@ -1451,8 +1297,6 @@ fn watch_task_inputs_do_not_rerun_non_cacheable_dependencies_or_persistent_depen
         "package change should rerun its dev task"
     );
 
-    // This independent event cannot affect either dev task. Its observer can
-    // only run after the package-change run has completed.
     let observer_after_package_change = retry_observed_change(
         &test_dir,
         "observer",
@@ -1471,8 +1315,6 @@ fn watch_task_inputs_do_not_rerun_non_cacheable_dependencies_or_persistent_depen
         "package change should not restart the persistent app"
     );
 
-    // An app change is handled by its persistent server and must not rerun the
-    // app's non-cacheable upstream dependency.
     let app_observe_after_change =
         retry_observed_change(&test_dir, "app", "change app", app_observe_before, 3);
     assert!(
@@ -1480,8 +1322,6 @@ fn watch_task_inputs_do_not_rerun_non_cacheable_dependencies_or_persistent_depen
         "app observer should acknowledge the app change"
     );
 
-    // A second independent observer event is a completion barrier for the app
-    // event, preventing negative assertions from racing its tasks.
     let observer_after_app_change = retry_observed_change(
         &test_dir,
         "observer",
@@ -1512,7 +1352,6 @@ fn start_global_input_watch() -> (tempfile::TempDir, tempfile::TempDir, WatchGua
     let (tempdir, test_dir) = setup_watch_test();
     // Windows reports directory changes for the fixture's ignored .markers
     // writes. If they arrive with config.txt, both packages have changed.
-    // Keep the observations outside the tree under test.
     let markers = tempfile::tempdir().unwrap();
     for pkg in ["a", "b"] {
         let dir = markers.path().join("packages").join(pkg).join(".markers");
@@ -1599,8 +1438,6 @@ fn watch_task_inputs_skip_global_inputs_a_task_excludes() {
     crate::common::git(test_dir, &["commit", "-m", "change config", "--quiet"]);
 
     let a_after = wait_for_markers(markers.path(), "a", 2, Duration::from_secs(30));
-    // pkg-b has nothing left to rerun, so wait out the same window pkg-b would
-    // have needed before reading its marker count.
     let b_after = wait_for_markers(markers.path(), "b", 2, Duration::from_secs(3));
 
     drop(guard);

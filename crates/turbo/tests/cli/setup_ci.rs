@@ -1,4 +1,3 @@
-//! Native entrypoint CI diagnostics fail before writes, probes or HTTP.
 #![cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))

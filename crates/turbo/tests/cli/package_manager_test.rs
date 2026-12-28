@@ -73,7 +73,6 @@ fn test_detect_vlt() {
 fn test_detect_vlt_from_dev_engines_package_manager() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@8.19.4", false).unwrap();
-    // a devEngines declaration has to agree with the lockfile on disk
     fs::remove_file(tempdir.path().join("package-lock.json")).unwrap();
     fs::write(
         tempdir.path().join("vlt-lock.json"),
@@ -114,7 +113,6 @@ fn test_vlt_catalog_dependencies_on_workspaces() {
         "turbo.json",
         json!({"tasks": {"build": {"dependsOn": ["^build"]}}}),
     );
-    // as `vlt install` writes it
     write(
         "vlt-lock.json",
         json!({
@@ -165,15 +163,11 @@ fn test_vlt_catalog_dependencies_on_workspaces() {
         .find(|task| task["taskId"] == "app#build")
         .unwrap();
     assert_eq!(app["dependencies"], json!(["lib#build", "ui#build"]));
-    // the catalog entry that is not a workspace stays an external dependency
     assert_ne!(app["hashOfExternalDependencies"], json!(""));
 }
 
 // vlt can satisfy a registry package's dependency with a local workspace
 // (`app -> is-odd (registry) -> is-number (workspace) -> base (workspace)`).
-// Changing `is-number` or `base` must select `app` under `--affected` and
-// establish task/input dependencies even though `app/package.json` never names
-// either workspace.
 #[test]
 fn test_vlt_transitive_workspace_link_selects_consumer_in_affected() {
     use serde_json::json;
@@ -260,8 +254,6 @@ fn test_vlt_transitive_workspace_link_selects_consumer_in_affected() {
     crate::common::git(dir, &["add", "."]);
     crate::common::git(dir, &["commit", "-m", "initial"]);
 
-    // Modify only `packages/is-number/index.js`: `app` must be selected by
-    // `--affected`.
     write(
         "packages/is-number/index.js",
         "export const n = 2;\n".into(),
@@ -299,9 +291,6 @@ fn test_vlt_transitive_workspace_link_selects_consumer_in_affected() {
         .unwrap();
     assert_eq!(app_task["dependencies"], json!(["is-number#build"]));
 
-    // Revert `is-number` and modify only `packages/base/index.js`:
-    // transitive chain `app -> is-odd (registry) -> is-number -> base` must also
-    // select `app`.
     write(
         "packages/is-number/index.js",
         "export const n = 1;\n".into(),

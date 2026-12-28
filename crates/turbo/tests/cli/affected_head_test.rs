@@ -152,16 +152,12 @@ fn explicit_head_lockfile_comparison_is_independent_of_checkout() {
             .collect();
         assert_eq!(tasks, ["a#build", "app#build"]);
     }
-    // A newer local lockfile must not introduce B-only dependencies at A.
     fs::write(root.join("pnpm-lock.yaml"), lockfile("2.0.0", true)).unwrap();
     assert_eq!(query_names(root, &base, Some(&head)), ["//", "a", "app"]);
-    // Machine-local settings unrelated to resolution must not force all packages.
     fs::write(root.join(".npmrc"), "script-shell=bash\n").unwrap();
     assert_eq!(query_names(root, &base, Some(&head)), ["//", "a", "app"]);
     fs::remove_file(root.join(".npmrc")).unwrap();
 
-    // A clean head checkout with an ignored resolution setting must not take
-    // the fast path, which would parse with configuration head never had.
     fs::write(root.join("pnpm-lock.yaml"), lockfile("1.1.0", false)).unwrap();
     fs::write(root.join(".git").join("info").join("exclude"), ".npmrc\n").unwrap();
     fs::write(root.join(".npmrc"), "link-workspace-packages=true\n").unwrap();
@@ -183,7 +179,6 @@ fn explicit_head_lockfile_comparison_is_independent_of_checkout() {
             git(root, &["add", "pnpm-lock.yaml"]);
         }
         assert_eq!(query_names(root, &later, Some(&later)), ["//", "b"]);
-        // An explicit ref-to-ref filter ignores local edits, including staged edits.
         let filter = format!("--filter=[{later}...{later}]");
         let committed = run_turbo(root, &["run", "build", &filter, "--dry=json"]);
         assert!(
@@ -275,11 +270,6 @@ wheels = [
     )
 }
 
-/// Without a JavaScript package manager there is no ignored JavaScript
-/// resolution configuration to compare, so a clean checkout of the head ref
-/// must keep lockfile changes scoped instead of marking every package changed.
-/// A uv workspace stands in for any repository without a JavaScript package
-/// manager; it runs offline from an inline lockfile.
 #[test]
 fn explicit_head_scopes_lockfile_changes_without_javascript_package_manager() {
     if !crate::common::require_tool("uv") {

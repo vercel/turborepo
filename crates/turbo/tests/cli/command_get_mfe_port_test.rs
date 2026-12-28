@@ -109,8 +109,6 @@ fn test_get_mfe_port_returns_before_running_on_invalid_concurrency() {
     );
 }
 
-/// Variables that would let `maintain_agent_guidance` write a file into the
-/// fixture repository before the command runs.
 const AGENT_ENV: &[&str] = &[
     "AI_AGENT",
     "CURSOR_TRACE_ID",

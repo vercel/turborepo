@@ -1,6 +1,3 @@
-//! TURBO-6082: co-located package identities must not share a task log or
-//! restore/replay another identity's cached log. All tasks use Node overrides;
-//! neither Go nor Cargo builds (nor package-manager installs) are needed.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{
@@ -14,8 +11,6 @@ use serde_json::{Value, json};
 
 use crate::common::setup;
 
-// The first three identities share one physical directory. The others exercise
-// the legacy log layout, including a Go library with a package dependency.
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("js-lib", "packages/lib", "javascript"),
     ("lib", "packages/lib", "go"),
@@ -58,12 +53,7 @@ poll();
 "#;
 
 fn setup_workspace(dir: &Path) {
-    // Use the existing mixed Go/npm fixture, but no npm install: every build
-    // command is replaced, including the fixture's standalone JS and Go tasks.
     setup::copy_fixture("go_monorepo", dir).unwrap();
-    // Keep both Go modules as libraries: executable metadata derives api
-    // even with outputs:[], and unfiltered Go builds prefer executables over
-    // libraries. This regression needs all five tasks and only implicit logs.
     fs::write(
         dir.join("apps/api/main.go"),
         "package api\n\nimport \"example.com/lib\"\n\nfunc Run() { lib.Greet() }\n",
@@ -99,7 +89,6 @@ fn setup_workspace(dir: &Path) {
     .unwrap();
     fs::create_dir_all(dir.join("packages/lib/src")).unwrap();
     fs::write(dir.join("packages/lib/src/lib.rs"), "pub fn library() {}\n").unwrap();
-    // A dependency-free lockfile avoids invoking Cargo even during setup.
     fs::write(
         dir.join("Cargo.lock"),
         "version = 4\n\n[[package]]\nname = \"rust-lib\"\nversion = \"0.1.0\"\n",
@@ -120,8 +109,6 @@ fn setup_workspace(dir: &Path) {
         "tasks": { "build": { "cache": true, "outputs": [], "dependsOn": [] } }
     });
     for (package, _, identity) in PACKAGES {
-        // Explicit per-identity overrides also defeat native library defaults
-        // (which may disable caching). There are no user-authored shared outputs.
         config["tasks"][format!("{package}#build")] = json!({
             "cache": true,
             "outputs": [],
@@ -250,8 +237,6 @@ fn assert_cached_log(task: &Value, status: &str) {
     }
     assert_eq!(task["resolvedTaskDefinition"]["cache"], true);
     assert_eq!(task["resolvedTaskDefinition"]["outputs"], json!([]));
-    // With outputs:[], the path saved/restored under the task hash must be
-    // exactly the summary's logFile, never a sibling identity's log.
     let outputs = task["expandedOutputs"]
         .as_array()
         .unwrap()
@@ -285,8 +270,6 @@ fn colocated_task_logs_are_isolated_and_restored_with_stable_hashes() {
         return;
     }
     let repo = tempfile::tempdir().unwrap();
-    // Barrier files, execution counters, and config live outside the repository
-    // and therefore cannot race with hashing or invalidate a warm-cache run.
     let state = tempfile::tempdir().unwrap();
     let dir = repo.path();
     setup_workspace(dir);
@@ -397,9 +380,6 @@ fn colocated_task_logs_are_isolated_and_restored_with_stable_hashes() {
         }
     }
 
-    // Discovery of shared directories must not depend on the selected tasks.
-    // Remove every log before restoring one identity at a time, so even a cache
-    // archive accidentally containing all sibling logs cannot pass unnoticed.
     remove_logs(dir, &warm);
     for (package, _, identity) in &PACKAGES[..3] {
         let (filtered_dry, _) = run(dir, state.path(), true, Some(package), true);

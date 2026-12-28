@@ -29,9 +29,6 @@ pub(crate) fn manifest_dir() -> PathBuf {
     }
 }
 
-/// A native toolchain cache for the integration tests, outside every fixture
-/// workspace and its task inputs. It belongs to the process that creates it, so
-/// a static keeps it alive and a process-exit hook removes it.
 static GO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
 static CARGO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
 static TOOLCHAIN_CACHE_CLEANUP: Once = Once::new();
@@ -57,30 +54,18 @@ fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
         .expect("create integration toolchain cache directory")
 }
 
-/// Go's build and module caches. `crates/turbo` compiles its integration
-/// tests into the single `cli` program, so one directory per process reaches
-/// every test and nothing needs a second process. A test that needs a cache to
-/// itself passes its own directory in, as the cold-cache cases do.
 pub(crate) fn go_toolchain_cache_dir() -> &'static Path {
     GO_TOOLCHAIN_CACHE
         .get_or_init(|| new_toolchain_cache("go"))
         .path()
 }
 
-/// Cargo's build directory, shared on the same terms as
-/// [`go_toolchain_cache_dir`].
 pub(crate) fn cargo_toolchain_build_dir() -> &'static Path {
     CARGO_TOOLCHAIN_CACHE
         .get_or_init(|| new_toolchain_cache("cargo"))
         .path()
 }
 
-/// Insta filters that normalize non-deterministic parts of turbo's captured
-/// output:
-/// - Path separators (backslash → forward slash for Windows)
-/// - Timing lines (e.g. "Time:    1.234s" → "Time:    [TIME]")
-/// - Binary name (turbo.exe → turbo on Windows)
-/// - Task hashes in dry-run and cache-miss output ([HASH])
 pub(crate) fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
     vec![
         (r"\\", "/"),
@@ -94,49 +79,33 @@ pub(crate) fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Env keys in the test process that can carry real turbo configuration
-/// into spawned turbo children — TURBO_TEAM/TURBO_TOKEN exported by CI
-/// credential steps, the paired RUSTC_WRAPPER used by turbo's embedded
-/// sccache, VERCEL_ARTIFACTS_* on Vercel builds, or a developer's local
-/// settings. Tests assert against turbo's defaults, so every harness that
-/// spawns turbo must remove these before applying its own vars;
-/// per-test overrides (explicit env sets after removal) still win because
-/// later ops on a key replace earlier ones.
 pub(crate) fn ambient_turbo_env_keys() -> Vec<std::ffi::OsString> {
     turborepo_testkit::ambient_turbo_env_keys()
 }
 
-/// Return a pre-configured `Command` for the turbo binary with all standard
-/// env var suppression applied. Callers can chain `.arg()`, `.env()`, etc.
-/// before calling `.output()`.
 pub(crate) fn turbo_command(test_dir: &Path) -> assert_cmd::Command {
     assert_cmd::Command::from_std(
         turborepo_testkit::turbo_command(test_dir).expect("turbo binary not found"),
     )
 }
 
-/// Run turbo with standard env var suppression. Returns the raw Output.
 pub(crate) fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
     run_turbo_with_env(test_dir, args, &[])
 }
 
-/// Run turbo with standard env var suppression plus additional env overrides.
 pub(crate) fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     turborepo_testkit::run_turbo_with_env(test_dir, args, env)
 }
 
-/// Run a git command in the given directory, failing with its output on error.
 pub(crate) fn git(dir: &Path, args: &[&str]) {
     turborepo_testkit::git(dir, args).unwrap_or_else(|err| panic!("{err}"));
 }
 
-/// Commit staged changes, or do nothing when the index matches `HEAD`.
 pub(crate) fn git_commit_staged_if_changed(dir: &Path, message: &str) {
     turborepo_testkit::git_commit_staged_if_changed(dir, message)
         .unwrap_or_else(|err| panic!("{err}"));
 }
 
-/// Copy a turbo-config JSON into the test directory as `turbo.json` and commit.
 pub(crate) fn replace_turbo_json(dir: &Path, config_name: &str) {
     let src = manifest_dir()
         .join("../../turborepo-tests/integration/fixtures/turbo-configs")
@@ -159,7 +128,6 @@ pub(crate) fn replace_turbo_json(dir: &Path, config_name: &str) {
     );
 }
 
-/// Create a mock turbo config directory with a fake auth token.
 pub(crate) fn mock_turbo_config(config_dir: &Path) {
     let turbo_dir = config_dir.join("turborepo");
     fs::create_dir_all(&turbo_dir).unwrap();
@@ -170,7 +138,6 @@ pub(crate) fn mock_turbo_config(config_dir: &Path) {
     .unwrap();
 }
 
-/// Create a mock telemetry config directory with telemetry enabled.
 pub(crate) fn mock_telemetry_config(config_dir: &Path) {
     let turbo_dir = config_dir.join("turborepo");
     fs::create_dir_all(&turbo_dir).unwrap();
@@ -181,9 +148,6 @@ pub(crate) fn mock_telemetry_config(config_dir: &Path) {
     .unwrap();
 }
 
-/// Set up a lockfile-aware-caching test. Copies the shared base fixture then
-/// overlays the package-manager-specific files (lockfile, patches,
-/// package.json).
 pub(crate) fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     let repo_root = manifest_dir().join("../../");
     let base_fixture =
@@ -195,13 +159,8 @@ pub(crate) fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     setup::copy_dir_all(&base_fixture, dir).unwrap();
     setup::copy_dir_all(&pm_overlay, dir).unwrap();
 
-    // Pre-warm the corepack cache for the declared packageManager version so
-    // that turbo's PM invocations resolve locally without network access.
     setup::prepare_corepack_from_package_json(dir);
 
-    // Lockfile tests need a minimal git init without .npmrc or extra .gitignore
-    // entries that setup::setup_git() creates, since those would appear in git
-    // diffs and affect the filter results.
     git(dir, &["init", "--quiet"]);
     git(dir, &["config", "user.email", "turbo-test@example.com"]);
     git(dir, &["config", "user.name", "Turbo Test"]);
@@ -215,9 +174,6 @@ pub(crate) fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     git(dir, &["commit", "-m", "Initial", "--quiet"]);
 }
 
-/// Applies a lockfile-aware-caching fixture patch (copied into `dir` by
-/// [`setup_lockfile_test`]) to `target`. The fixture patches name scratch
-/// files as their destination, so the `+++` header is rewritten to `target`.
 pub(crate) fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
     let patch = fs::read_to_string(dir.join(patch_file))
         .unwrap()
@@ -241,8 +197,6 @@ pub(crate) fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
     assert!(status.success(), "git apply {patch_file} failed");
 }
 
-/// Set up a find-turbo test fixture. Copies the fixture directory, makes
-/// scripts executable on Unix, and places echo_args as turbo.exe on Windows.
 pub(crate) fn setup_find_turbo(dir: &Path, fixture_name: &str) {
     let repo_root = manifest_dir().join("../../");
     let fixture_src = repo_root.join(format!(
@@ -371,7 +325,6 @@ fn setup_linked_junctions(dir: &Path) {
     }
 }
 
-/// Set all turbo package.json versions in a find-turbo fixture.
 pub(crate) fn set_find_turbo_version(dir: &Path, version: &str) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -389,7 +342,6 @@ pub(crate) fn set_find_turbo_version(dir: &Path, version: &str) {
     }
 }
 
-/// Replace all fake turbo binaries with symlinks to the given binary.
 pub(crate) fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
     let target_name = if cfg!(windows) { "turbo.exe" } else { "turbo" };
     if let Ok(entries) = fs::read_dir(dir) {
@@ -409,8 +361,6 @@ pub(crate) fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
     }
 }
 
-/// Run turbo with stdout connected to a pipe whose reader has already gone
-/// away, like `turbo ls | true`. Returns the exit status and stderr.
 #[cfg(unix)]
 pub(crate) fn run_turbo_with_closed_stdout(
     dir: &Path,
@@ -419,9 +369,6 @@ pub(crate) fn run_turbo_with_closed_stdout(
     run_turbo_with_closed_pipe(dir, args, true)
 }
 
-/// Run turbo with stderr connected to a pipe whose reader has already gone
-/// away, like `turbo ... 2>&1 | head -1` after `head` exits. Returns the exit
-/// status and stdout.
 #[cfg(unix)]
 pub(crate) fn run_turbo_with_closed_stderr(
     dir: &Path,
@@ -468,9 +415,6 @@ fn run_turbo_with_closed_pipe(
 mod tests {
     use super::{cargo_toolchain_build_dir, go_toolchain_cache_dir};
 
-    /// Every test of the program runs in one process, so each toolchain cache
-    /// has to answer the same directory from any thread, and a test that asks
-    /// for one first has to find it usable.
     #[test]
     fn toolchain_caches_are_shared_under_parallel_use() {
         let expected = (

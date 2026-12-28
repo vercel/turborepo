@@ -56,7 +56,6 @@ if (process.argv.includes('--hold')) {
 "#,
     )
     .unwrap();
-    // Keep the installed debug binary out of the observe task's input hash.
     fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
     common::git(root, &["init", "--quiet"]);
 }
@@ -72,8 +71,6 @@ fn installed_wrapper_resolves_native_binary_and_repository_local_handoff() {
     ] {
         let mut command = launcher.command(entry, cwd.path());
         command.args(["bin", "-vv"]);
-        // These must be removed, not allowed to bypass optional-package resolution.
-        // The real test process need not mutate its environment to check that.
         assert!(
             command
                 .get_envs()
@@ -321,9 +318,6 @@ fn drains_verbose_output_without_deadlocking_or_unbounded_capture() {
     }
 }
 
-/// The repair command must print for every lockfileVersion. A v1 lockfile
-/// records only `dependencies`, so the declared range has to come from the
-/// package.json beside it.
 #[test]
 fn missing_binary_reads_repair_command_from_any_lockfile_version() {
     let launcher = ProcessLauncher::new();
@@ -331,7 +325,6 @@ fn missing_binary_reads_repair_command_from_any_lockfile_version() {
     repo(cwd.path());
     let (wrapper, packaged_binary) =
         ProcessLauncher::install_package(cwd.path(), &launcher.standalone);
-    // Keep the launcher and its manifest, drop the host platform package.
     fs::remove_dir_all(packaged_binary.parent().unwrap().parent().unwrap()).unwrap();
 
     let declared = "9.9.9-fixture";
@@ -372,7 +365,6 @@ fn missing_binary_reads_repair_command_from_any_lockfile_version() {
         let mut command = launcher.wrapper_command(&wrapper, cwd.path());
         command
             .args(["--version"])
-            // An empty cache keeps the launcher's own install attempt offline.
             .env("npm_config_cache", cwd.path().join("npm-cache"));
         let output = CapturedProcess::spawn(&mut command).finish(TIMEOUT);
         let combined = combined_output(&output);
@@ -409,7 +401,6 @@ fn actual_npm_script_uses_installed_bin_link_without_registry() {
     assert!(!combined.contains("attempt to install"));
 }
 
-/// The PIDs of a `--hold` task and its descendant, once both run.
 #[cfg(unix)]
 fn held(process: &mut CapturedProcess, cwd: &Path) -> [i32; 2] {
     let start = std::time::Instant::now();
@@ -428,9 +419,6 @@ fn held(process: &mut CapturedProcess, cwd: &Path) -> [i32; 2] {
     }
 }
 
-/// TURBO-6424: global turbo hands off to the repository's local CLI by
-/// becoming it, so no global turbo is left for SIGKILL to take down alone,
-/// and the CLI's signal death is the entrypoint's own status.
 #[cfg(unix)]
 #[test]
 fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
@@ -452,8 +440,6 @@ fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
         command.args(["run", "observe", "--ui=stream", "-vv", "--", "--hold"]);
         let mut process = CapturedProcess::spawn(&mut command);
         let [task, _] = held(&mut process, cwd.path());
-        // Tasks run in their own process group, which turbo's SIGKILL leaves
-        // running whether or not it handed off.
         let _tasks = TaskTreeGuard::new(task);
         let entrypoint = process.child.id() as i32;
         let (mut pid, mut turbos) = (task, vec![]);

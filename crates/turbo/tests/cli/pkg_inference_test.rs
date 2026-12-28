@@ -4,9 +4,6 @@ use std::fs;
 
 use crate::common::{git, run_turbo, setup};
 
-/// This test validates that running turbo from within a package subdirectory
-/// correctly infers the package scope. We use `current_dir` to simulate
-/// invoking turbo from packages/util.
 #[test]
 fn test_package_inference_from_subdirectory() {
     let tempdir = tempfile::tempdir().unwrap();

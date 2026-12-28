@@ -1,4 +1,3 @@
-// Bump all rust changes
 #![deny(clippy::all)]
 
 use std::{
@@ -35,12 +34,6 @@ enum InternalWindowsConsoleCommand {
     CtrlC(u32),
 }
 
-/// Concrete [`turborepo_query_api::QueryServer`] that delegates to
-/// `turborepo_query`.
-///
-/// Lives in the binary crate because it's the only place that depends on both
-/// `turborepo-cli` and `turborepo-query`, enabling the dependency inversion
-/// that allows them to compile in parallel.
 struct TurboQueryServer;
 
 impl turborepo_query_api::QueryServer for TurboQueryServer {
@@ -100,8 +93,6 @@ impl turborepo_query_api::QueryServer for TurboQueryServer {
     }
 }
 
-// This function should not expanded. Please add any logic to
-// `turborepo_cli::main` instead
 fn main() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().collect();
     let invocation = Invocation::scan(&args);
@@ -251,8 +242,6 @@ mod tests {
 
     #[test]
     fn detects_internal_lsp_after_shared_global_flags() {
-        // The scan reads globals from the same grammar, so a stripped legacy
-        // flag or a global flag before the helper command does not hide it.
         for args in [
             vec!["turbo", "--single-package", "__internal_lsp", "--probe"],
             vec![

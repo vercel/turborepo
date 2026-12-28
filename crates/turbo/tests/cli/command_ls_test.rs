@@ -35,8 +35,6 @@ fn setup_task_input_affected_ls(dir: &std::path::Path, enabled: bool) {
             manifest["dependencies"] = serde_json::json!({ "a": "*" });
         }
         if name == "c" {
-            // A missing script can still leave an inherited virtual task.
-            // Exclude the inherited build to model a package with no tasks.
             fs::write(
                 package_dir.join("turbo.json"),
                 r#"{"extends":["//"],"tasks":{"build":{"extends":false}}}"#,

@@ -1,4 +1,3 @@
-//! End-to-end tests for experimental Go workspace support.
 #![cfg_attr(
     test,
     allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
@@ -68,8 +67,6 @@ fn setup_go_e2e_workspace(dir: &Path) {
     setup::setup_git(dir).unwrap();
 }
 
-/// Opt in to cold Go compilation/module caches when the cache itself is under
-/// test.
 fn cold_go_caches() -> tempfile::TempDir {
     tempfile::tempdir().expect("failed to create cold Go cache tempdir")
 }
@@ -183,7 +180,6 @@ fn assert_go_build_cache_result(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    // Library dependencies run uncached; check the executable's cache status.
     let expected = format!("api:build: {expected}");
     assert!(
         combined.contains(&expected),
@@ -204,8 +200,6 @@ fn publish_go_work(path: &Path, contents: &[u8]) {
 #[cfg(unix)]
 struct GoWatchGuard {
     child: Child,
-    // Keep diagnostics/config outside the watched repository: logging must not
-    // itself generate file events or become a task input.
     diagnostics: tempfile::TempDir,
 }
 
@@ -241,7 +235,7 @@ impl GoWatchGuard {
         let stdout = fs::File::create(diagnostics.path().join("stdout.log")).unwrap();
         let stderr = fs::File::create(diagnostics.path().join("stderr.log")).unwrap();
         // Files avoid pipe backpressure and reader threads that can outlive the
-        // child. The guard keeps both the logs and isolated config alive.
+        // child.
         let child = command
             .process_group(0)
             .env("TURBO_CONFIG_DIR_PATH", diagnostics.path().join("config"))
@@ -257,7 +251,6 @@ impl GoWatchGuard {
         use std::io::{Read, Seek, SeekFrom};
 
         let read = |name| -> std::io::Result<String> {
-            // Keep a noisy child from overwhelming the test failure report.
             const MAX_BYTES: u64 = 64 * 1024;
             let mut file = fs::File::open(self.diagnostics.path().join(name))?;
             let skipped = file.metadata()?.len().saturating_sub(MAX_BYTES);
@@ -358,7 +351,6 @@ mod go_watch_harness_tests {
         fs::write(&path, &old).unwrap();
         let ready = Barrier::new(2);
         std::thread::scope(|scope| {
-            // Dropping the sender also stops the reader if publication panics.
             let (done, completed) = mpsc::channel::<()>();
             let (first_read, observed_first_read) = mpsc::channel::<()>();
             let reader = scope.spawn({
@@ -405,7 +397,6 @@ mod go_watch_harness_tests {
             "printf 'watch stdout'; printf 'watch stderr' >&2; exit 7",
         ]);
         let mut watch = GoWatchGuard::spawn_command(command);
-        // Synchronize on exit rather than racing the child's final instructions.
         watch.child.wait().unwrap();
         let error = watch
             .wait_for_path(&path, Duration::from_secs(30))
@@ -501,8 +492,6 @@ fn package_task_names(dir: &Path, package: &str) -> Vec<String> {
         .collect()
 }
 
-// Keep assembled-binary checks of final hash equality and the
-// filterUsingTasks path; the in-process engine matrix covers other selections.
 #[test]
 fn test_go_build_dependencies_and_hash_do_not_depend_on_entrypoint() {
     assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(false);
@@ -656,7 +645,6 @@ fn test_go_prune_produces_minimal_valid_workspace() {
         work_sum
     );
     for root in [&full, &json] {
-        // Prune accepts the short package name, but must not rewrite Go paths.
         for manifest in ["apps/api/go.mod", "packages/lib/go.mod"] {
             assert_eq!(
                 fs::read(root.join(manifest)).unwrap(),
@@ -727,7 +715,6 @@ fn test_go_package_names_preserve_major_versions_without_aliases() {
     assert_eq!(task["package"], name);
     assert_eq!(task["dependencies"], serde_json::json!(["lib#build"]));
 
-    // Full module paths are Go metadata, not alternate Turborepo selectors.
     let alias = run_turbo(
         root,
         &[
@@ -761,8 +748,6 @@ fn test_enabled_go_workspace_reports_missing_go_executable() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_go_pure_workspace(tempdir.path());
 
-    // Plain listing is identity-only: the in-process Go scope inventory must
-    // include every package without loading the owner or requiring `go`.
     let output = run_turbo_with_env(tempdir.path(), &["ls", "--output=json"], &[("PATH", "")]);
     assert_command_success(&output, "Go package inventory without Go on PATH");
     let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -783,8 +768,6 @@ fn test_enabled_go_workspace_reports_missing_go_executable() {
         );
     }
 
-    // Selecting a Go task requires full contributor discovery, so missing Go
-    // still produces the ordinary requirement and remediation diagnostic.
     let output = run_turbo_with_env(
         tempdir.path(),
         &["run", "build", "--filter=api", "--dry-run=json"],
@@ -1036,12 +1019,6 @@ fn test_go_cache_invalidates_on_dependency_source_and_build_environment() {
         return;
     }
 
-    // Per-input invalidation (module/dependency/replacement sources, manifests,
-    // checksums, disconnected modules, and the Go toolchain/environment
-    // fingerprint) is covered by crate contracts in turborepo-repository's
-    // go.rs. This smoke proves the assembled binary restores and invalidates
-    // real Go builds through one file input and one environment input. Keep its
-    // fixture to the app and direct dependency to avoid unrelated native work.
     let tempdir = tempfile::tempdir().unwrap();
     setup_go_pure_workspace(tempdir.path());
     let root = tempdir.path();
@@ -1124,8 +1101,6 @@ fn test_affected_colocated_packages_include_both_dependency_chains() {
         r#"{"name":"unrelated","scripts":{"build":"echo unrelated"}}"#,
     )
     .unwrap();
-    // Exercise package-based affectedness, not task-input matching, which can
-    // already match multiple tasks in one directory.
     fs::write(
         dir.join("turbo.json"),
         r#"{
@@ -1282,9 +1257,8 @@ fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
         "package main\n\nfunc main() { println(\"worker\") }\n",
     )
     .unwrap();
-    // This test exercises rediscovery of a valid workspace, not recovery from
-    // a partially written manifest. fs::write truncates go.work before writing;
-    // the watcher can observe an empty workspace and exit before the write ends.
+    // fs::write truncates go.work before writing; the watcher can observe an
+    // empty workspace and exit before the write ends.
     publish_go_work(
         &tempdir.path().join("go.work"),
         b"go 1.22\n\nuse (\n\t./apps/api\n\t./apps/worker\n\t./packages/lib\n)\n",
@@ -1441,8 +1415,6 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
     let tempdir = tempfile::tempdir().unwrap();
     let root = tempdir.path();
     setup_go_pure_workspace(root);
-    // Neither the module directory nor the final v2 import-path component is
-    // the executable name. The library also has a sole nested main package.
     fs::write(
         root.join("apps/api/go.mod"),
         "module example.com/service/v2\n\ngo 1.22\n\nrequire example.com/lib/v2 v2.0.0\n\nreplace \
@@ -1485,8 +1457,6 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
             .contains(&serde_json::json!(cases[0].0))
     );
     for (index, (_, directory, target, _)) in cases.iter().enumerate() {
-        // Repository contracts cover command/output inference and generated
-        // binary exclusions; use Go itself here as the real output-name oracle.
         let output = run_go(&root.join(directory), &["build", target]);
         assert_command_success(&output, "direct Go build with its default output name");
         assert!(
@@ -1506,9 +1476,6 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
         ("restored", "cache hit"),
     ] {
         if stage == "restored" {
-            // Changing either output must not invalidate its own task or the
-            // downstream executable. The build below must remain a cache hit and
-            // restore the original bytes.
             for binary in &binaries {
                 // Replace the inode instead of truncating an executable in place:
                 // Linux can return ETXTBSY while the old inode is still in use.
@@ -1543,8 +1510,6 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
         }
     }
 
-    // Prove the dependency relationship is still hashed, rather than masking
-    // all changes in the module containing the generated worker binary.
     fs::write(
         root.join("packages/lib/lib.go"),
         "package lib\n\nfunc Greet() { println(\"changed\") }\n",
@@ -1568,8 +1533,6 @@ fn test_go_explicit_build_command_preserves_authored_output_and_cache_restore() 
     let tempdir = tempfile::tempdir().unwrap();
     let root = tempdir.path();
     setup_go_pure_workspace(root);
-    // Custom output names are not native binary exclusions. Declare the input
-    // exclusion as well so the authored binary cannot invalidate its own cache.
     fs::write(
         root.join("apps/api/turbo.json"),
         r#"{
@@ -1587,8 +1550,6 @@ fn test_go_explicit_build_command_preserves_authored_output_and_cache_restore() 
     let output = run_turbo(root, &["run", "build", "--filter=api", "--dry-run=json"]);
     let task = dry_run_task(&output, "api#build");
     assert_eq!(task["command"], "go build -o bin/pigo-api .");
-    // Authored outputs are merged with inferred metadata, but the explicit
-    // command must still write and restore the authored path, not the default.
     assert!(
         task["resolvedTaskDefinition"]["outputs"]
             .as_array()
@@ -1653,8 +1614,6 @@ fn test_go_format_selection_uncached_override_and_failure_propagation() {
         fs::write(root.join(path), unformatted).unwrap();
     }
 
-    // Keep one filtered format smoke, then verify workspace-wide formatting
-    // executes again for identical source-mutating task inputs.
     let output = run_turbo(root, &["run", "format", "--filter=lib"]);
     assert_command_success(&output, "filtered native Go format");
     assert_eq!(
@@ -1823,8 +1782,6 @@ fn test_mixed_resolution_domains_cli_wiring_smoke() {
     let externals = json["data"]["externalDependencies"]["items"]
         .as_array()
         .expect("mixed external dependency query shape");
-    // Keep one real discovery/serialization seam; exact domain membership is
-    // asserted over injected resolution facts in the query crate.
     for (external, dependent) in [("go", "api"), ("picocolors@1.1.1", "js-pkg")] {
         let package = externals
             .iter()
@@ -1848,8 +1805,6 @@ fn test_go_regression_profile_outputs_are_not_log_only_cache_hits() {
     setup_go_pure_workspace(root.path());
     let profile = outputs.path().join("coverage.out");
     let flag = format!("-coverprofile={}", profile.display());
-    // Cover both executable and library modules. The report deliberately lives
-    // outside default input globs.
     for filter in ["--filter=api", "--filter=lib"] {
         let args = ["run", "test", filter, "--", &flag];
         for _ in 0..2 {

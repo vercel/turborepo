@@ -4,9 +4,6 @@ use std::{fs, path::Path};
 
 use crate::common::{git, run_turbo, setup};
 
-/// A turbo.json without `globalDependencies` (the `basic_monorepo` fixture
-/// declares `foo.txt`, which keeps the whole-repo scan) and without task
-/// inputs, so `build` hashes every file under each package.
 const PLAIN_TURBO_JSON: &str = r#"{
   "$schema": "https://turborepo.dev/schema.json",
   "tasks": {
@@ -32,7 +29,6 @@ fn setup_repo(dir: &Path, turbo_json: &str) {
     );
 }
 
-/// Run `turbo run ... --dry=json` and return `(taskId, hash)` pairs.
 fn task_hashes(dir: &Path, args: &[&str]) -> Vec<(String, String)> {
     let mut full_args = vec!["run"];
     full_args.extend_from_slice(args);
@@ -72,10 +68,6 @@ fn hash_of(hashes: &[(String, String)], task_id: &str) -> String {
         .clone()
 }
 
-/// Dry-run turbo with `--verbosity=2` and return the debug log it wrote, so
-/// tests can assert on the chosen untracked-file scan scope without launching
-/// package-manager processes. Hashing and scan selection happen during dry
-/// runs.
 fn run_with_debug_log(dir: &Path, args: &[&str]) -> String {
     let debug_dir = dir.join(".turbo").join("debug-logs");
     fs::remove_dir_all(&debug_dir).ok();
@@ -103,8 +95,6 @@ fn scan_scope_logging_does_not_execute_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
 
-    // A real run would fail. Scan-scope assertions must only hash the inputs,
-    // without depending on npm or spawning task processes.
     let package_json = tempdir.path().join("packages/util/package.json");
     let mut package: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&package_json).unwrap()).unwrap();
@@ -127,8 +117,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
 
-    // Untracked files: one inside the selected package's hashed inputs,
-    // plus others in an unselected package and at the repo root.
     fs::write(
         tempdir
             .path()
@@ -149,9 +137,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
     .unwrap();
     fs::write(tempdir.path().join("untracked-root.txt"), "root untracked").unwrap();
 
-    // The filtered run scopes the untracked scan to the selected package;
-    // the same task without a filter keeps today's whole-repo scan. Both
-    // must agree.
     let scoped = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
     let full = task_hashes(tempdir.path(), &["util#build"]);
     assert_eq!(
@@ -160,8 +145,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
         "scoped scan must discover the same untracked files as the whole-repo scan"
     );
 
-    // The untracked file is genuinely hashed: changing its content changes
-    // the scoped hash.
     fs::write(
         tempdir
             .path()
@@ -178,9 +161,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
         "untracked file inside the package inputs must affect the hash"
     );
 
-    // Untracked-discovered and tracked-clean agree: restoring the content
-    // and committing the file reproduces the first hash, proving the
-    // untracked file was hashed with the same value the tracked index uses.
     fs::write(
         tempdir
             .path()
@@ -202,8 +182,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
         "untracked-discovered and tracked-clean hashes must match"
     );
 
-    // Scope selection: the filtered run walks only package directories;
-    // the unfiltered run keeps the whole-repo scan.
     let scoped_log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
     assert!(
         scoped_log.contains("untracked-file scan scope: package directory prefixes"),
@@ -221,9 +199,6 @@ fn scoped_run_covers_untracked_files_in_nested_packages() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
 
-    // A workspace package nested two levels below `packages/`, an untracked
-    // source file inside it, and an untracked file in the parent directory
-    // that no task hashes.
     let inner = tempdir.path().join("packages").join("group").join("inner");
     fs::create_dir_all(inner.join("src")).unwrap();
     fs::write(
@@ -270,8 +245,6 @@ fn scoped_scan_respects_ancestor_and_nested_gitignore_rules() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
 
-    // A tracked ancestor .gitignore (two levels above the package) and a
-    // tracked .gitignore inside the package itself.
     fs::write(
         tempdir.path().join("packages").join(".gitignore"),
         "*.secret\n",
@@ -328,8 +301,6 @@ fn scoped_scan_respects_ancestor_and_nested_gitignore_rules() {
         "scoped and whole-repo scans must apply the same gitignore rules"
     );
 
-    // Ignored files contribute nothing: removing them does not change the
-    // hash.
     fs::remove_file(
         tempdir
             .path()
@@ -353,7 +324,6 @@ fn scoped_scan_respects_ancestor_and_nested_gitignore_rules() {
         "gitignored untracked files must not be hashed in scoped mode"
     );
 
-    // The non-ignored untracked file does contribute.
     fs::remove_file(
         tempdir
             .path()
@@ -479,16 +449,12 @@ fn participating_root_tasks_keep_whole_repo_scan() {
     )
     .unwrap();
 
-    // The root task is defined but does not participate in a package-only
-    // selection, so the run still scopes.
     let package_only = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
     assert!(
         package_only.contains("untracked-file scan scope: package directory prefixes"),
         "a non-participating root task must not prevent scoping, log:\n{package_only}"
     );
 
-    // Requesting the root task pulls the repo root into the hashed inputs,
-    // so the scan must cover the whole repo.
     let with_root = run_with_debug_log(tempdir.path(), &["//#build", "--filter=util"]);
     assert!(
         with_root.contains("untracked-file scan scope: whole repo"),
@@ -546,8 +512,6 @@ fn unfiltered_runs_keep_whole_repo_scan() {
         "a run without filters must keep the whole-repo scan, log:\n{log}"
     );
 
-    // The unfiltered run hashes the task exactly like the scoped filtered
-    // run for the same repo state.
     let full = task_hashes(tempdir.path(), &["build"]);
     let scoped = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
     assert_eq!(hash_of(&full, "util#build"), hash_of(&scoped, "util#build"));
@@ -567,8 +531,6 @@ fn exclude_only_filters_keep_whole_repo_scan() {
     )
     .unwrap();
 
-    // An exclude-only filter selects every remaining package, so it can
-    // never scope and must not wait on a scope decision.
     let log = run_with_debug_log(tempdir.path(), &["build", "--filter=!util"]);
     assert!(
         log.contains("untracked-file scan scope: whole repo (not a scoping candidate)"),
@@ -594,7 +556,6 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
     setup::copy_fixture("watch_test", test_dir).unwrap();
     setup::setup_git(test_dir).unwrap();
 
-    // Marker files must not join the hashes.
     let gitignore = test_dir.join(".gitignore");
     let mut gi = fs::read_to_string(&gitignore).unwrap_or_default();
     gi.push_str(".markers/\n");
@@ -602,8 +563,6 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
     git(test_dir, &["add", "."]);
     git(test_dir, &["commit", "-m", "ignore markers", "--quiet"]);
 
-    // An untracked file inside the watched package exists before the first
-    // run; another one appears mid-session.
     fs::write(
         test_dir
             .join("packages")
@@ -674,8 +633,6 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
         let _ = child.wait();
     }
 
-    /// Stops the watch process even if an assertion below panics, so a
-    /// failing test cannot leak the child and its descendants.
     struct WatchGuard(Option<std::process::Child>);
     impl Drop for WatchGuard {
         fn drop(&mut self) {
@@ -687,16 +644,12 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
 
     let mut guard = WatchGuard(Some(child));
 
-    // Initial run: the scoped-eligible filtered run must hash the untracked
-    // file and execute.
     let after_initial = marker_count(1, std::time::Duration::from_secs(30));
     assert!(
         after_initial >= 1,
         "initial watch run did not execute within timeout"
     );
 
-    // A new untracked file triggers a rebuild, which reruns with watch-mode
-    // changed files (whole-repo scan).
     fs::write(
         test_dir.join("packages").join("a").join("untracked-2.txt"),
         "untracked input v2",
@@ -708,7 +661,6 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
         "untracked file change did not trigger a rebuild"
     );
 
-    // A tracked change still rebuilds.
     fs::write(
         test_dir.join("packages").join("a").join("src.js"),
         "module.exports = { a: 43 };\n",
@@ -722,7 +674,6 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
         "tracked file change did not trigger a rebuild"
     );
 
-    // Stop eagerly; Drop is the safety net.
     if let Some(mut child) = guard.0.take() {
         stop_watch(&mut child);
     }

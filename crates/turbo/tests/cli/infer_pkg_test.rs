@@ -53,7 +53,6 @@ fn test_infer_from_packages_subdir() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Run from packages/ with a relative filter
     let packages_dir = tempdir.path().join("packages");
     let output = run_turbo(&packages_dir, &["build", "--dry=json", "-F", "{./util}"]);
     assert!(output.status.success());
@@ -76,7 +75,6 @@ fn test_infer_from_package_dir() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Run from packages/util — should infer util as the package
     let util_dir = tempdir.path().join("packages/util");
     let output = run_turbo(&util_dir, &["build", "--dry=json"]);
     assert!(output.status.success());
@@ -91,7 +89,6 @@ fn test_cwd_overrides_inference() {
     let util_dir = tempdir.path().join("packages/util");
     let output = run_turbo(&util_dir, &["build", "--cwd=../..", "--dry=json"]);
     assert!(output.status.success());
-    // --cwd should override the inferred package
     assert_eq!(get_packages(&output), vec!["another", "my-app", "util"]);
 }
 

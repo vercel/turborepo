@@ -1,4 +1,3 @@
-//! End-to-end tests for experimental Python (uv) workspace support.
 #![cfg_attr(
     test,
     allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
@@ -203,7 +202,6 @@ fn test_uv_filter_by_package() {
 
     let json = dry_run_tasks(tempdir.path(), &["build", "--filter=py-app"]);
     assert_eq!(json["packages"], serde_json::json!(["py-app"]));
-    // Package selection does not exclude the selected task's dependencies.
     assert_eq!(task_ids(&json), ["py-app#build", "py-lib#build"]);
     assert_eq!(
         find_task(&json, "py-app#build")["dependencies"],
@@ -258,7 +256,6 @@ fn assert_uv_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
     config["tasks"]["check"]["dependsOn"] = serde_json::json!(["py-app#build"]);
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
-    // Reach the app build as a dependency rather than a requested entrypoint.
     let indirect = dry_run_tasks(root, &["run", "check"]);
     let indirect_app = find_task(&indirect, "py-app#build");
     let expected_dependencies = serde_json::json!(["py-lib#build"]);
@@ -447,8 +444,6 @@ fn test_uv_root_and_member_pytest_cli_wiring_smoke() {
         "\n[dependency-groups]\ndev = [\"pytest\"]\n",
     );
 
-    // The CLI still has to co-select declarations at their owning scopes;
-    // the in-process query/summary contracts inject those task observations.
     let json = dry_run_tasks(tempdir.path(), &["test"]);
     assert_eq!(task_ids(&json), ["acme#test", "py-app#test"]);
     assert!(!task_ids(&json).contains(&"py-lib#test".to_string()));
@@ -469,8 +464,6 @@ fn test_uv_member_pytest_tasks_run_per_declaring_package() {
         "\n[dependency-groups]\ntests = [\"pytest\"]\n\n[tool.uv]\ndefault-groups = []\n",
     );
 
-    // Retain the alternate-group wiring through the assembled CLI. The
-    // root/member command projections are covered by injected crate tests.
     let test = dry_run_tasks(tempdir.path(), &["test", "--filter=py-lib"]);
     assert_eq!(task_ids(&test), ["py-lib#test"]);
     assert_eq!(
@@ -643,8 +636,6 @@ fn test_uv_fallback_workspace_source_overrides_local_file_reference() {
     }
 }
 
-/// When the manifest fallback rejects a local path source, the output must
-/// still explain why turbo left exact discovery.
 #[test]
 fn test_uv_fallback_rejection_reports_why_it_fell_back() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -724,7 +715,6 @@ fn test_uv_lock_change_only_affects_dependency_closure() {
 
     let before = dry_run_tasks(tempdir.path(), &["run", "build", "--filter=py-app"]);
 
-    // Keep the manifest unchanged so only lockfile analysis can select py-app.
     let lock = std::process::Command::new("uv")
         .args(["lock", "--upgrade-package", "ruff==0.12.1"])
         .current_dir(tempdir.path())
@@ -747,8 +737,6 @@ fn test_uv_lock_change_only_affects_dependency_closure() {
         tempdir.path(),
         &["run", "build", "--filter=[HEAD]", "--log-order", "grouped"],
     );
-    // Lockfile changes can also select the repository root and the workspace
-    // aggregate. Assert member affectedness separately from those root scopes.
     let packages = after["packages"]
         .as_array()
         .expect("selected packages array");
@@ -963,12 +951,10 @@ fn test_uv_virtual_environment_cannot_be_cached_as_output() {
 fn test_uv_prune() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_pure_workspace(tempdir.path());
-    // Root tool configuration is hashed into task inputs, so pruned tasks need it.
     for (name, contents) in [
         ("conftest.py", "import pytest\n"),
         ("ruff.toml", "line-length = 100\n"),
         ("pytest.ini", "[pytest]\n"),
-        // Packaging configuration for a root project whose sources aren't kept.
         ("setup.cfg", "[options]\npackage_dir = =src\n"),
     ] {
         fs::write(tempdir.path().join(name), contents).unwrap();

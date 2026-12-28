@@ -1,9 +1,3 @@
-//! Native Windows parity for `turbo exec` through the standalone binary, the
-//! installed npm wrapper, and the wrapper under npm, on pipes and on a ConPTY
-//! terminal. Covers every outcome that needs no managed tools: each entrypoint
-//! reports it identically, and none runs the command, writes files, or
-//! contacts the network. Running managed `.cmd` and `.exe` commands waits on
-//! Windows managed activation (TURBO-6379 and Windows trust records).
 #![cfg(windows)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
@@ -29,16 +23,11 @@ const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
 enum Launch {
     Standalone,
     Wrapper,
-    /// With a terminal, the wrapper under npm would relay Ctrl+C over its fd 3
-    /// pipe for other commands, but leaves the console to exec.
     WrapperUnderNpm,
 }
 
 const LAUNCHES: [Launch; 3] = [Launch::Standalone, Launch::Wrapper, Launch::WrapperUnderNpm];
 
-/// Repository with a nested invocation directory, a repository-local CLI so
-/// handoff is exercised, and a `probe` that leaves a marker if anything runs
-/// it.
 fn repo(launcher: &ProcessLauncher) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -116,7 +105,6 @@ fn read_terminal(
     }
 }
 
-/// Drops terminal control sequences so comparisons see what a user reads.
 fn plain(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text);
     let mut out = String::new();
@@ -137,7 +125,6 @@ fn plain(text: &[u8]) -> String {
     out
 }
 
-/// Exit code and visible text of `command` on a ConPTY.
 fn on_terminal(command: &Command, root: &Path) -> (u32, String) {
     let mut builder = CommandBuilder::new(command.get_program());
     builder.args(command.get_args());
@@ -210,9 +197,7 @@ fn unprepared_exec_matches_across_entrypoints_without_running_writing_or_downloa
             false,
             "`turbo exec` requires root futureFlags.experimentalSetup",
         ),
-        // The repository-local CLI receives this one through handoff.
         (ENABLED, false, "`turbo exec` requires managed setup"),
-        // Validated before handoff; Windows has no managed activation yet.
         (ENABLED, true, "managed setup validation failed"),
     ] {
         fs::write(root.join("turbo.json"), config).unwrap();

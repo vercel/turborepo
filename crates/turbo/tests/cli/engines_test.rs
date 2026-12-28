@@ -21,7 +21,6 @@ fn test_engines_affect_hash() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Set engines to >=12
     set_engines(tempdir.path(), ">=12");
 
     let output1 = run_turbo(tempdir.path(), &["build", "--dry=json", "--filter=my-app"]);
@@ -31,7 +30,6 @@ fn test_engines_affect_hash() {
         .unwrap()
         .to_string();
 
-    // Change engines to >=16
     set_engines(tempdir.path(), ">=16");
 
     let output2 = run_turbo(tempdir.path(), &["build", "--dry=json", "--filter=my-app"]);

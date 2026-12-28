@@ -48,8 +48,6 @@ fn test_one_good_one_bad_task() {
     );
 }
 
-// Running a task named "something" should NOT produce a recursive turbo
-// invocation warning when the task doesn't exist.
 #[test]
 fn test_no_recursive_turbo_warning_for_missing_task() {
     let tempdir = tempfile::tempdir().unwrap();

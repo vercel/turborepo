@@ -14,7 +14,6 @@ fn query_tag_filters_match_decoded_package_labels() {
         (r"line\nlabel", "line\nlabel"),
         (r"caf\u00e9", "café"),
         (r"\uD83D\uDE80", "🚀"),
-        // A literal backslash followed by 'n' must not become a newline.
         (r"literal\\n", r"literal\n"),
     ];
     let raw_tags = cases
@@ -22,8 +21,6 @@ fn query_tag_filters_match_decoded_package_labels() {
         .map(|(encoded, _)| format!("\"{encoded}\""))
         .collect::<Vec<_>>()
         .join(",");
-    // Only change the temporary fixture; preserve the JSON escape spellings
-    // so the real configuration parser and run adapter are exercised.
     std::fs::write(
         tempdir.path().join("packages/app/turbo.json"),
         format!(r#"{{"extends":["//"],"tags":[{raw_tags}]}}"#),

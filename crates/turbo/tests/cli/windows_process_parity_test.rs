@@ -1,7 +1,3 @@
-//! Native Windows parity for `turbo run` through the standalone binary and the
-//! installed npm wrapper. Direct turbo receives Ctrl+C as a console control
-//! event. Under a package manager with a terminal, the wrapper reads Ctrl+C in
-//! raw mode and relays it over its fd 3 pipe instead.
 #![cfg(windows)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
@@ -46,16 +42,12 @@ const SW_HIDE: u16 = 0;
 enum Launch {
     Standalone,
     Wrapper,
-    /// The wrapper with npm's environment, as `npm run` or `npx` starts it.
-    /// With a terminal this selects the raw-mode Ctrl+C pipe.
     WrapperUnderNpm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Terminal {
-    /// Piped stdio on a dedicated hidden console that Ctrl+C can target.
     Console,
-    /// A ConPTY, where Ctrl+C is a keypress.
     Pty,
 }
 
@@ -144,12 +136,9 @@ fn image_name(handle: HANDLE) -> String {
     }
 }
 
-/// Open handles pin process identity, so PID reuse cannot fake a survivor.
 struct Tree(Vec<(u32, HANDLE)>);
 
 impl Tree {
-    /// The entrypoint and everything below it: the wrapper's native child, the
-    /// package manager and its shells, the task, its descendant, and conhosts.
     fn capture(root: u32, required: &[u32]) -> Self {
         let mut table = Vec::new();
         // SAFETY: Plain ToolHelp enumeration into an owned, sized entry.
@@ -299,7 +288,6 @@ struct Outcome {
     streams: Option<[String; 2]>,
 }
 
-/// Drops terminal control sequences so text checks see what a user reads.
 fn plain(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text);
     let mut out = String::new();
@@ -440,8 +428,6 @@ impl Run {
                 input.write_all(b"\x03").unwrap();
                 input.flush().unwrap();
             }
-            // Turbo's own helper: attach to the entrypoint's console only and
-            // raise a console Ctrl+C there, never in the test runner's console.
             Self::Console(process) => {
                 let pid = process.as_ref().unwrap().child.id();
                 let status = Command::new(&launcher.standalone)
@@ -497,9 +483,6 @@ impl Run {
     }
 }
 
-/// Starts the blocked task and returns once it and its descendant run. With
-/// `handoff`, the repository installs `turbo`, so the entrypoint hands off to
-/// that local CLI.
 fn start(
     launcher: &ProcessLauncher,
     launch: Launch,
@@ -526,8 +509,6 @@ fn start(
     (dir, run, tree)
 }
 
-/// The pipe path synthesizes a Ctrl+C in each task's own console. The
-/// console path never needs to, because tasks share the user's console.
 fn assert_delivery_path(output: &str, launch: Launch, terminal: Terminal) {
     let pipe = launch == Launch::WrapperUnderNpm && terminal == Terminal::Pty;
     assert_eq!(
@@ -546,7 +527,6 @@ fn exit_status_and_output_streams_match() {
             eprintln!("case: {launch:?} {terminal:?}");
             let dir = tempfile::tempdir().unwrap();
             repo(dir.path());
-            // Arguments after `--` reach the task script, which exits with 3.
             let outcome =
                 Run::spawn(&launcher, launch, terminal, dir.path(), &["--", "3"]).finish();
             let context = format!("{launch:?} {terminal:?}\n{}", outcome.output);
@@ -576,7 +556,6 @@ fn first_ctrl_c_waits_for_one_graceful_cleanup() {
         let (dir, mut run, tree) = start(&launcher, launch, terminal, false, &["-vv"]);
         run.ctrl_c(&launcher);
         run.wait_for(&dir.path().join("interrupts"));
-        // A duplicated delivery would reach the task twice or force kill it.
         thread::sleep(Duration::from_millis(500));
         run.assert_running("while cleanup was blocked");
         fs::write(dir.path().join("release"), "").unwrap();
@@ -618,8 +597,6 @@ fn second_ctrl_c_force_kills_without_orphans() {
 }
 
 /// Windows has no SIGTERM: a supervisor terminates the entrypoint process.
-/// Job objects must still take the whole task tree down with it, including a
-/// repository-local CLI that the entrypoint handed off to.
 #[test]
 fn terminating_the_entrypoint_leaves_no_orphans() {
     let launcher = ProcessLauncher::new();

@@ -12,7 +12,6 @@ fn test_unnamed_packages_are_filtered() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // The unnamed nested package should be silently filtered out
     assert!(
         stdout.contains("Packages in scope: my-app, util"),
         "expected only named packages in scope, got: {stdout}"

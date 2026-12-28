@@ -23,7 +23,6 @@ fn replace_turbo_json(dir: &Path, config_name: &str) {
         .unwrap();
 }
 
-/// Returns a sorted "taskId=hash" string for snapshotting.
 fn task_hash_snapshot(dir: &Path) -> String {
     let output = run_turbo(dir, &["build", "--dry=json"]);
     assert!(
@@ -64,11 +63,9 @@ fn test_global_hash_changes() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
-    // Baseline
     replace_turbo_json(tempdir.path(), "1-baseline.json");
     let baseline = global_cache_inputs(tempdir.path());
 
-    // Update pipeline: global hash stable (only task-level config changed)
     replace_turbo_json(tempdir.path(), "2-update-pipeline.json");
     let step2 = global_cache_inputs(tempdir.path());
     assert_eq!(
@@ -76,7 +73,6 @@ fn test_global_hash_changes() {
         "pipeline change should not affect global hash"
     );
 
-    // Update globalEnv: global hash changes
     replace_turbo_json(tempdir.path(), "3-update-global-env.json");
     let step3 = global_cache_inputs(tempdir.path());
     assert_ne!(
@@ -84,7 +80,6 @@ fn test_global_hash_changes() {
         "globalEnv change should affect global hash"
     );
 
-    // Update globalDeps non-materially: global hash stable
     replace_turbo_json(tempdir.path(), "4-update-global-deps.json");
     let step4 = global_cache_inputs(tempdir.path());
     assert_eq!(
@@ -92,7 +87,6 @@ fn test_global_hash_changes() {
         "non-material globalDeps change should not affect global hash"
     );
 
-    // Update globalDeps materially: global hash changes
     replace_turbo_json(tempdir.path(), "5-update-global-deps-materially.json");
     let step5 = global_cache_inputs(tempdir.path());
     assert_ne!(
@@ -100,7 +94,6 @@ fn test_global_hash_changes() {
         "material globalDeps change should affect global hash"
     );
 
-    // Update passThroughEnv: global hash changes
     replace_turbo_json(tempdir.path(), "6-update-passthrough-env.json");
     let step6 = global_cache_inputs(tempdir.path());
     assert_ne!(

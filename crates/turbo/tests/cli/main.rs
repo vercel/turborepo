@@ -1,9 +1,3 @@
-//! Integration tests for the `turbo` CLI, compiled as one program.
-//!
-//! `crates/turbo/Cargo.toml` sets `autotests = false` and registers this
-//! file as the `cli` target. A test that needs its own process gets an explicit
-//! `[[test]]` entry there instead of living in this program.
-
 // A feature gate only applies at the crate root, so the one the Windows
 // cancellation and process parity modules need lives here instead of beside
 // the tests.

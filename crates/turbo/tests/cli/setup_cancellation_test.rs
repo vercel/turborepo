@@ -1,7 +1,3 @@
-//! Interrupts `turbo setup` through the standalone binary and the installed
-//! npm wrapper while the managed Node download is blocked. Setup starts no
-//! installer subprocess today, so a loopback proxy that accepts the tunnel and
-//! never answers holds the download open without contacting nodejs.org.
 #![cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -35,7 +31,6 @@ use crate::common::{
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Accepts proxy tunnels, reports each request line, and never answers.
 fn stalled_proxy() -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -54,7 +49,6 @@ fn stalled_proxy() -> (String, mpsc::Receiver<String>) {
     (url, rx)
 }
 
-/// A Node-only managed repository with a committed lock for this host.
 fn fixture(root: &Path) {
     let (selector, spelling) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => ("macos-arm64", "darwin-arm64"),
@@ -84,7 +78,6 @@ fn fixture(root: &Path) {
         ),
         (".nvmrc", "24.0.0\n".to_owned()),
         (".gitignore", "/.turbo/\n".to_owned()),
-        // Canonical bytes, so local setup has no reason to rewrite the lock.
         ("turbo.lock", format!("{lock}\n")),
     ] {
         fs::write(root.join(name), contents).unwrap();
@@ -92,7 +85,6 @@ fn fixture(root: &Path) {
     crate::common::git(root, &["init", "--quiet"]);
 }
 
-/// Repository files with contents, plus the shape of ignored setup state.
 fn state(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
     fn visit(
         root: &Path,
@@ -131,7 +123,6 @@ fn state(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
 
 fn command(launcher: &ProcessLauncher, entry: Entrypoint, root: &Path, proxy: &str) -> Command {
     let mut command = launcher.command(entry, root);
-    // Isolate child-process configuration like the standalone setup tests.
     let home = root.parent().unwrap().join("home");
     command
         .env_clear()
@@ -150,7 +141,6 @@ fn command(launcher: &ProcessLauncher, entry: Entrypoint, root: &Path, proxy: &s
     command
 }
 
-/// Starts setup and returns once it is blocked on the Node download.
 fn start_blocked(
     launcher: &ProcessLauncher,
     entry: Entrypoint,
@@ -176,7 +166,6 @@ fn start_blocked(
         );
     };
     assert_eq!(request, "CONNECT nodejs.org:443 HTTP/1.1");
-    // The wrapper's native child, plus anything native setup started.
     let mut pids = Vec::new();
     let mut parents = vec![process.child.id() as i32];
     while let Some(parent) = parents.pop() {
@@ -268,8 +257,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 after, before,
                 "committed files, including turbo.lock\n{context}"
             );
-            // Only the reusable writer lock remains in the repository, and the
-            // store holds no published tree, environment or record.
             assert_eq!(
                 setup,
                 [".turbo/", ".turbo/setup-lock/", ".turbo/setup-lock/writer"],
@@ -286,8 +273,6 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 "{context}"
             );
 
-            // A retry reaches the download again instead of waiting on a stale
-            // writer lock or rejecting the interrupted state.
             let (retry, pids, mut guards) = start_blocked(&launcher, entry, &root);
             let retry_pid = retry.child.id() as i32;
             stop(&retry, Signal::SIGTERM);
