@@ -1,9 +1,3 @@
-//! The parsed package selection for one scope resolution.
-//!
-//! [`Selection`] owns the filter selectors, the `--affected` Git range, and the
-//! directory the command was run from. Resolvers read these fields from one
-//! value instead of reconstructing them from the full run options.
-
 use std::sync::Arc;
 
 use turbopath::AnchoredSystemPathBuf;

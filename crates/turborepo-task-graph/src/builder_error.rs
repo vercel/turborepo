@@ -1,10 +1,7 @@
-//! Builder error types for the engine.
-
 // Allow unused_assignments for fields used by miette's Diagnostic derive macro
-// These fields are accessed via the derive macro attributes (#[label], #[source_code], #[related])
-// but clippy doesn't recognize this usage pattern
+// These fields are accessed via the derive macro attributes (#[label],
+// #[source_code], #[related]) but clippy doesn't recognize this usage pattern
 #![allow(unused_assignments)]
-// Allow large error types - these are diagnostic errors that need rich context
 #![allow(clippy::result_large_err)]
 
 use miette::Diagnostic;

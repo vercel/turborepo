@@ -1,6 +1,3 @@
-//! The planned tasks for one run: the settled task graph, the packages it
-//! covers, and the inputs hashing and queries read.
-
 use std::{
     collections::{BTreeMap, HashSet},
     io,
@@ -54,9 +51,7 @@ pub struct TaskPlan {
     pub(crate) hash_inputs: Arc<tokio::sync::OnceCell<RunHashInputs>>,
     pub(crate) start_at: DateTime<Local>,
     pub(crate) observability_enabled: bool,
-    /// Whether [crate::Run::report] keeps the finished run's typed report.
     pub(crate) report_requested: bool,
-    /// Kept alive for commands that keep a cache handle only for task access.
     #[allow(dead_code)]
     pub(crate) held_cache: Option<AsyncCache>,
 }
@@ -167,7 +162,6 @@ impl TaskPlan {
     }
 }
 
-/// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
 struct SharedChildSpawner;
 
 impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
@@ -178,7 +172,6 @@ impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
     }
 }
 
-/// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
 struct SharedChildWrapper(turborepo_process::SpawnedChild);
 
 impl turborepo_task_graph::ChildProcess for SharedChildWrapper {
@@ -206,27 +199,15 @@ fn emit_graphviz_warning() -> Result<(), io::Error> {
 }
 
 impl TaskPlan {
-    /// The run's pre-execution hash inputs, computed on first use.
-    ///
-    /// Execution hands them to the scheduler; a query hashes tasks from them.
-    /// Both need the same expensive inputs, so they are computed once per run
-    /// instead of per consumer.
     pub(crate) async fn hash_inputs(&self) -> Result<&RunHashInputs, TaskHashError> {
         self.hash_inputs
             .get_or_try_init(|| async {
-                // Barrier for the untracked-file scan: file hashing below needs
-                // the complete index. Nothing executes before this resolves, so
-                // hash error semantics are unchanged from when `Run`
-                // construction waited.
                 let repo_index = {
                     self.repo_index
                         .get()
                         .instrument(tracing::info_span!("repo_index_untracked_await"))
                         .await
                 };
-                // The hashing view is chosen once for every input and tracked
-                // output query in this plan. Without a pre-built index the same
-                // package-count policy decides whether one is worth building.
                 let hashing_scm = match repo_index {
                     Some(index) => self.scm().clone().with_repo_index(index),
                     None => turborepo_blocking::block_in_place(|| {
@@ -240,16 +221,6 @@ impl TaskPlan {
 
                 let is_monorepo = !self.opts.run_opts.single_package;
 
-                // Run four expensive operations concurrently using rayon::scope:
-                // 1. Package file hashing - walks every package's files and computes hashes
-                // 2. Internal deps hashing - walks root internal dependency packages
-                // 3. Global file hash inputs - globwalks global deps and hashes them
-                // 4. External deps hashing - hashes every package's transitive lockfile
-                //    dependencies (consumed later by the task hasher)
-                //
-                // These are completely independent and dominate the pre-execution
-                // phase. Running them in parallel can significantly reduce wall-clock
-                // time.
                 let internal_dep_paths = is_monorepo.then(|| {
                     self.pkg_dep_graph()
                         .root_internal_package_dependencies_paths()
@@ -357,9 +328,6 @@ impl TaskPlan {
                     None
                 };
 
-                // Bind every task to the selected portable snapshot, never the
-                // local generation path. Preserve the exact original key when
-                // unconfigured.
                 let global_cache_key = self
                     .managed_environment
                     .as_ref()

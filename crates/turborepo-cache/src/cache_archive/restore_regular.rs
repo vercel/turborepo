@@ -11,12 +11,8 @@ use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use super::Error;
 use crate::cache_archive::restore_directory::CachedDirTree;
 
-/// The outcome of restoring one regular file.
 pub(crate) enum RegularRestore {
-    /// The file on disk matched the manifest and was not rewritten.
     Skipped,
-    /// The file was written to disk. Carries its metadata when the writer
-    /// already had it, so callers need not stat the path again.
     Written(Option<std::fs::Metadata>),
 }
 
@@ -29,9 +25,6 @@ pub(crate) fn restore_regular(
 ) -> Result<(AnchoredSystemPathBuf, RegularRestore), Error> {
     let resolved_path = anchor.resolve(dest_path);
 
-    // Check if the file on disk already matches the manifest entry.
-    // If so, skip the write and just advance the tar stream. Only a regular
-    // file entry can vouch for a regular file in the archive.
     let key = dest_path.to_unix();
     if let Some(manifest) = manifest
         && manifest
@@ -104,8 +97,6 @@ fn open_for_restore(
         use std::os::unix::fs::OpenOptionsExt;
 
         open_options.mode(mode);
-        // If a symlink appears after the pre-open check/removal, refuse to
-        // follow it instead of writing restored bytes through it.
         open_options.custom_flags(libc::O_NOFOLLOW);
     }
 
@@ -222,8 +213,6 @@ mod tests {
         Ok(())
     }
 
-    // Any entry besides the destination would be archived as an output by the
-    // next cache save if a restore were killed before removing it.
     #[test]
     fn restore_destination_creates_no_other_entries() -> Result<()> {
         let output_dir = tempdir()?;
@@ -482,7 +471,6 @@ impl CachedDirTree {
         processed_name: &AnchoredSystemPath,
     ) -> Result<(), Error> {
         let parent = processed_name.as_path().parent();
-        // Handles ./foo and foo
         let is_root_file = parent == Some(Path::new(".")) || parent == Some(Path::new(""));
         if !is_root_file && let Some(dir) = processed_name.parent() {
             self.safe_mkdir_all(anchor, dir, 0o755)?;

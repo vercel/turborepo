@@ -26,11 +26,7 @@ use turborepo_log::LogSink;
 
 mod otel;
 
-/// Trait for observing completed Turborepo runs, allowing different
-/// observability backends like OpenTelemetry to be plugged in.
 pub(crate) trait RunObserver: LogSink + Send + Sync {
-    /// Shutdown the observer, flushing any pending metrics.
-    /// This is called when the handle is dropped or explicitly shut down.
     fn shutdown(&self);
 }
 
@@ -58,8 +54,6 @@ impl Handle {
 
     /// Shutdown the observer, flushing any pending metrics.
     pub fn shutdown(&self) {
-        // We only have an Arc<dyn RunObserver>, so we delegate shutdown to the trait
-        // and let the concrete implementation handle any shared references.
         self.inner.shutdown();
     }
 

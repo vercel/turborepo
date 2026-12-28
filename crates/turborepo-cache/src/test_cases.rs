@@ -70,9 +70,6 @@ pub(crate) async fn validate_analytics(
 ) -> Result<()> {
     let expected_count = test_cases.len() * 2;
 
-    // Analytics events are sent via fire-and-forget tokio::spawn tasks, so they
-    // may not have arrived at the mock server immediately after close(). Poll
-    // with a short retry loop.
     let mut analytics_events: Vec<AnalyticsEvent> = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -90,7 +87,6 @@ pub(crate) async fn validate_analytics(
     println!("{analytics_events:#?}");
     for test_case in test_cases {
         println!("finding {}", test_case.hash);
-        // We should have a hit and a miss event for both test cases
         analytics_events
             .iter()
             .find(|event| {

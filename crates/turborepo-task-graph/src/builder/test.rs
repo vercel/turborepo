@@ -37,8 +37,6 @@ use crate::{
     loader::ChainLoaderAdapter,
 };
 
-/// Test implementation of TurboJsonLoader that returns pre-configured
-/// TurboJson structures without reading from disk.
 struct TestTurboJsonLoader {
     turbo_jsons: HashMap<PackageName, TurboJson>,
 }
@@ -55,8 +53,6 @@ impl crate::TurboJsonLoader for TestTurboJsonLoader {
     }
 }
 
-// Only used to prevent package graph construction from attempting to read
-// lockfile from disk
 #[derive(Debug)]
 struct MockLockfile;
 impl Lockfile for MockLockfile {
@@ -476,7 +472,6 @@ fn turbo_json(value: serde_json::Value) -> TurboJson {
     TurboJson::try_from(raw).unwrap()
 }
 
-/// Helper function to collect tasks from a workspace's extends chain.
 fn collect_tasks_from_extends_chain<L: crate::TurboJsonLoader>(
     loader: &L,
     workspace: &PackageName,

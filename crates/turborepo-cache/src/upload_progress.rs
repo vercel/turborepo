@@ -10,14 +10,8 @@ use pin_project::pin_project;
 
 type State<const BUCKETS: usize> = Mutex<(usize, [(usize, usize); BUCKETS])>;
 
-/// Consists of a total file upload time and a ring buffer of bytes sent per
-/// second over some time interval.
 #[pin_project]
 pub(crate) struct UploadProgress<const BUCKETS: usize, const INTERVAL: usize, S: Stream> {
-    /// A pair of bucket generation and bytes uploaded in that bucket.
-    ///
-    /// We need to store the generation to ensure that we don't accidentally
-    /// read from an expired bucket if there is a gap in writing.
     state: Arc<State<BUCKETS>>,
     start: Instant,
     #[pin]
@@ -25,7 +19,6 @@ pub(crate) struct UploadProgress<const BUCKETS: usize, const INTERVAL: usize, S:
 }
 
 impl<const BUCKETS: usize, const INTERVAL: usize, S: Stream> UploadProgress<BUCKETS, INTERVAL, S> {
-    /// Create a new `UploadProgress` with the given stream and interval.
     pub(crate) fn new(
         inner: S,
         size: Option<usize>,
@@ -56,9 +49,7 @@ where
         let this = self.as_mut().project();
         match this.inner.poll_next(cx) {
             Poll::Ready(Some(item)) => {
-                // same as `curr_gen_index` but we can't borrow `self` twice
                 let (curr_gen, index) = {
-                    // usize fits 570 million years of milliseconds since start on 64 bit
                     let r#gen = (this.start.elapsed().as_millis() as usize) / INTERVAL;
                     (r#gen, r#gen % BUCKETS)
                 };
@@ -119,8 +110,6 @@ impl<const BUCKETS: usize, const INTERVAL: usize> UploadProgressQuery<BUCKETS, I
         Self { start, state, size }
     }
 
-    // Note: this usize is since the upload started so, on 64 bit systems, it
-    // should be good for 584.5 million years. Downcasting is probably safe...
     fn curr_gen(&self) -> usize {
         let since = self.start.elapsed().as_millis() as usize;
         since / self.interval_ms()
@@ -161,7 +150,6 @@ impl<const BUCKETS: usize, const INTERVAL: usize> UploadProgressQuery<BUCKETS, I
                     .map(|(_, bytes)| *bytes)
                     .sum::<usize>();
 
-            // buckets * interval = milliseconds, so we multiply by 1000 to get seconds
             (total_bytes as f64 / (BUCKETS * INTERVAL) as f64) * 1000.0
         })
     }

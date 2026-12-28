@@ -14,7 +14,6 @@ use turbopath::{
 use super::{Error, RestoreManifest, zstd_sink::ZstdSink};
 use crate::{ArchivePathRemap, format::generate_temp_path};
 
-/// Most worker threads zstd uses to compress one cache archive.
 const MAX_ZSTD_WORKERS: usize = 4;
 
 /// Creates the zstd encoder for cache archives: level 3, multithreaded.
@@ -94,8 +93,6 @@ impl WindowsArchiveAnchor {
     }
 }
 
-/// A directory opened while walking from the archive anchor to an output's
-/// parent, kept so later outputs in the same directory can reuse it.
 #[cfg(unix)]
 struct OpenDir {
     name: String,
@@ -104,10 +101,8 @@ struct OpenDir {
 }
 
 enum ArchivedEntry {
-    /// A regular file, with the metadata of the opened file that was archived.
     File(fs::Metadata),
     Directory,
-    /// A symlink, with the target it was archived with, in Unix form.
     Symlink(camino::Utf8PathBuf),
     Other,
 }
@@ -127,45 +122,21 @@ enum ArchiveSource {
     },
 }
 
-/// A writer for creating cache archives with atomic writes.
-///
-/// Uses write-to-temp-then-rename pattern for concurrent safety. When created
-/// via [`CacheWriter::create`], writes go to a temporary file which is
-/// atomically renamed to the final path on [`CacheWriter::finish`].
-///
-/// # Resource Management
-///
-/// Implements [`Drop`] to clean up temporary files if `finish()` is not called.
-/// This ensures no orphaned temp files remain on disk after errors or panics.
 pub(crate) struct CacheWriter<'a> {
     builder: tar::Builder<ArchiveSink<'a>>,
-    /// The temporary path where the archive is being written.
-    /// On `finish()`, this will be atomically renamed to `final_path`.
     temp_path: Option<AbsoluteSystemPathBuf>,
-    /// The final destination path for the archive.
     final_path: Option<AbsoluteSystemPathBuf>,
-    // Retains a verified anchor for this archive so every output does not need
-    // to reopen and canonicalize the same root directory.
     #[cfg(unix)]
     anchor: Option<ArchiveAnchor>,
-    // Directories opened (from the anchor down) for the previous output.
-    // Task outputs are added in sorted order, so consecutive outputs share
-    // most of this chain and only the differing suffix is reopened. Any order
-    // is correct; an unsorted one just reopens more directories.
     #[cfg(unix)]
     dir_stack: Vec<OpenDir>,
     #[cfg(windows)]
     windows_anchor: Option<WindowsArchiveAnchor>,
 }
 
-/// Where the tar stream goes.
 enum ArchiveSink<'a> {
     Writer(Box<dyn Write + 'a>),
-    /// Compressed archives written to the local cache. Must be finished
-    /// explicitly; see [`CacheWriter::finish`].
     ZstdFile(ZstdSink<BufWriter<fs::File>>),
-    /// Compressed archives built in a spool for upload; see
-    /// [`CacheWriter::spooled`].
     ZstdSpool(ZstdSink<BufWriter<tempfile::SpooledTempFile>>),
 }
 
@@ -189,18 +160,13 @@ impl Write for ArchiveSink<'_> {
 
 impl Drop for CacheWriter<'_> {
     fn drop(&mut self) {
-        // Clean up temp file if finish() was not called (e.g., due to error or panic).
-        // We take() the path to avoid double-cleanup if Drop is called multiple times.
         if let Some(temp_path) = self.temp_path.take() {
-            // Best-effort cleanup - ignore errors since we may be in a panic
-            // or the file may have already been cleaned up/moved.
             let _ = temp_path.remove_file();
         }
     }
 }
 
 impl<'a> CacheWriter<'a> {
-    // Appends data to tar builder.
     fn append_data(
         &mut self,
         header: &mut Header,
@@ -231,17 +197,7 @@ impl<'a> CacheWriter<'a> {
             })
     }
 
-    /// Finish writing the archive.
-    ///
-    /// If the archive was created with `create()`, this will atomically rename
-    /// the temporary file to the final destination path. This ensures that
-    /// concurrent readers will either see the complete old file or the complete
-    /// new file, never a partially written file.
-    ///
-    /// After calling this method, the `Drop` implementation will not attempt
-    /// to clean up the temp file since it has been successfully renamed.
     pub(crate) fn finish(mut self) -> Result<(), Error> {
-        // Finish the tar archive - this writes the tar footer.
         self.builder
             .finish()
             .map_err(|source| crate::cache_archive::Error::IO {
@@ -277,13 +233,8 @@ impl<'a> CacheWriter<'a> {
             ArchiveSink::Writer(_) => {}
         }
 
-        // Take the paths before the rename. If rename succeeds, Drop won't try
-        // to clean up. If rename fails, we return the error and Drop will clean up.
         if let (Some(temp_path), Some(final_path)) = (self.temp_path.take(), self.final_path.take())
         {
-            // Atomically rename temp file to final destination.
-            // The builder (and its file handle) will be dropped when `self` goes
-            // out of scope at the end of this function.
             temp_path
                 .rename(&final_path)
                 .map_err(|source| crate::cache_archive::Error::IO {
@@ -293,14 +244,9 @@ impl<'a> CacheWriter<'a> {
                 })?;
         }
 
-        // Drop runs here - temp_path is None so no cleanup attempted
         Ok(())
     }
 
-    /// Makes a compressed archive in memory that moves to an anonymous
-    /// temporary file once it exceeds `memory_threshold` bytes. Large archives
-    /// are compressed on a dedicated thread like [`CacheWriter::create`]'s.
-    /// Get the archive with [`CacheWriter::finish_spooled`].
     pub(crate) fn spooled(memory_threshold: usize) -> Result<CacheWriter<'static>, Error> {
         let spool = BufWriter::new(tempfile::spooled_tempfile(memory_threshold));
         let zw = archive_encoder(spool)?;
@@ -317,8 +263,6 @@ impl<'a> CacheWriter<'a> {
         })
     }
 
-    /// Finishes an archive made by [`CacheWriter::spooled`] and returns the
-    /// complete compressed archive, positioned at its end.
     pub(crate) fn finish_spooled(mut self) -> Result<tempfile::SpooledTempFile, Error> {
         self.builder
             .finish()
@@ -386,13 +330,6 @@ impl<'a> CacheWriter<'a> {
         }
     }
 
-    // Makes a new CacheArchive at the specified path
-    // Wires up the chain of writers:
-    // tar::Builder -> ZstdFileSink (optional) -> BufWriter -> File
-    //
-    // Uses atomic write pattern: writes to a temporary file, then renames
-    // to the final path on `finish()`. This ensures concurrent safety when
-    // multiple processes may be writing to the same cache location.
     pub(crate) fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
         let temp_path = generate_temp_path(path);
 
@@ -407,7 +344,6 @@ impl<'a> CacheWriter<'a> {
             }
         })?;
 
-        // Flush to disk in 1mb chunks.
         let file_buffer = BufWriter::with_capacity(2usize.pow(20), file);
 
         let is_compressed = path.extension() == Some("zst");
@@ -635,8 +571,6 @@ impl<'a> CacheWriter<'a> {
             header.set_entry_type(EntryType::Regular);
             header.set_size(file_info.len());
         } else {
-            // Throw an error if trying to create a cache that contains a type we don't
-            // support.
             return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
 
@@ -756,10 +690,6 @@ fn archive_source(
     }
 }
 
-/// Opens the parent directory of `file_path` one component at a time from
-/// the anchor, reusing the directories in `dir_stack` that the previous output
-/// shares with this one. Every directory on the stack was opened by this same
-/// walk, so reuse keeps the no-follow and internal-symlink checks intact.
 #[cfg(unix)]
 fn open_parent_dir<'a, 'p>(
     anchor: &'a ArchiveAnchor,
@@ -1539,7 +1469,6 @@ mod tests {
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo/bar/");
 
-        // Confirm that this is idempotent
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo/bar/");
     }
@@ -1552,7 +1481,6 @@ mod tests {
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo\\bar\\");
 
-        // Confirm that this is idempotent
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo\\bar\\");
     }
@@ -1609,8 +1537,6 @@ mod tests {
 
     #[test]
     fn large_compressed_archive_matches_single_pass_encoding() -> Result<()> {
-        // Larger than the zstd sink's pipeline threshold, so `create` moves
-        // compression to a worker thread partway through the archive.
         let input_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
         let dist = anchor.join_component("dist");
@@ -1669,7 +1595,6 @@ mod tests {
         let mut buffer = Vec::new();
         let mut encoder = zstd::Encoder::new(&mut buffer, 0)?.auto_finish();
         encoder.write_all(b"hello world")?;
-        // Should finish encoding on drop
         drop(encoder);
 
         let mut decoder = zstd::Decoder::new(&buffer[..])?;
@@ -1681,12 +1606,8 @@ mod tests {
         Ok(())
     }
 
-    /// Machines with different core counts must write identical artifacts, so
-    /// the compressed bytes can't depend on the zstd worker count.
     #[test]
     fn test_archive_compression_independent_of_worker_count() -> Result<()> {
-        // Compressible but non-repeating input that spans several zstd jobs, so
-        // the multithreaded encoder really splits it.
         let mut state: u32 = 1;
         let mut input = Vec::with_capacity(20 << 20);
         while input.len() < 20 << 20 {
@@ -1707,8 +1628,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp files are cleaned up when CacheWriter is dropped without
-    /// calling finish().
     #[test]
     fn test_cachewriter_cleanup_on_drop() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1716,12 +1635,9 @@ mod tests {
             AbsoluteSystemPathBuf::try_from(archive_dir.path().join("test.tar.zst"))?;
 
         {
-            // Create a CacheWriter but don't call finish()
             let _writer = CacheWriter::create(&archive_path)?;
-            // Writer is dropped here without finish()
         }
 
-        // Verify no orphaned temp files remain
         let entries: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -1735,8 +1651,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp files are cleaned up when CacheWriter errors during
-    /// writing.
     #[test]
     fn test_cachewriter_cleanup_on_error() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1749,15 +1663,11 @@ mod tests {
         {
             let mut writer = CacheWriter::create(&archive_path)?;
 
-            // Try to add a file that doesn't exist - this will error
             let nonexistent_file = AnchoredSystemPathBuf::try_from("nonexistent.txt")?;
             let result = writer.add_file(&input_dir_path, &nonexistent_file);
             assert!(result.is_err());
-
-            // Writer is dropped here without finish()
         }
 
-        // Verify no orphaned temp files remain
         let entries: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -1771,13 +1681,11 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp file paths are unique even when generated concurrently.
     #[test]
     fn test_generate_temp_path_uniqueness() -> Result<()> {
         let archive_dir = tempdir()?;
         let base_path = AbsoluteSystemPathBuf::try_from(archive_dir.path().join("hash.tar.zst"))?;
 
-        // Generate many temp paths and verify uniqueness
         let paths: Vec<_> = (0..100).map(|_| generate_temp_path(&base_path)).collect();
 
         let unique_count = paths.iter().collect::<std::collections::HashSet<_>>().len();
@@ -1790,7 +1698,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that successful finish() properly renames temp file to final path.
     #[test]
     fn test_cachewriter_finish_renames_file() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1800,7 +1707,6 @@ mod tests {
         let input_dir = tempdir()?;
         let input_dir_path = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
 
-        // Create a test file
         let test_file = input_dir_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
@@ -1809,10 +1715,8 @@ mod tests {
         writer.add_file(&input_dir_path, &file_path)?;
         writer.finish()?;
 
-        // Verify final file exists
         assert!(archive_path.exists(), "Final archive should exist");
 
-        // Verify no temp files remain
         let temp_files: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))

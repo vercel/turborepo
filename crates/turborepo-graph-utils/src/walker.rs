@@ -23,9 +23,6 @@ pub struct Walking;
 
 pub type WalkMessage<N> = (N, oneshot::Sender<bool>);
 
-// These constraint might look very stiff, but since all of the petgraph graph
-// types use integers as node ids and GraphBase already constraints these types
-// to Copy + Eq so adding Hash + Send + 'static as bounds aren't unreasonable.
 impl<N: Eq + Hash + Copy + Send + 'static> Walker<N, Start> {
     /// Create a new graph walker for a DAG that emits nodes only once all of
     /// their dependencies have been processed.
@@ -42,7 +39,6 @@ impl<N: Eq + Hash + Copy + Send + 'static> Walker<N, Start> {
         let mut txs = HashMap::new();
         let mut rxs = HashMap::new();
         for node in graph.node_identifiers() {
-            // Each node can finish at most once so we set the capacity to 1
             let (tx, rx) = broadcast::channel::<bool>(1);
             txs.insert(node, tx);
             rxs.insert(node, rx);
@@ -75,36 +71,20 @@ impl<N: Eq + Hash + Copy + Send + 'static> Walker<N, Start> {
                 let deps_fut = join_all(deps_rx.iter_mut().map(|rx| rx.recv()));
 
                 tokio::select! {
-                    // If both the cancel and dependencies are ready, we want to
-                    // execute the cancel instead of sending an additional node.
                     biased;
                     _ = cancel_rx.changed() => {
-                        // If this future resolves this means that either:
-                        // - cancel was updated, this can only happen through
-                        //   the cancel method which only sets it to true
-                        // - the cancel sender was dropped which is also a sign that we should exit
                     }
                     results = deps_fut => {
                         for res in results {
                             match res {
-                                // Dependency channel signaled this subgraph is terminal;
-                                // let our dependents know too (if any)
                                 Ok(false) => {
                                     tx.send(false).ok();
                                     return;
                                 }
-                                // Otherwise continue
                                 Ok(true) => (),
-                                // A dependency finished without sending a finish
-                                // Could happen if a cancel is sent and is racing with deps
-                                // so we interpret this as a cancel.
                                 Err(broadcast::error::RecvError::Closed) => {
                                     return;
                                 }
-                                // A dependency sent a finish signal more than once
-                                // which shouldn't be possible.
-                                // Since the message is always the unit type we can proceed
-                                // but we log as this is unexpected behavior.
                                 Err(broadcast::error::RecvError::Lagged(x)) => {
                                     debug_assert!(false, "A node finished {x} more times than expected");
                                     trace!("A node finished {x} more times than expected");
@@ -113,17 +93,11 @@ impl<N: Eq + Hash + Copy + Send + 'static> Walker<N, Start> {
                         }
 
                         let (callback_tx, callback_rx) = oneshot::channel::<bool>();
-                        // do some err handling with the send failure?
                         if node_tx.send((node, callback_tx)).await.is_err() {
-                            // Receiving end of node channel has been closed/dropped
-                            // Since there's nothing the mark the node as being done
-                            // we act as if we have been canceled.
                             trace!("Receiver was dropped before walk finished without calling cancel");
                             return;
                         }
                         let Ok(callback_result) = callback_rx.await else {
-                            // If the caller drops the callback sender without signaling
-                            // that the node processing is finished we assume that it is finished.
                             trace!("Callback sender was dropped without sending a finish signal");
                             return;
                         };
@@ -135,7 +109,6 @@ impl<N: Eq + Hash + Copy + Send + 'static> Walker<N, Start> {
             }));
         }
 
-        // All senders should have been moved into their correct node task
         debug_assert!(txs.is_empty());
 
         Self {
@@ -185,7 +158,6 @@ impl<N> Walker<N, Walking> {
         let Self {
             mut join_handles, ..
         } = self;
-        // Wait for all of the handles to finish up
         while let Some(result) = join_handles.next().await {
             result?;
         }
@@ -207,7 +179,6 @@ mod test {
 
     #[tokio::test]
     async fn test_ordering() {
-        // a -> b -> c
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -228,7 +199,6 @@ mod test {
 
     #[tokio::test]
     async fn test_cancel() {
-        // a -> b -> c
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -240,7 +210,6 @@ mod test {
         let mut visited = Vec::new();
         let (mut walker, mut node_emitter) = walker.walk();
         while let Some((index, done)) = node_emitter.recv().await {
-            // Cancel after we get the first node
             walker.cancel().unwrap();
 
             visited.push(index);
@@ -248,20 +217,14 @@ mod test {
         }
         assert_eq!(visited, vec![c]);
         let Walker { join_handles, .. } = walker;
-        // Yield to make sure the tasks have a chance to poll the cancel future
         tokio::time::sleep(Duration::from_millis(1)).await;
 
-        // Verify that all node tasks stop running
         for join_handle in join_handles {
             assert!(join_handle.is_finished());
         }
     }
-    // test that long running nodes block dependents, but others can continue
     #[tokio::test]
     async fn test_dependencies_block_ancestors() {
-        // a -- b -- c
-        //   \
-        //    - d -- e
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -273,7 +236,6 @@ mod test {
         g.add_edge(b, c, ());
         g.add_edge(d, e, ());
 
-        // We intentionally wait to mark e as finished until b has been finished
         let walker = Walker::new(&g);
         let visited = Arc::new(Mutex::new(Vec::new()));
         let (walker, mut node_emitter) = walker.walk();
@@ -282,7 +244,6 @@ mod test {
         let mut is_b_done = Some(is_b_done);
         while let Some((index, done)) = node_emitter.recv().await {
             if index == e {
-                // don't mark as done until we get the signal that b is finished
                 let is_b_done = is_b_done.take().unwrap();
                 let visited = visited.clone();
                 tokio::spawn(async move {
@@ -291,7 +252,6 @@ mod test {
                     done.send(true).unwrap();
                 });
             } else if index == b {
-                // send the signal that b is finished
                 visited.lock().unwrap().push(index);
                 done.send(true).unwrap();
                 b_done.take().unwrap().send(()).unwrap();
@@ -306,9 +266,6 @@ mod test {
 
     #[tokio::test]
     async fn test_multiple_roots() {
-        // a -- b -- c
-        //          /
-        // d -- e -
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -320,7 +277,6 @@ mod test {
         g.add_edge(d, e, ());
         g.add_edge(e, c, ());
 
-        // We intentionally wait to mark e as finished until b has been finished
         let walker = Walker::new(&g);
         let visited = Arc::new(Mutex::new(Vec::new()));
         let (walker, mut node_emitter) = walker.walk();
@@ -332,7 +288,6 @@ mod test {
         let mut is_d_done = Some(is_d_done);
         while let Some((index, done)) = node_emitter.recv().await {
             if index == e {
-                // don't mark as done until we get the signal that b is finished
                 let is_b_done = is_b_done.take().unwrap();
                 let visited = visited.clone();
                 tokio::spawn(async move {
@@ -341,12 +296,10 @@ mod test {
                     done.send(true).unwrap();
                 });
             } else if index == b {
-                // send the signal that b is finished
                 visited.lock().unwrap().push(index);
                 done.send(true).unwrap();
                 b_done.take().unwrap().send(()).unwrap();
             } else if index == a {
-                // don't mark as done until d finishes
                 let is_d_done = is_d_done.take().unwrap();
                 let visited = visited.clone();
                 tokio::spawn(async move {
@@ -355,7 +308,6 @@ mod test {
                     done.send(true).unwrap();
                 });
             } else if index == d {
-                // send the signal that b is finished
                 visited.lock().unwrap().push(index);
                 done.send(true).unwrap();
                 d_done.take().unwrap().send(()).unwrap();
@@ -370,9 +322,6 @@ mod test {
 
     #[tokio::test]
     async fn test_dependent_cancellation() {
-        // a -- b -- c -- f
-        //   \          /
-        //    - d -- e -
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -387,7 +336,6 @@ mod test {
         g.add_edge(c, f, ());
         g.add_edge(e, f, ());
 
-        // We intentionally wait to mark c as finished until e has been finished
         let walker = Walker::new(&g);
         let visited = Arc::new(Mutex::new(Vec::new()));
         let (walker, mut node_emitter) = walker.walk();
@@ -396,7 +344,6 @@ mod test {
         let mut is_e_done = Some(is_e_done);
         while let Some((index, done)) = node_emitter.recv().await {
             if index == c {
-                // don't mark as done until we get the signal that e is finished
                 let is_e_done = is_e_done.take().unwrap();
                 let visited = visited.clone();
                 tokio::spawn(async move {
@@ -405,7 +352,6 @@ mod test {
                     done.send(true).unwrap();
                 });
             } else if index == e {
-                // send the signal that e is finished, and cancel its dependents
                 visited.lock().unwrap().push(index);
                 done.send(false).unwrap();
                 e_done.take().unwrap().send(()).unwrap();

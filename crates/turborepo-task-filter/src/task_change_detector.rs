@@ -1,13 +1,3 @@
-//! Task-level affected detection for `--affected` with the
-//! `affectedUsingTaskInputs` future flag and `turbo watch` with
-//! `watchUsingTaskInputs`.
-//!
-//! The core matching logic lives in `turborepo_task_graph::affected` and is
-//! shared with `turbo query { affectedTasks }`. This module adds the
-//! global-change fast path (root config files, global deps, root internal
-//! dependencies) before delegating to the shared function, and seeds the tasks
-//! of packages whose lockfile resolution changed.
-
 use std::collections::HashSet;
 
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
@@ -90,39 +80,6 @@ pub fn filter_existing_changed_files(
     kept
 }
 
-/// Determines which tasks are directly affected by the given set of changed
-/// files. Does NOT expand to transitive dependents or dependencies. Callers
-/// must use the closure appropriate to their mode: `retain_affected_tasks` for
-/// `--affected`, or `retain_watch_affected_tasks` for watch mode.
-///
-/// Checks all tasks against all changed files regardless of package boundaries.
-/// This is what makes cross-package inputs (`$TURBO_ROOT$/schema/api.json`)
-/// work correctly.
-///
-/// Returns an empty set when no files have changed.
-///
-/// # Global changes
-///
-/// If any changed file is a global dependency (root config files,
-/// user-configured `globalDependencies`, or a package the root package
-/// depends on), all tasks are returned.
-///
-/// # Lockfile changes
-///
-/// A resolution file change selects the tasks of the packages whose resolved
-/// dependencies changed, as package-level affected detection does.
-/// When the change cannot be resolved (watch mode, missing history, parse
-/// failures) every task is selected.
-///
-/// A resolution fallback input (the root `package.json` of a workspace without
-/// a readable lockfile) is a global change: the global hash covers it, so every
-/// task hash moves with it and no lockfile path has to change.
-///
-/// # Error handling
-///
-/// Invalid glob patterns in task `inputs` are logged at `warn` level and
-/// skipped. If the SCM range is invalid, the caller should handle the
-/// fallback (typically running all tasks).
 #[tracing::instrument(skip(engine, pkg_dep_graph, changed_files), fields(
     file_count = changed_files.len(),
     global_deps = global_deps.len(),
@@ -145,7 +102,6 @@ pub fn affected_task_ids(
         files: changed_files.clone(),
         tracked,
     };
-    // Watch batches have no base snapshot to compare the lockfile against.
     affected_task_ids_with_managed_setup(
         engine,
         pkg_dep_graph,
@@ -230,9 +186,6 @@ fn touches_root_internal_dependency(
     })
 }
 
-/// Whether a changed file is a global hash input through the graph's
-/// conservative external-resolution fallback, which a workspace without a
-/// readable lockfile fires with its root manifest.
 fn touches_resolution_fallback(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     pkg_dep_graph: &PackageGraph,
@@ -252,8 +205,6 @@ fn resolution_file_changed(
         .any(|file| changed_files.contains(file.path()))
 }
 
-/// Packages whose external resolution fingerprints include one of the changed
-/// files, such as a Bun patch consumed by the workspace's dependencies.
 fn external_file_changed_packages(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     pkg_dep_graph: &PackageGraph,
@@ -266,13 +217,10 @@ fn external_file_changed_packages(
         .collect()
 }
 
-/// Returns `None` when every package must be treated as changed.
 fn lockfile_changed_packages(
     pkg_dep_graph: &PackageGraph,
     lockfile_contents: LockfileContents,
 ) -> Option<HashSet<PackageName>> {
-    // The caller already knows the lockfile changed, so a reader that saw no
-    // change is not evidence that nothing was affected.
     let lockfile_contents = match lockfile_contents {
         LockfileContents::Unchanged => LockfileContents::UnknownChange,
         contents => contents,
@@ -301,12 +249,6 @@ fn lockfile_changed_packages(
     }
 }
 
-/// Returns `true` if any changed file is a global dependency, meaning all
-/// tasks should be considered affected regardless of their individual inputs.
-///
-/// Global changes include:
-/// - Root config files: `turbo.json`, `turbo.jsonc`
-/// - Files matching user-configured `globalDependencies` globs
 fn is_global_change(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     global_deps: &[String],
@@ -329,7 +271,6 @@ fn is_global_change(
             return true;
         }
 
-        // A matcher compilation failure is conservative: select all tasks.
         if global_deps_matcher
             .as_ref()
             .map_or(true, |matcher| matcher.is_match(file))
@@ -360,17 +301,10 @@ mod tests {
     use super::*;
     use crate::Building;
 
-    /// Lockfile state of the fixture repository, which decides what JavaScript
-    /// external resolution contributes to the global hash.
     #[derive(Clone, Copy)]
     enum LockfileState {
-        /// External dependencies are never loaded, leaving the graph without a
-        /// resolution generation.
         Unloaded,
-        /// No lockfile on disk: resolution is unavailable and the root manifest
-        /// is the global-hash fallback.
         Missing,
-        /// A lockfile that parses, so resolution is exact and has no fallback.
         Parsed,
     }
 
@@ -535,8 +469,6 @@ mod tests {
             &[],
         );
 
-        // root package.json is not in the global hash (when a lockfile exists),
-        // so changing it should not affect all tasks.
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["package.json"]), &[]);
         assert!(
             result.is_empty(),
@@ -544,10 +476,6 @@ mod tests {
         );
     }
 
-    /// Without a lockfile the root manifest is the conservative
-    /// external-resolution fallback, so it is a global hash input: a dependency
-    /// change in it moves every task hash even though no lockfile path changed
-    /// and default workspace inputs exclude the root manifest.
     #[tokio::test]
     async fn root_package_json_change_without_lockfile_returns_all() {
         let tmp = tempfile::tempdir().unwrap();
@@ -686,9 +614,6 @@ mod tests {
 
         let lockfile =
             || turborepo_types::TaskInputChanges::from_tracked(changed(&["package-lock.json"]));
-        // Previous lockfile content that cannot be parsed, a change without
-        // history, and a reader that missed the change all fall back to
-        // selecting every task.
         let cases: [fn() -> LockfileContents; 3] = [
             || {
                 LockfileContents::Changed(vec![ChangedResolutionFile {
@@ -739,9 +664,6 @@ mod tests {
         let a_build = TaskId::new("lib-a", "build");
         let engine = make_engine(&[(a_build.clone(), default_def())], &[]);
 
-        // MockDiscovery returns JsPackageManager::npm() → lockfile is
-        // package-lock.json. Watch mode has no base snapshot, so the change
-        // cannot be scoped.
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["package-lock.json"]), &[]);
         assert_eq!(result.len(), 1);
         assert!(result.contains(&a_build));
@@ -845,7 +767,6 @@ mod tests {
         let a_build = TaskId::new("lib-a", "build");
         let engine = make_engine(&[(a_build.clone(), default_def())], &[]);
 
-        // Invalid glob is skipped, valid glob still works.
         let global_deps = vec!["[invalid".to_string(), "config/*.yaml".to_string()];
         let result = affected_task_ids(
             &engine,
@@ -857,10 +778,6 @@ mod tests {
         assert!(result.contains(&a_build));
     }
 
-    /// A change inside a package the root depends on goes into
-    /// `hashOfInternalDependencies`, so it changes every task's hash.
-    /// Task-level affected detection has to treat it as a global change, the
-    /// way `ChangeMapper` does with `RootInternalDepChanged`.
     #[tokio::test]
     async fn root_internal_dependency_change_returns_all() {
         let tmp = tempfile::tempdir().unwrap();
@@ -869,7 +786,6 @@ mod tests {
             dependencies: Some([("lib-a".to_string(), "workspace:*".to_string())].into()),
             ..Default::default()
         };
-        // `lib-ab` shares a name prefix with the root dependency `lib-a`.
         let pkg_graph = make_pkg_graph_with_root(
             root,
             &["lib-a", "lib-ab"],
@@ -900,8 +816,6 @@ mod tests {
             "a root internal dependency change affects every task"
         );
 
-        // A package the root does not depend on stays local, even when its
-        // directory shares a name prefix with the root dependency.
         let result = affected_task_ids(
             &engine,
             &pkg_graph,
@@ -1097,7 +1011,6 @@ mod tests {
             &[],
         );
 
-        // Both root and nested native resolution files trigger lockfile analysis.
         for file in [
             "go.work.sum",
             &["packages", "go-lib", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
@@ -1117,7 +1030,6 @@ mod tests {
             );
         }
 
-        // An inactive JavaScript lockfile must not trigger lockfile analysis.
         let inactive = affected_task_ids_with_managed_setup(
             &engine,
             &pkg_graph,

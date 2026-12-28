@@ -1,9 +1,3 @@
-//! Lockfile change detection across ecosystems.
-//!
-//! Every changed resolution file contributes affected packages. A change in one
-//! ecosystem's lockfile must never hide a dependency change in another's, which
-//! package-level `--affected` would otherwise miss.
-
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -52,8 +46,6 @@ fn commit(dir: &Path, message: &str) {
     git(dir, &["commit", "-m", message, "--quiet"]);
 }
 
-/// The same npm lockfile with different whitespace, so the two snapshots parse
-/// to identical resolutions.
 fn package_lock(pretty: bool) -> String {
     if pretty {
         r#"{
@@ -84,8 +76,6 @@ fn package_lock(pretty: bool) -> String {
     }
 }
 
-/// A Cargo workspace lockfile where `app` resolves `reg-a` and `lib` resolves
-/// `reg-b`, so only `app`'s closure moves when `reg-a` is bumped.
 fn cargo_lock(reg_a_version: &str) -> String {
     format!(
         r#"version = 4
@@ -115,7 +105,6 @@ checksum = "reg-b-1.0.0"
     )
 }
 
-/// An npm workspace and a Cargo workspace in one repository.
 fn mixed_repository(dir: &Path) {
     write_file(
         dir,
@@ -146,8 +135,6 @@ fn mixed_repository(dir: &Path) {
 }
 
 async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
-    // Cargo contributes membership from its manifests alone; this test is about
-    // change detection, not about running `cargo metadata`.
     let observation = RepositoryBootstrap::new(turborepo_ecosystems::registry([ToolchainId::RUST]))
         .observe(root)
         .unwrap();
@@ -205,8 +192,6 @@ async fn a_javascript_lockfile_edit_does_not_hide_a_cargo_dependency_change() {
     git(dir, &["config", "user.name", "Turbo Test"]);
     commit(dir, "initial");
 
-    // `reg-a` moves for `app` only, and the npm lockfile changes whitespace,
-    // which resolves to no changed npm packages.
     write_file(dir, "Cargo.lock", &cargo_lock("1.0.1"));
     write_file(dir, "package-lock.json", &package_lock(true));
     commit(dir, "bump reg-a");
@@ -234,8 +219,6 @@ async fn a_javascript_lockfile_edit_does_not_hide_a_cargo_dependency_change() {
     );
 }
 
-/// An npm workspace whose packages resolve different registry packages from
-/// one lockfile.
 fn npm_workspace(dir: &Path) {
     write_file(
         dir,
@@ -259,7 +242,6 @@ fn npm_workspace(dir: &Path) {
     );
 }
 
-/// The same npm workspace lockfile with `picocolors` at `picocolors`.
 fn npm_workspace_lock(picocolors: &str) -> String {
     format!(
         r#"{{
@@ -317,7 +299,6 @@ async fn a_javascript_lockfile_change_selects_only_its_affected_workspaces() {
     git(dir, &["config", "user.name", "Turbo Test"]);
     commit(dir, "initial");
 
-    // A whitespace-only edit parses to the same resolution and selects nothing.
     let pretty = serde_json::to_string_pretty(
         &serde_json::from_str::<serde_json::Value>(&npm_workspace_lock("1.0.0")).unwrap(),
     )
@@ -335,8 +316,6 @@ async fn a_javascript_lockfile_change_selects_only_its_affected_workspaces() {
         "a lockfile edit that resolves identically selects no workspace: {unchanged:?}"
     );
 
-    // `picocolors` moves for `shared` only: `web` depends on `shared`, and
-    // `leaf` resolves only `is-number`.
     write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.1"));
     commit(dir, "bump picocolors");
     let changed = changed_packages(&root).await;
@@ -368,9 +347,6 @@ async fn mixed_repository_exposes_resolution_files_membership_edges_and_selectio
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
 
-    // Mixed npm + Cargo repository with internal dependency edges in both
-    // ecosystems: web -> shared (npm) and app -> lib (Cargo), plus acme -> {app,
-    // lib}.
     npm_workspace(dir);
     write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.0"));
     write_file(
@@ -531,9 +507,6 @@ checksum = "reg-b-1.0.0"
     );
 }
 
-/// A Go workspace whose module resolution has no comparison. Its resolution
-/// files are declared with the Go domain through change observation and
-/// external resolution, but no `ResolutionDiff` is registered.
 struct GoWithoutComparison {
     root: AbsoluteSystemPathBuf,
 }
@@ -669,10 +642,6 @@ async fn go_changed_packages_since(
         .unwrap()
 }
 
-/// The written rule: a domain without a comparison selects all of its own
-/// packages. A Go resolution file change selects every Go package, including
-/// unrelated modules, while a JavaScript lockfile change beside it still goes
-/// to the JavaScript comparison.
 #[tokio::test]
 async fn uncompared_go_resolution_file_selects_every_go_package_and_not_javascript() {
     use std::collections::BTreeSet;

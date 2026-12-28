@@ -44,24 +44,19 @@ fn test_basic_monorepo_cache_behaviors() {
     let repo = monorepo("basic_monorepo");
     let args = ["run", "build", "--output-logs=none", "--filter=my-app"];
 
-    // Run 1: with env var -> cache miss
     let first = repo.run_with_env(&args, &[("SOME_ENV_VAR", "hi")]).unwrap();
     assert_eq!(first.exit_code(), 0);
     assert_eq!((first.cached(), first.attempted()), (0, 1));
 
-    // Run 2: same env var -> cache hit
     let second = repo.run_with_env(&args, &[("SOME_ENV_VAR", "hi")]).unwrap();
     assert_eq!((second.cached(), second.attempted()), (1, 1));
     assert!(second.full_turbo());
 
-    // Run 3: without env var -> cache miss
     let third = repo.run(&args).unwrap();
     assert_eq!((third.cached(), third.attempted()), (0, 1));
 
-    // Warm cache
     repo.run(&["run", "build", "--output-logs=none"]).unwrap();
 
-    // Dry run to get cache state
     let dry = repo.run(&["run", "build", "--dry=json"]).unwrap();
     let my_app_task = dry.task("my-app#build").expect("my-app#build is planned");
     let hash = task_hash(&dry, "my-app#build");
@@ -94,13 +89,11 @@ fn test_basic_monorepo_cache_behaviors() {
 fn test_root_deps_caching() {
     let repo = monorepo("root_deps");
 
-    // No packages in scope at HEAD
     let empty = repo
         .run(&["build", "--filter=[HEAD]", "--dry=json"])
         .unwrap();
     assert_eq!(package_names(&empty), Vec::<String>::new());
 
-    // Warm cache: cache miss -> snapshot the hash
     let miss = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
@@ -108,7 +101,6 @@ fn test_root_deps_caching() {
     let initial_hash = task_hash(&miss, "another#build");
     insta::assert_snapshot!("root_deps_initial_hash", initial_hash);
 
-    // Cache hit -> same hash
     let hit = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
@@ -116,7 +108,6 @@ fn test_root_deps_caching() {
     assert_eq!(task_hash(&hit, "another#build"), initial_hash);
     assert!(hit.full_turbo());
 
-    // Touch a root internal dependency -> cache miss with a different hash
     fs::write(repo.root().join("packages/util/important.txt"), "").unwrap();
     let changed = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
@@ -129,7 +120,6 @@ fn test_root_deps_caching() {
     );
     insta::assert_snapshot!("root_deps_changed_hash", new_hash);
 
-    // All packages in scope after root dep change
     let all = repo
         .run(&["build", "--filter=[HEAD]", "--dry=json"])
         .unwrap();
@@ -138,7 +128,6 @@ fn test_root_deps_caching() {
         ["//", "another", "my-app", "util", "yet-another"]
     );
 
-    // Touch a gitignored file -> still a cache hit with the same hash
     fs::create_dir_all(repo.root().join("packages/util/dist")).unwrap();
     fs::write(repo.root().join("packages/util/dist/unused.txt"), "").unwrap();
     let ignored = repo
@@ -147,7 +136,6 @@ fn test_root_deps_caching() {
     assert_eq!(cache_status(&ignored, "another#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&ignored, "another#build"), new_hash);
 
-    // Dependants of root dep
     let dependants = repo
         .run(&["build", "--filter=...util", "--dry=json"])
         .unwrap();
@@ -156,7 +144,6 @@ fn test_root_deps_caching() {
         ["//", "another", "my-app", "util", "yet-another"]
     );
 
-    // Dependencies of another
     let dependencies = repo
         .run(&["build", "--filter=another...", "--dry=json"])
         .unwrap();
@@ -182,21 +169,18 @@ fn test_excluded_inputs() {
     ])
     .unwrap();
 
-    // Run 1: cache miss -> capture the hash
     let miss = repo.run(&["run", "build", "--filter=my-app"]).unwrap();
     assert_eq!(cache_status(&miss, "my-app#build"), CacheOutcome::Miss);
     let hash = task_hash(&miss, "my-app#build");
     insta::assert_snapshot!("excluded_inputs_hash", hash);
     assert_eq!((miss.cached(), miss.attempted()), (0, 1));
 
-    // Modify the excluded file
     fs::write(
         repo.root().join("apps/my-app/excluded.txt"),
         "new excluded value\n",
     )
     .unwrap();
 
-    // Run 2: still a cache hit with the same hash
     let hit = repo.run(&["run", "build", "--filter=my-app"]).unwrap();
     assert_eq!(cache_status(&hit, "my-app#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&hit, "my-app#build"), hash);

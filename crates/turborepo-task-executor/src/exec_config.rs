@@ -1,5 +1,3 @@
-//! The execution settings a run hands to its task graph.
-
 use turborepo_types::{
     ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, TaskArgs, UIMode,
 };

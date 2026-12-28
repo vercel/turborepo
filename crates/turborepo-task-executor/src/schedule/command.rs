@@ -1,7 +1,5 @@
 use super::Error;
 
-// The command factory the scheduler builds, reporting failures as scheduler
-// errors.
 pub(crate) type CommandFactory<'a> = crate::command::CommandFactory<'a, Error>;
 
 pub(crate) use crate::command::{MicroFrontendProxyProvider, ToolchainCommandProvider};
@@ -129,7 +127,6 @@ mod test {
             "microfrontends.json",
         )
         .unwrap();
-        // Set the path to simulate loading from a directory
         config.set_path(AnchoredSystemPath::new("web").unwrap());
         let microfrontends_configs = MicrofrontendsConfigs::from_configs(
             ["web", "docs"].iter().copied().collect(),

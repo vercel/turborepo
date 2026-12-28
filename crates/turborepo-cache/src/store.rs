@@ -91,9 +91,6 @@ pub(crate) trait ArtifactStore: Send + Sync {
 
     fn on_archive_restored(&self, _key: &str, _artifact: &Artifact, _metadata: &CacheHitMetadata) {}
 
-    /// Writes an already-built archive under `key`. `sha` and `dirty_hash` are
-    /// the Git state the entry records as its provenance, and the caller
-    /// supplies them as data: a store never reads one itself.
     fn put<'a>(
         &'a self,
         key: &'a str,

@@ -1,10 +1,3 @@
-//! Task planning for one run: selection, the package graph and task graph
-//! settlement loop, task filtering, and watch narrowing.
-//!
-//! [`SelectionStrategy`] is the resolved form of the selection future flags and
-//! the run's options. Its resolver is the only place task planning reads those
-//! flags, and it derives every selection boolean from the strategy.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -32,23 +25,18 @@ use turborepo_types::{FilterMode, ScopeOpts, TaskDefinition};
 
 use crate::{Error, engine_loader::EngineTurboJsonLoader, opts::Opts, scope};
 
-/// How a watch rerun narrows the tasks it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WatchSelection {
-    /// No watch narrowing is active.
     None,
-    /// Narrow to the watcher's entrypoint packages.
     ByPackage,
-    /// Narrow to tasks whose declared inputs include changed files.
     ByChangedFiles,
 }
 
-/// How one run selects the packages and tasks it plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionStrategy {
-    /// Package-level `--filter` and `--affected` selection.
-    Packages { strict_entrypoints: bool },
-    /// Task-level filtering from tag selectors or `filterUsingTasks`.
+    Packages {
+        strict_entrypoints: bool,
+    },
     Tasks {
         has_tag_filter: bool,
         filter_using_tasks: bool,
@@ -56,17 +44,17 @@ pub(crate) enum SelectionStrategy {
         watch: WatchSelection,
         strict_entrypoints: bool,
     },
-    /// Task-level `--affected` selection from `affectedUsingTaskInputs`.
     AffectedTaskInputs {
         package_scope: bool,
         watch: WatchSelection,
         strict_entrypoints: bool,
     },
-    /// A watch rerun narrowed to the watcher's entrypoint packages.
-    WatchByPackage { strict_entrypoints: bool },
-    /// A watch rerun narrowed to tasks whose inputs changed.
-    WatchByChangedFiles { strict_entrypoints: bool },
-    /// Whole-graph selection with every task in the graph.
+    WatchByPackage {
+        strict_entrypoints: bool,
+    },
+    WatchByChangedFiles {
+        strict_entrypoints: bool,
+    },
     Everything {
         watch: WatchSelection,
         strict_entrypoints: bool,
@@ -74,7 +62,6 @@ pub(crate) enum SelectionStrategy {
 }
 
 impl SelectionStrategy {
-    /// Resolves the selection mode for one run.
     pub(crate) fn resolve(
         flags: &FutureFlags,
         scope: &ScopeOpts,
@@ -373,9 +360,6 @@ pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     detector.task_input_changes(repo_root, &range)
 }
 
-/// Resolve CLI selectors against the current inventory. Re-read the original
-/// requests on each lazy graph pass and preserve unknown packages for engine
-/// errors.
 fn requested_tasks<'a>(
     graph: &'a PackageGraph,
     requests: &'a [String],
@@ -392,13 +376,6 @@ fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet
         .collect()
 }
 
-/// Whether any selector's answer depends on the package graph's edges or on
-/// git history: dependency (`pkg...`) or dependents (`...pkg`) expansion,
-/// match-dependencies (`pkg...[range]` — a reverse traversal, despite the
-/// name), or git ranges. Such queries cannot be narrowed against an
-/// inventory graph, whose edges are only the always-loaded JavaScript ones.
-/// Tags also require every owner's task catalogue before building the loader.
-/// The run conservatively loads every native owner for these selectors.
 pub(crate) fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> bool {
     selectors.iter().any(|selector| {
         selector.include_dependencies
@@ -409,7 +386,6 @@ pub(crate) fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> 
     })
 }
 
-/// Why package selection could not be resolved.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub(crate) enum SelectionError {
     #[error(transparent)]
@@ -436,24 +412,6 @@ impl From<SelectionError> for Error {
     }
 }
 
-/// Resolve the set of packages that should participate in this run.
-///
-/// Starts with the result of scope resolution (which handles `--filter`
-/// and `--affected`), then layers on root-task inclusion:
-///
-/// - **No filter** (`AllPackages`): root tasks defined in `turbo.json` are
-///   included automatically.
-/// - **Exclude-only** (`ExcludeOnly`): semantically "all packages minus
-///   excluded ones" — root tasks are still included unless the root Turbo
-///   namespace itself was explicitly excluded (e.g. `--filter=!//` or
-///   `--filter=!{.}`). Root-directory syntax addresses this namespace even when
-///   no root JavaScript package exists.
-/// - **Explicit selection** (`ExplicitSelection`): the user opted into specific
-///   packages — root tasks are not auto-injected.
-///
-/// When `AllPackages` is active and every requested task uses
-/// `package#task` syntax, the set is narrowed to only the referenced
-/// packages.
 pub(crate) fn calculate_filtered_packages(
     repo_root: &AbsoluteSystemPath,
     opts: &Opts,
@@ -524,8 +482,6 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
     }
 
     if matches!(filter_mode, FilterMode::AllPackages) {
-        // When all tasks use package#task syntax, we can narrow the package
-        // set to only the referenced packages rather than the entire monorepo.
         let all_package_qualified =
             !task_names.is_empty() && task_names.iter().all(|t| t.is_package_task());
         if all_package_qualified {
@@ -539,9 +495,6 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
 
     let unqualified_entrypoint_packages = filtered_pkgs.keys().cloned().collect();
 
-    // Packages referenced by `pkg#task` CLI args are direct task graph
-    // entry points regardless of --filter. Add them to filtered_pkgs so
-    // the engine builder iterates their workspace.
     for task_name in task_names {
         if let Some(pkg) = task_name.package() {
             filtered_pkgs.entry(PackageName::from(pkg)).or_insert(
@@ -555,11 +508,6 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
     Ok((filtered_pkgs, filter_mode, unqualified_entrypoint_packages))
 }
 
-/// Packages whose turbo.json a scoped engine may consult: the filtered
-/// packages plus the transitive package dependencies their topological
-/// `^task` edges follow. Anything else loads lazily if engine traversal
-/// ever reaches it, so this is only a pre-warm set, not a correctness
-/// boundary.
 pub(crate) fn scoped_preload_packages<'a>(
     pkg_dep_graph: &PackageGraph,
     filtered_pkgs: impl Iterator<Item = &'a PackageName>,
@@ -568,8 +516,6 @@ pub(crate) fn scoped_preload_packages<'a>(
     let mut seen: HashSet<PackageName> = filtered_pkgs.cloned().collect();
     let mut queue: Vec<PackageName> = seen.iter().cloned().collect();
     while let Some(package) = queue.pop() {
-        // Unknown packages surface through engine construction, which
-        // resolves the same relationships.
         let Ok(dependencies) = ordering.direct_dependencies(&package) else {
             continue;
         };
@@ -607,16 +553,6 @@ pub(crate) fn project_task_io_environment(
         .collect()
 }
 
-/// Returns a new engine containing only tasks whose declared `inputs`
-/// globs match the changed files (plus their transitive dependents).
-/// Called after the engine is built via the normal scope resolution path.
-///
-/// `scm.changed_files()` returns a `Result<Result<..>>`: the outer error
-/// is an SCM communication failure (propagated via `?`), the inner error
-/// means the change set couldn't be computed (e.g. invalid ref, shallow
-/// clone). In the inner-error case, filtering is skipped and all tasks
-/// run — a fail-open to prevent `--affected` from silently dropping tasks
-/// when git state is ambiguous.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all)]
 pub(crate) fn filter_engine_to_affected_tasks(
@@ -666,10 +602,6 @@ pub(crate) fn filter_engine_to_affected_tasks(
                 changed_files = changed_files.files.len(),
                 "task-level affected detection complete"
             );
-            // Scope affected entrypoints before retaining their execution
-            // dependencies. Scoping the fully expanded execution graph
-            // would incorrectly promote unaffected upstream dependencies
-            // to selected tasks.
             let mut affected_entrypoints = engine.collect_task_dependents(&affected_tasks);
             affected_entrypoints.extend(affected_tasks);
             if let Some(package_scope) = package_scope {
@@ -841,10 +773,6 @@ fn select_engine_task_entrypoints(
     if exclusions.is_empty() {
         return engine;
     }
-    // Native-task preferences select entrypoints, not the dependency closure.
-    // Keep excluded entrypoints when a retained task depends on them or schedules
-    // them with `with`. Dependencies may themselves have `with` siblings, so
-    // alternate both closures until no new tasks are added.
     let mut retained_tasks: HashSet<TaskId<'static>> = engine
         .task_ids()
         .filter(|task_id| !exclusions.contains(*task_id))
@@ -862,13 +790,6 @@ fn select_engine_task_entrypoints(
     engine.retain_filtered_tasks(&retained_tasks)
 }
 
-/// Point a filter that matched no package at an ecosystem whose root this
-/// repository defines but this run has not enabled. Which ecosystems exist,
-/// where their root lives, and how their opt-in reads all travel with each
-/// ecosystem's declaration.
-/// A filter that names a package an unenabled ecosystem would provide is a
-/// likely mistake when the repository defines that ecosystem's root; point at
-/// the opt-in.
 fn map_scope_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
@@ -923,9 +844,6 @@ impl<'a> TaskPlanner<'a> {
         let has_tag_filter = selection.has_tag_filter();
         let use_task_level_affected = selection.use_task_level_affected();
 
-        // Task-level affectedness replaces package-level affectedness. Resolve
-        // package constraints independently so SCM is queried only by the task
-        // detector and the final package list can come from selected tasks.
         let base_selection = Selection::from_scope_opts(
             &self.opts.scope_opts,
             Arc::<[TargetSelector]>::from(self.filter_selectors),
@@ -933,9 +851,6 @@ impl<'a> TaskPlanner<'a> {
         let package_resolution_selection = if use_task_level_affected || has_tag_filter {
             let selection = base_selection.without_affected_range();
             if has_tag_filter {
-                // Task tags cannot be resolved until definitions are loaded.
-                // Enumerate all namespaces (including lazy native owners), then
-                // apply the original selectors to the settled task graph.
                 selection
                     .without_package_inference()
                     .with_selectors([TargetSelector {
@@ -950,9 +865,6 @@ impl<'a> TaskPlanner<'a> {
             base_selection
         };
 
-        // Resolution knowledge is complete at package-graph construction, so
-        // scope filtering can read lockfile-affected packages without joining
-        // deferred closure work.
         let SettleInput {
             pkg_dep_graph,
             lazy_plan,
@@ -991,8 +903,6 @@ impl<'a> TaskPlanner<'a> {
         })
     }
 
-    /// Settles package selection, the package graph, and the engine against
-    /// the run's metadata demands, then validates the settled graph.
     async fn settle_engine(
         &self,
         input: SettleInput<'_>,
@@ -1012,14 +922,6 @@ impl<'a> TaskPlanner<'a> {
             selection.has_task_level_affected_package_scope();
         let needs_all_packages = selection.needs_all_packages();
 
-        // The task graph is finalized only after the run's metadata demands
-        // settle. Each pass recomputes package selection and the engine over
-        // the current graph; engine construction records the owner of any
-        // inventory-only scope it had to consult, that owner is loaded, and
-        // the pass repeats with authoritative facts. Loading is monotone, so
-        // the loop terminates; the final selection below runs exactly once,
-        // on the settled graph and engine — no frozen task set, no post-hoc
-        // reconciliation.
         let engine_loader = EngineTurboJsonLoader::new(turbo_json_loader);
         let pass = PassEngineContext {
             root_turbo_json,
@@ -1054,23 +956,6 @@ impl<'a> TaskPlanner<'a> {
                 filter_mode = FilterMode::ExplicitSelection;
             }
 
-            // Narrowing: the existing package filter resolver matched this
-            // selection against the inventory's exact identities (names,
-            // directories, globs, negation — none of which need edges). Load
-            // exactly the owners of the inventory-only scopes the selection
-            // named, then recompute: identities do not change on load.
-            //
-            // The root's internal dependencies are hashed into every task —
-            // their package directories feed the global hash regardless of
-            // any `^task` edges — so their closure must be settled before
-            // the run finalizes. An inventory-only scope inside the closure
-            // has unknown outgoing edges: loading its owner can grow the
-            // closure (and the hashed directory set) further, so each pass
-            // re-checks until the closure reaches no unloaded scope.
-            // Identity-only consumers (plain `ls`) have no task metadata or
-            // hashing demands. Selecting an inventory scope is not itself a
-            // reason to load its owner. Task/edge queries still load through
-            // whole-graph requirements above or their requested tasks here.
             if (!self.opts.run_opts.tasks.is_empty() || needs_all_packages)
                 && let Some(plan) = lazy_plan.as_mut()
             {
@@ -1092,9 +977,6 @@ impl<'a> TaskPlanner<'a> {
                 }
             }
 
-            // The root Turbo task namespace exists independently of a root
-            // JavaScript package scope. Non-root namespaces, including
-            // aggregate scopes, come from authoritative repository knowledge.
             let task_namespace_packages: Vec<_> = std::iter::once(PackageName::Root)
                 .chain(
                     pkg_dep_graph
@@ -1117,11 +999,6 @@ impl<'a> TaskPlanner<'a> {
                 needs_all_packages,
             );
 
-            // Config preloading overlaps engine construction. Repository-wide
-            // engines consult every package's config, but scoped engines only
-            // consult the filtered packages and the dependency closure their
-            // `^task` edges follow, so narrow runs skip preloading unrelated
-            // packages and let the engine load anything else lazily.
             turborepo_blocking::block_in_place(|| {
                 let _span = tracing::info_span!("turbo_json_preload").entered();
                 if needs_all_packages {
@@ -1132,19 +1009,6 @@ impl<'a> TaskPlanner<'a> {
                 }
             });
 
-            // When task-level filtering or add_all_tasks is active, the engine
-            // must contain tasks for ALL packages so that tasks in packages
-            // not flagged by package-level scope resolution can still be
-            // matched. The task-level filter (below) does the pruning when
-            // needed.
-            //
-            // Inventory-only scopes are excluded from the repository-wide
-            // workspace set: package-level resolution already loaded every
-            // scope the selectors named (inventory identities are exact), so
-            // an unloaded scope's tasks can only enter this run through a
-            // dependency edge — and engine construction demands the owner for
-            // exactly those. Whole-workspace enumeration therefore never
-            // demands unrelated native owners.
             all_pkgs = if needs_all_packages {
                 task_namespace_packages
                     .into_iter()
@@ -1162,9 +1026,6 @@ impl<'a> TaskPlanner<'a> {
             )?;
             engine = built_engine;
 
-            // Settle: load the owners construction had to consult and repeat
-            // the pass. A reused complete snapshot has no inventory-only
-            // scopes, so it records no demands.
             let newly_demanded = Self::newly_demanded_owners(lazy_plan.as_ref(), &demands);
             if newly_demanded.is_empty() {
                 break;
@@ -1175,9 +1036,6 @@ impl<'a> TaskPlanner<'a> {
             pkg_dep_graph = Arc::new(plan.load(&newly_demanded).await?);
         }
 
-        // Validate the settled graph: the inventory graph and every
-        // intermediate recomputation are provisional by construction, so
-        // the invariant check belongs on the graph the run finalizes.
         {
             let _span = tracing::info_span!("pkg_dep_graph_validate").entered();
             pkg_dep_graph.validate()?;
@@ -1194,9 +1052,6 @@ impl<'a> TaskPlanner<'a> {
         })
     }
 
-    /// Computes one settlement pass's task entrypoint exclusions. Explicitly
-    /// requested package tasks are never excluded, and repository-wide
-    /// engines exclude nothing.
     fn pass_entrypoint_exclusions(
         &self,
         pkg_dep_graph: &PackageGraph,
@@ -1224,7 +1079,6 @@ impl<'a> TaskPlanner<'a> {
         }
     }
 
-    /// Builds one settlement pass's engine and returns the owners it demanded.
     fn build_pass_engine(
         &self,
         pkg_dep_graph: &PackageGraph,
@@ -1249,7 +1103,6 @@ impl<'a> TaskPlanner<'a> {
         )
     }
 
-    /// Owners demanded by engine construction that the plan has not loaded.
     fn newly_demanded_owners(
         lazy_plan: Option<&LazyPlan>,
         demands: &HashSet<ToolchainId>,
@@ -1273,8 +1126,6 @@ impl<'a> TaskPlanner<'a> {
         }
     }
 
-    /// Applies task-level filtering, affectedness, and entrypoint selection to
-    /// the settled engine.
     fn select_tasks(
         &self,
         settled: SettledEngine,
@@ -1298,7 +1149,6 @@ impl<'a> TaskPlanner<'a> {
 
         let managed_setup = scope::has_committed_setup_lock(self.repo_root, scm, root_turbo_json);
 
-        // Task-level filter: resolve --filter and/or --affected against the task graph.
         if use_task_level_filter {
             let task_entrypoints = selection.strict_entrypoints().then(|| {
                 command_task_entrypoints(
@@ -1313,8 +1163,6 @@ impl<'a> TaskPlanner<'a> {
             let has_tag_filter = selection.has_tag_filter();
             let mut package_selections = HashMap::new();
             if has_tag_filter && !selection.filter_using_tasks() {
-                // Keep ordinary filters on their existing package resolver,
-                // including package graph traversal and cwd inference.
                 for selector in selectors.iter().filter(|selector| selector.tag.is_none()) {
                     let mut package_selector = selector.clone();
                     package_selector.exclude = false;
@@ -1356,7 +1204,6 @@ impl<'a> TaskPlanner<'a> {
                             managed_setup,
                         )?)
                     } else {
-                        // Adding a tag must not opt --affected into task-input semantics.
                         let package_selection =
                             Selection::from_scope_opts(&self.opts.scope_opts, Vec::new())
                                 .without_package_inference();
@@ -1383,10 +1230,6 @@ impl<'a> TaskPlanner<'a> {
                     .and_then(|json| json.tags.as_ref())
                     .is_some_and(|tags| {
                         tags.iter().any(|tag| {
-                            // Package tags are still plain biome strings, whose
-                            // JSON escapes are preserved by the config parser.
-                            // Decode at this generic access boundary so they
-                            // match the literal labels used by task selectors.
                             turborepo_unescape::UnescapedString::from_escaped(
                                 tag.as_inner().clone(),
                             )
@@ -1431,9 +1274,6 @@ impl<'a> TaskPlanner<'a> {
                     .map(|task| PackageName::from(task.package()))
                     .collect();
                 filtered_pkgs.retain(|package, _| selected_packages.contains(package));
-                // The broad discovery filter must not turn an exclude-only
-                // invocation into explicit selection (native entrypoint
-                // preferences depend on this distinction).
                 if selectors.iter().all(|selector| selector.exclude)
                     && self.opts.scope_opts.affected_range.is_none()
                     && self.opts.scope_opts.pkg_inference_root.is_none()
@@ -1445,7 +1285,6 @@ impl<'a> TaskPlanner<'a> {
             }
         }
 
-        // Task-level --affected detection (separate from --filter).
         if use_task_level_affected {
             let (affected_engine, selected_packages) = filter_engine_to_affected_tasks(
                 self.repo_root,
@@ -1495,12 +1334,6 @@ impl<'a> TaskPlanner<'a> {
     }
 
     #[tracing::instrument(skip_all)]
-    /// Build the engine for the current graph, returning it together with
-    /// the owners of inventory-only scopes whose task metadata construction
-    /// consulted. The demands are internal orchestration state: the caller
-    /// loads the owners and rebuilds until no new demands arise, so the
-    /// finalized engine never contains a task resolved against
-    /// inventory-only metadata.
     fn build_engine<'pkg>(
         &self,
         pkg_dep_graph: &PackageGraph,
@@ -1512,8 +1345,6 @@ impl<'a> TaskPlanner<'a> {
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
         let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
             .map(|task| Spanned::new(task.into_owned()));
-        // Inverse of global_deps_for_hash: when globalConfiguration is on,
-        // global deps are embedded in per-task inputs via prepend_global_inputs.
         let global_deps_for_task_inputs = if self.opts.future_flags.global_configuration {
             root_turbo_json.global_deps.clone()
         } else {
@@ -1557,14 +1388,6 @@ impl<'a> TaskPlanner<'a> {
 
         let (mut engine, unloaded_demands) = builder.build_with_unloaded_demands()?;
 
-        // In watch mode with the future flag, filter the engine to only tasks
-        // whose declared inputs match the changed files.
-        //
-        // When active, this REPLACES create_engine_for_subgraph because
-        // the entrypoint packages (from file watcher events) may not overlap
-        // with the affected tasks (e.g. a $TURBO_ROOT$ input in another
-        // package changes but the watcher only reports the package containing
-        // the file).
         let watch_task_filtered = if let Some(changed_files) = self.changed_files_for_watch {
             if self.selection.use_watch_task_level_filter() {
                 let filter = turborepo_task_filter::resolve_watch_task_filter(
@@ -1589,8 +1412,6 @@ impl<'a> TaskPlanner<'a> {
             false
         };
 
-        // If we have an initial task, we prune out the engine to only
-        // tasks that are reachable from that initial task.
         if !watch_task_filtered && let Some(entrypoint_packages) = self.entrypoint_packages {
             engine = engine.create_engine_for_subgraph(entrypoint_packages);
         }

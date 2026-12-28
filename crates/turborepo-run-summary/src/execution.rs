@@ -15,11 +15,8 @@ use turborepo_task_id::TaskId;
 
 use crate::{TurboDuration, task::TaskExecutionSummary};
 
-// Should *not* be exposed outside of run summary module
-/// Spawns task trackers and records the final state of all tasks
 #[cfg(test)]
 struct ExecutionTracker {
-    // this thread handles the state management
     state_thread: tokio::task::JoinHandle<SummaryState>,
     sender: mpsc::UnboundedSender<TrackerMessage>,
     registration: Option<SinkRegistration>,
@@ -37,18 +34,12 @@ impl fmt::Debug for ExecutionTracker {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionSummary<'a> {
-    // a synthesized turbo command to produce this invocation
     command: String,
-    // the (possibly empty) path from the turborepo root to where the command was run
     #[serde(rename = "repoPath")]
     repo_path: &'a AnchoredSystemPath,
-    // number of tasks that exited successfully (does not include cache hits)
     success: usize,
-    // number of tasks that exited with failure
     failed: usize,
-    // number of tasks that had a cache hit
     cached: usize,
-    // number of tasks that started
     attempted: usize,
     pub start_time: i64,
     pub end_time: i64,
@@ -73,7 +64,6 @@ impl<'a> ExecutionSummary<'a> {
             failed: state.failed,
             cached: state.cached,
             attempted: state.attempted,
-            // We're either at some path in the repo, or at the root, which is an empty path
             repo_path: package_inference_root.unwrap_or_else(|| AnchoredSystemPath::empty()),
             start_time: start_time.timestamp_millis(),
             end_time: end_time.timestamp_millis(),
@@ -151,8 +141,6 @@ impl<'a> ExecutionSummary<'a> {
             .emit();
         }
 
-        // All output goes through the Logger. The TerminalSink renders
-        // ANSI codes for color; the StructuredLogSink strips them.
         turborepo_log::info(
             turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary),
             "",
@@ -186,7 +174,6 @@ impl<'a> ExecutionSummary<'a> {
         self.success + self.cached
     }
 
-    /// Every attempted task came from the cache, and at least one task ran.
     pub(crate) fn is_full_turbo(&self) -> bool {
         self.cached == self.attempted && self.attempted > 0
     }
@@ -394,7 +381,6 @@ impl ExecutionTracker {
             registration,
         } = self;
         drop(registration);
-        // Drop our sender so the channel closes once the sink is gone.
         drop(sender);
 
         let summary_state = state_thread.await?;
@@ -423,7 +409,6 @@ impl TaskTracker<()> {
         }
     }
 
-    // Start the tracker
     pub async fn start(self) -> TaskTracker<DateTime<Local>> {
         let TaskTracker {
             events, task_id, ..
@@ -441,7 +426,6 @@ impl TaskTracker<()> {
         }
     }
 
-    // Track that the task would be executed
     pub async fn dry_run(self) {
         if let Some(events) = &self.events {
             events.emit(RunEvent::TaskFinished {
@@ -453,8 +437,6 @@ impl TaskTracker<()> {
 }
 
 impl TaskTracker<chrono::DateTime<Local>> {
-    // In the case of a task getting canceled we send no information as there was an
-    // internal turbo error
     pub fn cancel(self) {
         if let Some(events) = &self.events {
             events.emit(RunEvent::TaskFinished {
@@ -475,7 +457,6 @@ impl TaskTracker<chrono::DateTime<Local>> {
         let execution = TaskExecutionSummary {
             start_time: started_at.timestamp_millis(),
             end_time: ended_at.timestamp_millis(),
-            // Go synthesizes a zero exit code on cache hits
             exit_code: Some(0),
             error: None,
         };
@@ -701,9 +682,6 @@ mod test {
         Ok(())
     }
 
-    // Verifies that failed tasks can be identified directly from TaskState,
-    // without needing the full TaskSummary machinery. This is the data path
-    // the optimized (non-summary) finish will use.
     #[tokio::test]
     async fn test_failed_tasks_identifiable_from_task_state()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -737,7 +715,6 @@ mod test {
 
         let state = summary.finish().await?;
 
-        // TaskState.execution carries enough info to identify failures
         let failed: Vec<&TaskState> = state
             .tasks
             .iter()
@@ -746,7 +723,6 @@ mod test {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].task_id, fail_task);
 
-        // Counts are correct for ExecutionSummary construction
         assert_eq!(state.attempted, 3);
         assert_eq!(state.failed, 1);
         assert_eq!(state.success, 1);
@@ -792,7 +768,6 @@ mod test {
         assert!(task_state.execution.is_none());
     }
 
-    // Verifies ExecutionSummary computes successful() correctly from SummaryState
     #[test]
     fn test_execution_summary_stats_from_state() {
         use turbopath::AnchoredSystemPath;
@@ -816,7 +791,6 @@ mod test {
             end,
         );
 
-        // successful = success + cached
         assert_eq!(summary.successful(), 8);
         assert_eq!(summary.attempted, 10);
         assert_eq!(summary.failed, 2);

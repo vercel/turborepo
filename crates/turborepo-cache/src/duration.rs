@@ -43,7 +43,6 @@ pub fn parse_human_duration(input: &str) -> Result<Duration, DurationParseError>
     };
 
     if last.is_ascii_digit() {
-        // Plain integer — treat as days
         let n: u64 = input
             .parse()
             .map_err(|_| DurationParseError::InvalidNumber(input.to_owned()))?;

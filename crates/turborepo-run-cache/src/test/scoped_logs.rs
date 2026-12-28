@@ -53,9 +53,6 @@ impl RepositoryContributor for Contributor {
 const NAMES: [&str; 3] = ["app", "example.com/go", "rust:*?[native]"];
 
 async fn graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
-    // Reuse the ordinary JavaScript fixture, then add two native scopes without
-    // invoking external toolchains. Keep the native names deliberately unsafe
-    // as literal filesystem components.
     javascript_graph(root, "packages").await;
     assemble_graph(root, "app").await
 }
@@ -163,8 +160,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             })
             .collect();
 
-        // Open every file before writing anything: the old implementation would
-        // give three independent file offsets into the same truncated log.
         let writers: Vec<_> = tasks
             .iter()
             .map(|task| task.output_writer(std::io::sink()).unwrap())
@@ -196,8 +191,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         cache.cache.wait().await.unwrap();
         assert!(cache.warnings.lock().unwrap().is_empty());
 
-        // Restore each archive into an empty log directory. Restoring all entries
-        // together could hide an archive accidentally containing a peer's log.
         for (index, task) in tasks.iter_mut().enumerate() {
             if log_dir.exists() {
                 std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
@@ -256,7 +249,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         .to_realpath()
         .unwrap();
     javascript_graph(&root, "packages").await;
-    // Do not discover the JavaScript manifest twice through packages/*.
     root.join_component("package.json")
         .create_with_contents(
             serde_json::to_string(&json!({
@@ -268,8 +260,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         )
         .unwrap();
     std::os::unix::fs::symlink("app", root.join_components(&["packages", "alias"])).unwrap();
-    // This also asserts namespaces in the lazy inventory, before native scopes
-    // are loaded. Canonical directory grouping must apply at both stages.
     let graph = assemble_graph(&root, "alias").await;
     let cache = run_cache(&root);
     let definition = TaskDefinition::default();
@@ -288,8 +278,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
                 .unwrap()
         })
         .collect();
-    // Open all writers first so aliases of a shared file cannot pass by merely
-    // reading each log immediately after its write.
     let writers: Vec<_> = tasks
         .iter()
         .map(|task| task.output_writer(std::io::sink()).unwrap())
@@ -373,9 +361,6 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             .map(|task| task.log_file_path.clone())
             .collect();
         if literal_outputs {
-            // Literal paths bypass manual expansion of symlinked output globs. Use
-            // an actual peer's digest so filtering must recognize its canonical
-            // managed-log path, not just the lexical logs/ alias.
             let peer_filename = paths[1]
                 .as_std_path()
                 .file_name()
@@ -411,16 +396,12 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         }
         let app = root.join_components(&["packages", "app"]);
         std::os::unix::fs::symlink("../../.turbo", app.join_component("logs")).unwrap();
-        // For the glob variant, a non-managed file proves that the symlink's
-        // contents really are followed. The literal variant does not select it.
         let notes = root.join_components(&[".turbo", "notes.log"]);
         notes.create_with_contents("user artifact\n").unwrap();
         let task = &mut tasks[0];
         task.save_outputs(Duration::from_millis(1)).await.unwrap();
         cache.cache.wait().await.unwrap();
 
-        // Restore without any logs present: peer bytes must not be in the archive,
-        // either under their managed paths or under the logs/ alias.
         for path in &paths {
             std::fs::remove_file(path).unwrap();
         }
@@ -441,8 +422,6 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             );
         }
 
-        // Restore again with newer peer logs already in place. An archived alias
-        // must not overwrite the underlying peer file.
         for (index, path) in paths.iter().enumerate().skip(1) {
             path.create_with_contents(format!("newer peer {index}\n"))
                 .unwrap();
@@ -473,9 +452,6 @@ struct LogSnapshot {
     bytes: Option<Vec<u8>>,
 }
 
-// The primary registration models unchanged ordinary outputs with .turbo/**
-// excluded. Only the independent log registration can detect log changes. Byte
-// snapshots avoid sleeps, filesystem timestamp resolution, and daemon races.
 struct SnapshotOutputWatcher {
     root: AbsoluteSystemPathBuf,
     snapshots: Mutex<HashMap<String, LogSnapshot>>,
@@ -643,8 +619,6 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     cache.cache.wait().await.unwrap();
     watcher.assert_registration_pair(&task_a);
 
-    // The primary watcher reports unchanged outputs, but deleting the excluded
-    // log must still fetch the archive and re-register both watches.
     std::fs::remove_file(&task_a.log_file_path).unwrap();
     let (sink, mut handle) = recording_task_handle();
     assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
@@ -657,8 +631,6 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     watcher.assert_check_pair("hash-A");
     watcher.assert_registration_pair(&task_a);
 
-    // A restored snapshot is now current: prove the mock is not simply forcing
-    // every restore, and that registration on restore captured the file bytes.
     let (sink, mut handle) = recording_task_handle();
     assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
     assert!(sink.output_string().contains("outputs already on disk"));
@@ -678,8 +650,6 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         "log for B\n"
     );
 
-    // A -> B -> A uses the same physical log, but A's watcher snapshot must not
-    // be replaced by B's. Otherwise A would incorrectly replay B's bytes.
     for (task, expected, unexpected) in [
         (&mut task_a, "log for A\n", "log for B\n"),
         (&mut task_b, "log for B\n", "log for A\n"),

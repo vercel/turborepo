@@ -8,9 +8,6 @@ use turbopath::AbsoluteSystemPath;
 
 use crate::Error;
 
-/// Log-file writes are coalesced up to this size. Task output arrives in
-/// chunks of up to 8 KiB, so the default 8 KiB buffer meant about one
-/// `write(2)` per chunk.
 const LOG_FILE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Receives logs and multiplexes them to a log file and/or a prefixed
@@ -20,8 +17,6 @@ pub struct LogWriter<W> {
     writer: Option<W>,
 }
 
-/// Derive didn't work here.
-/// (we don't actually need `W` to implement `Default` here)
 impl<W> Default for LogWriter<W> {
     fn default() -> Self {
         Self {
@@ -76,8 +71,6 @@ impl<W: Write> Write for LogWriter<W> {
                      both caching is disabled and output logs are set to none."
                 );
 
-                // Returning the buffer's length so callers don't think this is a failure to
-                // create the buffer
                 Ok(buf.len())
             }
         }
@@ -117,21 +110,13 @@ pub(crate) fn replay_logs<W: Write>(
     Ok(())
 }
 
-/// Forward `reader` to `output` in large chunks that each end at a newline.
-///
-/// Every write to `output` is a run of whole lines, the same boundaries a
-/// line-at-a-time copy produces, so sinks that process each write on its own
-/// see identical input. A final line without a trailing newline gets one so
-/// the underlying writer always receives full lines.
 fn replay_lines<W: Write, R: Read>(mut output: W, mut reader: R) -> std::io::Result<()> {
     const REPLAY_CHUNK_BYTES: usize = 64 * 1024;
 
     let mut buffer = vec![0u8; REPLAY_CHUNK_BYTES];
-    // Bytes at the start of `buffer` that belong to an unfinished line.
     let mut pending = 0;
     loop {
         if pending == buffer.len() {
-            // A single line longer than the buffer: grow until it fits.
             buffer.resize(buffer.len() * 2, 0);
         }
         let read = match reader.read(&mut buffer[pending..]) {
@@ -141,7 +126,6 @@ fn replay_lines<W: Write, R: Read>(mut output: W, mut reader: R) -> std::io::Res
             Err(err) => return Err(err),
         };
         let end = pending + read;
-        // `buffer[..pending]` has no newline, so only the new bytes need a scan.
         match buffer[pending..end].iter().rposition(|&b| b == b'\n') {
             Some(index) => {
                 let lines_end = pending + index + 1;
@@ -206,7 +190,6 @@ mod tests {
         Ok(())
     }
 
-    /// Records each write separately so tests can check chunk boundaries.
     #[derive(Default)]
     struct WriteRecorder(Vec<Vec<u8>>);
 
@@ -221,7 +204,6 @@ mod tests {
         }
     }
 
-    /// The previous line-at-a-time replay, used as the reference output.
     fn replay_per_line(contents: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for line in contents.split_inclusive(|b| *b == b'\n') {
@@ -239,7 +221,6 @@ mod tests {
         for i in 0..20_000 {
             contents.extend_from_slice(format!("line {i}\r\n").as_bytes());
             if i % 1000 == 0 {
-                // A line longer than the replay buffer.
                 contents.extend(std::iter::repeat_n(b'x', 150_000));
                 contents.push(b'\n');
             }

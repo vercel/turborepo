@@ -25,8 +25,6 @@ pub struct TaskExecutionSummary {
 
 impl TaskExecutionSummary {
     pub fn is_failure(&self) -> bool {
-        // We consider None as a failure as it indicates the task failed to start
-        // or was killed in a manner where we didn't collect an exit code.
         !matches!(self.exit_code, Some(0))
     }
 }
@@ -34,20 +32,14 @@ impl TaskExecutionSummary {
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCacheSummary {
-    // Deprecated, but keeping around for --dry=json
     pub local: bool,
-    // Deprecated, but keeping around for --dry=json
     pub remote: bool,
     status: CacheOutcome,
-    // Present unless a cache miss
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<CacheSource>,
-    // 0 if a cache miss
     time_saved: u64,
-    /// The HEAD commit SHA that produced the cache entry, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     sha: Option<String>,
-    /// A hash of uncommitted changes when the cache entry was produced.
     #[serde(skip_serializing_if = "Option::is_none")]
     dirty_hash: Option<String>,
 }
@@ -175,14 +167,6 @@ impl From<Option<CacheHitMetadata>> for TaskCacheSummary {
         match response {
             Some(cache_hit) => {
                 let source = cache_hit.source;
-                // Assign these deprecated fields Local and Remote based on the information
-                // available in the itemStatus. Note that these fields are
-                // problematic, because an ItemStatus isn't always the composite
-                // of both local and remote caches. That means that an ItemStatus might say it
-                // was a local cache hit, and we return remote: false here. That's misleading
-                // because it does not mean that there is no remote cache hit,
-                // it _could_ mean that we never checked the remote cache. These
-                // fields are being deprecated for this reason.
                 let (local, remote) = match source {
                     CacheSource::Local => (true, false),
                     CacheSource::Remote => (false, true),
@@ -348,10 +332,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             interactive,
             env_mode,
             with: _,
-            // Not surfaced in the run summary; queryable via `turbo query`.
             experimental_ci: _,
-            // Surfaced through the summary's `command` display string
-            // instead (see the task factory).
             command: _,
             added_args: _,
             cargo_test_binaries,
@@ -372,9 +353,6 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             depends_on.push(format!("^{}", topological_dependency.as_inner()));
         }
 
-        // These _should_ already be sorted when the TaskDefinition struct was
-        // unmarshaled, but we want to ensure they're sorted on the way out
-        // also, just in case something in the middle mutates the items.
         depends_on.sort();
         outputs.sort();
         env.sort();
