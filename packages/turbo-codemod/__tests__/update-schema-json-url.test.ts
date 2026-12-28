@@ -22,12 +22,10 @@ describe("update-schema-url", () => {
   });
 
   it("updates schema URL from v1 to current version", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "v1-schema"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -55,12 +53,10 @@ describe("update-schema-url", () => {
   });
 
   it("does nothing if schema URL is already updated", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "current-schema"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }

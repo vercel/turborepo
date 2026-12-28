@@ -2,7 +2,6 @@ import type { Schema, SchemaV1 } from "@turbo/types";
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../runner";
 
-// transformer details
 const TRANSFORMER = "rename-output-mode";
 const DESCRIPTION =
   'Rename the "outputMode" key to "outputLogs" in `turbo.json`';

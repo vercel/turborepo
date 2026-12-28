@@ -1,7 +1,6 @@
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../runner";
 
-// transformer details
 const TRANSFORMER = "stabilize-ui";
 const DESCRIPTION = 'Rename the "experimentalUI" key to "ui" in `turbo.json`';
 const INTRODUCED_IN = "2.0.0-canary.0";

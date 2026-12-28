@@ -169,10 +169,8 @@ describe("add-package-manager-2", () => {
       options,
       result
     }) => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture });
 
-      // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
         .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
@@ -194,7 +192,6 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      // verify package manager
       const beforePackageJson = JSON.parse(read("package.json"));
       expect(beforePackageJson.packageManager).toEqual(
         existingPackageManagerString
@@ -203,7 +200,6 @@ describe("add-package-manager-2", () => {
         existingDevEnginesPackageManager
       );
 
-      // run the transformer
       const transformerResult = await transformer({
         root,
         options
@@ -236,10 +232,8 @@ describe("add-package-manager-2", () => {
         });
       }
 
-      // result should be correct
       expect(transformerResult.changes).toMatchObject(result.changes);
 
-      // run the transformer again to ensure nothing changes on a second run
       const repeatResult = await transformer({
         root,
         options
@@ -254,16 +248,13 @@ describe("add-package-manager-2", () => {
 
   describe("errors", () => {
     it("unable to determine workspace manager", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const mockGetWorkspaceDetails = jest
         .spyOn(turboWorkspaces, "getWorkspaceDetails")
         .mockRejectedValue(undefined);
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
@@ -271,7 +262,6 @@ describe("add-package-manager-2", () => {
 
       expect(mockGetWorkspaceDetails).toHaveBeenCalledTimes(1);
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         /Unable to determine package manager for .*?/
       );
@@ -280,7 +270,6 @@ describe("add-package-manager-2", () => {
     });
 
     it("unable to determine package manager version", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const mockGetAvailablePackageManagers = jest
@@ -304,9 +293,7 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
@@ -315,7 +302,6 @@ describe("add-package-manager-2", () => {
       expect(mockGetAvailablePackageManagers).toHaveBeenCalledTimes(1);
       expect(mockGetWorkspaceDetails).toHaveBeenCalledTimes(1);
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         /Unable to determine package manager version for .*?/
       );
@@ -325,13 +311,11 @@ describe("add-package-manager-2", () => {
     });
 
     it("unable to write json", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const packageManager = "pnpm";
       const packageManagerVersion = "1.2.3";
 
-      // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
         .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
@@ -359,18 +343,14 @@ describe("add-package-manager-2", () => {
           throw new Error("could not write file");
         });
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
       });
 
-      // package manager should still not exist (we couldn't write it)
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         "Encountered an error while transforming files"
       );

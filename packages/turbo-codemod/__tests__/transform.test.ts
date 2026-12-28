@@ -44,7 +44,6 @@ describe("transform", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -80,12 +79,10 @@ describe("transform", () => {
       expectedPackageJsonWithPackageManager()
     );
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockGetAvailablePackageManagers.mockRestore();
     mockGetWorkspaceDetails.mockRestore();
@@ -99,7 +96,6 @@ describe("transform", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -140,12 +136,10 @@ describe("transform", () => {
       version: "1.0.0"
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).not.toHaveBeenCalled();
     expect(mockGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockGetAvailablePackageManagers.mockRestore();
     mockGetWorkspaceDetails.mockRestore();

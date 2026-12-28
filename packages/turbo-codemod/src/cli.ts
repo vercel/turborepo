@@ -51,7 +51,6 @@ codemodCli
   )
   .version(cliPkg.version, "-v, --version", "output the current version");
 
-// migrate
 codemodCli
   .command("migrate")
   .aliases(["update", "upgrade"])
@@ -79,7 +78,6 @@ codemodCli
   .option("--print", "Print transformed files to your terminal", false)
   .action(migrate);
 
-// transform
 codemodCli
   .command("transform", { isDefault: true })
   .description("Apply a single code transformation to a project")

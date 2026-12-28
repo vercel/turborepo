@@ -8,7 +8,6 @@ import { formatJson } from "../utils/format-json";
 import type { TransformerResults } from "../runner";
 import type { Transformer, TransformerArgs } from "../types";
 
-// transformer details
 const TRANSFORMER = "add-package-manager";
 const DESCRIPTION =
   "Set the `devEngines.packageManager` key in root `package.json` file";

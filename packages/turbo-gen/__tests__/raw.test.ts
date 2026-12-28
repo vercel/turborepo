@@ -7,7 +7,6 @@ import * as workspace from "../src/commands/workspace";
 
 describe("raw", () => {
   const testMatrix = [
-    // run
     {
       command: "run",
       options: { config: "../config.ts", root: "../" },
@@ -39,7 +38,6 @@ describe("raw", () => {
         args: ["cool name", "packages/cool-name"]
       }
     },
-    // workspace
     {
       command: "workspace",
       options: {},
@@ -114,7 +112,6 @@ describe("raw", () => {
         examplePath: "packages/cool-name"
       }
     },
-    // different casing
     {
       command: "workspace",
       options: {
@@ -147,8 +144,6 @@ describe("raw", () => {
       target,
       calledWith
     }: (typeof testMatrix)[number]) => {
-      // mock generation functions, we only care if they are called,
-      // and what they are called with
       const mockWorkspace = jest
         .spyOn(workspace, "workspace")
         .mockResolvedValue(undefined);

@@ -19,12 +19,10 @@ describe("rename-pipeline", () => {
   });
 
   it("migrates turbo.json pipeline - root config only", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "root-only"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -53,12 +51,10 @@ describe("rename-pipeline", () => {
   });
 
   it("migrates turbo.json pipeline - workspace configs", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "workspace-configs"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -303,14 +299,12 @@ describe("rename-pipeline", () => {
   });
 
   it("errors if no turbo.json can be found", () => {
-    // load the fixture for the test
     const { root, readOptional } = useFixture({
       fixture: "no-turbo-json"
     });
 
     expect(readOptional("turbo.json")).toBeUndefined();
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -324,12 +318,10 @@ describe("rename-pipeline", () => {
   });
 
   it("leaves turbo.json untouched when it already has a tasks key", () => {
-    // load the fixture for the test
     const { root, read } = useFixture({
       fixture: "with-tasks"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }

@@ -32,7 +32,6 @@ export interface MetaJson {
 }
 
 export interface TransformResponse {
-  // errors should be thrown as instances of TransformError
   result: "not-applicable" | "success";
   name: string;
   metaJson?: MetaJson;

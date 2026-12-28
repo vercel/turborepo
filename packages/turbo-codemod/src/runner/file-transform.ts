@@ -38,7 +38,6 @@ export class FileTransform {
     this.after = args.after;
     this.error = args.error;
 
-    // load original file for comparison
     if (args.before === undefined) {
       try {
         this.before = readRegularFile(args.filePath).toString("utf8");
@@ -51,7 +50,6 @@ export class FileTransform {
       this.before = args.before;
     }
 
-    // determine diff
     if (args.after) {
       this.changes = diffLines(this.before, args.after);
     } else {

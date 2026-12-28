@@ -6,7 +6,6 @@ import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import { formatJson } from "../utils/format-json";
 
-// transformer details
 const TRANSFORMER = "add-package-names";
 const DESCRIPTION = "Ensure all packages have a name in their package.json";
 const INTRODUCED_IN = "2.0.0-canary.0";
@@ -32,7 +31,6 @@ export function getNewPkgName({
   pkgPath: string;
   pkgName?: string;
 }): string {
-  // find the scope if it exists
   let scope = "";
   let name = pkgName;
   if (pkgName && pkgName.startsWith("@") && pkgName.includes("/")) {
@@ -75,20 +73,17 @@ export async function transformer({
     readPkgJson(project.paths.packageJson)
   ];
 
-  // add all workspace package.json files
   for (const workspace of project.workspaceData.workspaces) {
     const pkgJsonPath = workspace.paths.packageJson;
     packagePaths.push(pkgJsonPath);
     packagePromises.push(readPkgJson(pkgJsonPath));
   }
 
-  // await, and then zip the paths and promise results together
   const packageContent = await Promise.all(packagePromises);
   const packageToContent = Object.fromEntries(
     packagePaths.map((pkgJsonPath, idx) => [pkgJsonPath, packageContent[idx]])
   );
 
-  // Collect existing names and detect duplicates.
   const nameToPackages = new Map<string, Array<string>>();
   for (const [pkgJsonPath, pkgJsonContent] of Object.entries(
     packageToContent
@@ -113,9 +108,6 @@ export async function transformer({
     });
   }
 
-  // Add names only to packages that are missing one. A generated name can
-  // collide with an existing one (or another generated one), so check them all
-  // before writing anything.
   const existingNames = new Set(nameToPackages.keys());
   const newNames: Array<[string, PartialPackageJson, string]> = [];
   const collisions: Array<string> = [];

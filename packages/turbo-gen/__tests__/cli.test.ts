@@ -54,7 +54,6 @@ function createProject(
   }
 }
 
-// TypeScript config (works for .ts and .mts)
 const TS_CONFIG = (name: string) => `
 export default function generator(plop: any): void {
   plop.setGenerator("${name}", {
@@ -102,7 +101,6 @@ export default function generator(plop: any): void {
 }
 `;
 
-// CJS config (works for .js without "type":"module" and .cjs)
 const JS_CJS_CONFIG = (name: string) => `
 module.exports = function generator(plop) {
   plop.setGenerator("${name}", {
@@ -113,7 +111,6 @@ module.exports = function generator(plop) {
 };
 `;
 
-// ESM config (works for .mjs and .js with "type":"module")
 const JS_ESM_CONFIG = (name: string) => `
 export default function generator(plop) {
   plop.setGenerator("${name}", {
@@ -124,7 +121,6 @@ export default function generator(plop) {
 }
 `;
 
-// Config that imports an external npm package from the project's node_modules.
 const TS_CONFIG_WITH_EXTERNAL_IMPORT = (name: string) => `
 import { helper } from "test-external-pkg";
 
@@ -154,10 +150,6 @@ export default function generator(plop: any): void {
 }
 `;
 
-// Config that imports BOTH an external npm package AND @inquirer/prompts
-// (which is NOT installed in the user's project). This is the realistic case:
-// a user installs a helper like slugify and also uses @inquirer/prompts
-// features in the same config file.
 const TS_CONFIG_WITH_EXTERNAL_AND_CLI_MODULE = (name: string) => `
 import { helper } from "test-external-pkg";
 import { Separator } from "@inquirer/prompts";
@@ -195,10 +187,6 @@ export const subGenerator = {
 };
 `;
 
-/**
- * Creates a fake npm package in the project's node_modules so that
- * config files can import it without running a real package manager.
- */
 function createFakePackage(
   projectRoot: string,
   packageName: string,
@@ -213,9 +201,6 @@ function createFakePackage(
   fs.writeFileSync(path.join(pkgDir, "index.js"), code);
 }
 
-// Skip the entire suite if the CLI hasn't been built.
-// Unit tests (raw.test.ts) always run; these are integration tests
-// that require `pnpm --filter @turbo/gen run build` first.
 const describeIfBuilt = cliExists ? describe : describe.skip;
 
 describeIfBuilt("@turbo/gen CLI", () => {
@@ -336,8 +321,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
     );
   });
 
-  // ESM/CJS config loading matrix — covers every realistic combination of
-  // project "type" field, config file extension, and module syntax.
   describe.each([
     {
       label: 'CJS project + .ts config ("type":"commonjs")',
@@ -388,7 +371,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
       configContent: JS_CJS_CONFIG,
       generatorPkgType: undefined
     },
-    // .mjs configs (ESM syntax)
     {
       label: 'ESM project + .mjs config ("type":"module")',
       type: "module" as const,
@@ -403,7 +385,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
       configContent: JS_ESM_CONFIG,
       generatorPkgType: undefined
     },
-    // .mts configs (TypeScript + ESM syntax)
     {
       label: 'CJS project + .mts config ("type":"commonjs")',
       type: "commonjs" as const,
@@ -418,7 +399,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
       configContent: TS_CONFIG,
       generatorPkgType: undefined
     },
-    // .js with ESM syntax in "type":"module" project
     {
       label:
         'ESM project + .js ESM config ("type":"module", no gen dir override)',
@@ -532,7 +512,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
         configContent: TS_CONFIG_WITH_CLI_MODULE_IMPORT(genName),
         generatorPkgType: "commonjs"
       });
-      // Intentionally NO node_modules/@inquirer/prompts on disk
     });
 
     it("resolves @inquirer/prompts from @turbo/gen dependencies", () => {
@@ -560,9 +539,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
     });
   });
 
-  // Combined test: external npm package + CLI-provided module in the same config.
-  // This is the most realistic scenario — a user has a helper dep installed AND
-  // uses @inquirer/prompts features, all in one config file.
   describe("config importing external package AND @inquirer/prompts together", () => {
     let projectDir: string;
     const genName = "combined-import-test";
@@ -581,7 +557,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
         "test-external-pkg",
         'module.exports.helper = function(name) { return name + " via external"; };'
       );
-      // Intentionally NO @inquirer/prompts in this project's node_modules
     });
 
     it("resolves both the npm package and @inquirer/prompts", () => {
@@ -744,8 +719,6 @@ describeIfBuilt("@turbo/gen CLI", () => {
         );
       } catch (e: any) {
         const output = (e.stdout ?? "") + (e.stderr ?? "");
-        // It may fail asking for interactive input. That's fine.
-        // It must NOT fail with ESM/CJS errors.
         expect(output).not.toMatch(/Cannot find module/);
         expect(output).not.toMatch(/ERR_REQUIRE_ESM/);
         expect(output).not.toMatch(/ERR_MODULE_NOT_FOUND/);

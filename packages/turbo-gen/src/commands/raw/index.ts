@@ -13,7 +13,6 @@ type WorkspaceRawArgs = Omit<
   TurboGeneratorCLIOptions,
   "empty" | "showAllDependencies"
 > & {
-  // these have to be made optional
   empty?: boolean;
   showAllDependencies?: boolean;
 };
@@ -23,7 +22,6 @@ interface ParsedArguments<T> {
   repoDescription?: RepoDescription;
 }
 
-// 🐪
 function parseToCamel<T>(str: string): ParsedArguments<T> {
   try {
     const parsed: unknown = JSON.parse(str);
@@ -53,32 +51,23 @@ function parseToCamel<T>(str: string): ParsedArguments<T> {
   }
 }
 
-/**
- * Given a command and a JSON string of options, attempt to deserialize the JSON and run the command
- *
- * Used by the turbo Rust cli to handoff commands to the \@turbo/gen binary
- */
 export async function raw(command: string, options: { json: string }) {
   if (command === "workspace") {
     const { args: parsedArgs, repoDescription } =
       parseToCamel<WorkspaceRawArgs>(options.json);
     parsedArgs.showAllDependencies = parsedArgs.showAllDependencies ?? false;
 
-    // massage copy and empty
     let copy: string | boolean = false;
     let empty: boolean = parsedArgs.empty || true;
 
-    // arg was passed with no value or as bool (explicitly)
     if (parsedArgs.copy === "" || parsedArgs.copy === true) {
       copy = true;
       empty = false;
-      // arg was passed with a value
     } else if (parsedArgs.copy && parsedArgs.copy.length > 0) {
       copy = parsedArgs.copy;
       empty = false;
     }
 
-    // update options values
     parsedArgs.copy = copy;
     parsedArgs.empty = empty;
 

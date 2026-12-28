@@ -194,14 +194,11 @@ function injectTurborepoData({
 // from the user's project, we resolve them from @turbo/gen's own node_modules.
 const CLI_PROVIDED_MODULES = ["@inquirer/prompts"];
 
-// Resolve the directory containing @turbo/gen's own node_modules so we can
-// use it as a fallback resolution path for CLI-provided modules.
 function getOwnNodeModulesDirs(): Array<string> {
   const dirs: Array<string> = [];
   try {
     const ownRequire = createRequire(__filename);
     const ownPkgPath = ownRequire.resolve("@inquirer/prompts");
-    // Walk up from the resolved path to find the node_modules directory
     let dir = path.dirname(ownPkgPath);
     while (dir !== path.dirname(dir)) {
       if (path.basename(dir) === "node_modules") {
@@ -236,9 +233,6 @@ async function bundleConfigForLoading(configPath: string): Promise<string> {
       bundle: true,
       format: "cjs",
       platform: "node",
-      // Fallback resolution: if a bare specifier isn't found in the user's
-      // project, check @turbo/gen's own node_modules (for @inquirer/prompts
-      // and other CLI-provided modules).
       nodePaths: ownNodeModules,
       plugins: [cliProvidedModulesPlugin(configPath)],
       logLevel: "silent",
@@ -263,10 +257,6 @@ async function bundleConfigForLoading(configPath: string): Promise<string> {
   }
 }
 
-// esbuild plugin: for CLI-provided modules that can't be resolved from the
-// user's project, try resolving from @turbo/gen's own dependency tree.
-// This maintains backward compat for configs that import @inquirer/prompts
-// without installing it themselves.
 function cliProvidedModulesPlugin(configPath: string) {
   return {
     name: "turbo-gen-cli-provided",
@@ -284,7 +274,6 @@ function cliProvidedModulesPlugin(configPath: string) {
       ) => void;
     }) {
       build.onResolve({ filter: /^[^./]/ }, (args) => {
-        // Extract the package name from the specifier
         let packageName: string;
         if (args.path.startsWith("@")) {
           const parts = args.path.split("/");
@@ -297,17 +286,13 @@ function cliProvidedModulesPlugin(configPath: string) {
           return undefined;
         }
 
-        // Only intervene if esbuild's native resolution would fail.
-        // Try to resolve from the user's project first.
         try {
           const userRequire = createRequire(
             args.resolveDir ? path.join(args.resolveDir, "_") : configPath
           );
           userRequire.resolve(args.path);
-          // Found in user's project — let esbuild handle it normally.
           return undefined;
         } catch {
-          // Not in user's project. Resolve from @turbo/gen's deps.
           try {
             const ownRequire = createRequire(__filename);
             const resolved = ownRequire.resolve(args.path);

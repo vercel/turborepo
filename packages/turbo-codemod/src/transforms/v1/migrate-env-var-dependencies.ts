@@ -1,7 +1,6 @@
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../../runner";
 
-// transformer details
 const TRANSFORMER = "migrate-env-var-dependencies";
 const DESCRIPTION =
   'Migrate environment variable dependencies from "dependsOn" to "env" in `turbo.json`';

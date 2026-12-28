@@ -125,12 +125,9 @@ describe("copy generator — dependency merging", () => {
     expect(mockedWriteJSON).toHaveBeenCalledTimes(1);
     const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
 
-    // Source deps preserved
     expect(written.dependencies?.react).toBe("^18.0.0");
     expect(written.dependencies?.["shared-lib"]).toBe("^1.0.0");
-    // User dep added
     expect(written.dependencies?.["@repo/utils"]).toBe("workspace:*");
-    // Source devDeps preserved (empty user devDeps shouldn't wipe them)
     expect(written.devDependencies?.typescript).toBe("^5.0.0");
   });
 
@@ -175,9 +172,7 @@ describe("copy generator — dependency merging", () => {
 
     const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
 
-    // User selection overrides source version
     expect(written.dependencies?.["shared-lib"]).toBe("workspace:*");
-    // Non-overlapping source dep preserved
     expect(written.dependencies?.lodash).toBe("^4.0.0");
   });
 
@@ -185,7 +180,6 @@ describe("copy generator — dependency merging", () => {
     const sourcePackageJson: PackageJson = {
       name: "source-pkg",
       version: "1.0.0"
-      // no dependencies field at all
     };
 
     const userDeps: DependencyGroups = {
@@ -331,7 +325,6 @@ describe("empty generator — dependency merging", () => {
 
     expect(mockedWriteFileSync).toHaveBeenCalled();
 
-    // Find the package.json write (first writeFileSync call is package.json)
     const packageJsonCall = (
       mockedWriteFileSync.mock.calls as [string, string][]
     ).find(([filePath]) => filePath.endsWith("package.json"));

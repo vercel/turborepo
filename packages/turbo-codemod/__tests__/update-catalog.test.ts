@@ -142,7 +142,6 @@ describe("updateCatalogVersion", () => {
     const { root } = useFixture({ fixture: "pnpm-catalog-default" });
     const catalogFile = path.join(root, "pnpm-workspace.yaml");
 
-    // Rewrite fixture with tilde prefix
     const content = fs.readFileSync(catalogFile, "utf8");
     fs.writeFileSync(catalogFile, content.replace("^2.0.0", "~2.0.0"));
 
@@ -162,7 +161,6 @@ describe("updateCatalogVersion", () => {
     const { root } = useFixture({ fixture: "pnpm-catalog-default" });
     const catalogFile = path.join(root, "pnpm-workspace.yaml");
 
-    // Rewrite fixture with no prefix
     const content = fs.readFileSync(catalogFile, "utf8");
     fs.writeFileSync(catalogFile, content.replace("^2.0.0", "2.0.0"));
 
@@ -208,7 +206,6 @@ describe("updateCatalogVersion", () => {
     updateCatalogVersion({ catalogInfo, version: "2.9.0" });
 
     const content = fs.readFileSync(catalogFile, "utf8");
-    // packages section should still be intact
     expect(content).toContain('- "apps/*"');
     expect(content).toContain('- "packages/*"');
   });

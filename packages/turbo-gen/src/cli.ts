@@ -13,7 +13,6 @@ import { GeneratorError } from "./utils/error";
 
 const notifyUpdate = createNotifyUpdate({ packageInfo: cliPkg });
 
-// Support http proxy vars
 const agent = new ProxyAgent();
 http.globalAgent = agent;
 https.globalAgent = agent;
@@ -120,7 +119,6 @@ turboGenCli
   .parseAsync()
   .then(() => notifyUpdate())
   .catch(async (error) => {
-    // User pressed Ctrl+C — exit silently.
     if (error?.name === "ExitPromptError") {
       process.exit(0);
     }
