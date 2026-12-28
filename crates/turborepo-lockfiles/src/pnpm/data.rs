@@ -6,7 +6,11 @@ use std::{
 
 use rustc_hash::FxHashMap;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    ser::SerializeMap,
+};
 use turbopath::RelativeUnixPathBuf;
 
 use super::{Error, LockfileVersion, SupportedLockfileVersion, dep_path::DepPath};
@@ -104,8 +108,7 @@ struct DepIndexEntry {
     version: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum PatchFile {
     PathAndHash {
         // This should be a RelativeUnixPathBuf, but since that might cause unnecessary
@@ -131,14 +134,10 @@ impl PatchFile {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct ProjectSnapshot {
-    #[serde(flatten)]
     dependencies: DependencyInfo,
-    #[serde(skip_serializing_if = "Option::is_none")]
     dependencies_meta: Option<Map<String, DependenciesMeta>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     publish_directory: Option<String>,
 }
 
@@ -165,27 +164,17 @@ impl ProjectSnapshot {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(rename_all = "camelCase", untagged)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum DependencyInfo {
-    #[serde(rename_all = "camelCase")]
     PreV6 {
-        #[serde(skip_serializing_if = "Option::is_none")]
         specifiers: Option<Map<String, String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         dependencies: Option<Map<String, String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         optional_dependencies: Option<Map<String, String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         dev_dependencies: Option<Map<String, String>>,
     },
-    #[serde(rename_all = "camelCase")]
     V6 {
-        #[serde(skip_serializing_if = "Option::is_none")]
         dependencies: Option<Map<String, Dependency>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         optional_dependencies: Option<Map<String, Dependency>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         dev_dependencies: Option<Map<String, Dependency>>,
     },
 }
@@ -199,8 +188,7 @@ pub(crate) struct Dependency {
 /// One entry of a root-level dependency section in a single-project
 /// lockfile. Lockfile 5.x stores the resolved version as a string, lockfile
 /// 6.0 stores `{specifier, version}`.
-#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 enum RootDependency {
     Version(String),
     Full(Dependency),
@@ -232,27 +220,20 @@ fn root_section<T>(
         .transpose()
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct PackageSnapshot {
     resolution: PackageResolution,
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
 
     // In lockfile v7, this portion of package is stored in the top level
     // `snapshots` map as opposed to being stored inline.
-    #[serde(flatten)]
     snapshot: PackageSnapshotV7,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
     patched: Option<bool>,
 
-    #[serde(flatten)]
     other: Map<String, serde_yaml_ng::Value>,
 }
 
@@ -283,27 +264,21 @@ pub(crate) struct DependenciesMeta {
     patch: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct PackageResolution {
     // Type field, cannot use serde(tag) due to tarball having an empty type field
     // tarball -> none
     // directory -> 'directory'
     // git repository -> 'git'
     // runtime (pnpm devEngines download) -> 'variations'
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     type_field: Option<String>,
     // Tarball fields
-    #[serde(skip_serializing_if = "Option::is_none")]
     integrity: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     tarball: Option<String>,
     // Directory fields
-    #[serde(skip_serializing_if = "Option::is_none")]
     directory: Option<String>,
     // Git repository fields
-    #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
     // Catch-all for resolution shapes we don't model with dedicated fields.
     // The `runtime:` protocol (pnpm `devEngines.runtime` with
@@ -311,28 +286,1052 @@ pub(crate) struct PackageResolution {
     // `variants` list nests full per-platform binary resolutions. Without an
     // opaque passthrough here those fields would be silently dropped when the
     // pruned lockfile is re-serialized.
-    #[serde(flatten)]
     other: Map<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Eq, Clone)]
 struct LockfileSettings {
     auto_install_peers: Option<bool>,
     exclude_links_from_lockfile: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     inject_workspace_packages: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     dedupe_peers: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     peers_suffix_max_length: Option<u32>,
     // Catch-all for settings we don't model with dedicated fields. pnpm
     // compares every key in this block against the active config, so with
     // `lockfile.includeResolutionSettings` (autoDedupe, dedupePeerDependents,
     // ...) dropping any of them makes `pnpm install --frozen-lockfile` on the
     // pruned output fail with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
-    #[serde(flatten)]
     other: Map<String, serde_yaml_ng::Value>,
+}
+
+impl Serialize for PatchFile {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::PathAndHash { path, hash } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("path", path)?;
+                map.serialize_entry("hash", hash)?;
+                map.end()
+            }
+            Self::Hash(hash) => serializer.serialize_str(hash),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PatchFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PatchFileVisitor;
+
+        impl<'de> Visitor<'de> for PatchFileVisitor {
+            type Value = PatchFile;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or a map with path and hash")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(PatchFile::Hash(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(PatchFile::Hash(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut path = None;
+                let mut hash = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "path" => {
+                            if path.is_some() {
+                                return Err(de::Error::duplicate_field("path"));
+                            }
+                            path = Some(map.next_value::<String>()?);
+                        }
+                        "hash" => {
+                            if hash.is_some() {
+                                return Err(de::Error::duplicate_field("hash"));
+                            }
+                            hash = Some(map.next_value::<String>()?);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PatchFile::PathAndHash {
+                    path: path.ok_or_else(|| de::Error::missing_field("path"))?,
+                    hash: hash.ok_or_else(|| de::Error::missing_field("hash"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(PatchFileVisitor)
+    }
+}
+
+impl Serialize for ProjectSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut len =
+            self.dependencies_meta.is_some() as usize + self.publish_directory.is_some() as usize;
+        match &self.dependencies {
+            DependencyInfo::PreV6 {
+                specifiers,
+                dependencies,
+                optional_dependencies,
+                dev_dependencies,
+            } => {
+                len += specifiers.is_some() as usize
+                    + dependencies.is_some() as usize
+                    + optional_dependencies.is_some() as usize
+                    + dev_dependencies.is_some() as usize;
+                let mut map = serializer.serialize_map(Some(len))?;
+                if let Some(value) = specifiers {
+                    map.serialize_entry("specifiers", value)?;
+                }
+                if let Some(value) = dependencies {
+                    map.serialize_entry("dependencies", value)?;
+                }
+                if let Some(value) = optional_dependencies {
+                    map.serialize_entry("optionalDependencies", value)?;
+                }
+                if let Some(value) = dev_dependencies {
+                    map.serialize_entry("devDependencies", value)?;
+                }
+                self.serialize_project_tail(&mut map)?;
+                map.end()
+            }
+            DependencyInfo::V6 {
+                dependencies,
+                optional_dependencies,
+                dev_dependencies,
+            } => {
+                len += dependencies.is_some() as usize
+                    + optional_dependencies.is_some() as usize
+                    + dev_dependencies.is_some() as usize;
+                let mut map = serializer.serialize_map(Some(len))?;
+                if let Some(value) = dependencies {
+                    map.serialize_entry("dependencies", value)?;
+                }
+                if let Some(value) = optional_dependencies {
+                    map.serialize_entry("optionalDependencies", value)?;
+                }
+                if let Some(value) = dev_dependencies {
+                    map.serialize_entry("devDependencies", value)?;
+                }
+                self.serialize_project_tail(&mut map)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl ProjectSnapshot {
+    fn serialize_project_tail<S: SerializeMap>(&self, map: &mut S) -> Result<(), S::Error> {
+        if let Some(value) = &self.dependencies_meta {
+            map.serialize_entry("dependenciesMeta", value)?;
+        }
+        if let Some(value) = &self.publish_directory {
+            map.serialize_entry("publishDirectory", value)?;
+        }
+        Ok(())
+    }
+}
+
+struct MaybeString(Option<String>);
+
+impl<'de> Deserialize<'de> for MaybeString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MaybeStringVisitor;
+
+        impl<'de> Visitor<'de> for MaybeStringVisitor {
+            type Value = MaybeString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any value")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(MaybeString(Some(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(MaybeString(Some(value)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeString(None))
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                MaybeString::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeString(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(MaybeString(None))
+            }
+        }
+
+        deserializer.deserialize_any(MaybeStringVisitor)
+    }
+}
+
+enum ParsedStringMap {
+    Valid(Map<String, String>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for ParsedStringMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ParsedStringMapVisitor;
+
+        impl<'de> Visitor<'de> for ParsedStringMapVisitor {
+            type Value = ParsedStringMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of strings")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut result = Map::new();
+                let mut invalid = false;
+                while let Some(key) = map.next_key::<MaybeString>()? {
+                    let value = map.next_value::<MaybeString>()?;
+                    match (key.0, value.0) {
+                        (Some(key), Some(value)) => {
+                            result.insert(key, value);
+                        }
+                        _ => invalid = true,
+                    }
+                }
+                Ok(if invalid {
+                    ParsedStringMap::Invalid
+                } else {
+                    ParsedStringMap::Valid(result)
+                })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedStringMap::Invalid)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                ParsedStringMap::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(ParsedStringMapVisitor)
+    }
+}
+
+enum ParsedDepValue {
+    String(String),
+    Dependency(Dependency),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for ParsedDepValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ParsedDepValueVisitor;
+
+        impl<'de> Visitor<'de> for ParsedDepValueVisitor {
+            type Value = ParsedDepValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or dependency map")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::String(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut specifier = None;
+                let mut version = None;
+                let mut invalid = false;
+                while let Some(key) = map.next_key::<MaybeString>()? {
+                    match key.0.as_deref() {
+                        Some("specifier") => {
+                            let value = map.next_value::<MaybeString>()?;
+                            if specifier.is_some() {
+                                invalid = true;
+                            } else if let Some(value) = value.0 {
+                                specifier = Some(value);
+                            } else {
+                                invalid = true;
+                            }
+                        }
+                        Some("version") => {
+                            let value = map.next_value::<MaybeString>()?;
+                            if version.is_some() {
+                                invalid = true;
+                            } else if let Some(value) = value.0 {
+                                version = Some(value);
+                            } else {
+                                invalid = true;
+                            }
+                        }
+                        _ => {
+                            if key.0.is_none() {
+                                invalid = true;
+                            }
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                match (invalid, specifier, version) {
+                    (false, Some(specifier), Some(version)) => {
+                        Ok(ParsedDepValue::Dependency(Dependency {
+                            specifier,
+                            version,
+                        }))
+                    }
+                    _ => Ok(ParsedDepValue::Invalid),
+                }
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDepValue::Invalid)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                ParsedDepValue::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(ParsedDepValueVisitor)
+    }
+}
+
+enum ParsedDepSection {
+    Empty,
+    Strings(Map<String, String>),
+    Structured(Map<String, Dependency>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for ParsedDepSection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ParsedDepSectionVisitor;
+
+        impl<'de> Visitor<'de> for ParsedDepSectionVisitor {
+            type Value = ParsedDepSection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a dependency map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut strings = Map::new();
+                let mut structured = Map::new();
+                let mut saw_strings = false;
+                let mut saw_structured = false;
+                let mut invalid = false;
+                while let Some(key) = map.next_key::<MaybeString>()? {
+                    let value = map.next_value::<ParsedDepValue>()?;
+                    let Some(key) = key.0 else {
+                        invalid = true;
+                        continue;
+                    };
+                    match value {
+                        ParsedDepValue::String(value) => {
+                            saw_strings = true;
+                            strings.insert(key, value);
+                        }
+                        ParsedDepValue::Dependency(value) => {
+                            saw_structured = true;
+                            structured.insert(key, value);
+                        }
+                        ParsedDepValue::Invalid => invalid = true,
+                    }
+                }
+                Ok(if invalid || (saw_strings && saw_structured) {
+                    ParsedDepSection::Invalid
+                } else if saw_structured {
+                    ParsedDepSection::Structured(structured)
+                } else if saw_strings {
+                    ParsedDepSection::Strings(strings)
+                } else {
+                    ParsedDepSection::Empty
+                })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDepSection::Invalid)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                ParsedDepSection::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(ParsedDepSectionVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProjectSnapshotVisitor;
+
+        impl<'de> Visitor<'de> for ProjectSnapshotVisitor {
+            type Value = ProjectSnapshot;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct ProjectSnapshot")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut specifiers = None;
+                let mut seen_specifiers = false;
+                let mut dependencies = None;
+                let mut seen_dependencies = false;
+                let mut optional_dependencies = None;
+                let mut seen_optional_dependencies = false;
+                let mut dev_dependencies = None;
+                let mut seen_dev_dependencies = false;
+                let mut dependencies_meta = None;
+                let mut seen_dependencies_meta = false;
+                let mut publish_directory = None;
+                let mut seen_publish_directory = false;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "specifiers" => {
+                            if seen_specifiers {
+                                return Err(de::Error::duplicate_field("specifiers"));
+                            }
+                            seen_specifiers = true;
+                            specifiers = map.next_value::<Option<ParsedStringMap>>()?;
+                        }
+                        "dependencies" => {
+                            if seen_dependencies {
+                                return Err(de::Error::duplicate_field("dependencies"));
+                            }
+                            seen_dependencies = true;
+                            dependencies = map.next_value::<Option<ParsedDepSection>>()?;
+                        }
+                        "optionalDependencies" => {
+                            if seen_optional_dependencies {
+                                return Err(de::Error::duplicate_field("optionalDependencies"));
+                            }
+                            seen_optional_dependencies = true;
+                            optional_dependencies = map.next_value::<Option<ParsedDepSection>>()?;
+                        }
+                        "devDependencies" => {
+                            if seen_dev_dependencies {
+                                return Err(de::Error::duplicate_field("devDependencies"));
+                            }
+                            seen_dev_dependencies = true;
+                            dev_dependencies = map.next_value::<Option<ParsedDepSection>>()?;
+                        }
+                        "dependenciesMeta" => {
+                            if seen_dependencies_meta {
+                                return Err(de::Error::duplicate_field("dependenciesMeta"));
+                            }
+                            seen_dependencies_meta = true;
+                            dependencies_meta =
+                                map.next_value::<Option<Map<String, DependenciesMeta>>>()?;
+                        }
+                        "publishDirectory" => {
+                            if seen_publish_directory {
+                                return Err(de::Error::duplicate_field("publishDirectory"));
+                            }
+                            seen_publish_directory = true;
+                            publish_directory = map.next_value::<Option<String>>()?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let specifiers_valid = !matches!(specifiers, Some(ParsedStringMap::Invalid));
+                let sections_ok = |allow_strings: bool| {
+                    [&dependencies, &optional_dependencies, &dev_dependencies]
+                        .into_iter()
+                        .all(|section| match section {
+                            None => true,
+                            Some(ParsedDepSection::Empty) => true,
+                            Some(ParsedDepSection::Strings(_)) => allow_strings,
+                            Some(ParsedDepSection::Structured(_)) => !allow_strings,
+                            Some(ParsedDepSection::Invalid) => false,
+                        })
+                };
+                let pre_v6_ok = specifiers_valid && sections_ok(true);
+                let v6_ok = sections_ok(false);
+
+                let dependencies = if pre_v6_ok {
+                    let to_strings = |section| match section {
+                        None => None,
+                        Some(ParsedDepSection::Empty) => Some(Map::new()),
+                        Some(ParsedDepSection::Strings(map)) => Some(map),
+                        _ => None,
+                    };
+                    let specifiers = match specifiers {
+                        Some(ParsedStringMap::Valid(map)) => Some(map),
+                        _ => None,
+                    };
+                    DependencyInfo::PreV6 {
+                        specifiers,
+                        dependencies: to_strings(dependencies),
+                        optional_dependencies: to_strings(optional_dependencies),
+                        dev_dependencies: to_strings(dev_dependencies),
+                    }
+                } else if v6_ok {
+                    let to_structured = |section| match section {
+                        None => None,
+                        Some(ParsedDepSection::Empty) => Some(Map::new()),
+                        Some(ParsedDepSection::Structured(map)) => Some(map),
+                        _ => None,
+                    };
+                    DependencyInfo::V6 {
+                        dependencies: to_structured(dependencies),
+                        optional_dependencies: to_structured(optional_dependencies),
+                        dev_dependencies: to_structured(dev_dependencies),
+                    }
+                } else {
+                    return Err(de::Error::custom(
+                        "data did not match any variant of untagged enum DependencyInfo",
+                    ));
+                };
+
+                Ok(ProjectSnapshot {
+                    dependencies,
+                    dependencies_meta,
+                    publish_directory,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ProjectSnapshotVisitor)
+    }
+}
+
+impl Serialize for PackageSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = 1
+            + self.id.is_some() as usize
+            + self.name.is_some() as usize
+            + self.version.is_some() as usize
+            + self.snapshot.optional as usize
+            + self.snapshot.dependencies.is_some() as usize
+            + self.snapshot.optional_dependencies.is_some() as usize
+            + self.snapshot.transitive_peer_dependencies.is_some() as usize
+            + self.patched.is_some() as usize
+            + self.other.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("resolution", &self.resolution)?;
+        if let Some(value) = &self.id {
+            map.serialize_entry("id", value)?;
+        }
+        if let Some(value) = &self.name {
+            map.serialize_entry("name", value)?;
+        }
+        if let Some(value) = &self.version {
+            map.serialize_entry("version", value)?;
+        }
+        if self.snapshot.optional {
+            map.serialize_entry("optional", &true)?;
+        }
+        if let Some(value) = &self.snapshot.dependencies {
+            map.serialize_entry("dependencies", value)?;
+        }
+        if let Some(value) = &self.snapshot.optional_dependencies {
+            map.serialize_entry("optionalDependencies", value)?;
+        }
+        if let Some(value) = &self.snapshot.transitive_peer_dependencies {
+            map.serialize_entry("transitivePeerDependencies", value)?;
+        }
+        if let Some(value) = &self.patched {
+            map.serialize_entry("patched", value)?;
+        }
+        for (key, value) in &self.other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PackageSnapshotVisitor;
+
+        impl<'de> Visitor<'de> for PackageSnapshotVisitor {
+            type Value = PackageSnapshot;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct PackageSnapshot")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut resolution = None;
+                let mut id = None;
+                let mut name = None;
+                let mut version = None;
+                let mut optional = None;
+                let mut dependencies = None;
+                let mut optional_dependencies = None;
+                let mut transitive_peer_dependencies = None;
+                let mut patched = None;
+                let mut other = Map::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "resolution" => {
+                            if resolution.is_some() {
+                                return Err(de::Error::duplicate_field("resolution"));
+                            }
+                            resolution = Some(map.next_value::<PackageResolution>()?);
+                        }
+                        "id" => {
+                            if id.is_some() {
+                                return Err(de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "name" => {
+                            if name.is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "optional" => {
+                            if optional.is_some() {
+                                return Err(de::Error::duplicate_field("optional"));
+                            }
+                            optional = Some(map.next_value::<bool>()?);
+                        }
+                        "dependencies" => {
+                            if dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("dependencies"));
+                            }
+                            dependencies = Some(map.next_value::<Option<Map<String, String>>>()?);
+                        }
+                        "optionalDependencies" => {
+                            if optional_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("optionalDependencies"));
+                            }
+                            optional_dependencies =
+                                Some(map.next_value::<Option<Map<String, String>>>()?);
+                        }
+                        "transitivePeerDependencies" => {
+                            if transitive_peer_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "transitivePeerDependencies",
+                                ));
+                            }
+                            transitive_peer_dependencies =
+                                Some(map.next_value::<Option<Vec<String>>>()?);
+                        }
+                        "patched" => {
+                            if patched.is_some() {
+                                return Err(de::Error::duplicate_field("patched"));
+                            }
+                            patched = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        _ => {
+                            other.insert(key, map.next_value::<serde_yaml_ng::Value>()?);
+                        }
+                    }
+                }
+
+                Ok(PackageSnapshot {
+                    resolution: resolution.ok_or_else(|| de::Error::missing_field("resolution"))?,
+                    id: id.unwrap_or(None),
+                    name: name.unwrap_or(None),
+                    version: version.unwrap_or(None),
+                    snapshot: PackageSnapshotV7 {
+                        optional: optional.unwrap_or(false),
+                        dependencies: dependencies.unwrap_or(None),
+                        optional_dependencies: optional_dependencies.unwrap_or(None),
+                        transitive_peer_dependencies: transitive_peer_dependencies.unwrap_or(None),
+                    },
+                    patched: patched.unwrap_or(None),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PackageSnapshotVisitor)
+    }
+}
+
+impl Serialize for PackageResolution {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = self.type_field.is_some() as usize
+            + self.integrity.is_some() as usize
+            + self.tarball.is_some() as usize
+            + self.directory.is_some() as usize
+            + self.repo.is_some() as usize
+            + self.commit.is_some() as usize
+            + self.other.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(value) = &self.type_field {
+            map.serialize_entry("type", value)?;
+        }
+        if let Some(value) = &self.integrity {
+            map.serialize_entry("integrity", value)?;
+        }
+        if let Some(value) = &self.tarball {
+            map.serialize_entry("tarball", value)?;
+        }
+        if let Some(value) = &self.directory {
+            map.serialize_entry("directory", value)?;
+        }
+        if let Some(value) = &self.repo {
+            map.serialize_entry("repo", value)?;
+        }
+        if let Some(value) = &self.commit {
+            map.serialize_entry("commit", value)?;
+        }
+        for (key, value) in &self.other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageResolution {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PackageResolutionVisitor;
+
+        impl<'de> Visitor<'de> for PackageResolutionVisitor {
+            type Value = PackageResolution;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct PackageResolution")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut type_field = None;
+                let mut integrity = None;
+                let mut tarball = None;
+                let mut directory = None;
+                let mut repo = None;
+                let mut commit = None;
+                let mut other = Map::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => {
+                            if type_field.is_some() {
+                                return Err(de::Error::duplicate_field("type"));
+                            }
+                            type_field = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "integrity" => {
+                            if integrity.is_some() {
+                                return Err(de::Error::duplicate_field("integrity"));
+                            }
+                            integrity = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "tarball" => {
+                            if tarball.is_some() {
+                                return Err(de::Error::duplicate_field("tarball"));
+                            }
+                            tarball = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "directory" => {
+                            if directory.is_some() {
+                                return Err(de::Error::duplicate_field("directory"));
+                            }
+                            directory = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "repo" => {
+                            if repo.is_some() {
+                                return Err(de::Error::duplicate_field("repo"));
+                            }
+                            repo = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "commit" => {
+                            if commit.is_some() {
+                                return Err(de::Error::duplicate_field("commit"));
+                            }
+                            commit = Some(map.next_value::<Option<String>>()?);
+                        }
+                        _ => {
+                            other.insert(key, map.next_value::<serde_yaml_ng::Value>()?);
+                        }
+                    }
+                }
+
+                Ok(PackageResolution {
+                    type_field: type_field.unwrap_or(None),
+                    integrity: integrity.unwrap_or(None),
+                    tarball: tarball.unwrap_or(None),
+                    directory: directory.unwrap_or(None),
+                    repo: repo.unwrap_or(None),
+                    commit: commit.unwrap_or(None),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PackageResolutionVisitor)
+    }
+}
+
+impl Serialize for LockfileSettings {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = 2
+            + self.inject_workspace_packages.is_some() as usize
+            + self.dedupe_peers.is_some() as usize
+            + self.peers_suffix_max_length.is_some() as usize
+            + self.other.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("autoInstallPeers", &self.auto_install_peers)?;
+        map.serialize_entry(
+            "excludeLinksFromLockfile",
+            &self.exclude_links_from_lockfile,
+        )?;
+        if let Some(value) = &self.inject_workspace_packages {
+            map.serialize_entry("injectWorkspacePackages", value)?;
+        }
+        if let Some(value) = &self.dedupe_peers {
+            map.serialize_entry("dedupePeers", value)?;
+        }
+        if let Some(value) = &self.peers_suffix_max_length {
+            map.serialize_entry("peersSuffixMaxLength", value)?;
+        }
+        for (key, value) in &self.other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LockfileSettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LockfileSettingsVisitor;
+
+        impl<'de> Visitor<'de> for LockfileSettingsVisitor {
+            type Value = LockfileSettings;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct LockfileSettings")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut auto_install_peers = None;
+                let mut exclude_links_from_lockfile = None;
+                let mut inject_workspace_packages = None;
+                let mut dedupe_peers = None;
+                let mut peers_suffix_max_length = None;
+                let mut other = Map::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "autoInstallPeers" => {
+                            if auto_install_peers.is_some() {
+                                return Err(de::Error::duplicate_field("autoInstallPeers"));
+                            }
+                            auto_install_peers = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        "excludeLinksFromLockfile" => {
+                            if exclude_links_from_lockfile.is_some() {
+                                return Err(de::Error::duplicate_field("excludeLinksFromLockfile"));
+                            }
+                            exclude_links_from_lockfile = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        "injectWorkspacePackages" => {
+                            if inject_workspace_packages.is_some() {
+                                return Err(de::Error::duplicate_field("injectWorkspacePackages"));
+                            }
+                            inject_workspace_packages = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        "dedupePeers" => {
+                            if dedupe_peers.is_some() {
+                                return Err(de::Error::duplicate_field("dedupePeers"));
+                            }
+                            dedupe_peers = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        "peersSuffixMaxLength" => {
+                            if peers_suffix_max_length.is_some() {
+                                return Err(de::Error::duplicate_field("peersSuffixMaxLength"));
+                            }
+                            peers_suffix_max_length = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        _ => {
+                            other.insert(key, map.next_value::<serde_yaml_ng::Value>()?);
+                        }
+                    }
+                }
+
+                Ok(LockfileSettings {
+                    auto_install_peers: auto_install_peers.unwrap_or(None),
+                    exclude_links_from_lockfile: exclude_links_from_lockfile.unwrap_or(None),
+                    inject_workspace_packages: inject_workspace_packages.unwrap_or(None),
+                    dedupe_peers: dedupe_peers.unwrap_or(None),
+                    peers_suffix_max_length: peers_suffix_max_length.unwrap_or(None),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(LockfileSettingsVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RootDependency {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RootDependencyVisitor;
+
+        impl<'de> Visitor<'de> for RootDependencyVisitor {
+            type Value = RootDependency;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or dependency map")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RootDependency::Version(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RootDependency::Version(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Dependency::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RootDependency::Full)
+            }
+        }
+
+        deserializer.deserialize_any(RootDependencyVisitor)
+    }
 }
 
 impl PnpmLockfile {

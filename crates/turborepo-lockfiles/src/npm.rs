@@ -3,8 +3,8 @@ use std::{any::Any, collections::HashMap};
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
-    de::{Deserializer, IgnoredAny, MapAccess, Visitor},
-    ser::SerializeMap,
+    de::{self, Deserializer, IgnoredAny, MapAccess, Visitor},
+    ser::{SerializeMap, Serializer},
 };
 use serde_json::Value;
 use turbopath::RelativeUnixPathBuf;
@@ -16,11 +16,9 @@ type Map<K, V> = std::collections::BTreeMap<K, V>;
 // we change graph traversal now
 // resolve_package should only be used now for converting initial contents
 // of workspace package.json into a set of node ids
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 pub struct NpmLockfile {
-    #[serde(rename = "lockfileVersion")]
     lockfile_version: i32,
-    #[serde(default)]
     packages: HashMap<String, NpmPackage>,
     // npm v2 lockfiles carry a top-level legacy `dependencies` tree that
     // duplicates `packages`. Resolution only ever uses `packages`, so instead
@@ -29,16 +27,75 @@ pub struct NpmLockfile {
     // but no `packages`, since those cannot be resolved.
     // Parsing it as a known field also keeps it out of 'other' so we don't
     // need to worry about accidentally serializing it.
-    #[serde(
-        default,
-        rename = "dependencies",
-        deserialize_with = "deserialize_legacy_dependencies"
-    )]
     has_legacy_dependencies: bool,
     // We want to reserialize any additional fields, but we don't use them
     // we keep them as raw values to avoid describing the correct schema.
-    #[serde(flatten)]
     other: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for NpmLockfile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NpmLockfileVisitor;
+
+        impl<'de> Visitor<'de> for NpmLockfileVisitor {
+            type Value = NpmLockfile;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct NpmLockfile")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut lockfile_version = None;
+                let mut packages = None;
+                let mut has_legacy_dependencies = None;
+                let mut other = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "lockfileVersion" => {
+                            if lockfile_version.is_some() {
+                                return Err(de::Error::duplicate_field("lockfileVersion"));
+                            }
+                            lockfile_version = Some(map.next_value::<i32>()?);
+                        }
+                        "packages" => {
+                            if packages.is_some() {
+                                return Err(de::Error::duplicate_field("packages"));
+                            }
+                            packages = Some(map.next_value::<HashMap<String, NpmPackage>>()?);
+                        }
+                        "dependencies" => {
+                            if has_legacy_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("dependencies"));
+                            }
+                            has_legacy_dependencies =
+                                Some(map.next_value::<LegacyDependencies>()?.0);
+                        }
+                        _ => {
+                            other.insert(key, map.next_value::<Value>()?);
+                        }
+                    }
+                }
+
+                Ok(NpmLockfile {
+                    lockfile_version: lockfile_version
+                        .ok_or_else(|| de::Error::missing_field("lockfileVersion"))?,
+                    packages: packages.unwrap_or_default(),
+                    has_legacy_dependencies: has_legacy_dependencies.unwrap_or(false),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(NpmLockfileVisitor)
+    }
+}
+
+struct LegacyDependencies(bool);
+
+impl<'de> Deserialize<'de> for LegacyDependencies {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_legacy_dependencies(deserializer).map(Self)
+    }
 }
 
 /// Deserializes npm's top-level legacy `dependencies` table, recording only
@@ -110,59 +167,339 @@ impl Serialize for SortedPackages<'_> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 struct NpmPackage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     integrity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     license: Option<Value>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dev: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     optional: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     peer: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     link: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_install_script: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     deprecated: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     bin: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     engines: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     os: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     funding: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     workspaces: Option<Value>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
     dependencies: Map<String, String>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
     dev_dependencies: Map<String, String>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
     peer_dependencies: Map<String, String>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
     optional_dependencies: Map<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<Value>,
-    // Fallback for any fields not explicitly enumerated above. Using flatten
-    // here is still correct — but the vast majority of packages will have an
-    // empty `other` because all common fields are now enumerated, so the
-    // flatten overhead is minimal.
-    #[serde(flatten)]
     other: Map<String, Value>,
+}
+
+impl Serialize for NpmPackage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut len = self.other.len();
+        len += self.version.is_some() as usize
+            + self.resolved.is_some() as usize
+            + self.integrity.is_some() as usize
+            + self.name.is_some() as usize
+            + self.license.is_some() as usize
+            + self.dev as usize
+            + self.optional as usize
+            + self.peer as usize
+            + self.link as usize
+            + self.has_install_script as usize
+            + self.deprecated.is_some() as usize
+            + self.bin.is_some() as usize
+            + self.engines.is_some() as usize
+            + self.os.is_some() as usize
+            + self.cpu.is_some() as usize
+            + self.funding.is_some() as usize
+            + self.workspaces.is_some() as usize
+            + !self.dependencies.is_empty() as usize
+            + !self.dev_dependencies.is_empty() as usize
+            + !self.peer_dependencies.is_empty() as usize
+            + !self.optional_dependencies.is_empty() as usize
+            + self.peer_dependencies_meta.is_some() as usize;
+
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(value) = &self.version {
+            map.serialize_entry("version", value)?;
+        }
+        if let Some(value) = &self.resolved {
+            map.serialize_entry("resolved", value)?;
+        }
+        if let Some(value) = &self.integrity {
+            map.serialize_entry("integrity", value)?;
+        }
+        if let Some(value) = &self.name {
+            map.serialize_entry("name", value)?;
+        }
+        if let Some(value) = &self.license {
+            map.serialize_entry("license", value)?;
+        }
+        if self.dev {
+            map.serialize_entry("dev", &true)?;
+        }
+        if self.optional {
+            map.serialize_entry("optional", &true)?;
+        }
+        if self.peer {
+            map.serialize_entry("peer", &true)?;
+        }
+        if self.link {
+            map.serialize_entry("link", &true)?;
+        }
+        if self.has_install_script {
+            map.serialize_entry("hasInstallScript", &true)?;
+        }
+        if let Some(value) = &self.deprecated {
+            map.serialize_entry("deprecated", value)?;
+        }
+        if let Some(value) = &self.bin {
+            map.serialize_entry("bin", value)?;
+        }
+        if let Some(value) = &self.engines {
+            map.serialize_entry("engines", value)?;
+        }
+        if let Some(value) = &self.os {
+            map.serialize_entry("os", value)?;
+        }
+        if let Some(value) = &self.cpu {
+            map.serialize_entry("cpu", value)?;
+        }
+        if let Some(value) = &self.funding {
+            map.serialize_entry("funding", value)?;
+        }
+        if let Some(value) = &self.workspaces {
+            map.serialize_entry("workspaces", value)?;
+        }
+        if !self.dependencies.is_empty() {
+            map.serialize_entry("dependencies", &self.dependencies)?;
+        }
+        if !self.dev_dependencies.is_empty() {
+            map.serialize_entry("devDependencies", &self.dev_dependencies)?;
+        }
+        if !self.peer_dependencies.is_empty() {
+            map.serialize_entry("peerDependencies", &self.peer_dependencies)?;
+        }
+        if !self.optional_dependencies.is_empty() {
+            map.serialize_entry("optionalDependencies", &self.optional_dependencies)?;
+        }
+        if let Some(value) = &self.peer_dependencies_meta {
+            map.serialize_entry("peerDependenciesMeta", value)?;
+        }
+        for (key, value) in &self.other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for NpmPackage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NpmPackageVisitor;
+
+        impl<'de> Visitor<'de> for NpmPackageVisitor {
+            type Value = NpmPackage;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct NpmPackage")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut version = None;
+                let mut resolved = None;
+                let mut integrity = None;
+                let mut name = None;
+                let mut license = None;
+                let mut dev = None;
+                let mut optional = None;
+                let mut peer = None;
+                let mut link = None;
+                let mut has_install_script = None;
+                let mut deprecated = None;
+                let mut bin = None;
+                let mut engines = None;
+                let mut os = None;
+                let mut cpu = None;
+                let mut funding = None;
+                let mut workspaces = None;
+                let mut dependencies = None;
+                let mut dev_dependencies = None;
+                let mut peer_dependencies = None;
+                let mut optional_dependencies = None;
+                let mut peer_dependencies_meta = None;
+                let mut other = Map::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "resolved" => {
+                            if resolved.is_some() {
+                                return Err(de::Error::duplicate_field("resolved"));
+                            }
+                            resolved = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "integrity" => {
+                            if integrity.is_some() {
+                                return Err(de::Error::duplicate_field("integrity"));
+                            }
+                            integrity = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "name" => {
+                            if name.is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "license" => {
+                            if license.is_some() {
+                                return Err(de::Error::duplicate_field("license"));
+                            }
+                            license = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "dev" => {
+                            if dev.is_some() {
+                                return Err(de::Error::duplicate_field("dev"));
+                            }
+                            dev = Some(map.next_value::<bool>()?);
+                        }
+                        "optional" => {
+                            if optional.is_some() {
+                                return Err(de::Error::duplicate_field("optional"));
+                            }
+                            optional = Some(map.next_value::<bool>()?);
+                        }
+                        "peer" => {
+                            if peer.is_some() {
+                                return Err(de::Error::duplicate_field("peer"));
+                            }
+                            peer = Some(map.next_value::<bool>()?);
+                        }
+                        "link" => {
+                            if link.is_some() {
+                                return Err(de::Error::duplicate_field("link"));
+                            }
+                            link = Some(map.next_value::<bool>()?);
+                        }
+                        "hasInstallScript" => {
+                            if has_install_script.is_some() {
+                                return Err(de::Error::duplicate_field("hasInstallScript"));
+                            }
+                            has_install_script = Some(map.next_value::<bool>()?);
+                        }
+                        "deprecated" => {
+                            if deprecated.is_some() {
+                                return Err(de::Error::duplicate_field("deprecated"));
+                            }
+                            deprecated = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "bin" => {
+                            if bin.is_some() {
+                                return Err(de::Error::duplicate_field("bin"));
+                            }
+                            bin = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "engines" => {
+                            if engines.is_some() {
+                                return Err(de::Error::duplicate_field("engines"));
+                            }
+                            engines = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "os" => {
+                            if os.is_some() {
+                                return Err(de::Error::duplicate_field("os"));
+                            }
+                            os = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "cpu" => {
+                            if cpu.is_some() {
+                                return Err(de::Error::duplicate_field("cpu"));
+                            }
+                            cpu = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "funding" => {
+                            if funding.is_some() {
+                                return Err(de::Error::duplicate_field("funding"));
+                            }
+                            funding = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "workspaces" => {
+                            if workspaces.is_some() {
+                                return Err(de::Error::duplicate_field("workspaces"));
+                            }
+                            workspaces = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        "dependencies" => {
+                            if dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("dependencies"));
+                            }
+                            dependencies = Some(map.next_value::<Map<String, String>>()?);
+                        }
+                        "devDependencies" => {
+                            if dev_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("devDependencies"));
+                            }
+                            dev_dependencies = Some(map.next_value::<Map<String, String>>()?);
+                        }
+                        "peerDependencies" => {
+                            if peer_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("peerDependencies"));
+                            }
+                            peer_dependencies = Some(map.next_value::<Map<String, String>>()?);
+                        }
+                        "optionalDependencies" => {
+                            if optional_dependencies.is_some() {
+                                return Err(de::Error::duplicate_field("optionalDependencies"));
+                            }
+                            optional_dependencies = Some(map.next_value::<Map<String, String>>()?);
+                        }
+                        "peerDependenciesMeta" => {
+                            if peer_dependencies_meta.is_some() {
+                                return Err(de::Error::duplicate_field("peerDependenciesMeta"));
+                            }
+                            peer_dependencies_meta = Some(map.next_value::<Option<Value>>()?);
+                        }
+                        _ => {
+                            other.insert(key, map.next_value::<Value>()?);
+                        }
+                    }
+                }
+
+                Ok(NpmPackage {
+                    version: version.unwrap_or(None),
+                    resolved: resolved.unwrap_or(None),
+                    integrity: integrity.unwrap_or(None),
+                    name: name.unwrap_or(None),
+                    license: license.unwrap_or(None),
+                    dev: dev.unwrap_or(false),
+                    optional: optional.unwrap_or(false),
+                    peer: peer.unwrap_or(false),
+                    link: link.unwrap_or(false),
+                    has_install_script: has_install_script.unwrap_or(false),
+                    deprecated: deprecated.unwrap_or(None),
+                    bin: bin.unwrap_or(None),
+                    engines: engines.unwrap_or(None),
+                    os: os.unwrap_or(None),
+                    cpu: cpu.unwrap_or(None),
+                    funding: funding.unwrap_or(None),
+                    workspaces: workspaces.unwrap_or(None),
+                    dependencies: dependencies.unwrap_or_default(),
+                    dev_dependencies: dev_dependencies.unwrap_or_default(),
+                    peer_dependencies: peer_dependencies.unwrap_or_default(),
+                    optional_dependencies: optional_dependencies.unwrap_or_default(),
+                    peer_dependencies_meta: peer_dependencies_meta.unwrap_or(None),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(NpmPackageVisitor)
+    }
 }
 
 impl Lockfile for NpmLockfile {
