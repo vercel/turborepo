@@ -95,33 +95,6 @@ fn every_bundled_recipe_plans_without_panicking_into_artifacts_the_lock_accepts(
 }
 
 #[test]
-fn bundled_lookups_answer_as_the_recipe_reader_answers() {
-    use aqua_registry::{AquaPackage, ParsedRegistry, RegistryYaml};
-
-    let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
-    let reader = ParsedRegistry::parse_yaml(&yaml).unwrap();
-    let registry = Registry::aqua();
-    let recipes = registry.recipes().unwrap();
-    let identity = |recipe: &AquaPackage| {
-        let repository = (recipe.repo_owner.clone(), recipe.repo_name.clone());
-        (recipe.name.clone(), repository, recipe.path.clone())
-    };
-    let mut asked = 0;
-    for row in RegistryYaml::from_yaml(&yaml).unwrap().packages {
-        let recipe = &row.package;
-        let repository = format!("{}/{}", recipe.repo_owner, recipe.repo_name);
-        let ids = [recipe.name.clone(), Some(repository), recipe.path.clone()];
-        for id in ids.into_iter().flatten().chain(row.aliases) {
-            let expected = reader.package(&id).ok().as_ref().map(identity);
-            let found = recipes.recipe(&id).map(|(_, recipe)| identity(recipe));
-            assert_eq!(found, expected, "{id}");
-            asked += 1;
-        }
-    }
-    assert!(asked > 2500, "{asked}");
-}
-
-#[test]
 fn bundled_recipes_plan_real_tools() {
     let catalog = bundled();
     let plan = catalog.plan(&request("jq", "1.8.1", None)).unwrap();

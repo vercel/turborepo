@@ -12,17 +12,17 @@
 
 use std::{collections::BTreeMap, io, io::Read, sync::OnceLock};
 
-use aqua_registry::{AquaPackage, RegistryYaml};
 use turborepo_turbo_json::BUILTIN_REGISTRY;
 
 use super::Error;
+use crate::aqua::{AquaPackage, RegistryYaml};
 
 mod limits;
 
 pub use limits::Limit;
 
 const NAMES: &str = include_str!("../catalog/names.tsv");
-const BUNDLED: &[u8] = include_bytes!("../catalog/aqua-registry.yaml.gz");
+const BUNDLED: &[u8] = include_bytes!("../catalog/aqua-registry.yaml.zst");
 const MAX_BUNDLED_BYTES: usize = 64 * 1024 * 1024;
 /// The largest registry that a repository can declare.
 pub const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
@@ -78,11 +78,11 @@ pub struct Position {
 }
 
 impl Position {
-    fn of(error: &serde_saphyr::Error) -> Option<Self> {
+    fn of(error: &serde_yaml_ng::Error) -> Option<Self> {
         let location = error.location()?;
         Some(Self {
-            line: location.line(),
-            column: location.column(),
+            line: location.line() as u64,
+            column: location.column() as u64,
         })
     }
 
@@ -175,7 +175,7 @@ impl<'a> Registry<'a> {
 /// The bundled registry's text, read up to one byte past `limit`.
 pub(super) fn bundled(limit: usize) -> io::Result<Vec<u8>> {
     let mut yaml = Vec::new();
-    flate2::read::GzDecoder::new(BUNDLED)
+    zstd::stream::read::Decoder::new(BUNDLED)?
         .take(limit as u64 + 1)
         .read_to_end(&mut yaml)?;
     Ok(yaml)
@@ -190,8 +190,9 @@ impl Recipes {
             return Err(Problem::TooLarge(limit));
         }
         let yaml = std::str::from_utf8(bytes).map_err(|_| Problem::NotUtf8)?;
-        limits::check(yaml)?;
-        let rows = RegistryYaml::from_yaml(yaml)
+        let yaml = limits::decode_binary(yaml)?;
+        limits::check(&yaml)?;
+        let rows = RegistryYaml::from_yaml(&yaml)
             .map_err(|error| Problem::Malformed {
                 at: Position::of(&error),
             })?
@@ -203,15 +204,15 @@ impl Recipes {
         // never hides a recipe's ID.
         let mut recipes = BTreeMap::new();
         let mut aliases = BTreeMap::new();
-        for row in rows {
-            let recipe = row.package;
+        for mut recipe in rows {
             let repository = (!recipe.repo_owner.is_empty() && !recipe.repo_name.is_empty())
                 .then(|| format!("{}/{}", recipe.repo_owner, recipe.repo_name));
             let id = recipe.name.clone().or(repository);
             let Some(id) = id.or_else(|| recipe.path.clone()) else {
                 continue;
             };
-            aliases.extend(row.aliases.into_iter().map(|alias| (alias, id.clone())));
+            let row_aliases = std::mem::take(&mut recipe.aliases);
+            aliases.extend(row_aliases.into_iter().map(|alias| (alias, id.clone())));
             recipes.insert(id, recipe);
         }
         aliases.retain(|alias, _| !recipes.contains_key(alias));

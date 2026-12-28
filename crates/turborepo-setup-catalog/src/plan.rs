@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use aqua_registry::{AquaPackage, AquaPackageType};
+use crate::aqua::{AquaFile, AquaPackage, AquaPackageType};
 use turborepo_setup::lock::{
     self, Platform,
     additional::{CatalogRequest, TARGETS, lock_platform},
@@ -229,7 +229,7 @@ fn artifact(
     // the same command as the canonical ID.
     let name = package.name.as_deref();
     let name = name.and_then(|name| name.rsplit('/').next());
-    let default = [aqua_registry::AquaFile {
+    let default = [AquaFile {
         name: name.unwrap_or(&package.repo_name).to_owned(),
         ..Default::default()
     }];

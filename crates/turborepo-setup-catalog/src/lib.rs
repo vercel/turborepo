@@ -9,10 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use aqua_registry::AquaPackage;
+use aqua::AquaPackage;
+
 use turborepo_setup::lock::additional::CatalogRequest;
 use turborepo_turbo_json::registry_package;
 
+mod aqua;
 mod plan;
 mod registry;
 mod resolve;
