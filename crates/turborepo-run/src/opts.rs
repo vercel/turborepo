@@ -629,10 +629,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             cache.remote.write = false;
         }
 
-        if !is_linked {
-            cache.remote.read = false;
-            cache.remote.write = false;
-        } else if !inputs.config.enabled() {
+        if !is_linked || !inputs.config.enabled() {
             cache.remote.read = false;
             cache.remote.write = false;
         };
