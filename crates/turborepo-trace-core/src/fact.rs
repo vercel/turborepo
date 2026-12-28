@@ -45,8 +45,6 @@ mod tests {
 
     #[test]
     fn every_fact_kind_has_its_own_tag() {
-        // The written form of the tags: a fact read from an older shard keeps
-        // being read.
         assert_eq!(<EnvFact as Fact>::TAG, "env:");
         assert_eq!(<Names as Fact>::TAG, TAG);
         assert_eq!(<Names as Fact>::TAG, "names:");

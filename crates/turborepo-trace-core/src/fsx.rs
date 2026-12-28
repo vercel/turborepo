@@ -255,15 +255,6 @@ impl Fsx {
     }
 }
 
-/// The cache for a query about `p`; `Err` when `p` is a host path of a
-/// confined cache: the answer is "missing", without touching the machine.
-///
-/// A path below a `node_modules` directory is an installed package wherever its
-/// store lives: adapters reach a package store or a linked package outside the
-/// repository through the links in the repository's own `node_modules`, by its
-/// real path. The directories the checkout lives below are not such a store,
-/// whatever they are called: the `node_modules` is looked for in the part of
-/// `p` below where it leaves the way to the repository ([`DirCache::local`]).
 impl Fsx {
     fn cache_for(&self, p: &Path) -> Result<&Arc<DirCache>, HostPath> {
         if self.fs.is_host_path(p) && !has_marker(self.fs.local(p)) {
@@ -274,24 +265,14 @@ impl Fsx {
     }
 }
 
-/// The directory installed packages live in.
 const MARKER: &str = "node_modules";
 
 fn has_marker(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == MARKER)
 }
 
-/// See [`Fsx::cache_for`].
 struct HostPath;
 
-/// Runs `f` with the shared cache of `fsx`, for a component that takes a
-/// [`DirCache`] and asks it itself: the Go package scanner, the cargo project
-/// model. What it asks is logged like an access through this module
-/// ([`with_log`]): a path that was looked up is a path that was asked about, a
-/// directory it listed is a listing of that directory's entries (of everything
-/// below it, for a walk), a file it read is read ([`Log::read`]). The log does
-/// not depend on what the cache records: such a component may pause recording
-/// for what it records itself.
 fn direct<R>(fsx: &Fsx, f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
     if LOGS.with(|l| l.borrow().is_empty()) {
         return f(&fsx.fs);
@@ -301,8 +282,6 @@ fn direct<R>(fsx: &Fsx, f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
     r
 }
 
-/// Logs what a cache was asked ([`direct`]). (A host path is never logged:
-/// [`Fsx::cache_for`].)
 fn answered(fsx: &Fsx, answers: &crate::fs::Answers) {
     let inside = |p: &Path| fsx.cache_for(p).is_ok();
     for p in answers.asked.iter().filter(|p| inside(p)) {
@@ -317,7 +296,6 @@ fn answered(fsx: &Fsx, answers: &crate::fs::Answers) {
 }
 
 thread_local! {
-    /// Contents that stand for files on this thread ([`with_contents`]).
     static CONTENTS: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -344,7 +322,6 @@ pub fn with_contents<R>(contents: Vec<(PathBuf, Vec<u8>)>, f: impl FnOnce() -> R
     f()
 }
 
-/// The contents that stand for `p` on this thread ([`with_contents`]), if any.
 fn stand_in(p: &Path) -> Option<Vec<u8>> {
     CONTENTS.with(|c| {
         let c = c.borrow();
@@ -356,7 +333,6 @@ fn stand_in(p: &Path) -> Option<Vec<u8>> {
     })
 }
 
-/// Reads a file.
 fn read(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
     if let Some(b) = stand_in(p) {
@@ -364,7 +340,6 @@ fn read(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     }
     match fsx.cache_for(p) {
         Ok(cache) => {
-            // Also a read that fails: the file may appear.
             asked(p);
             cache.read_cached(p).map(|b| b.to_vec())
         }
@@ -372,15 +347,6 @@ fn read(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Reads the `package.json` at `p` as module resolution gets it: its
-/// [`crate::manifest::view`], the manifest without the fields
-/// that describe the package to people and to the package manager (dependency
-/// lists, scripts). For a reader that takes a field of the view and nothing
-/// else (an embedded runner config, the entry points): with a recording cache
-/// the read is recorded as a read of the view
-/// ([`crate::DirCache::read_manifest`]), so a dependency entry
-/// that changes in the file is no change for the reader. A manifest without a
-/// view (no JSON object) is returned as the file it is.
 fn read_manifest(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
     let view = |b: Vec<u8>| crate::manifest::view(&b).unwrap_or(b);
@@ -396,7 +362,6 @@ fn read_manifest(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Reads a UTF-8 file.
 fn read_to_string(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<String> {
     String::from_utf8(read(fsx, p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -460,13 +425,10 @@ impl Log {
 }
 
 thread_local! {
-    /// The open logs of this thread, innermost last.
     static LOGS: RefCell<Vec<Log>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `f` with a new innermost log and returns what it logged.
 fn logged<R>(f: impl FnOnce() -> R) -> (R, Log) {
-    // An unwinding `f` leaves no log behind.
     struct Close(usize);
     impl Drop for Close {
         fn drop(&mut self) {
@@ -512,7 +474,6 @@ pub fn part<R>(name: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Adds to the innermost open log, if any.
 fn note(f: impl FnOnce(&mut Log)) {
     LOGS.with(|l| {
         if let Some(top) = l.borrow_mut().last_mut() {
@@ -521,26 +482,18 @@ fn note(f: impl FnOnce(&mut Log)) {
     });
 }
 
-/// Logs that `p` was asked about.
 fn asked(p: &Path) {
     note(|l| l.asked.push(normalize(p)));
 }
 
-/// Logs that the paths below `dir` that match `pattern` were enumerated.
 fn listed(dir: &Path, pattern: &str) {
     note(|l| l.listed.push((normalize(dir), pattern.to_owned())));
 }
 
-/// Logs the symbolic links that a real path was found through.
 fn crossed(links: &[(PathBuf, PathBuf)]) {
     note(|l| l.links.extend(links.iter().map(|(link, _)| link.clone())));
 }
 
-/// Logs that the entries of `dir`, a directory behind a symbolic link, were
-/// enumerated: as the entries of the real directory, with the links on the way
-/// there as links that were crossed. (A listing is kept for a directory of the
-/// tree; the path through a link is none, and what a store knows of it does not
-/// move when the real directory gets an entry.)
 fn listed_behind(fsx: &Fsx, dir: &Path) {
     if let Ok(cache) = fsx.cache_for(dir) {
         let real = cache.canonicalize(dir);
@@ -549,7 +502,6 @@ fn listed_behind(fsx: &Fsx, dir: &Path) {
     }
 }
 
-/// Whether `p` is a file (following symlinks).
 fn is_file(fsx: &Fsx, p: &Path) -> bool {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -560,7 +512,6 @@ fn is_file(fsx: &Fsx, p: &Path) -> bool {
     }
 }
 
-/// Whether `p` is a directory (following symlinks).
 fn is_dir(fsx: &Fsx, p: &Path) -> bool {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -571,7 +522,6 @@ fn is_dir(fsx: &Fsx, p: &Path) -> bool {
     }
 }
 
-/// Whether `p` exists.
 fn exists(fsx: &Fsx, p: &Path) -> bool {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -582,24 +532,10 @@ fn exists(fsx: &Fsx, p: &Path) -> bool {
     }
 }
 
-/// One identity for a directory a walk may enter. Symlink aliases of the same
-/// directory share it, so a fan-out of links is not a fan-out of visits. A
-/// missing path keeps its normalized spelling.
 fn dir_identity(fsx: &Fsx, p: &Path) -> PathBuf {
     realpath(fsx, p).unwrap_or_else(|| normalize(p))
 }
 
-/// The real path of `p` (every symlinked component resolved, as
-/// `fs.realpathSync` does), or `None` if `p` does not exist. With a recording
-/// cache the existence check is recorded, so creating the path later is seen;
-/// the symbolic links crossed are logged ([`Log::links`]).
-///
-/// The real path is a function of what every name on the way is: a link (where
-/// it leads is the link's record) or no link. A name that is no link may come
-/// to be one, with what the path asks about still there behind it (a directory
-/// that is replaced by a link to a directory): so every directory on the way is
-/// asked about too, and the kind of a path that was asked about says whether it
-/// is a link.
 fn realpath(fsx: &Fsx, p: &Path) -> Option<PathBuf> {
     if !exists(fsx, p) {
         return None;
@@ -611,9 +547,6 @@ fn realpath(fsx: &Fsx, p: &Path) -> Option<PathBuf> {
     Some(real.path)
 }
 
-/// Whether `p` is a symbolic link that leads to nothing (an entry of its
-/// directory with no file or directory at its end). Asked about like
-/// [`exists`]; `false` outside the cache for a host path.
 fn is_link_to_nothing(fsx: &Fsx, p: &Path) -> bool {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -624,9 +557,6 @@ fn is_link_to_nothing(fsx: &Fsx, p: &Path) -> bool {
     }
 }
 
-/// Logs that every directory above `p` was asked about, below the repository's
-/// root (a host path is never looked up, [`Fsx::cache_for`], and what the root
-/// itself is belongs to the machine).
 fn on_the_way(fsx: &Fsx, p: &Path) {
     let p = normalize(p);
     for dir in p.ancestors().skip(1) {
@@ -639,17 +569,12 @@ fn on_the_way(fsx: &Fsx, p: &Path) {
     }
 }
 
-/// One entry of a directory.
 struct Entry {
     path: PathBuf,
-    /// A directory, or a symbolic link to one.
     dir: bool,
-    /// A symbolic link.
     link: bool,
 }
 
-/// The entries of `dir` sorted by path, without logging; `None` if it cannot be
-/// listed.
 fn entries(fsx: &Fsx, dir: &Path) -> Option<Vec<Entry>> {
     let cache = fsx.cache_for(dir).ok()?;
     let listing = cache.list(dir)?;
@@ -660,10 +585,6 @@ fn entries(fsx: &Fsx, dir: &Path) -> Option<Vec<Entry>> {
             let link = matches!(e.kind(), EntryKind::Symlink);
             let dir = match e.kind() {
                 EntryKind::Dir => true,
-                // (Without a record of the cache's own: a link that leads nowhere
-                // would leave a path that was not found in the records of a walk
-                // that never asked for it, and only while it leads nowhere. A walk
-                // asks about the links it depends on.)
                 EntryKind::Symlink => crate::record::pause(|| cache.is_dir(&path)),
                 _ => false,
             };
@@ -674,36 +595,24 @@ fn entries(fsx: &Fsx, dir: &Path) -> Option<Vec<Entry>> {
     Some(out)
 }
 
-/// The entries of directory `dir` as `(path, is_dir)`, sorted by path; `None`
-/// if it cannot be listed.
 fn read_dir(fsx: &Fsx, dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
     read_dir_links(fsx, dir).map(|es| es.into_iter().map(|(p, d, _)| (p, d)).collect())
 }
 
-/// [`read_dir`] plus whether each entry is itself a symbolic link. A walk that
-/// must not expand directory-symlink aliases uses the flag. It does not follow
-/// the link.
 fn read_dir_links(fsx: &Fsx, dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
     if fsx.cache_for(dir).is_err() {
         return None;
     }
     listed(dir, "*");
     let es = entries(fsx, dir)?;
-    // What a link leads to is no part of the listing.
     for e in es.iter().filter(|e| e.link) {
         asked(&e.path);
     }
     Some(es.into_iter().map(|e| (e.path, e.dir, e.link)).collect())
 }
 
-/// Maximum walk depth. Depth does not bound a wide tree or a diamond of
-/// directory aliases, so walks also keep a directory budget and the canonical
-/// directories already entered.
 const MAX_DEPTH: usize = 64;
 
-/// Distinct directories one walk may enter. Past this the walk stops and
-/// [`walk_truncated`] is set. A real repository is far under this. An alias
-/// diamond is not.
 const MAX_WALK_DIRS: usize = 100_000;
 
 thread_local! {
@@ -716,9 +625,6 @@ pub fn walk_truncated() -> bool {
     WALK_TRUNC.with(|t| t.replace(false))
 }
 
-/// The physical directory `p` names: every symlink resolved, or `p` normalized
-/// when it cannot be resolved. Walks use this to reject a cycle on the active
-/// path and to enter a repeated target once.
 fn canonical_dir(fsx: &Fsx, p: &Path) -> PathBuf {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -733,12 +639,8 @@ fn canonical_dir(fsx: &Fsx, p: &Path) -> PathBuf {
     }
 }
 
-/// Canonical directories of one walk.
 struct WalkCx {
-    /// Active path, root first. A link back onto this path is a cycle.
     stack: Vec<PathBuf>,
-    /// Physical directories already entered. Used when each physical tree
-    /// should be visited once ([`walk_files`], [`walk_dirs`]).
     seen: HashSet<PathBuf>,
     dirs: usize,
     truncated: bool,
@@ -756,8 +658,6 @@ impl WalkCx {
         }
     }
 
-    /// Enters `dir` unless it is a cycle, a repeated physical target, or past
-    /// the directory budget. The caller pops the stack when it leaves `dir`.
     fn enter(&mut self, fsx: &Fsx, dir: &Path) -> bool {
         if self.truncated {
             return false;
@@ -827,16 +727,6 @@ pub fn join(base: &Path, rel: &str) -> PathBuf {
     }
 }
 
-/// [`join`] for a path that text of the repository writes (the argument of a
-/// command): a relative `rel` that climbs above the repository root and comes
-/// back down names, inside the repository, what follows the directories it goes
-/// through ([`crate::fs::seen_from_elsewhere`]:
-/// `../repo/data/x.json` from the root is `data/x.json` when the checkout's
-/// directory is called `repo`). Where it lands on this machine depends on what
-/// the checkout's directories are called, so it is not looked up there: the one
-/// path it can name inside the repository is the result, at every place.
-/// Every other path, and every path outside a confined cache,
-/// is [`join`]'s.
 fn join_written(fsx: &Fsx, base: &Path, rel: &str) -> PathBuf {
     join_written_at(fsx.fs.base(), base, rel)
 }
@@ -855,10 +745,6 @@ pub fn join_written_at(repo: Option<&Path>, base: &Path, rel: &str) -> PathBuf {
     join(base, rel)
 }
 
-/// What an absolute path that text of the repository writes out (`spelled`,
-/// normalized) may name inside the repository: the repository seen from another
-/// place ([`crate::fs::seen_from_elsewhere`]), as paths inside
-/// the root with the reading in one sentence. Empty outside a confined cache.
 fn readings(fsx: &Fsx, spelled: &Path) -> Vec<(PathBuf, String)> {
     let Some(text) = spelled.to_str() else {
         return Vec::new();
@@ -877,17 +763,6 @@ fn name_of(p: &Path) -> std::borrow::Cow<'_, str> {
     p.file_name().unwrap_or_default().to_string_lossy()
 }
 
-/// Calls `f` for every file under `root` (sorted per directory), skipping
-/// [`skip_dir`]s.
-///
-/// Logged as everything below `root` (`**`): a caller that wants only some of
-/// the files says which with [`walk_files_matching`]. A symbolic link to a
-/// directory is followed, as before; a listing does not go through one, so the
-/// link is asked about and every directory behind it is logged by its own
-/// entries ([`listed_behind`]).
-/// Calls `f` for every file under `root`, skipping [`skip_dir`]s. Returns
-/// whether the walk was complete (`false` when the replay budget or depth
-/// stopped it early).
 fn walk_files(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if fsx.cache_for(root).is_err() {
         return true;
@@ -908,8 +783,6 @@ fn walk(
     if depth > MAX_DEPTH {
         return true;
     }
-    // A link back to a directory already on this route is a cycle. Sibling
-    // aliases are not: they are skipped by [`enters`] and spelled by [`replay`].
     let id = canonical_dir(fsx, dir);
     if stack.iter().any(|p| p == &id) {
         return true;
@@ -968,16 +841,12 @@ fn walk_at(
     truncated
 }
 
-/// How a walk last entered a directory: the depth it was walked at, and whether
-/// the depth limit cut that walk short.
 #[derive(Clone, Copy)]
 struct Walked {
     depth: usize,
     truncated: bool,
 }
 
-/// The directories a walk has entered ([`enters`]): plain names by their path,
-/// and link targets by the real directory behind the link.
 #[derive(Default)]
 struct Entered {
     plain: HashMap<PathBuf, Walked>,
@@ -1015,39 +884,6 @@ enum Enter {
     Skip { truncated: bool, alias: bool },
 }
 
-/// Whether a walk enters the directory of `e`, `depth` being the depth that
-/// directory has in the walk (one below the depth of `e`'s directory).
-///
-/// A plain name is a directory of the tree the walk is of, and one route
-/// reaches it: it is always entered. A directory a link route reached first is
-/// still the tree's own, and dropping it would lose what only its own path
-/// names (`packages/foo` is the package a workspace is discovered by, however
-/// many aliases lead to it).
-///
-/// A symbolic link is another name for a directory the walk may reach by more
-/// than one route: an acyclic graph of aliases is compact, and walking every
-/// route to it costs exponential time and retains every route's path. The walk
-/// follows one alias route to each real directory at each depth: a link is
-/// skipped once the walk has followed another link to the same target from the
-/// same depth or a deeper one, so it costs one traversal per real directory per
-/// depth rather than one per route to it. Each depth keeps its own route,
-/// because a consumer of the walk filters the paths it is handed by their
-/// spelling: a project that leaves `**\/fixtures\/**` out of its tests still
-/// finds the spec a link below `fixtures` reaches when the same directory is
-/// linked from `src/lib`. A matching alias path is still reported when its
-/// target's own path was walked first, since a workspace glob can match only
-/// the alias and not the real path (`packages/ui` -> `packages/_shared/ui`).
-/// Entries are sorted, so the same route is the one kept on every machine.
-///
-/// A skipped route still spells the ordinary entries of the directory it names
-/// ([`replay`]): two links at one depth are two spellings of one file, and a
-/// consumer's filter can tell them apart.
-///
-/// A route [`MAX_DEPTH`] stops before it walks anything claims no directory.
-/// When a directory was walked with little remaining depth, a shallower route
-/// walks it again: the deep walk could not reach its deeper descendants. Depths
-/// only ever go down for a target, so a target is walked at most [`MAX_DEPTH`]
-/// times.
 fn enters(fsx: &Fsx, e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if depth > MAX_DEPTH {
         return Enter::Skip {
@@ -1077,8 +913,6 @@ fn enters(fsx: &Fsx, e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if let Some(prev) = entered.links.get(&real.path)
         && depth >= prev.depth
     {
-        // Where this link leads decides that this is a second route to a target
-        // already walked from this depth or a deeper one.
         crossed(&real.links);
         return Enter::Skip {
             truncated: prev.truncated,
@@ -1095,19 +929,13 @@ fn enters(fsx: &Fsx, e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
-/// How many routes through one canonical directory may credit its entries to
-/// a replay's budget. Sibling fanout up to this many routes stays complete;
-/// repeated fanout beyond it spends the budget instead of growing unboundedly.
 const MAX_REPLAY_VISITS: u16 = 5;
 
 struct ReplayBudget {
-    /// Canonical directories whose entries were credited to this replay, and
-    /// how many times (up to two routes may credit a shared directory).
     counted: std::collections::HashMap<PathBuf, u16>,
     budget: usize,
 }
 
-/// The real directory behind `path`, for the replay budget.
 fn real_dir(fsx: &Fsx, path: &Path) -> PathBuf {
     match fsx.cache_for(path) {
         Ok(cache) => crate::record::pause(|| cache.canonicalize(path).path),
@@ -1115,23 +943,6 @@ fn real_dir(fsx: &Fsx, path: &Path) -> PathBuf {
     }
 }
 
-/// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
-/// spelled the way that route spells them: the files of the directory it names
-/// and of the directories below them, and, with `dirs` (a walk of directories),
-/// those directories themselves. They are what an include or exclude filter of
-/// a consumer can tell from the route the walk kept (`src/a/shared` and
-/// `src/b/shared` are one directory and two spellings).
-///
-/// A link below the directory is reported as a directory of the walk, so a
-/// consumer that matches its path (a workspace glob, a project's `testDir`)
-/// still sees it. Replay also follows nested links to spell their descendants:
-/// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. The replay has one work budget keyed by canonical
-/// directories (ordinary children included): each distinct real directory
-/// contributes its entries, and every followed link spends one. Sibling fanout
-/// at one directory therefore costs no more than its input entries, while
-/// repeated fanout through links or ordinary children cannot multiply routes
-/// exponentially. A link the budget cannot follow marks the replay truncated.
 fn replay(
     fsx: &Fsx,
     dir: &Path,
@@ -1140,8 +951,6 @@ fn replay(
     stack: &[PathBuf],
     f: &mut dyn FnMut(&Path),
 ) -> bool {
-    // The walk's active path is already a cycle for this replay. A skipped alias
-    // that leads back there must not spell the tree again.
     let mut ancestors: HashSet<PathBuf> = stack.iter().cloned().collect();
     let mut budget = ReplayBudget {
         counted: std::collections::HashMap::new(),
@@ -1173,10 +982,6 @@ fn replay_inner(
         return false;
     };
     let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
-    // Every canonical directory may credit its entries on a bounded number of
-    // routes: a sibling fanout at one directory stays complete, while repeated
-    // fanout across many levels still drains the budget instead of multiplying
-    // routes without bound.
     if *visits < MAX_REPLAY_VISITS {
         *visits += 1;
         budget.budget = budget.budget.saturating_add(entries.len());
@@ -1227,9 +1032,6 @@ fn replay_inner(
     truncated
 }
 
-/// Calls `f` for every directory under `root` (including `root`), skipping
-/// [`skip_dir`]s. Logged like [`walk_files`]. Returns whether the walk was
-/// complete (`false` when the replay budget or depth stopped it early).
 fn walk_dirs(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if !is_dir(fsx, root) {
         return true;
@@ -1297,11 +1099,6 @@ fn walk_dirs_at(
                     truncated: short,
                     alias,
                 } => {
-                    // An alias directory the walk already reached under another
-                    // name still gets its own directory callback, and the ordinary
-                    // directories below it: workspace and framework discovery
-                    // match paths, and a glob may match only this alias
-                    // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
                         truncated |= replay(fsx, &e.path, depth + 1, true, stack, f);
@@ -1314,9 +1111,6 @@ fn walk_dirs_at(
     truncated
 }
 
-/// Calls `f` for every real directory under `root` without following symbolic
-/// links, skipping [`skip_dir`]s. Bounded by the real tree; a conservative
-/// fallback when a bounded walk is incomplete.
 fn walk_real_dirs(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) {
     fn go(fsx: &Fsx, dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
         if depth > MAX_DEPTH {
@@ -1376,12 +1170,6 @@ impl RouteFilter {
 type RouteKey = (PathBuf, Vec<u64>);
 type RoutePoint = (usize, usize);
 
-/// Routes a deduplicated recovery walk has already walked, per canonical
-/// directory and filter state. Each key keeps its non-dominated `(rank, depth)`
-/// pairs: a route is skipped only when an earlier route had at least as good a
-/// rank and no more depth (leaving at least as much remaining depth). A deeper
-/// visit therefore cannot suppress a later shallower route that can still
-/// reach descendants past [`MAX_DEPTH`].
 #[derive(Default)]
 struct SeenRoutes {
     routes: std::collections::HashMap<RouteKey, Vec<RoutePoint>>,
@@ -1402,10 +1190,6 @@ impl SeenRoutes {
     }
 }
 
-/// Calls `f` for every file under `root`, following directory links once per
-/// canonical directory and filter state, skipping [`skip_dir`]s and
-/// directories `prune` rejects. Bounded by the real tree; used as a
-/// conservative fallback when a bounded walk exhausts its replay budget.
 fn walk_files_dedup(
     fsx: &Fsx,
     root: &Path,
@@ -1454,11 +1238,6 @@ fn walk_files_dedup(
     go(fsx, root, 0, &mut seen, prune, filter, f);
 }
 
-/// Calls `f` for every directory under `root` (including `root`), following
-/// directory links once per canonical directory and filter state, skipping
-/// [`skip_dir`]s and directories `prune` rejects. Bounded by the real tree;
-/// used as a conservative fallback when a bounded walk exhausts its replay
-/// budget.
 fn walk_dirs_dedup(
     fsx: &Fsx,
     root: &Path,
@@ -1503,9 +1282,6 @@ fn walk_dirs_dedup(
     go(fsx, root, 0, &mut seen, prune, filter, f);
 }
 
-/// Calls `f` for every real file under `root` without following symbolic links
-/// to directories, skipping [`skip_dir`]s. Bounded by the real tree; a
-/// conservative fallback when a bounded walk is incomplete.
 fn walk_real_files(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) {
     fn go(fsx: &Fsx, dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
         if depth > MAX_DEPTH {
@@ -1548,37 +1324,19 @@ pub enum Links {
     Follow,
 }
 
-/// The links one path of a walk may go through, one behind the other (a link
-/// that leads back above itself would otherwise be walked until [`MAX_DEPTH`]).
 const MAX_LINKS: usize = 4;
 
-/// Where a walk is ([`matching`]).
 #[derive(Copy, Clone)]
 struct At<'a> {
     dir: &'a Path,
-    /// The path of `dir` relative to the walk's root.
     rel: &'a str,
     depth: usize,
-    /// The links the walk went through to get here.
     links: usize,
-    /// Which segments of the pattern can come next ([`Wanted::step`]).
     states: u64,
 }
 
-/// Calls `f` for every entry below `at.dir` whose path relative to the walk's
-/// root matches the glob of `want`, sorted per directory. A real directory is
-/// entered (no [`skip_dir`]), like the listing a graph store keeps for a
-/// directory and a pattern: what the walk passes to `f` there is a function of
-/// that listing and of what each matching link leads to (asked about here). A
-/// symbolic link to a directory is entered as the runner's glob library does
-/// ([`Links`]); a listing does not go through one, so the link is asked about
-/// and every directory behind it is logged by its own entries.
 fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&Entry)) {
     let (levels, glob) = (want.levels, &want.glob);
-    // A narrowed walk still needs each spelling, so it does not dedupe. It does
-    // reject a canonical directory already on the active path, and it stops at
-    // the same directory budget: a diamond of aliases is not a cycle, and depth
-    // alone does not bound it.
     if at.depth > MAX_DEPTH || !cx.enter(fsx, at.dir) {
         return;
     }
@@ -1600,16 +1358,12 @@ fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut d
         } else {
             format!("{}/{name}", at.rel)
         };
-        // Which segments can come next after this name (node-glob: a `**` does not go
-        // on behind a link to a directory).
         let node_glob = want.links == Links::NodeGlob;
         let states = if node_glob {
             want.step(at.states, &name, e.link)
         } else {
             at.states
         };
-        // Behind a link, node-glob matches only what no `**` had to go through a link
-        // for.
         if levels.is_none_or(|n| at.depth + 1 == n)
             && want.literal.is_none_or(|l| rel.contains(l))
             && glob.matches(&rel)
@@ -1620,7 +1374,6 @@ fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut d
             }
             f(&e);
         }
-        // A place where a directory is entered.
         if !levels.is_none_or(|n| at.depth + 1 < n) {
             continue;
         }
@@ -1637,9 +1390,6 @@ fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut d
             }
             continue;
         }
-        // A link: entered where the runner's library enters a link to a directory. What
-        // it leads to is asked about whether or not that is a directory now: a link to
-        // a file, or to nothing, may come to lead to one.
         let enters = match want.links {
             Links::Skip => false,
             Links::Follow => true,
@@ -1655,28 +1405,16 @@ fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut d
     cx.leave();
 }
 
-/// One segment of the pattern of a narrowed walk.
 enum Segment {
-    /// `**`: any number of directories.
     Deep,
-    /// One name.
     Name(Glob),
 }
 
-/// The pattern of a narrowed walk ([`matching`]), with what can be said of
-/// every match before the glob runs.
 struct Wanted<'a> {
     glob: Glob,
-    /// The number of segments of every match, when the pattern says it (no
-    /// `**`): the walk goes no deeper.
     levels: Option<usize>,
-    /// A segment of the pattern without wildcards: every match has it as a
-    /// component.
     literal: Option<&'a str>,
-    /// How links to directories are treated.
     links: Links,
-    /// The pattern by segments, for the rule of [`Links::NodeGlob`] (at most
-    /// 63).
     segments: Vec<Segment>,
 }
 
@@ -1697,7 +1435,6 @@ impl<'a> Wanted<'a> {
                 .split('/')
                 .filter(|s| !s.is_empty() && !s.contains(['*', '?', '[', ']', '{', '}', ',']))
                 .max_by_key(|s| s.len()),
-            // (A pattern of more segments than the states have bits follows links.)
             links: if segments.len() > 62 && links == Links::NodeGlob {
                 Links::Follow
             } else {
@@ -1707,7 +1444,6 @@ impl<'a> Wanted<'a> {
         })
     }
 
-    /// The walk's root: the first segment comes next.
     fn at<'d>(&self, root: &'d Path) -> At<'d> {
         At {
             dir: root,
@@ -1718,7 +1454,6 @@ impl<'a> Wanted<'a> {
         }
     }
 
-    /// The states with a `**` that matches no directory passed over.
     fn closed(&self, mut states: u64) -> u64 {
         for (i, s) in self.segments.iter().enumerate() {
             if states & (1 << i) != 0 && matches!(s, Segment::Deep) {
@@ -1728,10 +1463,6 @@ impl<'a> Wanted<'a> {
         states
     }
 
-    /// The segments that can come next after the name `name` (a state is the
-    /// index of a segment; a `**` that goes on keeps its state). `link`:
-    /// the name is a link to a directory, which a `**` matches as its last
-    /// directory and does not go through.
     fn step(&self, states: u64, name: &str, link: bool) -> u64 {
         let states = self.closed(states);
         let mut next = 0;
@@ -1753,25 +1484,16 @@ impl<'a> Wanted<'a> {
         next
     }
 
-    /// Whether a path that led to `states` is a match: every segment was
-    /// passed.
     fn accepts(&self, states: u64) -> bool {
         self.closed(states) & (1 << self.segments.len()) != 0
     }
 }
 
-/// Calls `f` for every file below `root` whose path relative to `root` matches
-/// `pattern` (a [`crate::glob::Glob`]), sorted per directory,
-/// skipping [`skip_dir`]s. Logged as exactly that listing ([`Log::listed`]): a
-/// file that appears elsewhere below `root` is no change for the caller.
-/// Symbolic links to directories are not followed (jest's file map does not
-/// follow them either: [`Links::Skip`]).
 fn walk_files_matching(fsx: &Fsx, root: &Path, pattern: &str, f: &mut dyn FnMut(&Path)) {
     if fsx.cache_for(root).is_err() {
         return;
     }
     let Some(want) = Wanted::new(pattern, Links::Skip) else {
-        // No pattern of a listing: every file, logged as such.
         walk_files(fsx, root, f);
         return;
     };
@@ -1784,18 +1506,10 @@ fn walk_files_matching(fsx: &Fsx, root: &Path, pattern: &str, f: &mut dyn FnMut(
     });
 }
 
-/// The pattern of a listing that matches every path the runner glob `rest`
-/// (relative to its literal directory prefix) can match: what [`Glob`] also
-/// knows is kept (`*`, `?`, `**` segments, braces within a segment), a segment
-/// with a character class is any name, and from the first segment with syntax a
-/// listing does not have (an extglob, an alternation, a negation, an escape, a
-/// brace range, a group across segments) on, every path.
 fn widen(rest: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut braces = 0i32;
-    // (A pattern that ends in `/` names the same entries.)
     for seg in rest.split('/').filter(|s| !s.is_empty()) {
-        // A brace group that goes on in the next segment.
         let open = braces + seg.matches('{').count() as i32 - seg.matches('}').count() as i32;
         if braces != 0
             || open != 0
@@ -1817,12 +1531,6 @@ fn widen(rest: &str) -> String {
     out.join("/")
 }
 
-/// Paths under `base` matching the glob `pattern` (absolute, after `<rootDir>`
-/// substitution): directories (`dirs`) or files. Walks from the longest literal
-/// directory prefix and is logged as the listing of that directory and the
-/// pattern as far as a listing can say it ([`widen`]): only an entry of that
-/// listing, or of a directory behind a link that the runner's glob library
-/// enters (`links`, logged by its own entries), is matched against the pattern.
 fn expand_glob(fsx: &Fsx, pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
     let first_meta = pattern
         .find(['*', '?', '[', '{', '('])
@@ -1847,7 +1555,6 @@ fn expand_glob(fsx: &Fsx, pattern: &str, dirs: bool, links: Links) -> Vec<PathBu
     };
     listed(base, &wide);
     let mut out = Vec::new();
-    // The base itself (`a/**` names `a`).
     if dirs && re.is_match(&base.to_string_lossy()) && is_dir(fsx, base) {
         out.push(base.to_path_buf());
     }
@@ -1860,8 +1567,6 @@ fn expand_glob(fsx: &Fsx, pattern: &str, dirs: bool, links: Links) -> Vec<PathBu
     out
 }
 
-/// Whether `p` itself is a symbolic link, whatever it leads to (the kind of a
-/// path that was asked about says so).
 fn is_link(fsx: &Fsx, p: &Path) -> bool {
     match fsx.cache_for(p) {
         Ok(cache) => {
@@ -1872,7 +1577,6 @@ fn is_link(fsx: &Fsx, p: &Path) -> bool {
     }
 }
 
-/// The first existing file among `dir/name` for `names`.
 fn first_existing(fsx: &Fsx, dir: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|n| dir.join(n)).find(|p| is_file(fsx, p))
 }
@@ -1906,8 +1610,6 @@ pub fn line_of_field(src: &[u8], word: &str) -> u32 {
 mod tests {
     use super::*;
 
-    /// Test helper: builds a handle over `cache` for one closure (no thread
-    /// state).
     fn using<R>(cache: &Arc<DirCache>, f: impl FnOnce(&Fsx) -> R) -> R {
         f(&Fsx::new(Arc::clone(cache)))
     }
@@ -1931,7 +1633,6 @@ mod tests {
         );
         assert_eq!(join(base, "~"), PathBuf::from("/~"));
         assert_eq!(join(base, "~/"), PathBuf::from("/~"));
-        // Only the shell form: other names that start with `~` are names.
         assert_eq!(join(base, "~lib/x"), PathBuf::from("/repo/pkg/~lib/x"));
         assert_eq!(join(base, "a/~/x"), PathBuf::from("/repo/pkg/a/~/x"));
     }
@@ -1952,11 +1653,9 @@ mod tests {
         fs.confine(&repo, [t.join("store")]);
         let frame = crate::record::start();
         using(&fs, |fsx| {
-            // Inside the repository: as before.
             assert!(fsx.is_file(&repo.join("a.txt")));
             assert!(fsx.is_dir(&repo.join("d")));
             assert!(!fsx.exists(&repo.join("missing")));
-            // Host paths do not exist, whatever is there.
             assert!(!fsx.exists(&host.join("h.txt")));
             assert!(!fsx.is_file(&host.join("h.txt")));
             assert!(!fsx.is_dir(&host));
@@ -1964,16 +1663,12 @@ mod tests {
             assert!(fsx.read_dir(&host).is_none());
             assert!(fsx.realpath(&host.join("h.txt")).is_none());
             assert!(!fsx.exists(&Path::new(HOME).join(".npmrc")));
-            // So are the directories the checkout lives below.
             assert!(!fsx.is_dir(&t));
             assert!(fsx.read_dir(&t).is_none());
-            // A declared root (a language's module cache) and an installed package belong
-            // to the project.
             assert!(fsx.is_file(&t.join("store/s.txt")));
             assert!(fsx.is_file(&host.join("node_modules/pkg/package.json")));
         });
         let obs = frame.finish();
-        // Nothing is recorded for a host path.
         assert!(obs.missing.contains(&repo.join("missing")), "{obs:?}");
         assert!(
             !obs.missing
@@ -1983,7 +1678,6 @@ mod tests {
             "{obs:?}"
         );
         assert!(!obs.listings.iter().any(|(d, _)| d.starts_with(&host)));
-        // Without the confinement the same queries see the machine.
         let open = Arc::new(DirCache::new());
         using(&open, |fsx| assert!(fsx.is_file(&host.join("h.txt"))));
     }
@@ -2008,8 +1702,6 @@ mod tests {
         assert_eq!(listed, [(t.join("a.txt"), false), (t.join("d"), true)]);
         assert!(obs.missing.contains(&t.join("jest.config.js")), "{obs:?}");
         assert!(obs.reads.contains(&t.join("a.txt")), "{obs:?}");
-        // A handle over a fresh cache reads the same files without a shared
-        // cache.
         let fresh = Fsx::new(Arc::new(DirCache::new()));
         assert!(fresh.is_file(&t.join("a.txt")));
         std::fs::remove_dir_all(&t).unwrap();
@@ -2036,7 +1728,6 @@ mod tests {
             assert!(fsx.read(t.join("d/b.txt")).is_ok());
             assert!(fsx.read(t.join("d/nope.txt")).is_err());
             assert!(fsx.read_manifest(t.join("package.json")).is_err());
-            // Its own part.
             part("p", || assert!(fsx.exists(&t.join("p.txt")) || true));
         });
         let asked: Vec<&Path> = log
@@ -2059,8 +1750,6 @@ mod tests {
         );
         assert_eq!(log.parts.len(), 1);
         assert_eq!(log.parts[0].1.asked, [t.join("p.txt")]);
-        // Nothing is logged outside `with_log`, and a nested log is the outer one's
-        // too.
         assert!(fsx.is_file(&t.join("a.txt")));
         let (_, outer) = with_log(|| {
             let (_, inner) = with_log(|| fsx.is_file(&t.join("a.txt")));
@@ -2085,7 +1774,6 @@ mod tests {
             touch(&t, f);
         }
         crate::os::symlink(t.join("elsewhere"), t.join("packages/link")).unwrap();
-        // (Through a cache, as in a graph build: it says what a link leads to.)
         let fs = Arc::new(DirCache::new());
         using(&fs, |fsx| walks(fsx, &t));
     }
@@ -2097,7 +1785,6 @@ mod tests {
                 .collect()
         };
         let glob = |pattern: &str, dirs: bool| {
-            // (A walk that enters no link; the libraries that do: `tests/projects.rs`.)
             let (found, log) = with_log(|| {
                 fsx.expand_glob(&format!("{}/{pattern}", t.display()), dirs, Links::Skip)
             });
@@ -2106,19 +1793,16 @@ mod tests {
             let asked = rel(log.asked);
             (rel(found), rel(vec![dir]).remove(0), listed, asked)
         };
-        // Directories one level down: a link to a directory is one, and is asked about.
         let (found, dir, listed, asked) = glob("packages/*", true);
         assert_eq!(found, ["packages/a", "packages/b", "packages/link"]);
         assert_eq!((dir.as_str(), listed.as_str()), ("packages", "*"));
         assert_eq!(asked, ["packages/link"]);
-        // Files two levels down: nothing deeper, nothing behind the link.
         let (found, dir, listed, _) = glob("packages/*/jest.config.js", false);
         assert_eq!(found, ["packages/a/jest.config.js"]);
         assert_eq!(
             (dir.as_str(), listed.as_str()),
             ("packages", "*/jest.config.js")
         );
-        // Braces are a listing's syntax; an extglob is not, and everything is listed.
         let (found, _, listed, _) = glob("{packages,elsewhere}/*", true);
         assert_eq!(
             found,
@@ -2133,7 +1817,6 @@ mod tests {
         let (found, _, listed, _) = glob("packages/@(a|b)", true);
         assert_eq!(found, ["packages/a", "packages/b"]);
         assert_eq!(listed, "**");
-        // Any depth.
         let (found, _, listed, _) = glob("packages/**/jest.config.js", false);
         assert_eq!(
             found,
@@ -2144,7 +1827,6 @@ mod tests {
         );
         assert_eq!(listed, "**/jest.config.js");
 
-        // A walk that says what it wants.
         let mut found = Vec::new();
         let (_, log) = with_log(|| {
             fsx.walk_files_matching(&t.join("packages"), "**/__mocks__/**", &mut |p| {
@@ -2156,9 +1838,6 @@ mod tests {
             log.listed,
             [(t.join("packages"), "**/__mocks__/**".to_owned())]
         );
-        // A walk of everything follows the link, and logs what is behind it by
-        // directory: the real directories (a listing is kept for a directory of
-        // the tree), and the link as one that was crossed.
         let mut found = Vec::new();
         let (_, log) =
             with_log(|| fsx.walk_files(&t.join("packages"), &mut |p| found.push(p.to_path_buf())));
@@ -2179,11 +1858,6 @@ mod tests {
         assert_eq!(log.asked, [t.join("packages/link")]);
     }
 
-    /// Two aliases per level make a compact acyclic graph whose route count
-    /// doubles per level. A real directory is walked once per depth it appears
-    /// at, and the depths a target is walked at only go down, so the CSS file
-    /// at the end is reached once per depth rather than once per route to it,
-    /// and the tree's own path to it is one of them.
     #[test]
     fn a_walk_costs_one_route_per_real_directory_per_depth() {
         const DEPTH: usize = 12;
@@ -2199,7 +1873,6 @@ mod tests {
                 crate::os::symlink(format!("../l{}", i + 1), level(i).join(alias)).unwrap();
             }
         }
-        // (Through a cache, as in a graph build.)
         let fs = Arc::new(DirCache::new());
         let mut css = Vec::new();
         using(&fs, |fsx| {
@@ -2212,8 +1885,6 @@ mod tests {
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
         let max_css = (MAX_DEPTH + 1) * (DEPTH + 1);
         assert!(css.len() <= max_css, "{}", css.len());
-        // Every real directory is a directory of the walk, and none is walked
-        // more than once per depth of the walk.
         let mut dirs = Vec::new();
         using(&fs, |fsx| {
             fsx.walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
@@ -2228,8 +1899,6 @@ mod tests {
         );
     }
 
-    /// Two ordinary child directories per real level, each with one link to the
-    /// next level, must not multiply replay work through ordinary children.
     #[test]
     fn a_walk_bounds_ordinary_child_fanout() {
         const DEPTH: usize = 18;
@@ -2265,10 +1934,6 @@ mod tests {
         assert!(css.len() <= bound, "{} > {bound}", css.len());
     }
 
-    /// A consumer of a walk filters the paths it is handed by their spelling,
-    /// so a target reached at two depths keeps a route at each: a project
-    /// that leaves `**/fixtures/**` out of its tests still finds the spec
-    /// the link below `src/lib` reaches.
     #[test]
     fn a_walk_keeps_a_route_per_depth_to_a_shared_target() {
         let t = tempfile::tempdir().unwrap();
@@ -2289,9 +1954,6 @@ mod tests {
         assert!(files.contains(&t.join("src/lib/foo.test.ts")), "{files:?}");
     }
 
-    /// A nested link below a replayed alias names a directory a consumer
-    /// matches by its own path: `packages/y/ui/nested` is a package even
-    /// when the walk kept the route through an excluded alias.
     #[test]
     fn a_replayed_alias_reports_a_nested_link_directory() {
         let t = tempfile::tempdir().unwrap();
@@ -2314,9 +1976,6 @@ mod tests {
         assert!(dirs.contains(&t.join("packages/y/ui/nested")), "{dirs:?}");
     }
 
-    /// A file walk through a replayed alias also spells the files behind a
-    /// nested link, so a lexical exclusion of the route the walk kept cannot
-    /// drop them.
     #[test]
     fn a_replayed_alias_reports_files_behind_a_nested_link() {
         let t = tempfile::tempdir().unwrap();
@@ -2342,9 +2001,6 @@ mod tests {
         );
     }
 
-    /// Replay follows more than one nested link below a skipped alias, so a
-    /// lexical exclusion of the kept route does not drop files behind the
-    /// deeper link.
     #[test]
     fn a_replayed_alias_reports_files_behind_deep_nested_links() {
         let t = tempfile::tempdir().unwrap();
@@ -2372,8 +2028,6 @@ mod tests {
         );
     }
 
-    /// A walk of directories reports directories, so the files a replayed alias
-    /// also reaches are no part of what its consumer asked for.
     #[test]
     fn a_replayed_alias_reports_no_files_to_a_directory_walk() {
         let t = tempfile::tempdir().unwrap();
@@ -2390,19 +2044,13 @@ mod tests {
         assert!(!dirs.contains(&t.join("src/b/file.ts")), "{dirs:?}");
     }
 
-    /// A workspace is discovered by the paths of the tree, so a directory an
-    /// alias route reached first is still a directory of the walk: `packages/a`
-    /// is one whatever else leads to it.
     #[test]
     fn a_walk_keeps_a_real_directory_a_link_reached_first() {
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
         touch(&t, "packages/a/package.json");
-        // (Sorts before `packages`, so the alias route gets there first.)
         std::fs::create_dir_all(t.join("attic")).unwrap();
         crate::os::symlink("../packages/a", t.join("attic/a")).unwrap();
-        // An alias inside the workspace glob's own directory, entered before the
-        // package it leads to: `packages/app` sorts before `packages/shared`.
         touch(&t, "packages/app/package.json");
         touch(&t, "packages/shared/package.json");
         crate::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
@@ -2417,8 +2065,6 @@ mod tests {
         assert!(dirs.contains(&t.join("packages/shared")), "{dirs:?}");
     }
 
-    /// A route the depth limit stops before it walks anything claims no
-    /// directory, so the same target met again by a shorter route is walked.
     #[test]
     fn a_route_the_depth_limit_stops_does_not_claim_its_target() {
         let t = tempfile::tempdir().unwrap();
@@ -2434,8 +2080,6 @@ mod tests {
             rel.push("target");
             rel
         };
-        // A link at the last depth the walk still lists: what is below it is
-        // never walked.
         let mut deep = root.join("a");
         for i in 1..MAX_DEPTH {
             deep = deep.join(format!("d{i}"));
@@ -2456,9 +2100,6 @@ mod tests {
         assert_eq!(css, [root.join("z/y/a.css")], "{css:?}");
     }
 
-    /// A workspace glob can match only the alias path, not the deeper real
-    /// path: the walk follows one alias route even when the real directory was
-    /// walked first.
     #[test]
     fn a_walk_keeps_a_matching_workspace_alias() {
         let t = tempfile::tempdir().unwrap();
@@ -2485,8 +2126,6 @@ mod tests {
         );
     }
 
-    /// A nonmatching alias can reach a target before the workspace-matching
-    /// alias: the matching alias still gets its directory callback.
     #[test]
     fn a_walk_keeps_a_matching_alias_a_nonmatching_alias_reached_first() {
         let t = tempfile::tempdir().unwrap();
@@ -2506,8 +2145,6 @@ mod tests {
         );
     }
 
-    /// A target first reached by a deep route is walked again by a shallower
-    /// route, which has enough remaining depth to find the deeper descendants.
     #[test]
     fn a_shallow_route_walks_a_target_a_deep_route_truncated() {
         let t = tempfile::tempdir().unwrap();
@@ -2548,10 +2185,6 @@ mod tests {
         );
     }
 
-    /// A consumer of a walk filters the paths it is handed by their spelling,
-    /// and two links at one depth are two spellings of one file: a project that
-    /// leaves `**/a/**` out of its tests still finds the spec the link below
-    /// `src/b` reaches.
     #[test]
     fn a_walk_keeps_each_alias_at_a_depth() {
         let t = tempfile::tempdir().unwrap();
@@ -2580,9 +2213,6 @@ mod tests {
         );
     }
 
-    /// A workspace glob can match only the alias path, and a nested glob the
-    /// directories below it: an alias whose target another alias at the same
-    /// depth reached first still names what it leads to.
     #[test]
     fn a_walk_keeps_the_directories_below_a_skipped_alias() {
         let t = tempfile::tempdir().unwrap();
@@ -2611,10 +2241,8 @@ mod tests {
         assert_eq!(widen("*/jest.config.js"), "*/jest.config.js");
         assert_eq!(widen("**/x-*.js"), "**/x-*.js");
         assert_eq!(widen("{a,b}/*"), "{a,b}/*");
-        // A class: any name. `**` inside a segment is `*`.
         assert_eq!(widen("[ab]*/x"), "*/x");
         assert_eq!(widen("a**b/x"), "*/x");
-        // No syntax of a listing: everything from there on.
         assert_eq!(widen("a/@(b|c)/d"), "a/**");
         assert_eq!(widen("!(a)/x"), "**");
         assert_eq!(widen("{a/b,c}/x"), "**");
@@ -2641,10 +2269,6 @@ mod tests {
             }
         });
         files.sort();
-        // `a` and `b` are two spellings of one directory at one depth. `up` leads
-        // to the parent, and from there `leaf` is a deeper spelling. The link
-        // back into `sub` is a cycle and must not spell `a` and `b` again.
-        // Recovery needs to know that a cyclic spelling was pruned.
         assert!(!complete);
         assert_eq!(
             files,
@@ -2694,8 +2318,6 @@ mod tests {
         assert_eq!(out.4, Some(t.join("a.txt")));
         assert!(obs.missing.contains(&t.join("jest.config.js")), "{obs:?}");
         assert!(obs.reads.contains(&t.join("a.txt")), "{obs:?}");
-        // The handle makes the same accesses, in the same order, as the module
-        // functions it delegates to.
         let (_, module_log) = using(&fs, |fsx| {
             with_log(|| {
                 let _ = fsx.read_to_string(t.join("a.txt")).unwrap();
@@ -2761,7 +2383,6 @@ mod tests {
             "{obs:?}"
         );
         assert!(!obs.listings.iter().any(|(d, _)| d.starts_with(&host)));
-        // An unconfined handle sees the machine.
         let open = Fsx::new(Arc::new(DirCache::new()));
         assert!(open.is_file(&host.join("h.txt")));
     }

@@ -43,8 +43,6 @@ pub fn is_native_binary(path: &Path) -> bool {
 pub struct SharedLibs {
     os: Os,
     rules: AssetRules,
-    /// One scan per package root, shared by every reference to it; the scan's
-    /// observations are replayed for each of them ([`Memo`]).
     cache: Memo<PathBuf, Arc<GlobOut>>,
 }
 

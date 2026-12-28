@@ -1,11 +1,3 @@
-//! A test host model that reads `turbo.json` and `microfrontends.json` from a
-//! fixture directory without depending on Turborepo's loaders. Package
-//! boundaries come from the same built-in ecosystem declarations as the
-//! production host.
-//!
-//! The adapter parity test checks it against the production host over the
-//! repository fixtures.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -372,7 +364,6 @@ impl TestRepoModel {
             if let Some(pc) = package_cfg {
                 let extends = string_list(pc.value.get("extends"));
                 if extends.is_empty() {
-                    // A package configuration must declare `extends`.
                     if let Some(root_c) = &root_cfg {
                         chain.push(root_c.clone());
                     }
@@ -503,8 +494,6 @@ impl TestRepoModel {
                 error: None,
             };
         }
-        // Root package: unscoped tasks, `//#task` keys and a root native
-        // crate's `<crate>#task` keys.
         let mut_selectors = selectors(query, true);
         if let Some(cfg) = root_cfg {
             let mut names = BTreeSet::new();

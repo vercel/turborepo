@@ -1,10 +1,3 @@
-//! The workspace package directories a repository declares, for tests that
-//! build an engine workspace from a fixture without Turborepo's package graph.
-//!
-//! The same declaration grammar the host reads: `workspaces` in the root
-//! `package.json` (an array or `{ "packages": [...] }`) and `packages:` in
-//! `pnpm-workspace.yaml`, with `!` exclusions and glob braces.
-
 use std::path::Path;
 
 use turborepo_trace_core::glob::Glob;
@@ -92,8 +85,6 @@ pub fn declared_workspace_dirs(root: &Path) -> Vec<String> {
     out
 }
 
-/// The `packages:` list of a `pnpm-workspace.yaml` (block sequence or flow
-/// sequence).
 fn pnpm_packages(yaml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_packages = false;

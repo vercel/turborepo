@@ -37,8 +37,6 @@ pub fn is_glob(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'{'))
 }
 
-/// The characters [`escape`] puts a backslash before: the ones that start glob
-/// syntax ([`is_glob`]) and the backslash itself.
 const SPECIAL: [char; 5] = ['*', '?', '[', '{', '\\'];
 
 /// The pattern that matches exactly the name `name` and nothing else: the name
@@ -78,20 +76,14 @@ pub fn literal(pattern: &str) -> Option<String> {
     Some(out)
 }
 
-/// The most alternatives one pattern may expand to before the rest is covered
-/// rather than dropped.
 const MAX_ALTERNATIVES: usize = 1_024;
 
-/// Brace groups opened while expanding one pattern.
 const MAX_BRACE_GROUPS: usize = 4_096;
 
-/// Bytes of intermediate and result strings one expansion may allocate.
 const MAX_BRACE_BYTES: usize = 1 << 20;
 
-/// Group scans and expansions one pattern may perform.
 const MAX_BRACE_WORK: usize = 100_000;
 
-/// Brace groups one path of the expansion may open.
 const MAX_BRACE_DEPTH: usize = 32;
 
 /// Brace expansion that stopped because a budget was spent.
@@ -165,10 +157,10 @@ enum BudgetKind {
 }
 
 enum FoundGroup {
-    /// No `{` outside an escape or a character class.
     None,
-    /// A `{` with no matching `}`. The pattern is left unexpanded.
-    Unclosed { open: usize },
+    Unclosed {
+        open: usize,
+    },
     Group {
         open: usize,
         close: usize,
@@ -176,7 +168,6 @@ enum FoundGroup {
     },
 }
 
-/// The outcome of one brace expansion pass.
 enum BraceOutcome {
     Complete(Vec<String>),
     Unclosed { open: usize },
@@ -220,8 +211,6 @@ pub fn expand_braces_limited(p: &str) -> BraceExpand {
 
 fn expand_braces_inner(p: &str) -> BraceOutcome {
     let mut budget = BraceBudget::new();
-    // The input itself is one copy, as the unexpanded result was. Further
-    // alternatives have to fit in the byte budget before they are allocated.
     if p.len() > budget.bytes {
         budget.bytes = 0;
         if p.contains('{') {
@@ -360,7 +349,6 @@ pub fn brace_cover(p: &str) -> String {
     out
 }
 
-/// The first `{...}` outside an escape or a character class.
 fn find_group(p: &str) -> FoundGroup {
     let b = p.as_bytes();
     let mut i = 0;
@@ -608,7 +596,6 @@ pub fn split_static_prefix(pattern: &str) -> (&str, &str) {
             end + 1 + seg.len()
         };
         if seg_end >= p.len() {
-            // The whole pattern is literal.
             return (p, "");
         }
         end = seg_end;
@@ -727,7 +714,6 @@ fn literal_prefix(toks: &[Tok]) -> Box<[u8]> {
 }
 
 fn match_one(toks: &[Tok], s: &[u8]) -> bool {
-    // dp[j]: tokens[..i] match s[..j].
     let mut dp = vec![false; s.len() + 1];
     dp[0] = true;
     for t in toks {
@@ -742,7 +728,6 @@ fn match_one(toks: &[Tok], s: &[u8]) -> bool {
                 }
             }
             Tok::DirsSlash => {
-                // Empty, or any run ending in '/'.
                 let mut reach = false;
                 for j in 0..=s.len() {
                     if dp[j] {
@@ -779,16 +764,10 @@ fn match_one(toks: &[Tok], s: &[u8]) -> bool {
     dp[s.len()]
 }
 
-/// Exact necessary conditions for a plain alternative (no escapes, classes or
-/// braces, and every `**` is a whole segment), checked before the full table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Prefilter {
-    /// The alternative is `**`: it matches every path.
     all: bool,
-    /// Leading wildcard-free segments: a match starts with these components.
     prefix: Vec<Box<[u8]>>,
-    /// `None`: no prefilter (escapes, classes, braces left, or `**` inside a
-    /// segment).
     segs: Option<Vec<Option<Box<[u8]>>>>,
     dstar: bool,
     tail: Box<[u8]>,
@@ -880,9 +859,7 @@ enum NState {
     Class(Vec<(u8, u8)>, bool),
     Star,
     DoubleStar,
-    /// Start of `**/`: may match empty, or any run ending in `/`.
     DirSlashEntry,
-    /// Inside the run of `**/`; can only leave at a `/` boundary.
     DirSlashRun,
 }
 
@@ -1144,7 +1121,6 @@ mod tests {
             assert!(m(&p, name), "{p}");
             assert_eq!(is_glob(name) || name.contains('\\'), p != name, "{p}");
         }
-        // The pattern of `[id]` matches that name alone.
         assert_eq!(escape("[id]"), r"\[id]");
         for other in ["i", "d", "id", "[id", "x[id]", r"\[id]"] {
             assert!(!m(&escape("[id]"), other), "{other}");
@@ -1157,9 +1133,6 @@ mod tests {
 
     #[test]
     fn several_stars_and_a_name_that_fails_at_the_end() {
-        // Twenty stars against a name that never takes the `b`: a backtracking
-        // matcher retries an exponential number of splits here and does not
-        // finish, so this test is the guard against one coming back.
         let stars = 20;
         let pattern = format!("{}b", "*a".repeat(stars));
         let name = "a".repeat(2 * stars);
@@ -1231,7 +1204,6 @@ mod tests {
         assert!(!s.matches(b"src/a/b.rs"));
         assert!(!s.matches(b"src/a.txt"));
         assert!(GlobSet::default().is_empty());
-        // A slash-free pattern names the file name, not a path suffix.
         let s = GlobSet::new(["a.txt"]);
         assert!(s.matches(b"dir/a.txt"));
         assert!(!s.matches(b"dir/a.txt.bak"));
@@ -1318,7 +1290,6 @@ mod tests {
             "packages/**third/**",
             "packages/b/third/next/package.json"
         ));
-        // A path that cannot extend to a match stays incompatible.
         assert!(
             Glob::new_lenient("packages/a/**")
                 .prefix_rank("packages/b")
