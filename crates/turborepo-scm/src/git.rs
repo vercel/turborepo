@@ -99,10 +99,9 @@ impl SCM {
         _path: &AbsoluteSystemPath,
     ) -> (Option<String>, Option<String>) {
         match self {
-            Self::Git(git) => git.get_current_branch_and_sha().unwrap_or_else(|_| {
-                // Preserve partial results for unusual states such as an unborn branch.
-                (git.get_current_branch().ok(), git.get_current_sha().ok())
-            }),
+            Self::Git(git) => git
+                .get_current_branch_and_sha()
+                .unwrap_or_else(|_| (git.get_current_branch().ok(), git.get_current_sha().ok())),
             Self::Manual(_) => (None, None),
         }
     }
@@ -386,8 +385,6 @@ impl SCM {
                                 }
                             }
                         };
-                    // Committed changes are known first; their base content is
-                    // fetched while the uncommitted-change scans still run.
                     let files = if key.with_status {
                         worker
                             .changed_files_with_status(
@@ -464,12 +461,9 @@ impl ChangedFilesKey {
     }
 }
 
-/// The revision a range's previous file contents are read from: `from_commit`,
-/// or its merge base with `to_commit` (`HEAD` when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RangeBase {
     from_commit: Option<String>,
-    /// Only meaningful for merge-base ranges; `None` otherwise.
     to_commit: Option<String>,
     merge_base: bool,
 }
@@ -484,7 +478,6 @@ impl RangeBase {
     }
 }
 
-/// A prefetched base-revision file: its path and `git show` result.
 type PrefetchedContent = (AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
 
 enum PrefetchedFiles {
@@ -499,7 +492,6 @@ struct PrefetchedChanges {
 
 type PreviousContentEntry = (RangeBase, AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
 
-/// Pending and completed prefetched change-detection results.
 #[derive(Default)]
 pub(crate) struct ChangePrefetch {
     pending: std::sync::Mutex<Vec<(ChangedFilesKey, std::thread::JoinHandle<PrefetchedChanges>)>>,
@@ -618,7 +610,6 @@ impl GitHubEvent {
             return None;
         }
 
-        // Extract the base ref from the push event
         let first_commit = self.commits.first()?;
         let id = &first_commit.id;
         Some(format!("{id}^"))
@@ -701,18 +692,6 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Compute a hash summarizing all uncommitted state in the working tree.
-    /// Uses `git status --porcelain -z` (which files are dirty/untracked) and
-    /// `git diff HEAD` (the actual content changes for tracked files) as inputs
-    /// to a SHA-256 hash. Returns `None` if the working tree is clean or if
-    /// git commands fail (with a warning logged).
-    ///
-    /// The diff output is streamed through the hasher to avoid buffering
-    /// arbitrarily large diffs into memory. `--no-ext-diff` and `--no-binary`
-    /// ensure deterministic, bounded output regardless of user git config.
-    ///
-    /// Note: content of untracked files (not yet `git add`ed) is not included
-    /// in the diff — only their filenames from `git status` contribute.
     fn get_dirty_hash(&self) -> Option<String> {
         use sha2::{Digest, Sha256};
 
@@ -743,12 +722,6 @@ impl GitRepo {
         let mut hasher = Sha256::new();
         let has_status = repo_index.append_dirty_status_to_hasher(&mut hasher);
 
-        // If the repo index proved the working tree clean of unstaged
-        // changes, and the index's cache-tree equals HEAD's tree (no staged
-        // changes), then `git diff HEAD` is guaranteed to produce no output
-        // — skip spawning it. On stat-stale indexes (snapshot-restored
-        // workspaces) that subprocess re-hashes every tracked file with
-        // sha1dc and costs seconds of serial wall time.
         let info_attributes_exists = self
             .root()
             .join_components(&[".git", "info", "attributes"])
@@ -767,8 +740,6 @@ impl GitRepo {
                     .head_tree_oid()
                     .is_some_and(|head_tree| head_tree == root)
             {
-                // The diff would have contributed nothing to the hasher, so
-                // the resulting hash is identical to the diff-running path.
                 if !has_status {
                     return None;
                 }
@@ -779,10 +750,6 @@ impl GitRepo {
         self.finish_dirty_hash(hasher, has_status)
     }
 
-    /// Returns true when git provably performs no eol conversion at checkin:
-    /// `core.autocrlf` is unset or false, no `core.attributesFile` is
-    /// configured, and no default global/system attribute files exist.
-    /// Conservative on any failure.
     fn eol_conversion_inert(&self) -> bool {
         let Ok(output) = self.execute_git_command(&["config", "-z", "--list"], "") else {
             return false;
@@ -826,8 +793,6 @@ impl GitRepo {
         !std::path::Path::new("/etc/gitattributes").exists()
     }
 
-    /// Resolve `HEAD^{tree}` to its oid. `None` on failure (unborn HEAD,
-    /// corrupt repo) — callers treat that as "nothing proven".
     fn head_tree_oid(&self) -> Option<String> {
         let output = self
             .execute_git_command(&["rev-parse", "HEAD^{tree}"], "")
@@ -840,14 +805,6 @@ impl GitRepo {
     fn finish_dirty_hash(&self, mut hasher: sha2::Sha256, has_status: bool) -> Option<String> {
         use sha2::Digest;
 
-        // Try `git diff HEAD` first. In a freshly initialized repo with no
-        // commits, HEAD doesn't exist and git exits with code 128. Fall back
-        // to `git diff --cached` which diffs the index against an empty tree,
-        // correctly capturing staged file content without needing HEAD.
-        //
-        // Both commands disable Git's opportunistic index refresh. The dirty
-        // hash is metadata, so collecting it must not mutate the repository or
-        // contend with a concurrent Git command for .git/index.lock.
         let diff_has_content = match self.stream_diff_into_hasher(
             &[
                 "-c",
@@ -890,8 +847,6 @@ impl GitRepo {
         Some(hex::encode(hasher.finalize()))
     }
 
-    /// Spawn a git diff subprocess, streaming its stdout into `hasher`.
-    /// Returns whether the diff had content, or `None` if the command failed.
     fn stream_diff_into_hasher(&self, args: &[&str], hasher: &mut sha2::Sha256) -> Option<bool> {
         use std::{io::Read, process::Stdio};
 
@@ -933,37 +888,21 @@ impl GitRepo {
 
     /// for GitHub Actions environment variables, see: https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/store-information-in-variables#default-environment-variables
     pub fn get_github_base_ref(base_ref_env: CIEnv) -> Option<String> {
-        // make sure we're running in a CI environment
         if !base_ref_env.is_github_actions {
             return None;
         }
 
-        /*
-         * The name of the base ref or target branch of the pull request in a
-         * workflow run.
-         *
-         * This variable only has a value when the event that triggers a workflow run
-         * is either `pull_request` or `pull_request_target`.
-         * For example, `main`
-         *
-         * So environment variable is empty in a regular commit
-         */
         if let Ok(pr) = base_ref_env.github_base_ref
             && !pr.is_empty()
         {
             return Some(pr);
         }
 
-        // we must be in a push event
-        // try reading from the GITHUB_EVENT_PATH file
         if let Ok(event_path) = base_ref_env.github_event_path {
-            // Try to open the event file and read the contents
             let data = fs::read_to_string(event_path).ok()?;
 
-            // Parse the JSON data from the file
             let json: GitHubEvent = serde_json::from_str(&data).ok()?;
 
-            // Extract the base ref from the pull request event if available
             let base_ref = &json.before;
 
             // the base_ref will be UNKNOWN_SHA on first push
@@ -992,10 +931,6 @@ impl GitRepo {
 
         if let Some(github_base_ref) = Self::get_github_base_ref(env) {
             Self::validate_git_ref(&github_base_ref)?;
-            // we don't fall through to checking against main or master
-            // because at this point we know we're in a GITHUB CI environment
-            // and we should really know by now what the base ref is
-            // so it's better to just error if something went wrong
             let local_result =
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
@@ -1035,9 +970,6 @@ impl GitRepo {
         default_base_ref(|branch| self.execute_git_command(&["rev-parse", branch], "").is_ok())
     }
 
-    /// A pathspec that selects `turbo_root` literally, so a directory name
-    /// containing pathspec magic characters (`:(app)`) is not interpreted as
-    /// magic.
     fn literal_pathspec(&self, turbo_root: &AbsoluteSystemPath) -> Result<String, Error> {
         let pathspec = self.root().anchor(turbo_root)?;
         if pathspec.as_str().is_empty() {
@@ -1047,9 +979,6 @@ impl GitRepo {
         }
     }
 
-    /// `on_committed` runs with the committed (`diff-tree`) changes as soon
-    /// as they are known, while the uncommitted-change scans may still be
-    /// running. It is not called if the committed diff fails.
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -1078,8 +1007,6 @@ impl GitRepo {
 
         args.extend(["--end-of-options", &valid_from, to_commit]);
 
-        // We only care about non-tracked files if we haven't specified both ends up the
-        // comparison
         if !include_uncommitted {
             let output = self.execute_git_command(&args, pathspec)?;
             self.add_files_from_stdout(&mut files, turbo_root, output)?;
@@ -1087,12 +1014,7 @@ impl GitRepo {
             return Ok(files);
         }
 
-        // The three queries are independent read-only git invocations, so they
-        // run concurrently. Results are applied, and errors reported, in the
-        // same order as running them one after another.
         std::thread::scope(|scope| {
-            // Add untracked files or unstaged changes, i.e. files that are not in git at
-            // all
             let ls_files = scope.spawn(|| {
                 self.execute_git_command(
                     &[
@@ -1105,9 +1027,7 @@ impl GitRepo {
                     pathspec,
                 )
             });
-            // Include any files that have been staged, but not committed
             let staged = scope.spawn(|| {
-                // Both sides of a rename can affect different packages.
                 self.execute_git_command(
                     &["diff", "--name-only", "--cached", "--no-renames", "-z"],
                     pathspec,
@@ -1167,8 +1087,6 @@ impl GitRepo {
                 .collect();
             for path in &untracked {
                 match by_path.get_mut(path) {
-                    // Tracked at the base and removed from the index, but still
-                    // present untracked in the working tree: both ends have it.
                     Some(file) if file.status != ChangedFileStatus::Added => {
                         file.status = ChangedFileStatus::Modified;
                     }
@@ -1239,8 +1157,6 @@ impl GitRepo {
         Ok(bases)
     }
 
-    /// The tracked files changed between `base` and `to_commit` (`None`: the
-    /// working tree), relative to `turbo_root`.
     pub(crate) fn changed_files_against_base(
         &self,
         base: &str,
@@ -1372,7 +1288,6 @@ impl GitRepo {
         self.show_file_at(&revision, path.as_str())
     }
 
-    /// Resolves the revision `diff-tree` compares against for this range.
     fn resolve_range_base(&self, base: &RangeBase) -> Result<String, Error> {
         let valid_from = self.resolve_base(base.from_commit.as_deref(), CIEnv::new())?;
         if !base.merge_base {
@@ -1419,14 +1334,9 @@ pub fn previous_content(
     from_commit: Option<&str>,
     file_path: String,
 ) -> Result<Vec<u8>, Error> {
-    // If git root is not absolute, we error.
     let git_root = AbsoluteSystemPathBuf::try_from(git_root)?;
     let scm = SCM::new(&git_root);
 
-    // However for file path we handle both absolute and relative paths
-    // Note that we assume any relative file path is relative to the git root
-    // FIXME: this is probably wrong. We should know the path to the lockfile
-    // exactly
     let absolute_file_path = AbsoluteSystemPathBuf::from_unknown(&git_root, file_path);
 
     scm.previous_content(from_commit, &absolute_file_path)
@@ -1638,9 +1548,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // Make the working tree stat-dirty without changing file content. The
-        // .gitattributes file forces the dirty-hash path to run git diff rather
-        // than using the repo-index clean-tree shortcut.
         let file = root.join_component("file.txt");
         fs::write(file.as_std_path(), "contents\n").map_err(|source| crate::Error::Io {
             operation: "dirty_hash_does_not_refresh_git_index",
@@ -1735,8 +1642,6 @@ mod tests {
         let scm = SCM::new(git_root);
 
         let turbo_root = AbsoluteSystemPathBuf::try_from(turbo_root.as_path())?;
-        // Replicating the `--filter` behavior where we only do a merge base
-        // if both ends of the git range are specified.
         let merge_base = to_commit.is_some();
         let Ok(files) = scm.changed_files(
             &turbo_root,
@@ -1784,8 +1689,6 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
         let sha = commit_file(&root, Path::new("file.txt"), None);
-        // A tag that shadows the branch name must not make Git disambiguate the
-        // reported branch as `heads/main`.
         run_git(&root, &["tag", "main"]);
         let root = AbsoluteSystemPath::from_std_path(&root)?;
         let scm = SCM::new(root);
@@ -2017,7 +1920,6 @@ mod tests {
             source,
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
-        // Create a base commit. This will *not* be the merge base
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
 
         let second_file = repo_root.path().join("bar.js");
@@ -2026,7 +1928,6 @@ mod tests {
             source,
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
-        // This commit will be the merge base
         let second_commit_sha =
             commit_file(&repo_path, Path::new("bar.js"), Some(&first_commit_sha));
 
@@ -2036,13 +1937,9 @@ mod tests {
             source,
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
-        // Create a first commit off of merge base
         let third_commit_sha =
             commit_file(&repo_path, Path::new("baz.js"), Some(&second_commit_sha));
 
-        // Move HEAD back to merge base without resetting the working tree.
-        // `git reset --soft` moves HEAD but keeps the index and working tree intact,
-        // matching the old git2 `set_head_detached` behavior.
         run_git(&repo_path, &["reset", "--soft", &second_commit_sha]);
         let fourth_file = repo_root.path().join("qux.js");
         fs::write(fourth_file, "let w = 3;").map_err(|source| crate::Error::Io {
@@ -2050,7 +1947,6 @@ mod tests {
             source,
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
-        // Create a second commit off of merge base
         let fourth_commit_sha =
             commit_file(&repo_path, Path::new("qux.js"), Some(&second_commit_sha));
 
@@ -2160,7 +2056,6 @@ mod tests {
             }
         })?;
         commit_file(&repo_path, Path::new("yarn.lock"), None);
-        // Unstaged, untracked, and staged changes on top of the commits.
         fs::write(repo_root.path().join("foo.js"), "let z = 1;").map_err(|source| {
             crate::Error::Io {
                 operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
@@ -2203,7 +2098,6 @@ mod tests {
             }],
             vec![lockfile.clone(), root.join_component("pnpm-lock.yaml")],
         );
-        // Clones share the prefetched results.
         let clone = scm.clone();
         let SCM::Git(git) = &clone else {
             panic!("expected git scm");
@@ -2229,8 +2123,6 @@ mod tests {
             git.change_prefetch.previous_content.lock().unwrap().len(),
             1
         );
-        // Content prefetched for a merge-base range is served only to the
-        // same range, not to a plain read at the base tip.
         assert_eq!(
             clone.previous_content(Some(&base), &lockfile)?,
             direct_previous
@@ -2250,7 +2142,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Consumed results fall back to direct queries.
         assert_eq!(
             scm.changed_files(&root, Some(&base), None, true, true, true)?
                 .unwrap(),
@@ -2261,7 +2152,6 @@ mod tests {
             direct_previous
         );
 
-        // A mismatched query is not served from the prefetch.
         scm.prefetch_changes(
             vec![super::ChangedFilesRequest {
                 turbo_root: root.clone(),
@@ -2287,7 +2177,6 @@ mod tests {
             HashSet::from(["yarn.lock".to_string()])
         );
 
-        // Errors are preserved through the prefetch.
         scm.prefetch_changes(
             vec![super::ChangedFilesRequest {
                 turbo_root: root.clone(),
@@ -2304,7 +2193,6 @@ mod tests {
                 .is_err()
         );
 
-        // Status prefetches are served to the status query, not to changed_files.
         let direct_status = direct_scm
             .changed_files_with_status(&root, Some(&base), None, true, true, true)?
             .unwrap();
@@ -2352,10 +2240,8 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
 
-        // First commit (we need a base commit to compare against)
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
 
-        // Now change another file
         let new_file = repo_root.path().join("bar.js");
         fs::write(new_file, "let y = 1;").map_err(|source| crate::Error::Io {
             operation: "test_changed_files",
@@ -2363,7 +2249,6 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
 
-        // Test that uncommitted file is marked as changed
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2373,8 +2258,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Test that uncommitted file in index is not marked as changed when not
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2384,8 +2267,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::new());
 
-        // Test that uncommitted file in index is marked as changed when
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2395,11 +2276,8 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Add file to index
         run_git(&repo_path, &["add", "bar.js"]);
 
-        // Test that uncommitted file in index is not marked as changed when not
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2409,7 +2287,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::new());
 
-        // Test that uncommitted file in index is still marked as changed
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2419,11 +2296,9 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Now commit file
         let second_commit_sha =
             commit_file(&repo_path, Path::new("bar.js"), Some(&first_commit_sha));
 
-        // Test that only second file is marked as changed when we check commit range
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2433,7 +2308,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Create a file nested in subdir
         fs::create_dir_all(repo_root.path().join("subdir")).map_err(|source| crate::Error::Io {
             operation: "test_changed_files",
             source,
@@ -2446,7 +2320,6 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
 
-        // The new directory and files are not yet committed, they shouldn't show up.
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2456,7 +2329,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Since we are only specifying the first commit, the new file should show up
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2469,14 +2341,12 @@ mod tests {
             HashSet::from([format!("subdir{}baz.js", std::path::MAIN_SEPARATOR)])
         );
 
-        // Commit the new file so it shows up in the changed files
         let third_commit_sha = commit_file(
             &repo_path,
             &Path::new("subdir").join("baz.js"),
             Some(&second_commit_sha),
         );
 
-        // Test that `turbo_root` filters out files not in the specified directory
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().join("subdir"),
@@ -2499,10 +2369,8 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
 
-        // First commit (we need a base commit to compare against)
         commit_file(&repo_path, Path::new("foo.js"), None);
 
-        // Now change another file
         let new_file = repo_root.path().join("bar.js");
         fs::write(new_file, "let y = 1;").map_err(|source| crate::Error::Io {
             operation: "test_changed_files_with_root_as_relative",
@@ -2510,8 +2378,6 @@ mod tests {
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
 
-        // Test that uncommitted file is marked as changed with the parameters that Go
-        // will pass
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2524,8 +2390,6 @@ mod tests {
         Ok(())
     }
 
-    // Tests that we can use a subdir as the turbo_root path
-    // (occurs when the monorepo is nested inside a subdirectory of git repository)
     #[test]
     fn test_changed_files_with_subdir_as_turbo_root() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(None)?;
@@ -2535,8 +2399,6 @@ mod tests {
             source,
             backtrace: std::backtrace::Backtrace::capture(),
         })?;
-        // Create additional nested directory to test that we return a system path
-        // and not a normalized unix path
         fs::create_dir(repo_root.path().join("subdir").join("src")).map_err(|source| {
             crate::Error::Io {
                 operation: "test_changed_files_with_subdir_as_turbo_root",
@@ -3053,8 +2915,6 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(Some("my-main"))?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
-        // WARNING:
-        // if you do not make a commit, git will show you that you have no branches.
         let file = root.join_component("todo.txt");
         file.create_with_contents("1. explain why async Rust is good")
             .map_err(|source| crate::Error::Io {
@@ -3085,19 +2945,17 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(None)?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
-        // Test various Unicode filenames that should be properly handled with -z flag
         let test_files = vec![
-            "测试文件.txt",      // Chinese
-            "テストファイル.js", // Japanese
-            "файл.rs",           // Cyrillic
+            "测试文件.txt",
+            "テストファイル.js",
+            "файл.rs",
             "file with spaces.txt",
             "emoji_🚀.md",
-            "café.ts",  // Latin with diacritics
-            "ñoño.jsx", // Spanish with tildes
-            "αβγ.py",   // Greek
+            "café.ts",
+            "ñoño.jsx",
+            "αβγ.py",
         ];
 
-        // Create initial commit with a base file
         let base_file = root.join_component("base.txt");
         base_file
             .create_with_contents("base content")
@@ -3108,7 +2966,6 @@ mod tests {
             })?;
         let first_commit_sha = commit_file(&repo_path, Path::new("base.txt"), None);
 
-        // Create and commit all Unicode files
         for filename in &test_files {
             let file_path = root.join_component(filename);
             file_path
@@ -3120,13 +2977,11 @@ mod tests {
                 })?;
         }
 
-        // Get changed files with uncommitted Unicode files
         let scm = SCM::new(&root);
         let files = scm
             .changed_files(&root, Some("HEAD"), None, true, false, false)?
             .unwrap();
 
-        // Verify all Unicode files are detected in uncommitted changes
         for filename in &test_files {
             assert!(
                 files.iter().any(|f| f.to_string().contains(filename)),
@@ -3135,13 +2990,11 @@ mod tests {
             );
         }
 
-        // Commit all Unicode files
         let mut last_commit = first_commit_sha.clone();
         for filename in &test_files {
             last_commit = commit_file(&repo_path, Path::new(filename), Some(&last_commit));
         }
 
-        // Test committed Unicode files in range
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -3150,7 +3003,6 @@ mod tests {
             false,
         )?;
 
-        // Verify all Unicode files are detected in commit range
         for filename in &test_files {
             assert!(
                 files.iter().any(|f| f.contains(filename)),
@@ -3159,7 +3011,6 @@ mod tests {
             );
         }
 
-        // Test modification of Unicode files
         let modified_file = "测试文件.txt";
         let file_path = root.join_component(modified_file);
         file_path
@@ -3180,7 +3031,6 @@ mod tests {
             modified_file
         );
 
-        // Test deletion of Unicode files
         let delete_file = "emoji_🚀.md";
         let file_path = root.join_component(delete_file);
         std::fs::remove_file(file_path.as_std_path()).map_err(|source| crate::Error::Io {
@@ -3340,7 +3190,6 @@ mod tests {
         ; "first commit has a parent"
     )]
     fn test_get_github_base_ref(test_case: TestCase, expected: Option<&str>) -> Result<(), Error> {
-        // note: we must bind here because otherwise the temporary file will be dropped
         let temp_file = if test_case.env.github_event_path.is_ok() {
             let temp_file = NamedTempFile::new().expect("Failed to create temporary file");
             fs::write(temp_file.path(), test_case.event_json)
@@ -3369,7 +3218,7 @@ mod tests {
             GitHubCommit {
                 id: "insert-famous-sha-here".to_string(),
             };
-            2049 // 2049 is one over the limit
+            2049
         ];
 
         let github_event = GitHubEvent {
@@ -3482,10 +3331,6 @@ mod tests {
         );
     }
 
-    /// Differential matrix: the repo-index dirty hash must agree with the
-    /// `git status`-based dirty hash on whether the tree is dirty, across
-    /// every class of working-tree state. This is the contract that protects
-    /// cache provenance metadata from regressing.
     #[test]
     fn test_dirty_hash_paths_agree_across_states() {
         type Mutation = fn(&Path);
@@ -3553,9 +3398,6 @@ mod tests {
             (
                 "racy_rewrite_same_content",
                 |root| {
-                    // Rewrite identical content: mtime changes, content does
-                    // not. The gix index conservatively classifies this as
-                    // modified; the dirty hash must not.
                     let path = root.join("foo.txt");
                     let content = fs::read(&path).unwrap();
                     fs::write(&path, content).unwrap();
@@ -3593,8 +3435,6 @@ mod tests {
                 "{name}: repo-index path expected dirty={expected_dirty}, got {new:?}"
             );
 
-            // Determinism: rebuilding the index over the same state must
-            // reproduce the same hash.
             let repo_index2 = RepoGitIndex::new(&git).unwrap();
             let new2 = scm.get_dirty_hash_from_repo_index(&repo_index2);
             assert_eq!(
@@ -3606,10 +3446,6 @@ mod tests {
 
     #[test]
     fn test_dirty_hash_from_repo_index_unstaged_modification() {
-        // Regression test: an unstaged modification to a tracked file must
-        // produce a dirty hash. An earlier version of the repo-index path
-        // short-circuited on `git diff --cached` (staged-only) and missed
-        // this, the most common dirty state.
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         let file = repo_root.path().join("foo.txt");
         fs::write(&file, "initial").unwrap();
@@ -3630,7 +3466,6 @@ mod tests {
 
     #[test]
     fn test_dirty_hash_from_repo_index_untracked_name_sensitivity() {
-        // Different untracked file names must produce different hashes.
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
         commit_file(&repo_path, Path::new("foo.txt"), None);
@@ -3655,9 +3490,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_dirty_hash_untracked_symlink_agreement() {
-        // An untracked symlink is the one entry class where the repo-index
-        // untracked walk (regular files only) and `git status` (lists
-        // symlinks) could disagree. Pin whatever the truth is.
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
         commit_file(&repo_path, Path::new("foo.txt"), None);
@@ -3679,7 +3511,6 @@ mod tests {
         );
         assert!(new.is_some(), "untracked symlink must dirty the tree");
 
-        // A broken symlink is still untracked state.
         fs::remove_file(repo_root.path().join("untracked_link")).unwrap();
         std::os::unix::fs::symlink("does_not_exist", repo_root.path().join("broken_link")).unwrap();
         let repo_index = RepoGitIndex::new(&git).unwrap();
@@ -3744,10 +3575,6 @@ mod tests {
         assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_some());
     }
 
-    /// After `git read-tree HEAD` every index entry loses its stat info, so
-    /// every tracked file becomes a verification candidate (the
-    /// snapshot-restored-workspace scenario). On a clean tree the
-    /// verification pass must prove `git diff HEAD` empty and skip it.
     #[test]
     fn test_dirty_hash_stale_index_clean_tree_skips_diff() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3778,8 +3605,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// A genuinely modified file on a stale index must block the skip and
-    /// produce a dirty hash through the diff path.
     #[test]
     fn test_dirty_hash_stale_index_modified_file() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3799,8 +3624,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// Staged changes invalidate the index's cache-tree, so the skip gate
-    /// must not fire even when every candidate verifies clean.
     #[test]
     fn test_dirty_hash_stale_index_staged_change_blocks_skip() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3824,8 +3647,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// An exec-bit flip is content-identical but `git diff HEAD` reports it
-    /// as a mode change. Verification must not let the skip fire.
     #[cfg(unix)]
     #[test]
     fn test_dirty_hash_stale_index_exec_bit_flip() {
@@ -3858,10 +3679,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// CRLF-containing content that raw-matches the index blocks the skip
-    /// (git's checkin conversion could disagree under configs we don't
-    /// read), but the diff then confirms cleanliness — both paths must
-    /// still report clean.
     #[test]
     fn test_dirty_hash_stale_index_crlf_content_stays_clean() {
         let (repo_root, _repo_path) = setup_repository(None).unwrap();
@@ -3888,8 +3705,6 @@ mod tests {
             ),
             "CRLF text content must make the proof eol-sensitive, got {evidence:?}"
         );
-        // Whether the skip fires depends on the machine's git config; the
-        // observable result must be clean either way (skip and diff agree).
         assert_eq!(
             scm.get_dirty_hash_from_repo_index(&repo_index),
             None,
@@ -3898,10 +3713,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// Binary content with CRLFs must not be treated as config-independent:
-    /// a forced `text` attribute from a global/system attributes file makes
-    /// git eol-convert even binary content, so the proof must stay
-    /// eol-sensitive.
     #[test]
     fn test_dirty_hash_stale_index_binary_crlf_content_stays_eol_sensitive() {
         let (repo_root, _repo_path) = setup_repository(None).unwrap();
@@ -3928,8 +3739,6 @@ mod tests {
             ),
             "binary CRLF content must make the proof eol-sensitive, got {evidence:?}"
         );
-        // Whether the skip fires depends on the machine's git config; the
-        // observable result must be clean either way (skip and diff agree).
         assert_eq!(
             scm.get_dirty_hash_from_repo_index(&repo_index),
             None,
@@ -3938,7 +3747,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// A retargeted symlink on a stale index must be caught as dirty.
     #[cfg(unix)]
     #[test]
     fn test_dirty_hash_stale_index_symlink_retarget() {
@@ -3963,8 +3771,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// Verified stat-stale entries must yield identical package hashes to a
-    /// fresh index, with nothing left to re-hash per package.
     #[test]
     fn test_stale_index_package_hashes_match_fresh() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -4389,8 +4195,6 @@ mod tests {
         let turbo_root = AbsoluteSystemPathBuf::try_from(turbo_root_dir.path()).unwrap();
         let repo = make_git_repo(&git_root);
 
-        // Path is valid and relative, but when joined with git_root it produces an
-        // absolute path that isn't under turbo_root — reanchoring fails.
         let stdout = b"some/file.txt\0".to_vec();
         let mut files = HashSet::new();
         let result = repo.add_files_from_stdout(&mut files, &turbo_root, stdout);
@@ -4421,9 +4225,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // Use a turbo_root that is NOT a subdirectory of the git root.
-        // The turbo_root_relative_to_git_root check at the start of changed_files
-        // will fail, producing Error::Path.
         let separate_dir = tempfile::tempdir().map_err(|source| crate::Error::Io {
             operation: "test_changed_files_propagates_path_error",
             source,

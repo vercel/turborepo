@@ -24,41 +24,29 @@ impl Lockfile for BunLockfile {
             .ok_or_else(|| crate::Error::MissingWorkspace(workspace_path.into()))?;
         let workspace_name = &workspace_entry.name;
 
-        // A dependency enumerated from a specific installation names the
-        // lockfile key it resolved to. Return that entry instead of searching
-        // by version again, which cannot tell two installations of one ident
-        // apart.
         if let Some(entry_key) = name.strip_prefix(LOCKFILE_KEY_SPEC_PREFIX) {
             return self.resolve_named_entry(entry_key);
         }
 
-        // Parse version spec using structured type
         let version_spec = VersionSpec::parse(version);
 
-        // Handle catalog references
         let resolved_version = if version_spec.is_catalog() {
-            // Try to resolve catalog reference
             if let Some(catalog_version) = self.resolve_catalog_version(name, version) {
                 catalog_version
             } else {
-                // Catalog reference couldn't be resolved, return None
                 return Ok(None);
             }
         } else {
             version
         };
 
-        // Apply overrides to the resolved version if any exist for this package
         let override_version = self.apply_overrides(name, resolved_version);
 
-        // V1 optimization: Check if this is a workspace dependency that can be resolved
-        // directly from the workspaces section without requiring a packages entry
         if self.data.lockfile_version >= 1 {
             let override_spec = VersionSpec::parse(override_version);
             if let Some(workspace_target_path) = override_spec.workspace_path()
                 && let Some(target_workspace) = self.data.workspaces.get(workspace_target_path)
             {
-                // This is a workspace dependency, create a synthetic package entry
                 let workspace_version = target_workspace.version.as_deref().unwrap_or("0.0.0");
                 return Ok(Some(crate::Package {
                     key: format!("{name}@{workspace_version}"),
@@ -67,8 +55,6 @@ impl Lockfile for BunLockfile {
             }
         }
 
-        // Find a package version that satisfies the version spec
-        // This searches workspace-scoped, hoisted, and nested entries
         if let Some(pkg) = self.find_matching_version(
             workspace_name,
             name,
@@ -97,10 +83,6 @@ impl Lockfile for BunLockfile {
 
         let mut deps = std::collections::BTreeMap::new();
 
-        // Every installation of an ident is walked in its own context: two
-        // installs of one ident and checksum can resolve the same dependency to
-        // different nested entries, and a change beneath either has to reach
-        // the consumers of the ident.
         for installation in installations {
             let Some(entry) = self.data.packages.get(installation.as_ref()) else {
                 continue;
@@ -128,10 +110,6 @@ impl Lockfile for BunLockfile {
                 }
 
                 match nested_entry {
-                    // The same dependency name can resolve to two different
-                    // nested entries across installations of one ident, so the
-                    // dependency name cannot carry both. Name the entry itself
-                    // and let `resolve_package` return it.
                     Some((nested_key, nested)) => {
                         deps.insert(
                             format!("{LOCKFILE_KEY_SPEC_PREFIX}{nested_key}"),
@@ -153,8 +131,6 @@ impl Lockfile for BunLockfile {
         workspace_packages: &[String],
         packages: &[String],
     ) -> Result<Box<dyn Lockfile>, crate::Error> {
-        // Workspace mappings must be included in the packages list to ensure they're
-        // found during pruning
         let mut packages_with_workspaces: std::collections::HashSet<String> =
             packages.iter().cloned().collect();
 
@@ -226,16 +202,11 @@ impl Lockfile for BunLockfile {
             }
         }
 
-        // Add workspace peer dependencies that are actually installed
-        // Peer dependencies declared at workspace level are requirements, not automatic
-        // dependencies, but if they're installed (exist in packages section), they
-        // should be included in the pruned lockfile
         for ws_path in workspace_packages {
             if let Some(workspace_entry) = self.data.workspaces.get(ws_path.as_str())
                 && let Some(peer_deps) = &workspace_entry.peer_dependencies
             {
                 for peer_name in peer_deps.keys() {
-                    // Check if this peer dependency exists as an installed package
                     if self.data.packages.contains_key(peer_name) {
                         packages_with_workspaces.insert(peer_name.clone());
                     }
@@ -243,7 +214,6 @@ impl Lockfile for BunLockfile {
             }
         }
 
-        // Also check root workspace peer dependencies
         if let Some(root_workspace) = self.data.workspaces.get("")
             && let Some(peer_deps) = &root_workspace.peer_dependencies
         {
@@ -327,10 +297,6 @@ impl Lockfile for BunLockfile {
     }
 
     fn artifact_identity(&self, package: &crate::Package) -> Option<String> {
-        // `Package::key` is the entry's ident, which several lockfile keys can
-        // share, so resolve it through the package index. Overridden packages
-        // arrive here with the override entry's own ident, so they report the
-        // bytes the override installs.
         let (_, entry) = self.index.get_by_ident(&package.key)?;
         let registry = entry.registry.as_deref().unwrap_or_default();
         let checksum = entry.checksum.as_deref().unwrap_or_default();
@@ -338,11 +304,6 @@ impl Lockfile for BunLockfile {
         if registry.is_empty() && checksum.is_empty() && integrity.is_empty() {
             return None;
         }
-        // Tarball URLs live in the ident and reach the identity as its version.
-        // What is left is the registry an entry came from, the checksum it must
-        // match, and (for git sources) the packed checkout's integrity. Lengths
-        // prefix the first two, since a registry URL can contain any separator
-        // and no set of these values may read back as a different set.
         Some(format!(
             "{registry_len}:{checksum_len}:{registry}{checksum}{integrity}",
             registry_len = registry.len(),
@@ -370,18 +331,8 @@ impl Lockfile for BunLockfile {
     }
 }
 
-/// Resolves transitive dependency edges for the shared closure DP.
-///
-/// [`Lockfile::resolve_package`] consults the workspace only through the
-/// workspace-scoped index (`<workspace name>/<dependency>` entries, checked by
-/// `find_matching_version` and `find_package`); catalog, override, workspace
-/// protocol, hoisted, and nested lookups ignore it. A dependency name with no
-/// entry nested under any workspace name therefore resolves identically for
-/// every workspace. Names that do have one are reported as sensitive so the
-/// DP falls back to the per-workspace walk.
 struct BunEdgeResolver<'a> {
     lockfile: &'a BunLockfile,
-    // Any workspace: non-sensitive edges resolve identically for all of them.
     workspace_path: &'a str,
     sensitive_names: HashSet<&'a str>,
 }

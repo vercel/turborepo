@@ -2,22 +2,6 @@ use serde::{Serialize, ser::SerializeTuple};
 
 use super::{PackageEntry, is_git_or_github_package, is_tarball_or_url_package};
 
-// Comment explaining entry schemas taken from bun.lock.zig
-// first index is resolution for each type of package
-// npm         -> [
-//                "name@version",
-//                registry (TODO: remove if default),
-//                INFO,
-//                integrity
-//                ]
-// symlink     -> [ "name@link:path", INFO ]
-// folder      -> [ "name@file:path", INFO ]
-// workspace   -> [ "name@workspace:path", INFO ]
-// local tarball -> [ "name@./path.tgz", INFO, integrity? ]
-// remote tarball -> [ "name@https://host/path.tgz", INFO, integrity? ]
-// root        -> [ "name@root:", { bin, binDir } ]
-// git         -> [ "name@git+repo", INFO, .bun-tag string, integrity? ]
-// github      -> [ "name@github:user/repo", INFO, .bun-tag string, integrity? ]
 impl Serialize for PackageEntry {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let is_git = is_git_or_github_package(&self.ident);
@@ -180,13 +164,12 @@ mod test {
         }
     );
 
-    // GitHub package fixture - should never have a registry field in output
     fixture!(
         github_pkg,
         PackageEntry,
         PackageEntry {
             ident: "@tanstack/react-store@github:TanStack/store#24a971c".into(),
-            registry: None, // GitHub packages must NOT have registry
+            registry: None,
             info: Some(PackageInfo {
                 dependencies: Some(("@tanstack/store".into(), "0.7.0".into()))
                     .into_iter()
@@ -199,13 +182,12 @@ mod test {
         }
     );
 
-    // Git package fixture - should never have a registry field in output
     fixture!(
         git_pkg,
         PackageEntry,
         PackageEntry {
             ident: "my-package@git+https://github.com/user/repo#abc123".into(),
-            registry: None, // Git packages must NOT have registry
+            registry: None,
             info: Some(PackageInfo {
                 dependencies: Some(("lodash".into(), "4.17.21".into()))
                     .into_iter()
@@ -218,7 +200,6 @@ mod test {
         }
     );
 
-    // File package fixture - should have only 2 elements: [ident, info]
     fixture!(
         file_pkg,
         PackageEntry,
@@ -237,7 +218,6 @@ mod test {
         }
     );
 
-    // Link package fixture - should have only 2 elements: [ident, info]
     fixture!(
         link_pkg,
         PackageEntry,
@@ -251,15 +231,12 @@ mod test {
         }
     );
 
-    // Test fixture to verify defense-in-depth: even if a github package
-    // somehow has registry set (e.g., from corrupted input), serialization
-    // should NOT output the registry field
     fixture!(
         github_pkg_with_corrupted_registry,
         PackageEntry,
         PackageEntry {
             ident: "@tanstack/react-store@github:TanStack/store#24a971c".into(),
-            registry: Some("".into()), // Incorrectly set registry (corruption case)
+            registry: Some("".into()),
             info: Some(PackageInfo {
                 dependencies: Some(("@tanstack/store".into(), "0.7.0".into()))
                     .into_iter()
@@ -317,8 +294,6 @@ mod test {
         }
     );
 
-    // The integrity element only exists for git/github entries; a stray value
-    // on a registry entry must not produce a 5-element tuple.
     fixture!(
         registry_pkg_ignores_integrity,
         PackageEntry,
@@ -354,8 +329,6 @@ mod test {
     #[test_case(json!(["my-package@git+https://github.com/user/repo#abc123", {"dependencies": {"lodash": "4.17.21"}}, "abc123"]), git_pkg() ; "git package")]
     #[test_case(json!(["@api/sdk@file:apps/api/.api/apis/sdk", {"dependencies": {"is-odd": "^3.0.1"}}]), file_pkg() ; "file package")]
     #[test_case(json!(["my-pkg@link:../../local-pkg", {}]), link_pkg() ; "link package")]
-    // Defense-in-depth test: corrupted registry should be stripped from github packages during
-    // serialization
     #[test_case(json!(["@tanstack/react-store@github:TanStack/store#24a971c", {"dependencies": {"@tanstack/store": "0.7.0"}}, "24a971c"]), github_pkg_with_corrupted_registry() ; "github package with corrupted registry stripped")]
     #[test_case(json!({"name": "cli", "bin": {"cli": "bin/cli.js"}}), workspace_with_bin() ; "workspace entry with bin")]
     #[test_case(json!({}), root_workspace_without_name() ; "root workspace entry without name")]

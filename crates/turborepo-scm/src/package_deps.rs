@@ -91,9 +91,6 @@ impl SCM {
                         Ok(hashes)
                     }
                     Err(err) => {
-                        // If the error is a resource exhaustion (e.g. too many
-                        // open files), falling back to manual hashing will fail
-                        // too. Propagate directly.
                         if err.is_resource_exhaustion() {
                             warn!(
                                 "git hashing failed for {:?} with resource error: {}",
@@ -176,8 +173,6 @@ impl SCM {
             return Ok(GitHashes::new());
         }
         let tracked = if repo_index.is_none() {
-            // The output walk already validated selected paths. Unsupported
-            // tracked paths elsewhere in the repository must not fail this query.
             match git.git_ls_files_cached_with_unsupported() {
                 Ok(list) => list.paths.into_iter().collect(),
                 Err(err) if git.has_no_index_file() => {
@@ -256,9 +251,6 @@ impl SCM {
         self.file_hash_mode().apply(turbo_root, hashes, false)
     }
 
-    // hash_existing_of takes a list of files to hash and returns the hashes for the
-    // files in that list that exist. Files in the list that do not exist are
-    // skipped.
     pub fn hash_existing_of(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -315,8 +307,6 @@ impl GitRepo {
         let turbo_root = spec.turbo_root();
         let package_path = spec.package_path();
         let full_pkg_path = turbo_root.resolve(package_path);
-        // Keep the git root anchoring check that moves a package whose Git
-        // root cannot address it onto the manual path.
         self.root().anchor(&full_pkg_path)?;
 
         let policy = crate::input_selection::HashPolicy::with_attrs(
@@ -352,7 +342,6 @@ impl GitRepo {
     ) -> Result<GitHashes, Error> {
         let mut hashes = GitHashes::new();
         let to_hash = self.repo_relative_paths(process_relative_to, files)?;
-        // Note: to_hash is *git repo relative*
         hash_objects(
             self.root(),
             process_relative_to,
@@ -633,7 +622,6 @@ mod tests {
         license.create_with_contents("license v1").unwrap();
         let inclusions = vec!["dist/**".to_owned()];
         let scm = SCM::new(&turbo_root);
-        // An unborn repository may have no index yet; generated outputs are not inputs.
         assert!(
             scm.get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[])
                 .unwrap()
@@ -1032,7 +1020,6 @@ mod tests {
         let my_pkg_dir = repo_root.join_component("my-pkg");
         my_pkg_dir.create_dir_all().unwrap();
 
-        // create file 1
         let committed_file_path = my_pkg_dir.join_component("committed-file");
         committed_file_path
             .create_with_contents("committed bytes")
@@ -1042,7 +1029,6 @@ mod tests {
         commit_all(&repo_root);
         let git = SCM::new(&repo_root);
         assert_matches!(git, SCM::Git(_));
-        // Remove the .git directory to trigger an error in git hashing
         repo_root.join_component(".git").remove_dir_all().unwrap();
         let pkg_path = repo_root.anchor(&my_pkg_dir).unwrap();
         let mut reported = Vec::new();
@@ -1111,25 +1097,8 @@ mod tests {
 
     #[test]
     fn test_get_package_deps() -> Result<(), Error> {
-        // Directory structure:
-        // <root>/
-        //   package.json
-        //   turbo.json
-        //   .gitignore
-        //   new-root-file <- new file not added to git
-        //   my-pkg/
-        //     package.json
-        //     turbo.json
-        //     $TURBO_DEFAULT$ <- ignored by git
-        //     committed-file
-        //     deleted-file
-        //     uncommitted-file <- new file not added to git
-        //     dir/
-        //       nested-file
-        //       ignored-file    <- ignored by git
         let (_repo_root_tmp, repo_root) = tmp_dir();
 
-        // create a root package.json
         let root_pkg_json_path = repo_root.join_component("package.json");
         root_pkg_json_path
             .create_with_contents("{}")
@@ -1139,7 +1108,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a root turbo.json
         let root_turbo_json_path = repo_root.join_component("turbo.json");
         root_turbo_json_path
             .create_with_contents("{}")
@@ -1149,7 +1117,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create the package directory
         let my_pkg_dir = repo_root.join_component("my-pkg");
         my_pkg_dir
             .create_dir_all()
@@ -1159,7 +1126,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a gitignore file
         let gitignore_path = repo_root.join_component(".gitignore");
         gitignore_path
             .create_with_contents("my-pkg/dir/ignored-file\nmy-pkg/$TURBO_DEFAULT$")
@@ -1169,7 +1135,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create file 1
         let committed_file_path = my_pkg_dir.join_component("committed-file");
         committed_file_path
             .create_with_contents("committed bytes")
@@ -1179,7 +1144,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create file 2
         let deleted_file_path = my_pkg_dir.join_component("deleted-file");
         deleted_file_path
             .create_with_contents("delete-me")
@@ -1189,7 +1153,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create file 3
         let nested_file_path = my_pkg_dir.join_components(&["dir", "nested-file"]);
         nested_file_path
             .ensure_dir()
@@ -1206,7 +1169,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a package package.json
         let pkg_json_path = my_pkg_dir.join_component("package.json");
         pkg_json_path
             .create_with_contents("{}")
@@ -1216,7 +1178,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a package turbo.json
         let turbo_json_path = my_pkg_dir.join_component("turbo.json");
         turbo_json_path
             .create_with_contents("{}")
@@ -1233,7 +1194,6 @@ mod tests {
             panic!("expected git, found {git:?}");
         };
 
-        // remove a file
         deleted_file_path
             .remove()
             .map_err(|source| crate::Error::Io {
@@ -1242,7 +1202,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create another untracked file in git
         let uncommitted_file_path = my_pkg_dir.join_component("uncommitted-file");
         uncommitted_file_path
             .create_with_contents("uncommitted bytes")
@@ -1252,7 +1211,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create an untracked file in git up a level
         let root_file_path = repo_root.join_component("new-root-file");
         root_file_path
             .create_with_contents("new-root bytes")
@@ -1262,7 +1220,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a file that will be ignored
         let ignored_file_path = my_pkg_dir.join_components(&["dir", "ignored-file"]);
         ignored_file_path
             .ensure_dir()
@@ -1279,7 +1236,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // create a file that matches the $TURBO_DEFAULT$ token to test the edge case
         let token_file_path = my_pkg_dir.join_components(&["$TURBO_DEFAULT$"]);
         token_file_path
             .ensure_dir()
@@ -1314,7 +1270,6 @@ mod tests {
         let hashes = git.get_package_file_hashes::<&str>(&repo_root, &package_path, &[], false)?;
         assert_eq!(hashes, all_expected);
 
-        // add the new root file as an option
         let mut all_expected = all_expected.clone();
         all_expected.insert(
             RelativeUnixPathBuf::new("../new-root-file").unwrap(),
@@ -1444,24 +1399,13 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for worktrees that live outside the main repo directory.
-    ///
-    /// Reproduces the real-world layout where:
-    ///   ~/project/front           <- main repo
-    ///   ~/project/front-worktree/ <- linked worktrees (sibling, NOT a child)
-    ///
-    /// Before the fix, `git_root` was set to the main worktree root, causing
-    /// `self.root.anchor(turbo_root)` to fail with "Path X is not parent of Y"
-    /// because the worktree path cannot be strip-prefixed by a sibling path.
     #[test]
     fn test_package_hashes_in_external_worktree() -> Result<(), Error> {
         use crate::worktree::WorktreeInfo;
 
-        // Two separate temp dirs to simulate sibling directories
         let (_tmp_main, main_root) = tmp_dir();
         let (_tmp_wt, worktree_parent) = tmp_dir();
 
-        // Set up the main repo with a package
         let pkg_dir = main_root.join_component("my-pkg");
         pkg_dir
             .create_dir_all()
@@ -1498,7 +1442,6 @@ mod tests {
         setup_repository(&main_root);
         commit_all(&main_root);
 
-        // Create a linked worktree at a sibling path (not inside main_root)
         let worktree_path = worktree_parent.join_component("my-branch");
         require_git_cmd(
             &main_root,
@@ -1511,19 +1454,15 @@ mod tests {
             ],
         );
 
-        // Detect worktree info from within the linked worktree
         let info = WorktreeInfo::detect(&worktree_path).unwrap();
         assert!(info.is_linked_worktree());
         assert_eq!(info.git_root, worktree_path);
 
-        // Construct SCM the same way the run builder does: using the pre-resolved
-        // git_root from worktree detection
         let scm = crate::SCM::new_with_git_root(&worktree_path, info.git_root);
         let crate::SCM::Git(git) = scm else {
             panic!("expected git SCM");
         };
 
-        // This is the call that previously failed with "is not parent of"
         let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
         let hashes =
             git.get_package_file_hashes::<&str>(&worktree_path, &package_path, &[], false)?;
@@ -1540,7 +1479,6 @@ mod tests {
         Ok(())
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/15442
     #[test]
     fn test_uncommitted_change_hashes_with_empty_nested_git_directory() -> Result<(), Error> {
         let (_tmp, repo_root) = tmp_dir();
@@ -1669,11 +1607,6 @@ mod tests {
         Ok(())
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/14975
-    //
-    // An input outside the git root (e.g. `$TURBO_ROOT$/../outside.txt`) made
-    // git hashing fail with "is not parent of", so the whole package fell back
-    // to manual hashing, which walks gitignored directories like `dist/`.
     #[test]
     fn test_inputs_outside_git_root() -> Result<(), Error> {
         let (_tmp, parent) = tmp_dir();
@@ -1686,14 +1619,6 @@ mod tests {
                 backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
-        // parent/
-        //   outside.txt
-        //   repo/
-        //     .gitignore    (dist/)
-        //     packages/app/
-        //       package.json
-        //       src/a.js
-        //       dist/out.js (ignored)
         let repo_root = parent.join_component("repo");
         let pkg_dir = repo_root.join_components(&["packages", "app"]);
         pkg_dir
@@ -1754,10 +1679,6 @@ mod tests {
         let package_path = AnchoredSystemPathBuf::try_from("packages/app")?;
         let outside = RelativeUnixPathBuf::new("../../../outside.txt").unwrap();
 
-        // (inputs, include_default_files, whether the outside file is hashed).
-        // `None` only checks agreement with manual hashing: the walker doesn't
-        // drop a literal include for an exclusion of the same path, with or
-        // without git.
         let cases: &[(&[&str], bool, Option<bool>)] = &[
             (&["../../../outside.txt"], true, Some(true)),
             (&["../../../outside*.txt"], true, Some(true)),
@@ -1805,8 +1726,6 @@ mod tests {
                 "{inputs:?}: gitignored files should not be hashed"
             );
 
-            // Git hashing must produce the same keys and hashes as the manual
-            // fallback it replaces, so existing cache entries stay valid.
             let manual_hashes = get_package_file_hashes_without_git(
                 &repo_root,
                 &package_path,
@@ -1829,12 +1748,6 @@ mod tests {
         }))
     }
 
-    /// Regression test for cross-package input globs with exclusions, as
-    /// generated for Cargo entrypoint tasks: a crate task hashes a sibling
-    /// dependency crate's sources via `../../crates/<dep>/**` but must not
-    /// hash the gitignored `.turbo` log directory, which is excluded via
-    /// `!../../crates/<dep>/.turbo/**`. Without the exclusion taking effect,
-    /// every run's log write would invalidate the next run's hash.
     #[test]
     fn test_cross_package_input_glob_exclusions() -> Result<(), Error> {
         let (_repo_root_tmp, repo_root) = tmp_dir();
@@ -1888,7 +1801,6 @@ mod tests {
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
-        // Simulate a prior run's task log in the dependency crate.
         let lib_log = lib_dir.join_components(&[".turbo", "turbo-build.log"]);
         lib_log.ensure_dir().map_err(|source| crate::Error::Io {
             operation: "test_cross_package_input_glob_exclusions",
@@ -1933,10 +1845,6 @@ mod tests {
         Ok(())
     }
 
-    /// Exclusions are resolved against the package directory the same way
-    /// inclusions are, so equivalent spellings (`./x`, `dir/../x`,
-    /// `../<package>/x`) exclude the same files from default inputs in both
-    /// the git and manual hashers.
     #[test]
     fn test_default_input_exclusions_are_normalized() -> Result<(), Error> {
         let (_repo_root_tmp, repo_root) = tmp_dir();
@@ -2000,11 +1908,6 @@ mod tests {
         Ok(())
     }
 
-    /// Every exclusion reading in `turborepo-scm` goes through the shared
-    /// `PatternSet`/`Matcher` policy: repeated globstars are normalized, a
-    /// bare directory excludes its subtree without touching a sibling that
-    /// shares its prefix, and an explicit input still selects a gitignored
-    /// path.
     #[test]
     fn exclusion_matching_follows_shared_policy() -> Result<(), Error> {
         let (_tmp, repo_root) = tmp_dir();
@@ -2095,11 +1998,6 @@ mod tests {
         Ok(())
     }
 
-    /// Exclusion selection keeps paths that escape the repository root so an
-    /// exact input and its exclusion compare in the same package-relative
-    /// space. The exact matcher compiles `../outside.txt` without the walker's
-    /// normalization, while a local pattern still widens a bare directory and
-    /// normalizes repeated globstars.
     #[test]
     fn exclusion_matcher_preserves_external_paths_and_local_policy() -> Result<(), Error> {
         let resolve = |raw: &str| PackageInput::resolve("packages/app", raw);
@@ -2125,8 +2023,6 @@ mod tests {
         Ok(())
     }
 
-    /// Regression: an exact input outside the repository still respects its
-    /// exclusion in both the git and manual hashers.
     #[test]
     fn exact_selection_excludes_external_file() -> Result<(), Error> {
         let (_tmp, parent) = tmp_dir();
@@ -2188,17 +2084,12 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test: for LF-only files, the git path and manual path must
-    /// produce identical hashes. With `text=auto` in `.gitattributes`, the
-    /// normalization scan runs but should produce the same result as raw
-    /// hashing since there are no CRLF pairs.
     #[test]
     fn test_git_and_manual_paths_agree_for_lf_files() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let pkg_dir = repo_root.join_component("my-pkg");
         pkg_dir.create_dir_all().unwrap();
 
-        // Add .gitattributes to exercise the normalization decision path
         std::fs::write(
             repo_root.as_std_path().join(".gitattributes"),
             "* text=auto\n",
@@ -2228,13 +2119,11 @@ mod tests {
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Hash via manual path
         let manual_hashes = get_package_file_hashes_without_git::<&str>(
             &repo_root,
             &pkg_path,
@@ -2245,7 +2134,6 @@ mod tests {
         )
         .unwrap();
 
-        // Filter to the same set of keys (manual path may pick up .gitignore etc.)
         for (path, git_hash) in &git_hashes {
             let manual_hash = manual_hashes.get(path);
             assert_eq!(
@@ -2256,30 +2144,23 @@ mod tests {
         }
     }
 
-    /// Regression test: binary files must never be normalized, even when
-    /// .gitattributes says `text=auto`. The NUL-byte heuristic must detect
-    /// them and hash raw bytes.
     #[test]
     fn test_binary_files_hash_raw_with_text_auto() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let pkg_dir = repo_root.join_component("my-pkg");
         pkg_dir.create_dir_all().unwrap();
 
-        // .gitattributes with text=auto
         std::fs::write(
             repo_root.as_std_path().join(".gitattributes"),
             "* text=auto\n",
         )
         .unwrap();
 
-        // Binary files with CRLF bytes that must NOT be normalized
         let binary_cases: &[(&str, &[u8])] = &[
-            // PNG-like header with NUL byte + CRLF
             (
                 "my-pkg/image.png",
                 &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
             ),
-            // Arbitrary binary with NUL + CRLF in the middle
             ("my-pkg/data.bin", &[0xFF, 0x00, 0x0D, 0x0A, 0xFE, 0xFD]),
         ];
 
@@ -2295,19 +2176,16 @@ mod tests {
         }
 
         setup_repository(&repo_root);
-        // Disable autocrlf to ensure git stores raw bytes
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Hash via manual path (no .git/) to verify both paths agree
         let (_prune_tmp, prune_root) = tmp_dir();
         let prune_pkg = prune_root.join_component("my-pkg");
         prune_pkg.create_dir_all().unwrap();
@@ -2337,7 +2215,6 @@ mod tests {
         )
         .unwrap();
 
-        // Verify git and manual paths agree, and both match `git hash-object`
         for (rel_path, _content) in binary_cases {
             let pkg_relative = rel_path.strip_prefix("my-pkg/").unwrap();
             let full_path = repo_root.as_std_path().join(rel_path);
@@ -2369,19 +2246,12 @@ mod tests {
         }
     }
 
-    /// Bug reproduction for https://github.com/vercel/turborepo/issues/9616
-    ///
-    /// When .gitattributes has `text=auto`, git normalizes CRLF→LF in blobs.
-    /// After `turbo prune`, the pruned output has no .git/ directory, so turbo
-    /// falls back to manual hashing which hashes raw bytes (with CRLF). This
-    /// produces a different hash than the git path.
     #[test]
     fn test_crlf_hash_matches_after_simulated_prune() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let pkg_dir = repo_root.join_component("my-pkg");
         pkg_dir.create_dir_all().unwrap();
 
-        // .gitattributes with text=auto (the common setup)
         std::fs::write(
             repo_root.as_std_path().join(".gitattributes"),
             "* text=auto\n",
@@ -2389,13 +2259,9 @@ mod tests {
         .unwrap();
 
         let test_files: &[(&str, &[u8])] = &[
-            // Text file with CRLF (the primary case)
             ("readme.md", b"Hello\r\nWorld\r\n"),
-            // LF-only text file (should match trivially)
             ("lf-only.txt", b"line1\nline2\n"),
-            // Binary file with CRLF bytes + NUL (must NOT be normalized)
             ("image.bin", &[0x89, 0x50, 0x0D, 0x0A, 0x00, 0x01]),
-            // Mixed CRLF/LF
             ("mixed.txt", b"first\nsecond\r\nthird\n"),
         ];
 
@@ -2414,24 +2280,20 @@ mod tests {
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via git path (uses git ls-tree OIDs which are LF-normalized)
         let git = SCM::new(&repo_root);
         let git_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Simulate turbo prune: copy files to a non-git directory
         let (_prune_tmp, prune_root) = tmp_dir();
         let prune_pkg = prune_root.join_component("my-pkg");
         prune_pkg.create_dir_all().unwrap();
 
-        // Copy .gitattributes (our fix adds this to ADDITIONAL_FILES)
         std::fs::copy(
             repo_root.as_std_path().join(".gitattributes"),
             prune_root.as_std_path().join(".gitattributes"),
         )
         .unwrap();
-        // Copy all package files byte-for-byte (like turbo prune does)
         std::fs::copy(
             pkg_dir.as_std_path().join("package.json"),
             prune_pkg.as_std_path().join("package.json"),
@@ -2447,7 +2309,6 @@ mod tests {
 
         let prune_pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via manual path (no .git/ in pruned output)
         let manual_hashes = get_package_file_hashes_without_git::<&str>(
             &prune_root,
             &prune_pkg_path,
@@ -2475,13 +2336,6 @@ mod tests {
         }
     }
 
-    /// Bug reproduction for https://github.com/vercel/turborepo/issues/5081
-    ///
-    /// When a file with `text=auto` in .gitattributes is committed (git
-    /// normalizes CRLF→LF in the blob), then touched (making it dirty but
-    /// content-identical), the dirty-file hash should match the committed
-    /// blob hash. Currently it doesn't because hash_objects() hashes raw
-    /// bytes without applying .gitattributes filters.
     #[test]
     fn test_dirty_crlf_file_matches_committed_hash() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
@@ -2511,19 +2365,16 @@ mod tests {
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Get committed hash (from git ls-tree — uses normalized blob OID)
         let git = SCM::new(&repo_root);
         let committed_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Touch the file to make it dirty (content unchanged, mtime updated)
         let readme_path = pkg_dir.join_component("readme.md");
         let content = std::fs::read(readme_path.as_std_path()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::fs::write(readme_path.as_std_path(), &content).unwrap();
 
-        // Re-hash — now readme.md is dirty, goes through hash_objects()
         let dirty_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
@@ -2539,14 +2390,6 @@ mod tests {
         );
     }
 
-    /// Under `text=auto`, git stores content it classifies as binary (here: a
-    /// lone CR) without eol conversion. Hashing must agree, through the
-    /// repo-index path that verifies stat-stale entries:
-    /// - an edit that only adds CRs before LFs is a different blob to git, so
-    ///   it must not reuse the committed hash (that would be a stale cache
-    ///   hit);
-    /// - rewriting committed bytes without changing them must keep the index
-    ///   hash.
     #[test]
     fn test_text_auto_binary_content_hashes_like_git() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
@@ -2620,22 +2463,12 @@ mod tests {
         );
     }
 
-    /// Verify that package-scoped .gitattributes patterns resolve correctly
-    /// through both git and manual hashing paths.
-    ///
-    /// Regression test for path relativity mismatch: hash_objects() uses
-    /// git-root-relative paths while the manual path previously used
-    /// package-relative paths for attribute resolution. A pattern like
-    /// `my-pkg/*.md text` must match in both paths.
     #[test]
     fn test_package_scoped_gitattributes_pattern() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let pkg_dir = repo_root.join_component("my-pkg");
         pkg_dir.create_dir_all().unwrap();
 
-        // Pattern that references the package directory explicitly.
-        // If the manual path passes only "readme.md" (package-relative) instead
-        // of "my-pkg/readme.md" (root-relative), this pattern won't match.
         std::fs::write(
             repo_root.as_std_path().join(".gitattributes"),
             "my-pkg/*.md text\n",
@@ -2659,13 +2492,11 @@ mod tests {
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Simulate prune: copy to a non-git directory
         let (_prune_tmp, prune_root) = tmp_dir();
         let prune_pkg = prune_root.join_component("my-pkg");
         prune_pkg.create_dir_all().unwrap();
@@ -2706,8 +2537,6 @@ mod tests {
         );
     }
 
-    /// Verify that hash_files (used for global dependencies) respects
-    /// .gitattributes CRLF normalization.
     #[test]
     fn test_hash_files_respects_gitattributes() {
         let (_tmp, root) = tmp_dir();
@@ -2720,7 +2549,6 @@ mod tests {
         let lf_file = root.join_component("lockfile.lock");
         std::fs::write(lf_file.as_std_path(), b"dep=1.0\n").unwrap();
 
-        // Initialize a git repo to get the expected normalized hashes
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(root.as_std_path())
@@ -2732,7 +2560,6 @@ mod tests {
             .output()
             .unwrap();
 
-        // git hash-object --path applies .gitattributes filters (normalizes CRLF)
         for name in &["global-dep.env", "lockfile.lock"] {
             let git_output = Command::new("git")
                 .args(["hash-object", "--path", name, "--stdin"])
@@ -2758,11 +2585,6 @@ mod tests {
         }
     }
 
-    /// Verify CRLF normalization works correctly when core.autocrlf=true,
-    /// which is the default Windows configuration. Git normalizes CRLF→LF
-    /// in blobs when autocrlf is enabled, even without .gitattributes. Our
-    /// normalization relies on .gitattributes, so this test validates the
-    /// combined scenario (autocrlf=true + text=auto).
     #[test]
     fn test_crlf_hash_with_autocrlf_true() {
         let (_repo_root_tmp, repo_root) = tmp_dir();
@@ -2787,19 +2609,16 @@ mod tests {
         .unwrap();
 
         setup_repository(&repo_root);
-        // Enable autocrlf — the real Windows scenario
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "true"]);
         commit_all(&repo_root);
 
         let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
-        // Hash via git path (with autocrlf=true)
         let git = SCM::new(&repo_root);
         let git_hashes = git
             .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
-        // Hash via manual path
         let (_prune_tmp, prune_root) = tmp_dir();
         let prune_pkg = prune_root.join_component("my-pkg");
         prune_pkg.create_dir_all().unwrap();

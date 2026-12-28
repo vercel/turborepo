@@ -18,28 +18,12 @@ use crate::{
 pub struct RepoGitIndex {
     root: AbsoluteSystemPathBuf,
     ls_tree_hashes: SortedGitHashes,
-    /// Sorted by path so per-package filtering can use binary-search range
-    /// queries instead of linear scans.
     status_entries: Vec<RepoStatusEntry>,
-    /// Untracked symlink paths used by package hashing and dirty-hash
-    /// provenance.
     untracked_symlinks: Vec<RelativeUnixPathBuf>,
     unsupported_paths: Vec<UnsupportedGitPath>,
     untracked_entries_populated: bool,
-    /// True when some condition prevents proving that `git diff HEAD` would
-    /// be empty (sparse index, submodules, intent-to-add/skip-worktree
-    /// entries, `.gitattributes` presence, unsupported paths, or a
-    /// stat-stale entry whose content matched only after CRLF normalization
-    /// / with an exec-bit mismatch). See [`Self::tracked_diff_clean_root`].
     diff_skip_blocked: bool,
-    /// True when at least one verified entry's diff-safety additionally
-    /// requires eol conversion to be off (`core.autocrlf` etc.) — checked by
-    /// the caller at dirty-hash time.
     eol_sensitive: bool,
-    /// The index's cache-tree root oid (hex), present only when the TREE
-    /// extension is valid and covers every entry — i.e. this is the tree
-    /// `git write-tree` would produce. `None` after `git add` or when the
-    /// extension is missing.
     cache_tree_root: Option<String>,
 }
 
@@ -60,18 +44,6 @@ impl RepoGitIndex {
         Self::new_from_gix_index(git)
     }
 
-    /// Build the index by reading `.git/index` directly via gix-index.
-    ///
-    /// This replaces both `git ls-tree` and `git status` with a single
-    /// operation: reading the index file gives us committed blob OIDs, and
-    /// stat-comparing each entry against the filesystem tells us which files
-    /// are modified or deleted. Untracked files can be layered on later once
-    /// the caller knows which package prefixes actually need them.
-    ///
-    /// Racy-git entries (where mtime >= index timestamp, so we can't trust
-    /// the stat comparison) are deferred to per-package hashing rather than
-    /// content-hashed inline. This avoids reading every file from disk on
-    /// freshly cloned/checked-out repos.
     #[tracing::instrument(skip(git))]
     fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
         use rayon::prelude::*;
@@ -86,7 +58,7 @@ impl RepoGitIndex {
         let index = gix_index::File::at(
             index_path.as_std_path(),
             gix_index::hash::Kind::Sha1,
-            true, // skip_hash: don't verify the index checksum (2x faster)
+            true,
             gix_index::decode::Options::default(),
         )
         .map_err(|e| Error::git_error(format!("failed to read git index: {}", e)))?;
@@ -102,22 +74,8 @@ impl RepoGitIndex {
 
         let index_timestamp = index.timestamp();
 
-        // The index is sorted by path. rayon's indexed collect preserves
-        // order, and our sequential collection loop preserves order, so
-        // ls_tree_hashes will be sorted without an explicit sort.
-        // Use the total entry count as a capacity hint (slightly over-
-        // estimates when submodules are present, but avoids a full
-        // sequential scan of all entries).
         let num_entries = index.entries().len();
 
-        // Conditions under which we can never prove `git diff HEAD` empty:
-        // submodule changes don't appear in the index stat comparison;
-        // intent-to-add / skip-worktree / sparse entries all make `git diff`
-        // see things this walk doesn't; and any `.gitattributes` file could
-        // carry conversion rules (eol, filters, working-tree-encoding) that
-        // this code doesn't interpret. The attributes restriction is
-        // deliberately coarse for now — repos with no attributes are fully
-        // provable, repos with attributes always run the diff.
         let has_special_entries = index.is_sparse()
             || git.git_attrs().is_some()
             || index.entries().iter().any(|e| {
@@ -148,17 +106,6 @@ impl RepoGitIndex {
         #[cfg(windows)]
         let listed_stats = listed_stats(git.root(), &index);
 
-        // Classify entries in parallel: stat each file, compare with index,
-        // and carry the raw ObjectId (20 bytes, Copy) instead of a heap-allocated
-        // hex String. Hex conversion uses a thread-local stack buffer to avoid
-        // allocator contention across rayon threads.
-        //
-        // Stat-stale (or racy) entries are content-verified inline with the
-        // hardware-accelerated blob hasher: if the working file still hashes
-        // to the index oid, the entry is clean and downstream consumers can
-        // use the committed hash instead of re-hashing it per package. This
-        // is what makes snapshot-restored workspaces (where every entry is
-        // stat-stale) behave like fresh checkouts.
         let classified: Vec<Result<EntryClassification, Error>> = index
             .entries()
             .par_iter()
@@ -264,16 +211,9 @@ impl RepoGitIndex {
         }
 
         if !unsupported_paths.is_empty() {
-            // Unrepresentable paths are tracked files whose diff state we
-            // can't reason about.
             diff_skip_blocked = true;
         }
 
-        // ls_tree_hashes is already sorted (git index is sorted, rayon
-        // preserves order for indexed iterators, sequential loop preserves
-        // order). status_entries from Modified/Deleted are also in index order
-        // (sorted). Sort once now so find_untracked_files can binary search
-        // directly on &[RepoStatusEntry] without cloning paths into Strings.
         status_entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsupported_paths.sort();
         unsupported_paths.dedup();
@@ -363,30 +303,6 @@ impl RepoGitIndex {
         Ok(())
     }
 
-    /// Append untracked file names from the repo index to the dirty-hash
-    /// input. Returns `true` when there was any untracked entry to hash.
-    ///
-    /// Modified/deleted tracked files are intentionally omitted here: the diff
-    /// stream is the canonical input for tracked content changes. The repo
-    /// index may conservatively mark clean racy-git entries as modified so they
-    /// get content-hashed later, and those must not make a clean tree dirty.
-    /// When `Some(root_tree_hex)` is returned, the working tree provably has
-    /// no unstaged changes to tracked files: every stat-stale entry was
-    /// content-verified against the index under diff-safe conditions, and no
-    /// modified/deleted/special entries remain. The caller must additionally
-    /// confirm `root_tree_hex == HEAD^{tree}` (no staged changes) before
-    /// concluding that `git diff HEAD` would produce no output.
-    ///
-    /// `info_attributes_exists` is the caller's answer to whether
-    /// `$GIT_DIR/info/attributes` exists — attribute rules from there (like
-    /// any `.gitattributes`, which is checked here against tracked and
-    /// untracked entries) could impose conversions this code doesn't
-    /// interpret.
-    ///
-    /// `None` means nothing is proven — run the diff. Otherwise returns the
-    /// cache-tree root plus whether the caller must also verify that eol
-    /// conversion is inert (`core.autocrlf` off, no attribute sources
-    /// outside the repo) before trusting the proof.
     pub(crate) fn tracked_diff_clean_root(
         &self,
         info_attributes_exists: bool,
@@ -439,13 +355,6 @@ impl RepoGitIndex {
         has_untracked
     }
 
-    /// Extract hashes for a single package from the cached repo-wide data.
-    ///
-    /// Returns `(hashes, to_hash)` where:
-    /// - `hashes` contains committed file hashes keyed by package-relative
-    ///   paths
-    /// - `to_hash` contains git-root-relative paths for files that need hashing
-    ///   (modified/untracked files within the package)
     pub(crate) fn get_package_hashes(
         &self,
         pkg_prefix: &RelativeUnixPathBuf,
@@ -461,7 +370,6 @@ impl RepoGitIndex {
         let prefix_str = pkg_prefix.as_str();
         let prefix_is_empty = prefix_str.is_empty();
 
-        // Compute range bounds once for both ls_tree and status lookups
         let (range_start, range_end) = if !prefix_is_empty {
             (format!("{}/", prefix_str), format!("{}0", prefix_str))
         } else {
@@ -543,9 +451,6 @@ impl RepoGitIndex {
             .is_ok()
     }
 
-    /// The recorded blob hash of a clean tracked file, keyed by a
-    /// git-root-relative path. Dirty, untracked, deleted, and unknown paths
-    /// have no reusable hash.
     pub(crate) fn clean_tracked_hash(&self, path: &RelativeUnixPathBuf) -> Option<OidHash> {
         if self
             .status_entries
@@ -560,13 +465,6 @@ impl RepoGitIndex {
             .map(|idx| self.ls_tree_hashes[idx].1)
     }
 
-    /// Partition a set of existing git-root-relative file paths into:
-    /// - clean tracked files whose blob OIDs can be reused immediately
-    /// - files that still need content hashing because they are dirty,
-    ///   untracked, or absent from the tracked index
-    ///
-    /// Status entries always win over ls-tree entries so modified tracked files
-    /// are conservatively re-hashed instead of reusing stale blob IDs.
     pub(crate) fn partition_existing_paths_for_hashing(
         &self,
         paths: impl IntoIterator<Item = RelativeUnixPathBuf>,
@@ -590,7 +488,6 @@ impl RepoGitIndex {
 
 struct WalkedPaths {
     paths: Vec<RelativeUnixPathBuf>,
-    /// Symlinks discovered without following their referents.
     symlink_paths: Vec<RelativeUnixPathBuf>,
     unsupported_paths: Vec<UnsupportedGitPath>,
 }
@@ -609,20 +506,6 @@ impl WalkedPaths {
     }
 }
 
-/// Walk the working tree to find untracked files (files on disk that are
-/// not in the git index). Uses the `ignore` crate's parallel walker to
-/// respect .gitignore rules. Binary searches directly on the sorted
-/// `ls_tree_hashes` and `status_entries` slices — no intermediate
-/// allocations needed.
-///
-/// When `prefixes` is provided, the walker prunes subtrees outside the
-/// requested package prefixes while still visiting ancestor `.gitignore`
-/// files that can affect those prefixes.
-///
-/// IMPORTANT: `status_entries` must be sorted by path before calling.
-///
-/// Each walker thread accumulates results in a thread-local Vec and
-/// batch-sends them through a channel, avoiding per-file mutex contention.
 #[tracing::instrument(skip(git, ls_tree_hashes, status_entries, prefixes))]
 fn find_untracked_files(
     git: &GitRepo,
@@ -637,11 +520,6 @@ fn find_untracked_files(
     let root = std::sync::Arc::new(git.root().as_std_path().to_path_buf());
     let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
 
-    // Collect `.gitignore` paths from both clean tracked files and dirty
-    // (modified-but-tracked) files. A modified `.gitignore` lands in
-    // status_entries instead of ls_tree_hashes, but its on-disk patterns must
-    // still be respected. Only files literally named `.gitignore` count; git
-    // attaches no meaning to files that merely end in that suffix.
     let mut gitignore_paths: Vec<&str> = ls_tree_hashes
         .iter()
         .map(|(p, _)| p.as_str())
@@ -656,10 +534,6 @@ fn find_untracked_files(
     gitignore_paths.sort_unstable();
     gitignore_paths.dedup();
 
-    // Pre-build the ignore snapshot from every tracked `.gitignore` and the
-    // excludes git reports, so the walk below applies one rule model: each
-    // `.gitignore` matcher scoped to its containing directory, plus
-    // `info/exclude` and the global excludes file.
     let mut snapshot = std::sync::Arc::new(IgnoreSnapshot::build(
         git.cli(),
         root.as_path(),
@@ -674,8 +548,6 @@ fn find_untracked_files(
             .wrapping_add(1);
         let (tx, rx) = mpsc::channel::<(WalkedPaths, Vec<RelativeUnixPathBuf>)>();
 
-        // Disable ALL per-directory probing. Gitignore rules are applied via
-        // filter_entry using the pre-built matcher above.
         let walker = WalkBuilder::new(root.as_path())
             .follow_links(false)
             .git_ignore(false)
@@ -713,24 +585,10 @@ fn find_untracked_files(
                         return false;
                     }
 
-                    // Git still reads rules from `.gitignore` files even when
-                    // `.gitignore` itself matches an exclude pattern (such as
-                    // `core.excludesFile`), so never prune a `.gitignore` file
-                    // before the walker can discover and load it. Whether the
-                    // `.gitignore` file itself is reported as untracked is
-                    // decided against the final snapshot below.
                     if !is_dir && entry.file_name() == ".gitignore" {
                         return true;
                     }
 
-                    // Only ancestor .gitignore files can affect this entry. Git
-                    // never lets a directory's own .gitignore match the directory
-                    // itself, so the applicable matcher chain is determined
-                    // entirely by the entry's parent directory — which the walker
-                    // hands us in readdir batches. Memoize the chain per thread,
-                    // keyed on the parent dir, so the ancestor walk (and its
-                    // HashMap probes) runs once per directory instead of once per
-                    // entry.
                     if snapshot.is_empty() {
                         return true;
                     }
@@ -747,14 +605,6 @@ fn find_untracked_files(
                         !snapshot.is_ignored(chain, path, is_dir)
                     });
 
-                    // A directory whose own .gitignore matches everything (e.g. a
-                    // lone `*`) can be pruned outright when that matcher has no
-                    // whitelist patterns: every child would match the same
-                    // catch-all, and a whitelist in a deeper .gitignore can't
-                    // rescue anything because the intermediate directory itself
-                    // gets ignored (git cannot re-include under an excluded
-                    // directory). This avoids pointlessly reading directories
-                    // that contribute nothing.
                     result
                         && !(is_dir
                             && snapshot.matcher_for_dir(path).is_some_and(|own| {
@@ -799,10 +649,6 @@ fn find_untracked_files(
                     Err(_) => return ignore::WalkState::Continue,
                 };
 
-                // Regular files feed per-package hashing. Symlinks are trackable
-                // by git and so count as untracked working-tree state, but are
-                // collected separately so hashing never sees them. Everything
-                // else (directories, sockets, FIFOs, device nodes) is skipped.
                 let file_type = entry.file_type();
                 let is_file = file_type.as_ref().is_some_and(|ft| ft.is_file());
                 let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
@@ -858,21 +704,12 @@ fn find_untracked_files(
             discovered_gitignores.extend(gitignores);
         }
 
-        // Check for untracked `.gitignore` files discovered during the walk.
-        // If any newly discovered `.gitignore` contains negation (`!`) rules,
-        // it may un-ignore files or directories that `info/exclude`,
-        // `core.excludesFile`, or a parent `.gitignore` pruned on this pass;
-        // add it to the snapshot and re-walk so those negations take precedence.
-        // Otherwise, filter the collected paths in place with the updated
-        // snapshot.
         let new_gitignores: Vec<RelativeUnixPathBuf> = discovered_gitignores
             .into_iter()
             .filter(|p| !seen_untracked_gitignores.contains(p))
             .collect();
 
         if new_gitignores.is_empty() {
-            // `.gitignore` files bypassed `filter_entry` so their rules could
-            // be discovered; drop any `.gitignore` that is itself ignored.
             untracked.paths.retain(|p| {
                 !is_gitignore_file(p.as_str())
                     || !snapshot.is_ignored_path(&root.join(p.as_str()), false)
@@ -1005,15 +842,10 @@ fn is_nested_path_bytes(path: &[u8], prefix: &[u8]) -> bool {
     path.len() > prefix.len() && path.starts_with(prefix) && path.get(prefix.len()) == Some(&b'/')
 }
 
-/// Distinguishes matcher-chain memo entries between walks so a long-lived
-/// process (daemon, test harness) can never reuse a chain built from a
-/// previous walk's matchers.
 static UNTRACKED_WALK_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// Per-thread memo for the untracked walk: (walk generation, parent dir,
-    /// matcher chain for that dir ordered deepest-first).
     static CHAIN_MEMO: std::cell::RefCell<(
         u64,
         std::path::PathBuf,
@@ -1063,32 +895,16 @@ fn parent_path_bytes(path: &[u8]) -> &[u8] {
         .unwrap_or(b"")
 }
 
-/// Whether the clean-tree proof from [`RepoGitIndex::tracked_diff_clean_root`]
-/// additionally depends on git's eol conversion being inert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EolSensitivity {
-    /// The proof holds under any git config.
     ConfigIndependent,
-    /// The proof requires `core.autocrlf` to be unset/false and no attribute
-    /// sources outside the repo (`core.attributesFile`, global/system
-    /// attribute files).
     RequiresInertEolConversion,
 }
 
-/// Whether an entry provably contributes nothing to `git diff HEAD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffSafety {
-    /// Provable under any git config.
     Safe,
-    /// Provable only if eol conversion is off (`core.autocrlf` unset/false
-    /// and no attribute sources outside the repo): a file with CRLFs whose
-    /// raw bytes match the index oid. Binary content is not exempt — a
-    /// forced `text` attribute from an external attributes file makes git
-    /// eol-convert even binary content.
     SafeIfEolInert,
-    /// Not provable: content matched only after CRLF normalization, or the
-    /// executable bit changed (content-identical, but `git diff` reports
-    /// mode changes).
     Unsafe,
 }
 
@@ -1096,8 +912,6 @@ enum EntryClassification {
     Clean {
         path: RelativeUnixPathBuf,
         oid: OidHash,
-        /// `Safe` for stat-fresh entries (git trusts the same stat cache);
-        /// verified entries carry the safety of their content match.
         diff_safe: DiffSafety,
     },
     Modified {
@@ -1109,7 +923,6 @@ enum EntryClassification {
     Unsupported(UnsupportedGitPath),
 }
 
-/// Classifies an index entry whose working-tree stat matches the index.
 fn clean_entry(
     entry: &gix_index::Entry,
     rel_path: RelativeUnixPathBuf,
@@ -1125,10 +938,6 @@ fn clean_entry(
     })
 }
 
-/// Working-tree stats for index entries, read from one listing of each parent
-/// directory, indexed like `index.entries()`. `None` means the listing didn't
-/// produce the entry (missing, renamed by case only, or unreadable directory),
-/// so the caller falls back to a per-file stat.
 #[cfg(windows)]
 fn listed_stats(
     root: &turbopath::AbsoluteSystemPath,
@@ -1192,8 +1001,6 @@ fn listed_stats(
     stats
 }
 
-/// Mirrors `gix_index::entry::Stat::from_fs` on Windows, which only uses the
-/// last-write time, creation time, and size.
 #[cfg(windows)]
 fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
     Some(gix_index::entry::Stat {
@@ -1207,11 +1014,6 @@ fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
     })
 }
 
-/// Content-verify a stat-stale (or racy) index entry against its recorded
-/// oid. Returns `Clean` when the working-tree content still hashes to the
-/// index oid, `Modified` otherwise — including every case we can't verify
-/// (type changes, read errors, exotic modes), which downstream consumers
-/// re-hash or hand to `git diff` exactly as before this optimization.
 fn verify_candidate(
     entry: &gix_index::Entry,
     rel_path: RelativeUnixPathBuf,
@@ -1262,18 +1064,6 @@ fn verify_candidate(
             if !fs_meta.is_file() || fs_meta.is_symlink() {
                 return modified(rel_path);
             }
-            // When normalization is definitely disabled, the blob is the raw
-            // file bytes, so a raw-size mismatch proves the content changed.
-            // Skip the speculative full content hash in that case; the
-            // authoritative hash happens later during task-input hashing.
-            //
-            // Two guards keep the gate sound:
-            // - The index records the size truncated to u32 (`stat.len() as u32`), so
-            //   compare modulo 2^32 — an equal residue is inconclusive and falls through to
-            //   hashing.
-            // - Stat info must be present: `git read-tree` (and intent-to-add) zeroes it
-            //   out, so a zero mtime means the recorded size is absent, not that the blob
-            //   was empty.
             let stat_present = entry.stat.mtime.secs != 0;
             if stat_present
                 && matches!(
@@ -1300,20 +1090,6 @@ fn verify_candidate(
             #[cfg(not(unix))]
             let exec_matches = true;
 
-            // Safety of the raw-byte match against git's checkin conversion
-            // (these flags are only consulted when no `.gitattributes`
-            // exists anywhere — see the constructor and
-            // `tracked_diff_clean_root`):
-            // - `crlf_count == 0`: CRLF-free content is a fixed point of every eol/autocrlf
-            //   conversion — safe under any config. This covers binary files too: git's
-            //   autocrlf/`text=auto` detection refuses to convert binary content, and even
-            //   a forced `text` attribute only rewrites CRLFs, of which there are none.
-            // - content with CRLFs (text or binary): safe only if eol conversion is
-            //   provably inert. Binary content is exempt from autocrlf/`text=auto`, but a
-            //   *forced* `text` attribute (`* text`, as opposed to `text=auto`) makes git
-            //   eol-convert even binary content, and such a rule can come from a
-            //   global/system attributes file that isn't loaded here — deferred to a config
-            //   check at dirty-hash time.
             let diff_safe = if !exec_matches || outcome.normalized {
                 DiffSafety::Unsafe
             } else if outcome.crlf_count == 0 {
@@ -1328,8 +1104,6 @@ fn verify_candidate(
                 diff_safe,
             }
         }
-        // Anything exotic (sparse dir entries, unexpected modes) stays
-        // conservative.
         _ => modified(rel_path),
     }
 }
@@ -1404,9 +1178,6 @@ mod tests {
         );
     }
 
-    /// A tracked file whose raw size changed since `git add` must classify as
-    /// Modified via the raw-size gate alone (no content read) when
-    /// normalization is disabled.
     #[test]
     fn test_size_changed_tracked_file_is_modified() {
         let tempdir = TempDir::new().unwrap();
@@ -1417,7 +1188,6 @@ mod tests {
         write_file(root, "big.bin", "aaaaaaaa");
         git(root, &["add", "big.bin"]);
 
-        // Same tracked path, larger raw content, normalization unspecified.
         write_file(root, "big.bin", &"b".repeat(64));
 
         let git_repo = test_git_repo(root);
@@ -1432,9 +1202,6 @@ mod tests {
         );
     }
 
-    /// The raw-size gate must not fire when the `text` attribute is forced:
-    /// raw sizes differ but the normalized content still matches the index
-    /// blob, so the file verifies clean by content.
     #[test]
     fn test_size_gate_skipped_when_normalization_forced() {
         let tempdir = TempDir::new().unwrap();
@@ -1444,12 +1211,9 @@ mod tests {
         write_file(root, ".gitattributes", "crlf.txt text\n");
         git(root, &["add", ".gitattributes"]);
 
-        // Index with CRLF content (6 raw bytes; blob is normalized "a\nb\n").
         write_file(root, "crlf.txt", "a\r\nb\r\n");
         git(root, &["add", "crlf.txt"]);
 
-        // Rewrite with one LF line ending: raw size differs (5 bytes) but the
-        // normalized blob content is identical.
         write_file(root, "crlf.txt", "a\nb\r\n");
 
         let git_repo = test_git_repo(root);
@@ -1464,8 +1228,6 @@ mod tests {
         );
     }
 
-    /// A same-size content change still has to be caught by content hashing;
-    /// the size gate must never classify it clean.
     #[test]
     fn test_same_size_content_change_is_modified() {
         let tempdir = TempDir::new().unwrap();
@@ -1489,8 +1251,6 @@ mod tests {
         );
     }
 
-    /// Rewriting identical content (new mtime, same size) must still verify
-    /// clean through the content hash.
     #[test]
     fn test_same_size_same_content_is_clean() {
         let tempdir = TempDir::new().unwrap();
@@ -1500,7 +1260,6 @@ mod tests {
 
         write_file(root, "code.ts", "aaaaaaaa");
         git(root, &["add", "code.ts"]);
-        // Rewrite identical bytes so mtime changes but size and content don't.
         write_file(root, "code.ts", "aaaaaaaa");
 
         let git_repo = test_git_repo(root);
@@ -1789,8 +1548,6 @@ mod tests {
         let root = tempdir.path();
         let git = test_git_repo(root);
 
-        // Git gives patterns from deeper .gitignore files precedence over
-        // shallower ones: pkg/important.log is NOT ignored.
         write_file(root, ".gitignore", "*.log\n");
         write_file(root, "pkg/.gitignore", "!important.log\n");
         write_file(root, "pkg/package.json", "{}");
@@ -1818,8 +1575,6 @@ mod tests {
         let root = tempdir.path();
         let git = test_git_repo(root);
 
-        // fixtures/.gitignore ignores everything inside; nothing under it is
-        // untracked (and the walk can prune the directory outright).
         write_file(root, "fixtures/.gitignore", "*\n");
         write_file(root, "fixtures/generated.js", "ignored");
         write_file(root, "fixtures/deep/nested.js", "ignored");
@@ -1842,8 +1597,6 @@ mod tests {
         let root = tempdir.path();
         let git = test_git_repo(root);
 
-        // A whitelist alongside a catch-all must prevent pruning: git keeps
-        // fixtures/keep.js untracked.
         write_file(root, "fixtures/.gitignore", "*\n!keep.js\n");
         write_file(root, "fixtures/keep.js", "untracked, whitelisted");
         write_file(root, "fixtures/generated.js", "ignored");
@@ -1865,8 +1618,6 @@ mod tests {
         let root = tempdir.path();
         let git = test_git_repo(root);
 
-        // Only files literally named `.gitignore` carry ignore rules. A
-        // tracked template like `template.gitignore` must not be applied.
         write_file(root, "pkg/template.gitignore", "*.log\n");
         write_file(root, "pkg/debug.log", "untracked");
 
@@ -1904,10 +1655,6 @@ mod tests {
         );
     }
 
-    /// A custom `core.excludesFile` is reported by git and must be honored, as
-    /// `RepositoryIgnore` already does. The previous code read only the ignore
-    /// crate's default XDG path, so a repository pinning an excludes file
-    /// anywhere else silently dropped it.
     #[test]
     fn test_find_untracked_files_uses_core_excludes_file() {
         let tempdir = TempDir::new().unwrap();
@@ -1941,9 +1688,6 @@ mod tests {
         assert_eq!(untracked, vec![path("lib/kept.js")]);
     }
 
-    /// An untracked `.gitignore` with a negation rule must rescue files that
-    /// `core.excludesFile` would otherwise prune during the first walk pass,
-    /// in both full and scoped walks.
     #[test]
     fn test_untracked_gitignore_negation_overrides_core_excludes_file() {
         let tempdir = TempDir::new().unwrap();
@@ -1995,8 +1739,6 @@ mod tests {
         assert_eq!(scoped, vec![path(".gitignore"), path("pkg/keep.js")]);
     }
 
-    /// Post-filtering with a newly discovered untracked `.gitignore` that has
-    /// no negations must still check ancestor directories (e.g. `dist/`).
     #[test]
     fn test_untracked_gitignore_directory_rule_prunes_descendants_on_post_filter() {
         let tempdir = TempDir::new().unwrap();
@@ -2047,9 +1789,6 @@ mod tests {
         );
     }
 
-    /// Even when `core.excludesFile` ignores `.gitignore` itself, Git still
-    /// loads rules from an untracked `.gitignore` while excluding the
-    /// `.gitignore` file itself from untracked output.
     #[test]
     fn test_ignored_untracked_gitignore_still_applies_its_rules() {
         let tempdir = TempDir::new().unwrap();
@@ -2084,8 +1823,6 @@ mod tests {
         assert_eq!(untracked, vec![path("src/app.js")]);
     }
 
-    /// `info/exclude` is located by asking git and its rules are applied to the
-    /// untracked walk.
     #[test]
     fn test_find_untracked_files_uses_info_exclude() {
         let tempdir = TempDir::new().unwrap();
@@ -2108,10 +1845,6 @@ mod tests {
         assert_eq!(untracked, vec![path("visible.txt")]);
     }
 
-    /// In a linked worktree `.git` is a file pointing at the common git
-    /// directory, so a hardcoded `.git/info/exclude` names nothing. Asking git
-    /// for `--git-path info/exclude` resolves the common directory, and its
-    /// rules must apply to the worktree.
     #[test]
     fn test_find_untracked_files_reads_info_exclude_from_linked_worktree() {
         let tempdir = TempDir::new().unwrap();
@@ -2140,7 +1873,6 @@ mod tests {
             ],
         );
 
-        // info/exclude lives in the common git directory, not the worktree.
         write_file(&main, ".git/info/exclude", "secret.txt\n");
         write_file(&linked, "secret.txt", "ignored by info/exclude");
         write_file(&linked, "visible.txt", "untracked");
@@ -2231,8 +1963,6 @@ mod tests {
         assert_eq!(to_hash, vec![path("pkg/b.ts"), path("pkg/c.ts")]);
     }
 
-    // UntrackedScope tests
-
     #[test]
     fn test_untracked_scope_none_prefixes_is_full_walk() {
         let scope = UntrackedScope::new(None);
@@ -2256,7 +1986,6 @@ mod tests {
         let prefixes = [path("packages/a"), path("packages/a/sub")];
         let scope = UntrackedScope::new(Some(&prefixes));
         assert!(!scope.is_full_walk);
-        // packages/a/sub is nested under packages/a, so only packages/a should remain
         assert_eq!(scope.prefixes.len(), 1);
         assert_eq!(scope.prefixes[0], "packages/a");
     }
@@ -2273,7 +2002,6 @@ mod tests {
         let prefixes = [path("packages/a")];
         let scope = UntrackedScope::new(Some(&prefixes));
 
-        // Ancestor dirs must be visited to reach the prefix
         assert!(scope.should_visit_dir(""), "root dir");
         assert!(scope.should_visit_dir("packages"), "parent of prefix");
         assert!(scope.should_visit_dir("packages/a"), "exact prefix");
@@ -2316,13 +2044,9 @@ mod tests {
         let prefixes = [path("packages/a")];
         let scope = UntrackedScope::new(Some(&prefixes));
 
-        // .gitignore at repo root should be considered (ancestor of prefix)
         assert!(scope.should_consider_file(".gitignore", true));
-        // .gitignore in packages/ should be considered (parent of prefix)
         assert!(scope.should_consider_file("packages/.gitignore", true));
-        // .gitignore inside the prefix itself
         assert!(scope.should_consider_file("packages/a/.gitignore", true));
-        // .gitignore in a sibling package should NOT be considered
         assert!(!scope.should_consider_file("packages/b/.gitignore", true));
     }
 
@@ -2331,9 +2055,7 @@ mod tests {
         let prefixes: Vec<RelativeUnixPathBuf> = vec![];
         let scope = UntrackedScope::new(Some(&prefixes));
         assert!(!scope.is_full_walk);
-        // Empty prefix list means no dirs/files are in scope
         assert!(!scope.should_consider_file("any/file.ts", false));
-        // Root dir is always visitable (empty string check)
         assert!(scope.should_visit_dir(""));
     }
 

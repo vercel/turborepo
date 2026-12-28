@@ -363,9 +363,6 @@ fn pins_for_drift(
     Ok(pins)
 }
 
-/// Whether every provider the original bound is still in the pruned
-/// lockfile. A provider that only `transitivePeerDependencies` names can be
-/// pruned without changing what is installed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Providers {
     AllKept,
@@ -479,9 +476,7 @@ impl Pin {
 }
 
 enum PinTarget {
-    /// The package has one snapshot, written on the package entry.
     Entry,
-    /// An element of the package's `snapshots` list.
     Element(usize),
 }
 
@@ -500,7 +495,6 @@ fn binds(map: &Mapping, name: &str) -> bool {
         .is_some()
 }
 
-/// The order pnpm writes a peer entry's fields in.
 const PEER_FIELDS: [&str; 5] = ["specifier", "version", "with", "optional", "below"];
 
 fn set_with(map: &mut Mapping, name: &str, with: &Value) -> Result<(), NextFormatError> {
@@ -559,8 +553,6 @@ fn dehoist(package: &mut Mapping, name: &str) -> Result<(), NextFormatError> {
     Ok(())
 }
 
-/// pnpm's `NEXT_PACKAGE_KEYS`: the order of a package entry's and a
-/// snapshot's fields.
 const PACKAGE_FIELDS: [&str; 17] = [
     "resolution",
     "integrity",
