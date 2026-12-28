@@ -952,7 +952,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     }
                 }
             }
-            let mut scope: Vec<Option<ScopeSet>> = vec![None; np];
+            let mut scope: Vec<Option<ScopeSet>> = (0..np).map(|_| None).collect();
             let mut sets: Vec<std::collections::HashSet<u32>> = Vec::new();
             let mut set_by_ptr: std::collections::HashMap<usize, usize> =
                 std::collections::HashMap::new();
