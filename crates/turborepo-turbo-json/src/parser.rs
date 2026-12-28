@@ -4,14 +4,14 @@
 //! This module provides parsing functionality for turbo.json using a JSONC
 //! parser with support for comments and trailing commas.
 
-use std::{backtrace, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_spanned::json::JsonParserOptions;
 use turborepo_spanned::{
     Deserializable, DeserializableValue, DeserializationDiagnostic, DeserializationVisitor,
     MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, TextRange, VisitableType, WithMetadata,
+    json::JsonParserOptions,
 };
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
@@ -30,17 +30,12 @@ use crate::raw::{
 pub struct BiomeParseError {
     #[related]
     pub diagnostics: Vec<ParseDiagnostic>,
-    #[backtrace]
-    pub backtrace: backtrace::Backtrace,
 }
 
 impl BiomeParseError {
     /// Creates a new BiomeParseError with the given diagnostics
     pub fn new(diagnostics: Vec<ParseDiagnostic>) -> Self {
-        Self {
-            diagnostics,
-            backtrace: backtrace::Backtrace::capture(),
-        }
+        Self { diagnostics }
     }
 
     /// Creates an empty error (for cases where deserialization fails without
@@ -48,7 +43,6 @@ impl BiomeParseError {
     pub fn empty() -> Self {
         Self {
             diagnostics: vec![],
-            backtrace: backtrace::Backtrace::capture(),
         }
     }
 }

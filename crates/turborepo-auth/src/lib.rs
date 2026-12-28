@@ -636,7 +636,7 @@ impl AuthTokens {
 
 #[cfg(test)]
 mod tests {
-    use std::{backtrace::Backtrace, time::Duration};
+    use std::time::Duration;
 
     use httpmock::prelude::*;
     use insta::assert_snapshot;
@@ -820,7 +820,6 @@ mod tests {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "unauthorized".to_string(),
                     message: "Invalid token".to_string(),
-                    backtrace: Backtrace::capture(),
                 });
             }
 
@@ -828,7 +827,6 @@ mod tests {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "empty_token".to_string(),
                     message: "Token cannot be empty".to_string(),
-                    backtrace: Backtrace::capture(),
                 });
             }
 
@@ -1425,14 +1423,12 @@ mod tests {
                     Err(turborepo_api_client::Error::UnknownStatus {
                         code: "error".to_string(),
                         message: "Error fetching caching status".to_string(),
-                        backtrace: Backtrace::capture(),
                     })
                 }
                 MockCachingResponse::Error(MockErrorType::Forbidden) => {
                     Err(turborepo_api_client::Error::UnknownStatus {
                         code: "forbidden".to_string(),
                         message: "Forbidden from accessing cache".to_string(),
-                        backtrace: Backtrace::capture(),
                     })
                 }
                 MockCachingResponse::Error(MockErrorType::RejectedResponse) => {
@@ -1541,7 +1537,6 @@ mod tests {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "error".to_string(),
                     message: "Failed to get metadata".to_string(),
-                    backtrace: Backtrace::capture(),
                 });
             }
 
@@ -1561,7 +1556,6 @@ mod tests {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "error".to_string(),
                     message: "Failed to delete token".to_string(),
-                    backtrace: Backtrace::capture(),
                 });
             }
             Ok(())

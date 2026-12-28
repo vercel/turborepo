@@ -1,5 +1,3 @@
-use std::backtrace::Backtrace;
-
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use crate::{CacheError, cache_archive};
@@ -27,10 +25,9 @@ impl ArchivePathRemap {
         archive_path: AnchoredSystemPathBuf,
     ) -> Result<Self, CacheError> {
         if disk_path.as_str().is_empty() || archive_path.as_str().is_empty() {
-            return Err(cache_archive::Error::InvalidRemapPath(
-                format!("empty remap path: disk={disk_path:?}, archive={archive_path:?}"),
-                Backtrace::capture(),
-            )
+            return Err(cache_archive::Error::InvalidRemapPath(format!(
+                "empty remap path: disk={disk_path:?}, archive={archive_path:?}"
+            ))
             .into());
         }
 
@@ -190,7 +187,6 @@ mod tests {
                     CacheError::from(cache_archive::Error::IO {
                         operation: "put_from_reader",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     })
                 });
             Box::pin(std::future::ready(res))

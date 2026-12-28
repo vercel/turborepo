@@ -594,7 +594,6 @@ mod tests {
                 MockApiError::EmptyToken => turborepo_api_client::Error::UnknownStatus {
                     code: "empty token".to_string(),
                     message: "token is empty".to_string(),
-                    backtrace: std::backtrace::Backtrace::capture(),
                 },
             }
         }
@@ -797,7 +796,6 @@ mod tests {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "forbidden".to_string(),
                     message: "Not authorized".to_string(),
-                    backtrace: std::backtrace::Backtrace::capture(),
                 });
             }
 

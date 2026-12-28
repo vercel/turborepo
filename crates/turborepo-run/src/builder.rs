@@ -3315,7 +3315,6 @@ mod remote_cache_status_tests {
     async fn reports_unexpected_server_error() {
         let status = resolve_status(Err(turborepo_api_client::Error::UnknownCachingStatus(
             "unknown".to_string(),
-            std::backtrace::Backtrace::capture(),
         )))
         .await;
         assert!(matches!(

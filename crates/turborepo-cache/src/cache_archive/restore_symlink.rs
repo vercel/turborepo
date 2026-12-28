@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, io::Read};
+use std::io::Read;
 
 use camino::Utf8Path;
 use turbopath::{
@@ -19,7 +19,6 @@ pub(crate) fn restore_symlink(
             crate::cache_archive::Error::IO {
                 operation: "restore_symlink",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             }
         })?)?;
 
@@ -28,16 +27,14 @@ pub(crate) fn restore_symlink(
         .map_err(|source| crate::cache_archive::Error::IO {
             operation: "restore_symlink",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
-        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar)?;
 
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
     if processed_linkname.symlink_metadata().is_err() {
         return Err(Error::LinkTargetDoesNotExist(
             processed_linkname.to_string(),
-            Backtrace::capture(),
         ));
     }
 
@@ -62,7 +59,6 @@ pub(crate) fn restore_symlink_allow_missing_target(
             crate::cache_archive::Error::IO {
                 operation: "restore_symlink_allow_missing_target",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             }
         })?)?;
 
@@ -71,9 +67,8 @@ pub(crate) fn restore_symlink_allow_missing_target(
         .map_err(|source| crate::cache_archive::Error::IO {
             operation: "restore_symlink_allow_missing_target",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
-        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar)?;
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
     actually_restore_symlink(
@@ -93,25 +88,18 @@ fn validate_linkname(
     linkname: &std::path::Path,
 ) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname_str = linkname.to_str().ok_or_else(|| {
-        Error::Path(
-            PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
-            Backtrace::capture(),
-        )
+        Error::Path(PathError::InvalidUnicode(
+            linkname.to_string_lossy().to_string(),
+        ))
     })?;
 
     if is_windows_absolute_path(linkname_str) {
-        return Err(Error::LinkOutsideOfDirectory(
-            linkname_str.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::LinkOutsideOfDirectory(linkname_str.to_string()));
     }
 
     let processed_linkname = canonicalize_linkname(anchor, processed_name, linkname)?;
     if !processed_linkname.starts_with(anchor) {
-        return Err(Error::LinkOutsideOfDirectory(
-            linkname_str.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::LinkOutsideOfDirectory(linkname_str.to_string()));
     }
 
     let raw_linkname = raw_linkname_path(anchor, processed_name, linkname_str)?;
@@ -119,10 +107,7 @@ fn validate_linkname(
     if let Some(real_target) = realpath_existing_prefix(&raw_linkname)?
         && !real_target.starts_with(&real_anchor)
     {
-        return Err(Error::LinkOutsideOfDirectory(
-            linkname_str.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::LinkOutsideOfDirectory(linkname_str.to_string()));
     }
 
     Ok(processed_linkname)
@@ -139,10 +124,7 @@ fn raw_linkname_path(
 
     let source = anchor.resolve(processed_name);
     let Some(parent) = source.parent() else {
-        return Err(Error::InvalidFilePath(
-            source.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::InvalidFilePath(source.to_string()));
     };
 
     Ok(parent.resolve(AnchoredSystemPath::new(linkname)?))
@@ -166,14 +148,12 @@ fn actually_restore_symlink<'a>(
         .map_err(|source| crate::cache_archive::Error::IO {
             operation: "actually_restore_symlink",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
-        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar)?;
     let symlink_to = link_name.to_str().ok_or_else(|| {
-        Error::Path(
-            PathError::InvalidUnicode(link_name.to_string_lossy().to_string()),
-            Backtrace::capture(),
-        )
+        Error::Path(PathError::InvalidUnicode(
+            link_name.to_string_lossy().to_string(),
+        ))
     })?;
     let anchored_target = anchor.anchor(processed_linkname)?;
     let physical_target =
@@ -213,10 +193,9 @@ pub(crate) fn canonicalize_linkname(
     linkname: &std::path::Path,
 ) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname = linkname.try_into().map_err(|_| {
-        Error::Path(
-            PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
-            Backtrace::capture(),
-        )
+        Error::Path(PathError::InvalidUnicode(
+            linkname.to_string_lossy().to_string(),
+        ))
     })?;
     // We don't know _anything_ about linkname. It could be any of:
     //
@@ -256,10 +235,7 @@ pub(crate) fn canonicalize_linkname(
         UnknownPathType::Anchored(cleaned_linkname) => {
             let source = anchor.resolve(processed_name);
             let Some(parent) = source.parent() else {
-                return Err(Error::InvalidFilePath(
-                    source.to_string(),
-                    Backtrace::capture(),
-                ));
+                return Err(Error::InvalidFilePath(source.to_string()));
             };
             let canonicalized = parent.resolve(&cleaned_linkname).clean()?;
 

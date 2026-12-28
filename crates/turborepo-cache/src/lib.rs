@@ -4,7 +4,6 @@
 //! writes are done asynchronously. Under the hood cache artifacts are stored a
 //! gzipped tarballs.
 
-#![feature(error_generic_member_access)]
 #![feature(box_patterns)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
@@ -190,8 +189,6 @@ impl RemoteCacheOpts {
 
 #[cfg(test)]
 mod tests {
-    use std::backtrace::Backtrace;
-
     use super::*;
 
     #[test]
@@ -199,11 +196,11 @@ mod tests {
         let json_error = serde_json::from_str::<u32>("not json").unwrap_err();
         let cases = [
             (
-                CacheError::from(cache_archive::Error::MalformedTar(Backtrace::capture())),
+                CacheError::from(cache_archive::Error::MalformedTar),
                 "tar file is malformed",
             ),
             (
-                CacheError::from(http::Error::ArtifactTagMissing(Backtrace::capture())),
+                CacheError::from(http::Error::ArtifactTagMissing),
                 "artifact verification failed: Downloaded artifact is missing required \
                  x-artifact-tag header",
             ),
@@ -217,14 +214,12 @@ mod tests {
                 CacheError::from(fs::Error::IO {
                     operation: "display_error",
                     source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
-                    backtrace: Backtrace::capture(),
                 }),
                 "IO error: missing",
             ),
             (
                 CacheError::from(fs::Error::InvalidMetadata(
                     json_error,
-                    Backtrace::capture(),
                 )),
                 "Invalid cache metadata file",
             ),

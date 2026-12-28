@@ -2,14 +2,12 @@
 //! Provides authentication, caching, and telemetry endpoints for Remote Cache
 //! operations. By default configured for Vercel API
 
-#![feature(error_generic_member_access)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
 #![allow(clippy::disallowed_macros)]
 
 use std::{
-    backtrace::Backtrace,
     collections::HashMap,
     env,
     future::Future,
@@ -136,7 +134,6 @@ fn response_error(response: Response, status: StatusCode) -> Error {
         Ok(response) => Error::UnknownStatus {
             code: status.to_string(),
             message: format!("request to {} returned unexpected status", response.url()),
-            backtrace: Backtrace::capture(),
         },
         Err(err) => err.into(),
     }
@@ -426,10 +423,7 @@ impl Client for APIClient {
                 "over_limit" => CachingStatus::OverLimit,
                 "paused" => CachingStatus::Paused,
                 _ => {
-                    return Error::UnknownCachingStatus(
-                        status_string.to_string(),
-                        Backtrace::capture(),
-                    );
+                    return Error::UnknownCachingStatus(status_string.to_string());
                 }
             };
 
@@ -441,7 +435,6 @@ impl Client for APIClient {
             Error::UnknownStatus {
                 code: api_error.code,
                 message: api_error.message,
-                backtrace: Backtrace::capture(),
             }
         }
     }

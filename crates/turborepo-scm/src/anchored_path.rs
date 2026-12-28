@@ -378,12 +378,12 @@ mod tests {
         let err = git
             .to_package(&package, &RepoPath::new("packages/apple/main.rs").unwrap())
             .unwrap_err();
-        assert!(matches!(err, Error::Path(PathError::PrefixError(..), _)));
+        assert!(matches!(err, Error::Path(PathError::PrefixError(..))));
 
         let err = git
             .to_package(&package, &RepoPath::new("packages/other/main.rs").unwrap())
             .unwrap_err();
-        assert!(matches!(err, Error::Path(PathError::NotParent(..), _)));
+        assert!(matches!(err, Error::Path(PathError::NotParent(..))));
     }
 
     #[test]
@@ -397,7 +397,7 @@ mod tests {
                 &GitPath::new("project-sibling/file.txt").unwrap(),
             )
             .unwrap_err();
-        assert!(matches!(err, Error::Path(PathError::PrefixError(..), _)));
+        assert!(matches!(err, Error::Path(PathError::PrefixError(..))));
 
         let err = git
             .to_repo(
@@ -405,7 +405,7 @@ mod tests {
                 &GitPath::new("outside/file.txt").unwrap(),
             )
             .unwrap_err();
-        assert!(matches!(err, Error::Path(PathError::NotParent(..), _)));
+        assert!(matches!(err, Error::Path(PathError::NotParent(..))));
 
         assert!(matches!(
             GitPath::new("/absolute/path"),
@@ -430,7 +430,7 @@ mod tests {
                 &GitPath::new("project/file.txt").unwrap(),
             )
             .unwrap_err();
-        assert!(matches!(err, Error::Path(PathError::NotParent(..), _)));
+        assert!(matches!(err, Error::Path(PathError::NotParent(..))));
     }
 
     #[cfg(windows)]

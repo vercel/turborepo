@@ -116,7 +116,6 @@ impl GitCli {
                 .map_err(|source| crate::Error::Io {
                     operation: "output_in",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -142,7 +141,6 @@ impl GitCli {
             .map_err(|source| crate::Error::Io {
                 operation: "find_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         if !rev_parse.status.success() {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
@@ -156,7 +154,6 @@ impl GitCli {
             let tail = cdup_bytes_to_path(line.map_err(|source| crate::Error::Io {
                 operation: "find_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?)?;
             Ok(normalize_lexically(&self.root.join(tail)))
         } else {
@@ -346,7 +343,7 @@ mod tests {
     fn discover_fails_outside_git_repository() {
         let (_tmp, tmp_root) = test_utils::tmp_dir();
         let err = GitCli::discover(&tmp_root).unwrap_err();
-        assert_matches!(err, Error::Git(_, _));
+        assert_matches!(err, Error::Git(_));
     }
 
     #[test]
@@ -385,7 +382,7 @@ mod tests {
         let err = cli
             .output(["rev-parse", "--verify", "refs/heads/does-not-exist"])
             .unwrap_err();
-        assert_matches!(err, Error::Git(_, _));
+        assert_matches!(err, Error::Git(_));
 
         let non_existent_dir = AbsoluteSystemPathBuf::try_from(root.as_std_path())
             .unwrap()

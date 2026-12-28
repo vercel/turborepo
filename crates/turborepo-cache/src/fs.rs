@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
@@ -28,15 +28,13 @@ pub enum Error {
         operation: &'static str,
         #[source]
         source: std::io::Error,
-        #[backtrace]
-        backtrace: Backtrace,
     },
     #[error("Invalid cache metadata file")]
-    InvalidMetadata(serde_json::Error, #[backtrace] Backtrace),
+    InvalidMetadata(serde_json::Error),
     #[error("Failed to write cache metadata file")]
-    MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
+    MetadataWriteFailure(serde_json::Error),
     #[error("Invalid file path: {0}")]
-    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError),
     #[error(transparent)]
     Archive(#[from] crate::cache_archive::Error),
 }
@@ -82,10 +80,9 @@ impl CacheMetadata {
                 .map_err(|source| crate::fs::Error::IO {
                     operation: "read",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?,
         )
-        .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
+        .map_err(|e| Error::InvalidMetadata(e))
     }
 }
 
@@ -114,7 +111,6 @@ impl FSCache {
             .map_err(|source| crate::fs::Error::IO {
                 operation: "new",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         Ok(FSCache {
@@ -312,8 +308,7 @@ impl FSCache {
             dirty_hash: dirty_hash.map(str::to_owned),
         };
 
-        let meta_json = serde_json::to_string(&meta)
-            .map_err(|e| Error::MetadataWriteFailure(e, Backtrace::capture()))?;
+        let meta_json = serde_json::to_string(&meta).map_err(|e| Error::MetadataWriteFailure(e))?;
 
         // Write to a temporary file then atomically rename, at a name nothing
         // could have prepared and created exclusively, so a link a restored
@@ -327,13 +322,11 @@ impl FSCache {
             .map_err(|source| crate::fs::Error::IO {
                 operation: "write_sidecars",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes()).map_err(
             |source| crate::fs::Error::IO {
                 operation: "write_sidecars",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             },
         )?;
         drop(temp_metadata_file);
@@ -342,7 +335,6 @@ impl FSCache {
             .map_err(|source| crate::fs::Error::IO {
                 operation: "write_sidecars",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         Ok(())
@@ -418,7 +410,6 @@ impl FSCache {
             let file = temp_path.create().map_err(|source| crate::fs::Error::IO {
                 operation: "put_archive",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
             // Match the 1 MiB flush granularity of CacheWriter::create so the
             // copy does not turn into per-8-KiB write syscalls.
@@ -429,13 +420,11 @@ impl FSCache {
                 .map_err(|source| crate::fs::Error::IO {
                     operation: "put_archive",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?;
             // Flush explicitly; BufWriter's Drop would ignore the error.
             std::io::Write::flush(&mut buffered).map_err(|source| crate::fs::Error::IO {
                 operation: "put_archive",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         }
         temp_path
@@ -443,7 +432,6 @@ impl FSCache {
             .map_err(|source| crate::fs::Error::IO {
                 operation: "put_archive",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         self.write_sidecars(paths, artifact.manifest(), duration, sha, dirty_hash)?;
@@ -502,7 +490,6 @@ impl ArtifactStore for FSCache {
                         return Box::pin(std::future::ready(Err(CacheError::from(Error::IO {
                             operation: "open_cache_archive",
                             source: err,
-                            backtrace: Backtrace::capture(),
                         }))));
                     }
                 };

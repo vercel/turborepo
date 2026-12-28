@@ -1,7 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::{
-    backtrace::Backtrace,
     collections::HashMap,
     io::{Seek, SeekFrom, Write},
     sync::{
@@ -43,26 +42,24 @@ pub enum Error {
         operation: &'static str,
         #[source]
         source: std::io::Error,
-        #[backtrace]
-        backtrace: Backtrace,
     },
     #[error("failed to contact remote cache: {0}")]
-    ApiClient(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
+    ApiClient(Box<turborepo_api_client::Error>),
     #[error(
         "artifact verification failed: Downloaded artifact is missing required {} header",
         ArtifactHeaders::TAG
     )]
-    ArtifactTagMissing(#[backtrace] Backtrace),
+    ArtifactTagMissing,
     #[error("invalid artifact verification tag")]
-    InvalidTag(#[backtrace] Backtrace),
+    InvalidTag,
     #[error("the cache artifact for {0} was too large to upload within the timeout")]
     Timeout(String),
     #[error("could not connect to the cache")]
     Connect,
     #[error("artifact signature error")]
-    Signature(#[from] SignatureError, #[backtrace] Backtrace),
+    Signature(#[from] SignatureError),
     #[error("invalid duration")]
-    InvalidDuration(#[backtrace] Backtrace),
+    InvalidDuration,
     #[error("Insufficient permissions to write to remote cache. Please verify that your role has write access for Remote Cache Artifact at https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact")]
     ForbiddenRemoteCacheWrite,
     #[error("Remote artifact cache is temporarily unavailable; retry after the outage cooldown")]
@@ -81,12 +78,12 @@ impl Error {
     pub(crate) fn is_outage(&self) -> bool {
         match self {
             Error::Connect | Error::Timeout(_) => true,
-            Error::ApiClient(err, _) => err.is_outage(),
+            Error::ApiClient(err) => err.is_outage(),
             Error::IO { .. }
-            | Error::ArtifactTagMissing(_)
-            | Error::InvalidTag(_)
-            | Error::Signature(_, _)
-            | Error::InvalidDuration(_)
+            | Error::ArtifactTagMissing
+            | Error::InvalidTag
+            | Error::Signature(_)
+            | Error::InvalidDuration
             | Error::ForbiddenRemoteCacheWrite
             | Error::RemoteCacheUnavailable
             | Error::BlockingTask(_)
@@ -97,7 +94,7 @@ impl Error {
 
 impl From<turborepo_api_client::Error> for Error {
     fn from(value: turborepo_api_client::Error) -> Self {
-        Error::ApiClient(Box::new(value), Backtrace::capture())
+        Error::ApiClient(Box::new(value))
     }
 }
 
@@ -631,11 +628,9 @@ impl HTTPCache {
         if let Some(duration_value) = response.headers().get(ArtifactHeaders::DURATION_MS) {
             let duration = duration_value
                 .to_str()
-                .map_err(|_| Error::InvalidDuration(Backtrace::capture()))?;
+                .map_err(|_| Error::InvalidDuration)?;
 
-            duration
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidDuration(Backtrace::capture()))
+            duration.parse::<u64>().map_err(|_| Error::InvalidDuration)
         } else {
             Ok(0)
         }
@@ -813,13 +808,9 @@ impl HTTPCache {
             let tag = response
                 .headers()
                 .get(ArtifactHeaders::TAG)
-                .ok_or(Error::ArtifactTagMissing(Backtrace::capture()))?;
+                .ok_or(Error::ArtifactTagMissing)?;
 
-            Some(
-                tag.to_str()
-                    .map_err(|_| Error::InvalidTag(Backtrace::capture()))?
-                    .to_string(),
-            )
+            Some(tag.to_str().map_err(|_| Error::InvalidTag)?.to_string())
         } else {
             None
         };
@@ -846,10 +837,7 @@ impl HTTPCache {
             let mut body_stream = response.bytes_stream();
             while let Some(chunk) = body_stream.next().await {
                 let chunk = chunk.map_err(|e| {
-                    Error::ApiClient(
-                        Box::new(turborepo_api_client::Error::ReqwestError(e)),
-                        Backtrace::capture(),
-                    )
+                    Error::ApiClient(Box::new(turborepo_api_client::Error::ReqwestError(e)))
                 })?;
                 body_len = body_len.saturating_add(chunk.len() as u64);
                 if body_len > max_artifact_bytes {
@@ -863,7 +851,6 @@ impl HTTPCache {
                     .map_err(|source| crate::http::Error::IO {
                         operation: "download",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     })?;
             }
         }
@@ -882,7 +869,6 @@ impl HTTPCache {
                         .map_err(|source| crate::http::Error::IO {
                             operation: "download",
                             source,
-                            backtrace: std::backtrace::Backtrace::capture(),
                         })?;
                     signer_verifier.validate_reader(
                         hash.as_bytes(),
@@ -894,7 +880,7 @@ impl HTTPCache {
             };
 
             if !is_valid {
-                return Err(Error::InvalidTag(Backtrace::capture()));
+                return Err(Error::InvalidTag);
             }
         }
 
@@ -903,12 +889,10 @@ impl HTTPCache {
             .map_err(|source| crate::http::Error::IO {
                 operation: "download",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let body = ArtifactBody::from_spool(spool).map_err(|source| crate::http::Error::IO {
             operation: "download",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?;
         Ok(Some(DownloadedArtifact {
             duration,
@@ -1044,7 +1028,7 @@ impl ArtifactStore for HTTPCache {
 
 #[cfg(test)]
 mod test {
-    use std::{backtrace::Backtrace, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     use anyhow::Result;
     use futures::future::try_join_all;
@@ -1833,7 +1817,6 @@ mod test {
             turborepo_api_client::Error::UnknownStatus {
                 code: "forbidden".into(),
                 message: "Not authorized".into(),
-                backtrace: Backtrace::capture(),
             },
         );
         assert_snapshot!(err.to_string(), @"Insufficient permissions to write to remote cache. Please verify that your role has write access for Remote Cache Artifact at https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact");
@@ -1846,7 +1829,6 @@ mod test {
             turborepo_api_client::Error::UnknownStatus {
                 code: "unknown".into(),
                 message: "Special message".into(),
-                backtrace: Backtrace::capture(),
             },
         );
         assert_snapshot!(err.to_string(), @"failed to contact remote cache: Unknown status unknown: Special message");
@@ -1868,7 +1850,6 @@ mod test {
         turborepo_api_client::Error::UnknownStatus {
             code: "forbidden".into(),
             message: "expired".into(),
-            backtrace: Backtrace::capture(),
         }
     }
 
@@ -2217,7 +2198,6 @@ mod test {
                         Err(turborepo_api_client::Error::UnknownStatus {
                             code: "forbidden".into(),
                             message: "expired".into(),
-                            backtrace: Backtrace::capture(),
                         })
                     } else {
                         Ok("retried")
@@ -2260,7 +2240,6 @@ mod test {
                     Err::<(), _>(turborepo_api_client::Error::UnknownStatus {
                         code: "forbidden".into(),
                         message: "expired".into(),
-                        backtrace: Backtrace::capture(),
                     })
                 }
             })
@@ -2304,7 +2283,6 @@ mod test {
                 Err::<(), _>(turborepo_api_client::Error::UnknownStatus {
                     code: "forbidden".into(),
                     message: "expired".into(),
-                    backtrace: Backtrace::capture(),
                 })
             })
             .await;
@@ -2329,7 +2307,6 @@ mod test {
                     Err::<(), _>(turborepo_api_client::Error::UnknownStatus {
                         code: "forbidden".into(),
                         message: "still forbidden".into(),
-                        backtrace: Backtrace::capture(),
                     })
                 }
             })
@@ -2568,7 +2545,6 @@ mod test {
                 Err::<(), _>(turborepo_api_client::Error::UnknownStatus {
                     code: "forbidden".into(),
                     message: "forbidden".into(),
-                    backtrace: Backtrace::capture(),
                 })
             })
             .await;
@@ -3017,7 +2993,7 @@ mod test {
         assert_eq!(files, vec![AnchoredSystemPathBuf::try_from("out.txt")?]);
         assert!(matches!(
             cache.fetch(&repo_root_path, "signed-later").await,
-            Err(crate::http::Error::InvalidTag(_))
+            Err(crate::http::Error::InvalidTag)
         ));
         Ok(())
     }
@@ -3035,7 +3011,7 @@ mod test {
             .unwrap_err();
         assert!(matches!(
             error,
-            crate::http::Error::Signature(SignatureError::NoSignatureSecretKey, _)
+            crate::http::Error::Signature(SignatureError::NoSignatureSecretKey)
         ));
         Ok(())
     }

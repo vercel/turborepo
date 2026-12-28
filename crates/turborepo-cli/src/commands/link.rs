@@ -630,7 +630,6 @@ mod test {
         let error = || turborepo_api_client::Error::UnknownStatus {
             code: "forbidden".to_string(),
             message: "Not authorized".to_string(),
-            backtrace: std::backtrace::Backtrace::capture(),
         };
 
         assert!(matches!(

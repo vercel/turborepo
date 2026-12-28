@@ -6,8 +6,6 @@ mod restore_regular;
 mod restore_symlink;
 mod zstd_sink;
 
-use std::backtrace::Backtrace;
-
 pub(crate) use create::CacheWriter;
 pub(crate) use restore::CacheReader;
 pub(crate) use restore_directory::validate_restore_path;
@@ -23,41 +21,39 @@ pub enum Error {
         operation: &'static str,
         #[source]
         source: std::io::Error,
-        #[backtrace]
-        backtrace: Backtrace,
     },
     #[error("cannot untar file to {0}")]
-    InvalidFilePath(String, #[backtrace] Backtrace),
+    InvalidFilePath(String),
     #[error("links in the cache are cyclic")]
-    CycleDetected(#[backtrace] Backtrace),
+    CycleDetected,
     #[error("Invalid file path, link target does not exist: {0}")]
-    LinkTargetDoesNotExist(String, #[backtrace] Backtrace),
+    LinkTargetDoesNotExist(String),
     #[error("Invalid tar, link target does not exist on header")]
-    LinkTargetNotOnHeader(#[backtrace] Backtrace),
+    LinkTargetNotOnHeader,
     #[error("attempted to restore unsupported file type: {0:?}")]
-    RestoreUnsupportedFileType(tar::EntryType, #[backtrace] Backtrace),
+    RestoreUnsupportedFileType(tar::EntryType),
     // We don't pass the `FileType` because there's no simple
     // way to display it nicely.
     #[error("attempted to create unsupported file type")]
-    CreateUnsupportedFileType(#[backtrace] Backtrace),
+    CreateUnsupportedFileType,
     #[error("tar file is malformed")]
-    MalformedTar(#[backtrace] Backtrace),
+    MalformedTar,
     #[error("file name is not Windows-safe: {0}")]
-    WindowsUnsafeName(String, #[backtrace] Backtrace),
+    WindowsUnsafeName(String),
     #[error("tar attempts to write outside of directory: {0}")]
-    LinkOutsideOfDirectory(String, #[backtrace] Backtrace),
+    LinkOutsideOfDirectory(String),
     #[error("tar attempts to write Git metadata: {0}")]
-    GitMetadataWrite(String, #[backtrace] Backtrace),
+    GitMetadataWrite(String),
     #[error("Invalid restore manifest: {0}")]
     InvalidManifest(String),
     #[error("Invalid file path: {0}")]
-    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError),
     #[error("invalid archive path remap: {0}")]
-    InvalidRemapPath(String, #[backtrace] Backtrace),
+    InvalidRemapPath(String),
     #[error("duplicate archive path in cache archive: {0}")]
-    DuplicateArchivePath(String, #[backtrace] Backtrace),
+    DuplicateArchivePath(String),
     #[error("remapped archive entry must be a regular file: {0}")]
-    MappedNonRegularEntry(String, #[backtrace] Backtrace),
+    MappedNonRegularEntry(String),
     #[error("conflicting restore destination in cache archive: {0}")]
-    ConflictingRestoreDestination(String, #[backtrace] Backtrace),
+    ConflictingRestoreDestination(String),
 }

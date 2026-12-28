@@ -6,8 +6,6 @@
 //! Note: Many struct/enum fields in this module are read by miette's Diagnostic
 //! derive macro for error formatting and display, not directly by code.
 
-use std::backtrace;
-
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use thiserror::Error;
 use turborepo_spanned::ParseDiagnostic;
@@ -19,17 +17,12 @@ use turborepo_spanned::ParseDiagnostic;
 pub struct ParseError {
     #[related]
     pub diagnostics: Vec<ParseDiagnostic>,
-    #[backtrace]
-    backtrace: backtrace::Backtrace,
 }
 
 impl ParseError {
     /// Creates a new ParseError with the given diagnostics
     pub fn new(diagnostics: Vec<ParseDiagnostic>) -> Self {
-        Self {
-            diagnostics,
-            backtrace: backtrace::Backtrace::capture(),
-        }
+        Self { diagnostics }
     }
 }
 
@@ -499,7 +492,6 @@ impl From<crate::parser::BiomeParseError> for Error {
         // We convert it directly
         Error::Parse(ParseError {
             diagnostics: err.diagnostics,
-            backtrace: backtrace::Backtrace::capture(),
         })
     }
 }

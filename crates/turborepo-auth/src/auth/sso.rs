@@ -506,7 +506,6 @@ mod tests {
                 MockApiError::EmptyToken => turborepo_api_client::Error::UnknownStatus {
                     code: "empty token".to_string(),
                     message: "token is empty".to_string(),
-                    backtrace: std::backtrace::Backtrace::capture(),
                 },
             }
         }

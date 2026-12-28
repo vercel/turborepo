@@ -1,5 +1,3 @@
-use std::backtrace::Backtrace;
-
 use reqwest::{StatusCode, header::ToStrError};
 use thiserror::Error;
 
@@ -30,14 +28,9 @@ pub enum Error {
     #[error("Error parsing '{url}' as URL: {err}")]
     InvalidUrl { url: String, err: url::ParseError },
     #[error("Unknown caching status: {0}")]
-    UnknownCachingStatus(String, #[backtrace] Backtrace),
+    UnknownCachingStatus(String),
     #[error("Unknown status {code}: {message}")]
-    UnknownStatus {
-        code: String,
-        message: String,
-        #[backtrace]
-        backtrace: Backtrace,
-    },
+    UnknownStatus { code: String, message: String },
     #[error("{message}")]
     CacheDisabled {
         status: CachingStatus,
@@ -152,7 +145,6 @@ mod tests {
         Error::UnknownStatus {
             code: "forbidden".into(),
             message: "Not authorized".into(),
-            backtrace: std::backtrace::Backtrace::capture(),
         }
     }
 
@@ -160,7 +152,6 @@ mod tests {
         Error::UnknownStatus {
             code: code.into(),
             message: "Unexpected".into(),
-            backtrace: std::backtrace::Backtrace::capture(),
         }
     }
 
@@ -197,10 +188,7 @@ mod tests {
             Error::ReqwestError(response_error(StatusCode::TOO_MANY_REQUESTS)),
             status_error("unknown"),
             status_error("bad_request"),
-            Error::UnknownCachingStatus(
-                "unrecognized".into(),
-                std::backtrace::Backtrace::capture(),
-            ),
+            Error::UnknownCachingStatus("unrecognized".into()),
             Error::InvalidJson {
                 err: serde_json::from_str::<serde_json::Value>("not json").unwrap_err(),
                 text: "not json".into(),

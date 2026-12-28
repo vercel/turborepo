@@ -68,7 +68,7 @@ windows-sys = { workspace = true, features = [
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true, features = ["backtrace"] }
+anyhow = { workspace = true }
 dhat = { workspace = true, optional = true }
 miette.workspace = true
 turborepo-cli = { workspace = true, default-features = false }

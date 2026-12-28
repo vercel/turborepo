@@ -39,7 +39,6 @@ impl GitRepo {
             .map_err(|source| crate::Error::Io {
                 operation: "append_git_status",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let stdout = git
@@ -69,7 +68,6 @@ fn read_status<R: Read>(
         .map_err(|source| crate::Error::Io {
             operation: "read_status",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
         != 0
     {
@@ -101,7 +99,6 @@ fn read_status_raw<R: Read>(reader: R) -> Result<Vec<RepoStatusEntry>, Error> {
         .map_err(|source| crate::Error::Io {
             operation: "read_status_raw",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
         != 0
     {

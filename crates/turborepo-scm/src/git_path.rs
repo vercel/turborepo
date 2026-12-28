@@ -31,7 +31,6 @@ impl UnsupportedGitPath {
         Error::UnsupportedGitPath {
             origin: self.source,
             path: escape_bytes(&self.bytes),
-            backtrace: std::backtrace::Backtrace::capture(),
         }
     }
 }

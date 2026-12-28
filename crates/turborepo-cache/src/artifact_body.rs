@@ -39,14 +39,12 @@ impl Artifact {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "from_files_with_remap",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         Ok(Self {
             body: Arc::new(ArtifactBody::from_spool(spool).map_err(|source| {
                 crate::cache_archive::Error::IO {
                     operation: "from_files_with_remap",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 }
             })?),
             manifest,
@@ -113,7 +111,6 @@ impl ArtifactBody {
                 .map_err(|source| crate::cache_archive::Error::IO {
                     operation: "restore_with_manifest",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?,
             true,
         )?;

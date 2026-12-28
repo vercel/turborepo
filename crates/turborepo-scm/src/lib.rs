@@ -1,4 +1,3 @@
-#![feature(error_generic_member_access)]
 #![deny(clippy::all)]
 
 //! Turborepo's library for interacting with source control management (SCM).
@@ -7,7 +6,6 @@
 #![allow(clippy::disallowed_macros)]
 
 use std::{
-    backtrace::{self, Backtrace},
     collections::HashMap,
     fmt,
     io::Read,
@@ -74,7 +72,7 @@ pub use worktree::WorktreeInfo;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Git error: {0}")]
-    Git(String, #[backtrace] backtrace::Backtrace),
+    Git(String),
     #[error(
         "{0} is not part of a Git repository. Git is required for operations based on source \
          control"
@@ -87,37 +85,25 @@ pub enum Error {
         operation: &'static str,
         #[source]
         source: std::io::Error,
-        #[backtrace]
-        backtrace: backtrace::Backtrace,
     },
     #[error("I/O error while hashing {path}: {source}")]
     HashFile {
         path: AbsoluteSystemPathBuf,
         #[source]
         source: std::io::Error,
-        #[backtrace]
-        backtrace: backtrace::Backtrace,
     },
     #[error("Path error: {0}")]
-    Path(#[from] PathError, #[backtrace] backtrace::Backtrace),
+    Path(#[from] PathError),
     #[error("{0}")]
-    BaseUnknown(String, #[backtrace] backtrace::Backtrace),
+    BaseUnknown(String),
     #[error("Could not find git binary")]
     GitBinaryNotFound(#[from] which::Error),
     #[error("encoding error: {0}")]
-    Encoding(
-        #[from] std::string::FromUtf8Error,
-        #[backtrace] backtrace::Backtrace,
-    ),
+    Encoding(#[from] std::string::FromUtf8Error),
     #[error("Git path contains non-UTF-8 bytes from {origin}: {path}")]
-    UnsupportedGitPath {
-        origin: &'static str,
-        path: String,
-        #[backtrace]
-        backtrace: backtrace::Backtrace,
-    },
+    UnsupportedGitPath { origin: &'static str, path: String },
     #[error("Package traversal error: {0}")]
-    Ignore(#[from] ignore::Error, #[backtrace] backtrace::Backtrace),
+    Ignore(#[from] ignore::Error),
     #[error("Invalid globwalk pattern: {0}")]
     Globwalk(#[from] globwalk::GlobError),
     #[error(transparent)]
@@ -157,16 +143,12 @@ fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
 
 impl Error {
     pub(crate) fn git_error(s: impl Into<String>) -> Self {
-        Error::Git(s.into(), Backtrace::capture())
+        Error::Git(s.into())
     }
 
     pub(crate) fn hash_file(path: AbsoluteSystemPathBuf, source: std::io::Error) -> Self {
         tracing::info!(%path, error = %source, "file hashing failed");
-        Error::HashFile {
-            path,
-            source,
-            backtrace: Backtrace::capture(),
-        }
+        Error::HashFile { path, source }
     }
 
     /// Returns true if this error indicates OS resource exhaustion (e.g. too
@@ -246,14 +228,13 @@ pub(crate) fn wait_for_success<R: Read, T>(
             stderr_text,
             parse_err
         );
-        return Err(Error::Git(err_text, Backtrace::capture()));
+        return Err(Error::Git(err_text));
     }
     // TODO: if we've successfully parsed the output, but the command is hanging for
     // some reason, we will currently block forever.
     let exit_status = child.wait().map_err(|source| crate::Error::Io {
         operation: "wait_for_success",
         source,
-        backtrace: std::backtrace::Backtrace::capture(),
     })?;
     if exit_status.success() {
         return parse_result;
@@ -275,7 +256,7 @@ pub(crate) fn wait_for_success<R: Read, T>(
     };
     let path_text = root_path.as_ref();
     let err_text = format!("'{command}' in {path_text}{exit_text}{stderr_text}");
-    Err(Error::Git(err_text, Backtrace::capture()))
+    Err(Error::Git(err_text))
 }
 
 pub struct GitRepo {
@@ -712,7 +693,7 @@ mod tests {
         let (_, tmp_root) = tmp_dir();
         tmp_root.create_dir_all().unwrap();
         let result = find_git_root(&tmp_root);
-        assert_matches!(result, Err(Error::Git(_, _)));
+        assert_matches!(result, Err(Error::Git(_)));
     }
 
     #[test]
@@ -785,7 +766,6 @@ mod tests {
         let parse_result: Result<(), super::Error> = Err(Error::UnsupportedGitPath {
             origin: "test git path",
             path: "bad-\\xff".to_string(),
-            backtrace: std::backtrace::Backtrace::capture(),
         });
 
         let err =

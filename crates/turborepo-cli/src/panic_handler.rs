@@ -1,4 +1,6 @@
-use std::{backtrace::Backtrace, io::Write, path::PathBuf};
+#[cfg(debug_assertions)]
+use std::backtrace::Backtrace;
+use std::{io::Write, path::PathBuf};
 
 use serde::Serialize;
 
@@ -56,6 +58,10 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
 
     let operating_system =
         host_info::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_owned());
+    #[cfg(debug_assertions)]
+    let backtrace = Backtrace::force_capture().to_string();
+    #[cfg(not(debug_assertions))]
+    let backtrace = String::new();
     let report = toml::to_string_pretty(&CrashReport {
         name: "turbo",
         operating_system,
@@ -63,7 +69,7 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
         explanation,
         cause,
         method: "Panic",
-        backtrace: Backtrace::force_capture().to_string(),
+        backtrace,
     });
     // If we're in CI we don't persist the backtrace to a temp file as this is hard
     // to retrieve.

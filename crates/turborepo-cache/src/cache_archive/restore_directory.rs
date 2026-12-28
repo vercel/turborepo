@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, io};
+use std::io;
 #[cfg(unix)]
 use std::{
     cell::RefCell,
@@ -39,10 +39,7 @@ pub(crate) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Err
         .components()
         .any(|component| turbopath::is_git_metadata_component(component.as_str()))
     {
-        return Err(Error::GitMetadataWrite(
-            path.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::GitMetadataWrite(path.to_string()));
     }
     Ok(())
 }
@@ -57,7 +54,6 @@ pub(crate) fn restore_directory(
             crate::cache_archive::Error::IO {
                 operation: "restore_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             }
         })?)?;
 
@@ -70,7 +66,6 @@ pub(crate) fn restore_directory(
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "restore_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?,
     )?;
 
@@ -125,7 +120,6 @@ impl CachedDirTree {
                 crate::cache_archive::Error::IO {
                     operation: "new",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 }
             })?;
             Ok(Self {
@@ -140,7 +134,6 @@ impl CachedDirTree {
             let root = open_windows_restore_root(&initial_anchor).map_err(|source| Error::IO {
                 operation: "restore_root",
                 source,
-                backtrace: Backtrace::capture(),
             })?;
             Ok(Self {
                 root,
@@ -254,9 +247,7 @@ impl CachedDirTree {
             .as_path()
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                Error::InvalidFilePath(processed_name.to_string(), Backtrace::capture())
-            })?;
+            .ok_or_else(|| Error::InvalidFilePath(processed_name.to_string()))?;
         let expanded_parent = match processed_name.parent() {
             Some(parent) => self.resolve_restored_symlinks(parent)?,
             None => AnchoredSystemPathBuf::default(),
@@ -271,7 +262,6 @@ impl CachedDirTree {
                     crate::cache_archive::Error::IO {
                         operation: "destination",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     }
                 })?,
             })
@@ -297,7 +287,7 @@ impl CachedDirTree {
             .as_path()
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::InvalidFilePath(path.to_string(), Backtrace::capture()))?;
+            .ok_or_else(|| Error::InvalidFilePath(path.to_string()))?;
         let mut physical_path = match path.parent() {
             Some(parent) => self.resolve_restored_symlinks(parent)?,
             None => AnchoredSystemPathBuf::default(),
@@ -327,9 +317,7 @@ impl CachedDirTree {
                 ".." => {
                     expanded = expanded
                         .parent()
-                        .ok_or_else(|| {
-                            Error::LinkOutsideOfDirectory(path.to_string(), Backtrace::capture())
-                        })?
+                        .ok_or_else(|| Error::LinkOutsideOfDirectory(path.to_string()))?
                         .to_owned();
                     continue;
                 }
@@ -343,7 +331,7 @@ impl CachedDirTree {
 
             expansions += 1;
             if expansions > 64 {
-                return Err(Error::CycleDetected(Backtrace::capture()));
+                return Err(Error::CycleDetected);
             }
 
             let suffix = std::mem::take(&mut pending);
@@ -389,9 +377,7 @@ impl CachedDirTree {
 
             if !inside {
                 remove_restored_symlink(anchor, path);
-                failure.get_or_insert_with(|| {
-                    Error::LinkOutsideOfDirectory(link.raw.clone(), Backtrace::capture())
-                });
+                failure.get_or_insert_with(|| Error::LinkOutsideOfDirectory(link.raw.clone()));
             }
         }
 
@@ -423,7 +409,6 @@ impl CachedDirTree {
                     .map_err(|source| crate::cache_archive::Error::IO {
                         operation: "open_or_create_directory",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     })?,
             );
             chain.push((component.to_owned(), directory.clone()));
@@ -441,7 +426,6 @@ impl CachedDirTree {
         let mut handles = vec![self.root.try_clone().map_err(|source| Error::IO {
             operation: "open_or_create_directory",
             source,
-            backtrace: Backtrace::capture(),
         })?];
         for component in path.components() {
             current_path = current_path.join_component(component.as_str());
@@ -449,7 +433,6 @@ impl CachedDirTree {
                 open_or_create_windows_directory(&current_path).map_err(|source| Error::IO {
                     operation: "open_or_create_directory",
                     source,
-                    backtrace: Backtrace::capture(),
                 })?,
             );
         }
@@ -680,7 +663,6 @@ impl RestoreDestination {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "write_regular",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
@@ -688,7 +670,6 @@ impl RestoreDestination {
             return Err(crate::cache_archive::Error::IO {
                 operation: "write_regular",
                 source: error,
-                backtrace: std::backtrace::Backtrace::capture(),
             });
         }
 
@@ -706,7 +687,6 @@ impl RestoreDestination {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "write_symlink",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let parent_fd = self.directory.as_raw_fd();
         for _ in 0..16 {
@@ -720,7 +700,6 @@ impl RestoreDestination {
                 return Err(crate::cache_archive::Error::IO {
                     operation: "write_symlink",
                     source: error,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 });
             }
             // An empty directory may be replaced by a symlink, as before.
@@ -728,7 +707,6 @@ impl RestoreDestination {
                 crate::cache_archive::Error::IO {
                     operation: "write_symlink",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 }
             })?;
         }
@@ -739,7 +717,6 @@ impl RestoreDestination {
                 "cache restore destination changed repeatedly: {:?}",
                 self.file_name
             )),
-            backtrace: std::backtrace::Backtrace::capture(),
         })
     }
 }
@@ -765,7 +742,6 @@ impl RestoreDestination {
         let mut file = create_new_windows_file(&destination).map_err(|source| Error::IO {
             operation: "write_regular",
             source,
-            backtrace: Backtrace::capture(),
         })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
@@ -773,7 +749,6 @@ impl RestoreDestination {
             return Err(Error::IO {
                 operation: "write_regular",
                 source: error,
-                backtrace: Backtrace::capture(),
             });
         }
 
@@ -794,14 +769,12 @@ impl RestoreDestination {
                     remove_existing_windows_entry(&destination).map_err(|source| Error::IO {
                         operation: "write_symlink",
                         source,
-                        backtrace: Backtrace::capture(),
                     })?;
                 }
                 Err(error) => {
                     return Err(Error::IO {
                         operation: "write_symlink",
                         source: io::Error::other(error),
-                        backtrace: Backtrace::capture(),
                     });
                 }
             }
@@ -812,7 +785,6 @@ impl RestoreDestination {
             source: io::Error::other(format!(
                 "cache restore destination changed repeatedly: {destination}"
             )),
-            backtrace: Backtrace::capture(),
         })
     }
 }
@@ -1031,10 +1003,7 @@ fn check_path(
         .components()
         .any(|c| matches!(c, Utf8Component::Prefix(_) | Utf8Component::RootDir))
     {
-        return Err(Error::LinkOutsideOfDirectory(
-            segment.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::LinkOutsideOfDirectory(segment.to_string()));
     }
 
     let combined_path = accumulated_anchor.resolve(segment);
@@ -1066,10 +1035,7 @@ fn check_path(
     if let Some(real_target) = realpath_existing_prefix(&link_target_path)?
         && !real_target.starts_with(&real_anchor)
     {
-        return Err(Error::LinkOutsideOfDirectory(
-            link_target.to_string(),
-            Backtrace::capture(),
-        ));
+        return Err(Error::LinkOutsideOfDirectory(link_target.to_string()));
     }
 
     let clean_target = link_target_path.clean()?;
@@ -1077,10 +1043,7 @@ fn check_path(
         return Ok(clean_target);
     }
 
-    Err(Error::LinkOutsideOfDirectory(
-        link_target.to_string(),
-        Backtrace::capture(),
-    ))
+    Err(Error::LinkOutsideOfDirectory(link_target.to_string()))
 }
 
 pub(crate) fn realpath_existing_prefix(

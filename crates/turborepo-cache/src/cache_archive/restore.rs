@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, collections::HashMap, io::Read};
+use std::{collections::HashMap, io::Read};
 
 use petgraph::graph::DiGraph;
 use tar::Entry;
@@ -30,7 +30,6 @@ impl<'a> CacheReader<'a> {
                 crate::cache_archive::Error::IO {
                     operation: "from_reader",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 }
             })?)
         } else {
@@ -47,7 +46,6 @@ impl<'a> CacheReader<'a> {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "open",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let is_compressed = path.extension() == Some("zst");
 
@@ -56,7 +54,6 @@ impl<'a> CacheReader<'a> {
                 crate::cache_archive::Error::IO {
                     operation: "open",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 }
             })?)
         } else {
@@ -89,7 +86,6 @@ impl<'a> CacheReader<'a> {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "restore_with_remap",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let dir_cache = CachedDirTree::new(anchor.to_owned())?;
@@ -124,20 +120,17 @@ impl<'a> CacheReader<'a> {
             .map_err(|source| crate::cache_archive::Error::IO {
                 operation: "restore_entries",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?
         {
             let mut entry = entry.map_err(|source| crate::cache_archive::Error::IO {
                 operation: "restore_entries",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
             let archive_path =
                 AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
                     crate::cache_archive::Error::IO {
                         operation: "restore_entries",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     }
                 })?)?;
             validate_restore_path(&archive_path)?;
@@ -154,10 +147,7 @@ impl<'a> CacheReader<'a> {
             let dest_unix = dest_path.to_unix().into_inner();
             if !remap.is_empty() && remap.matches_disk_unix(&dest_unix) {
                 if remapped_dest_seen {
-                    return Err(Error::ConflictingRestoreDestination(
-                        dest_unix,
-                        Backtrace::capture(),
-                    ));
+                    return Err(Error::ConflictingRestoreDestination(dest_unix));
                 }
                 remapped_dest_seen = true;
             }
@@ -169,7 +159,7 @@ impl<'a> CacheReader<'a> {
                 &dest_path,
                 previous_manifest,
             ) {
-                Err(Error::LinkTargetDoesNotExist(_, _)) => {
+                Err(Error::LinkTargetDoesNotExist(_)) => {
                     symlinks.push(entry);
                 }
                 Err(e) => return Err(e),
@@ -239,7 +229,6 @@ impl<'a> CacheReader<'a> {
                     crate::cache_archive::Error::IO {
                         operation: "topologically_restore_symlinks",
                         source,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     }
                 })?)?;
             let processed_sourcename =
@@ -250,9 +239,8 @@ impl<'a> CacheReader<'a> {
                 .map_err(|source| crate::cache_archive::Error::IO {
                     operation: "topologically_restore_symlinks",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?
-                .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
+                .ok_or_else(|| Error::LinkTargetNotOnHeader)?;
 
             let processed_linkname = canonicalize_linkname(anchor, &processed_name, &linkname)?;
 
@@ -268,8 +256,7 @@ impl<'a> CacheReader<'a> {
             entry_lookup.insert(processed_sourcename, entry);
         }
 
-        let nodes = petgraph::algo::toposort(&graph, None)
-            .map_err(|_| Error::CycleDetected(Backtrace::capture()))?;
+        let nodes = petgraph::algo::toposort(&graph, None).map_err(|_| Error::CycleDetected)?;
 
         for node in nodes {
             let key = &graph[node];
@@ -301,7 +288,7 @@ fn restore_entry<T: Read>(
         tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, dest_path, manifest)
             .map(|(p, regular)| (p, Some(regular))),
         tar::EntryType::Symlink => restore_symlink(dir_cache, anchor, entry).map(|p| (p, None)),
-        ty => Err(Error::RestoreUnsupportedFileType(ty, Backtrace::capture())),
+        ty => Err(Error::RestoreUnsupportedFileType(ty)),
     }
 }
 
@@ -317,14 +304,12 @@ fn record_symlink<T: Read>(
         .map_err(|source| crate::cache_archive::Error::IO {
             operation: "record_symlink",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
-        .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
+        .ok_or_else(|| Error::LinkTargetNotOnHeader)?;
     let target = target.to_str().ok_or_else(|| {
-        Error::Path(
-            turbopath::PathError::InvalidUnicode(target.to_string_lossy().to_string()),
-            Backtrace::capture(),
-        )
+        Error::Path(turbopath::PathError::InvalidUnicode(
+            target.to_string_lossy().to_string(),
+        ))
     })?;
     manifest.record_symlink(key, target);
     Ok(())
@@ -663,10 +648,10 @@ mod tests {
                 .restore(&anchor, None)
                 .expect_err("Git metadata entry must be rejected");
             assert!(
-                matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
+                matches!(error, crate::cache_archive::Error::GitMetadataWrite(_))
                     // The path parser already rejects some Windows aliases
                     // before they reach the Git metadata check.
-                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_, _))
+                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_))
             );
             assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
         }
@@ -689,7 +674,7 @@ mod tests {
 
         assert!(matches!(
             reader.restore(&anchor, None),
-            Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
+            Err(crate::cache_archive::Error::GitMetadataWrite(_))
         ));
         assert_eq!(fs::read(&hook)?, b"original hook");
         Ok(())
@@ -725,7 +710,7 @@ mod tests {
 
             assert!(matches!(
                 reader.restore(&anchor, None),
-                Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
+                Err(crate::cache_archive::Error::GitMetadataWrite(_))
             ));
             // The symlink itself is harmless and must have been restored;
             // rejection must happen at the subsequent write destination.

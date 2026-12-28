@@ -9,7 +9,6 @@
 //! subprocess policy.
 
 use std::{
-    backtrace::Backtrace,
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
@@ -79,8 +78,7 @@ impl GitBase {
     // Invariant: the merge base is asked for whenever `exact` is false, the branch this is on.
     #[allow(clippy::expect_used)]
     pub fn new(root: &Path, rev: &str, exact: bool) -> Result<GitBase, Error> {
-        GitRepo::validate_git_ref(rev)
-            .map_err(|e| Error::BaseUnknown(e.to_string(), Backtrace::capture()))?;
+        GitRepo::validate_git_ref(rev).map_err(|e| Error::BaseUnknown(e.to_string()))?;
         let cli = GitCli::new(root)?;
         // Every git call at once (process startup dominates).
         let commit = format!("{rev}^{{commit}}");
@@ -125,7 +123,6 @@ impl GitBase {
         let toplevel = std::fs::canonicalize(&top).map_err(|source| Error::Io {
             operation: "canonicalize_toplevel",
             source,
-            backtrace: Backtrace::capture(),
         })?;
         let prefix = root
             .strip_prefix(&toplevel)
@@ -137,19 +134,13 @@ impl GitBase {
         // Validate the revision early, with a readable error.
         if valid.is_err() {
             if is_shallow {
-                return Err(Error::BaseUnknown(
-                    format!(
-                        "the revision {rev:?} is not in this shallow checkout: fetch it (`git \
-                         fetch --depth=1 origin <commit>`), and for a pull request's merge ref \
-                         fetch with a depth of at least 2 so that its parents are there"
-                    ),
-                    Backtrace::capture(),
-                ));
+                return Err(Error::BaseUnknown(format!(
+                    "the revision {rev:?} is not in this shallow checkout: fetch it (`git fetch \
+                     --depth=1 origin <commit>`), and for a pull request's merge ref fetch with a \
+                     depth of at least 2 so that its parents are there"
+                )));
             }
-            return Err(Error::BaseUnknown(
-                format!("unknown revision {rev:?}"),
-                Backtrace::capture(),
-            ));
+            return Err(Error::BaseUnknown(format!("unknown revision {rev:?}")));
         }
         let given_commit = String::from_utf8_lossy(&valid.unwrap_or_default())
             .trim()
@@ -182,7 +173,6 @@ impl GitBase {
             .map_err(|source| Error::Io {
                 operation: "merge-base",
                 source,
-                backtrace: Backtrace::capture(),
             })?;
         let bases: Vec<String> = String::from_utf8_lossy(&found.stdout)
             .lines()
@@ -195,25 +185,21 @@ impl GitBase {
                     .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
                     .unwrap_or_else(|_| "?".to_owned())
             };
-            return Err(Error::BaseUnknown(
-                if is_shallow {
-                    format!(
-                        "the merge base of {rev:?} and HEAD is not in this shallow checkout ({} \
-                         commit(s) of HEAD's history and {} of {rev:?}'s are here): fetch the \
-                         history between them (`git fetch --deepen=<n>`, or `git fetch \
-                         --unshallow`), or pass the base commit your CI already knows with \
-                         --exact-base",
-                        have("HEAD"),
-                        have(rev)
-                    )
-                } else {
-                    format!(
-                        "{rev:?} and HEAD have no common ancestor, so there is no merge base to \
-                         compare with (--exact-base compares with {rev:?} itself)"
-                    )
-                },
-                Backtrace::capture(),
-            ));
+            return Err(Error::BaseUnknown(if is_shallow {
+                format!(
+                    "the merge base of {rev:?} and HEAD is not in this shallow checkout ({} \
+                     commit(s) of HEAD's history and {} of {rev:?}'s are here): fetch the history \
+                     between them (`git fetch --deepen=<n>`, or `git fetch --unshallow`), or pass \
+                     the base commit your CI already knows with --exact-base",
+                    have("HEAD"),
+                    have(rev)
+                )
+            } else {
+                format!(
+                    "{rev:?} and HEAD have no common ancestor, so there is no merge base to \
+                     compare with (--exact-base compares with {rev:?} itself)"
+                )
+            }));
         }
         // A shallow checkout cuts history off. A merge base found in what is left is
         // only certain when no cut lies between the two tips and the bases:
@@ -250,17 +236,14 @@ impl GitBase {
                 .map(|l| l.trim().to_owned())
                 .collect();
             if let Some(at) = between.lines().map(str::trim).find(|c| cut.contains(*c)) {
-                return Err(Error::BaseUnknown(
-                    format!(
-                        "the merge base of {rev:?} and HEAD can't be told from this shallow \
-                         checkout: its history is cut off at {} before the two meet, and a later \
-                         common commit may lie behind the cut. Fetch more history (`git fetch \
-                         --deepen=<n>`, or `git fetch --unshallow`), or pass the base commit your \
-                         CI already knows with --exact-base",
-                        &at[..at.len().min(12)]
-                    ),
-                    Backtrace::capture(),
-                ));
+                return Err(Error::BaseUnknown(format!(
+                    "the merge base of {rev:?} and HEAD can't be told from this shallow checkout: \
+                     its history is cut off at {} before the two meet, and a later common commit \
+                     may lie behind the cut. Fetch more history (`git fetch --deepen=<n>`, or \
+                     `git fetch --unshallow`), or pass the base commit your CI already knows with \
+                     --exact-base",
+                    &at[..at.len().min(12)]
+                )));
             }
         }
         Ok(GitBase {

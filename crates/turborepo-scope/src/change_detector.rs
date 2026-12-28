@@ -370,7 +370,7 @@ impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
                     AllPackageChangeReason::GitRefNotFound { from_ref, to_ref },
                 ));
             }
-            Err(ScmError::Path(err, _)) => {
+            Err(ScmError::Path(err)) => {
                 warn!(
                     "SCM path error while detecting changed files: {err}. Defaulting to all \
                      packages changed."

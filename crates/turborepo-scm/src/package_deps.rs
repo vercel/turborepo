@@ -881,7 +881,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_repo_wide_inputs_include_configured_git_metadata",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         repo_root
             .join_component("source.js")
@@ -889,7 +888,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_repo_wide_inputs_include_configured_git_metadata",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -966,7 +964,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_repo_wide_inputs_include_configured_worktree_metadata",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         main_root
             .join_component("source.js")
@@ -974,7 +971,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_repo_wide_inputs_include_configured_worktree_metadata",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&main_root);
         commit_all(&main_root);
@@ -1136,7 +1132,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a root turbo.json
@@ -1146,7 +1141,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create the package directory
@@ -1156,7 +1150,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a gitignore file
@@ -1166,7 +1159,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create file 1
@@ -1176,7 +1168,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create file 2
@@ -1186,7 +1177,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create file 3
@@ -1196,14 +1186,12 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         nested_file_path
             .create_with_contents("nested")
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a package package.json
@@ -1213,7 +1201,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a package turbo.json
@@ -1223,7 +1210,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         setup_repository(&repo_root);
@@ -1239,7 +1225,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create another untracked file in git
@@ -1249,7 +1234,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create an untracked file in git up a level
@@ -1259,7 +1243,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a file that will be ignored
@@ -1269,14 +1252,12 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         ignored_file_path
             .create_with_contents("ignored")
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // create a file that matches the $TURBO_DEFAULT$ token to test the edge case
@@ -1286,14 +1267,12 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         token_file_path
             .create_with_contents("maybe-rename?")
             .map_err(|source| crate::Error::Io {
                 operation: "test_get_package_deps",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
@@ -1468,7 +1447,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_package_hashes_in_external_worktree",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         main_root
             .join_component("package.json")
@@ -1476,7 +1454,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_package_hashes_in_external_worktree",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_component("package.json")
@@ -1484,7 +1461,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_package_hashes_in_external_worktree",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_component("index.js")
@@ -1492,7 +1468,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_package_hashes_in_external_worktree",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         setup_repository(&main_root);
@@ -1551,7 +1526,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_component("package.json")
@@ -1559,7 +1533,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let input = pkg_dir.join_component("input.txt");
         input
@@ -1567,7 +1540,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -1578,7 +1550,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let git_root = crate::WorktreeInfo::detect(&turbo_root)?.git_root;
 
@@ -1594,7 +1565,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let after = hashes(&scm)?;
 
@@ -1615,7 +1585,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_in_nested_turbo_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         my_pkg_dir
@@ -1624,7 +1593,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_in_nested_turbo_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         my_pkg_dir
             .join_component("package.json")
@@ -1632,7 +1600,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_in_nested_turbo_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         setup_repository(&repo_root);
@@ -1644,7 +1611,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_in_nested_turbo_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let scm = crate::SCM::new_with_git_root(&turbo_root, repo_root.clone());
@@ -1683,7 +1649,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         // parent/
@@ -1702,7 +1667,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         repo_root
             .join_component(".gitignore")
@@ -1710,7 +1674,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_component("package.json")
@@ -1718,7 +1681,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_components(&["src", "a.js"])
@@ -1726,7 +1688,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -1736,7 +1697,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_components(&["dist", "out.js"])
@@ -1744,7 +1704,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_inputs_outside_git_root",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let scm = crate::SCM::new_with_git_root(&repo_root, repo_root.clone());
@@ -1845,14 +1804,12 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         lib_dir
             .create_dir_all()
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         repo_root
@@ -1861,7 +1818,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         app_dir
             .join_component("committed-file")
@@ -1869,20 +1825,17 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let lib_src = lib_dir.join_components(&["src", "lib.rs"]);
         lib_src.ensure_dir().map_err(|source| crate::Error::Io {
             operation: "test_cross_package_input_glob_exclusions",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?;
         lib_src
             .create_with_contents("committed bytes")
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         setup_repository(&repo_root);
@@ -1893,14 +1846,12 @@ mod tests {
         lib_log.ensure_dir().map_err(|source| crate::Error::Io {
             operation: "test_cross_package_input_glob_exclusions",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?;
         lib_log
             .create_with_contents("cache miss, executing abc123")
             .map_err(|source| crate::Error::Io {
                 operation: "test_cross_package_input_glob_exclusions",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let SCM::Git(git) = SCM::new(&repo_root) else {
@@ -1946,7 +1897,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_default_input_exclusions_are_normalized",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         for file in ["kept.ts", "dot-slash.ts", "dot-dot.ts", "sibling.ts"] {
             app_dir
@@ -1955,7 +1905,6 @@ mod tests {
                 .map_err(|source| crate::Error::Io {
                     operation: "test_default_input_exclusions_are_normalized",
                     source,
-                    backtrace: std::backtrace::Backtrace::capture(),
                 })?;
         }
         app_dir
@@ -1964,7 +1913,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "test_default_input_exclusions_are_normalized",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         setup_repository(&repo_root);
@@ -2014,7 +1962,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "exclusion_matching_follows_shared_policy",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let write = |parts: &[&str], contents: &str| {
             let path = pkg_dir.join_components(parts);
@@ -2035,7 +1982,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "exclusion_matching_follows_shared_policy",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -2136,7 +2082,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "exact_selection_excludes_external_file",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         let repo_root = parent.join_component("repo");
         let pkg_dir = repo_root.join_components(&["packages", "app"]);
@@ -2145,7 +2090,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "exact_selection_excludes_external_file",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         pkg_dir
             .join_component("package.json")
@@ -2153,7 +2097,6 @@ mod tests {
             .map_err(|source| crate::Error::Io {
                 operation: "exact_selection_excludes_external_file",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);

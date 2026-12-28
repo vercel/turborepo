@@ -986,22 +986,18 @@ pub(crate) fn manual_hash_file_maybe_normalized(
     let mut file = path.open().map_err(|source| crate::Error::Io {
         operation: "manual_hash_file_maybe_normalized",
         source,
-        backtrace: std::backtrace::Backtrace::capture(),
     })?;
     let metadata = file.metadata().map_err(|source| crate::Error::Io {
         operation: "manual_hash_file_maybe_normalized",
         source,
-        backtrace: std::backtrace::Backtrace::capture(),
     })?;
     validate_file_type(path, &metadata).map_err(|source| crate::Error::Io {
         operation: "manual_hash_file_maybe_normalized",
         source,
-        backtrace: std::backtrace::Backtrace::capture(),
     })?;
     hash_file_for_cache(path, &mut file, metadata.len(), attr).map_err(|source| crate::Error::Io {
         operation: "manual_hash_file_maybe_normalized",
         source,
-        backtrace: std::backtrace::Backtrace::capture(),
     })
 }
 

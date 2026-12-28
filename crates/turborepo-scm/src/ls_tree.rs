@@ -46,7 +46,6 @@ impl GitRepo {
             .map_err(|source| crate::Error::Io {
                 operation: "git_ls_tree",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let stdout = git
@@ -78,7 +77,6 @@ impl GitRepo {
             .map_err(|source| crate::Error::Io {
                 operation: "git_ls_files",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             })?;
 
         let stdout = git
@@ -104,7 +102,6 @@ fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error>
         .map_err(|source| crate::Error::Io {
             operation: "read_ls_tree",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
         != 0
     {
@@ -129,7 +126,6 @@ fn read_null_terminated_paths_with_unsupported<R: Read>(
         .map_err(|source| crate::Error::Io {
             operation: "read_null_terminated_paths_with_unsupported",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?
         != 0
     {

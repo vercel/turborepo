@@ -15,7 +15,7 @@ rustls-tls = ["turborepo-api-client/rustls-tls"]
 
 
 [dev-dependencies]
-anyhow = { workspace = true, features = ["backtrace"] }
+anyhow = { workspace = true }
 filetime = "0.2"
 futures = { workspace = true }
 http = { workspace = true }

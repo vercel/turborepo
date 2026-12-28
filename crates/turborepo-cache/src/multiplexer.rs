@@ -1196,7 +1196,6 @@ mod tests {
                     CacheError::Local(crate::fs::Error::IO {
                         operation: "put",
                         source: err,
-                        backtrace: std::backtrace::Backtrace::capture(),
                     })
                 });
             Box::pin(std::future::ready(result))

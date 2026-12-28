@@ -36,7 +36,7 @@ test-support = [
 pprof = ["turborepo-tracing/pprof", "turborepo-testkit/pprof"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
-anyhow = { workspace = true, features = ["backtrace"] }
+anyhow = { workspace = true }
 assert_cmd = { workspace = true }
 flate2 = { workspace = true }
 http = { workspace = true }

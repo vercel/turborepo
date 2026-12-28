@@ -107,8 +107,6 @@ impl Drop for Permit<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::backtrace::Backtrace;
-
     use super::*;
     use crate::http::Error;
 
@@ -148,9 +146,9 @@ mod tests {
     fn non_outages_do_not_trip_and_close_a_probe() {
         let breaker = OutageBreaker::default();
         let non_outages = [
-            Error::InvalidTag(Backtrace::capture()),
+            Error::InvalidTag,
             Error::ForbiddenRemoteCacheWrite,
-            Error::InvalidDuration(Backtrace::capture()),
+            Error::InvalidDuration,
         ];
         for error in &non_outages {
             for _ in 0..10 {
@@ -171,10 +169,7 @@ mod tests {
             .enter()
             .unwrap()
             .finish(&Err(&Error::Timeout("hash".into())));
-        breaker
-            .enter()
-            .unwrap()
-            .finish(&Err(&Error::InvalidTag(Backtrace::capture())));
+        breaker.enter().unwrap().finish(&Err(&Error::InvalidTag));
         assert!(breaker.enter().is_some());
         trip(&breaker);
         assert!(breaker.enter().is_none());

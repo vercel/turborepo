@@ -167,7 +167,7 @@ impl<T: TokenClient> LogoutOptions<T> {
 }
 #[cfg(test)]
 mod tests {
-    use std::{backtrace::Backtrace, env, fs};
+    use std::{env, fs};
 
     use reqwest::{RequestBuilder, Response};
     use tempfile::tempdir;
@@ -235,7 +235,6 @@ mod tests {
                 Err(turborepo_api_client::Error::UnknownStatus {
                     code: "code".to_string(),
                     message: "this failed".to_string(),
-                    backtrace: Backtrace::capture(),
                 })
             }
         }

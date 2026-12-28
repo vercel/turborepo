@@ -43,7 +43,6 @@ pub(crate) fn restore_regular(
         io::copy(entry, &mut io::sink()).map_err(|source| crate::cache_archive::Error::IO {
             operation: "restore_regular",
             source,
-            backtrace: std::backtrace::Backtrace::capture(),
         })?;
         return Ok((dest_path.to_owned(), RegularRestore::Skipped));
     }
@@ -54,7 +53,6 @@ pub(crate) fn restore_regular(
             crate::cache_archive::Error::IO {
                 operation: "restore_regular",
                 source,
-                backtrace: std::backtrace::Backtrace::capture(),
             }
         })?);
         let destination = dir_cache.destination(dest_path)?;
