@@ -47,6 +47,10 @@ fn package_key_parts(key: &str) -> Option<(&str, &str)> {
     Some((&key[..prefix + "node_modules".len()], name))
 }
 
+/// Bound aggregate trie construction so a lockfile with many keys cannot
+/// amplify into an unbounded number of small allocations.
+const MAX_TRIE_NODES: usize = 1_000_000;
+
 /// Component trie for npm's walk-up dependency resolution. Directory ids
 /// replace rebuilt `dir/node_modules/name` strings, so a lookup hashes short
 /// path components instead of every full candidate prefix.
@@ -58,6 +62,7 @@ struct Ancestors {
     children: HashMap<(u32, String), u32>,
     /// (`node_modules` directory id, package folder name) → package key.
     packages: HashMap<(u32, String), String>,
+    too_large: bool,
 }
 
 impl Default for Ancestors {
@@ -67,6 +72,7 @@ impl Default for Ancestors {
             edge_is_node_modules: vec![false],
             children: HashMap::new(),
             packages: HashMap::new(),
+            too_large: false,
         }
     }
 }
@@ -75,9 +81,17 @@ impl Ancestors {
     fn build(packages: &HashMap<String, NpmPackage>) -> Self {
         let mut index = Self::default();
         for key in packages.keys() {
-            index.intern(key);
+            if index.intern(key).is_none() {
+                break;
+            }
             if let Some((dir, name)) = package_key_parts(key) {
-                let dir_id = index.intern(dir);
+                let Some(dir_id) = index.intern(dir) else {
+                    break;
+                };
+                if index.packages.len() >= MAX_TRIE_NODES {
+                    index.too_large = true;
+                    break;
+                }
                 index
                     .packages
                     .insert((dir_id, name.to_string()), key.clone());
@@ -86,7 +100,7 @@ impl Ancestors {
         index
     }
 
-    fn intern(&mut self, path: &str) -> u32 {
+    fn intern(&mut self, path: &str) -> Option<u32> {
         let mut dir = 0;
         for component in path.split('/') {
             if component.is_empty() {
@@ -97,13 +111,17 @@ impl Ancestors {
                 dir = child;
                 continue;
             }
+            if self.parent.len() >= MAX_TRIE_NODES {
+                self.too_large = true;
+                return None;
+            }
             let child = self.parent.len() as u32;
             self.parent.push(dir);
             self.edge_is_node_modules.push(component == "node_modules");
             self.children.entry(key).or_insert(child);
             dir = child;
         }
-        dir
+        Some(dir)
     }
 
     fn dir_id(&self, path: &str) -> u32 {
@@ -135,6 +153,9 @@ impl Ancestors {
         name: &str,
         steps: &mut usize,
     ) -> Result<Option<&'a str>, Error> {
+        if self.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
         let mut dir = self.dir_id(from);
         loop {
             charge_step(steps)?;
@@ -888,6 +909,9 @@ impl NpmLockfile {
         steps: &mut usize,
     ) -> Result<Option<(String, String)>, Error> {
         let index = self.index.get_or_init(|| Ancestors::build(&self.packages));
+        if index.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
         let mut dir = index.dir_id(key);
         // First candidate: nested directly under the current package
         charge_step(steps)?;
@@ -1005,6 +1029,9 @@ impl NpmLockfile {
             }
         };
         let index = self.index.get_or_init(|| Ancestors::build(&self.packages));
+        if index.too_large {
+            return Err(Error::NpmResolveBudget);
+        }
         let mut steps = 0usize;
         let mut edges_of =
             |key: &str, entry: &NpmPackage, include_dev: bool| -> Result<Vec<ViewEdge>, Error> {
