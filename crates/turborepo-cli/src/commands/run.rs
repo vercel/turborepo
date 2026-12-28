@@ -29,8 +29,6 @@ where
     tokio::select! {
         biased;
         _ = handler.signal_started() => {
-            // Keep the run future alive so the TUI can continue rendering task
-            // output until shutdown drains and the UI closes cleanly.
             let result = (&mut run_fut).await;
             handler
                 .done()
@@ -142,8 +140,6 @@ impl CliCommand for Run<'_> {
             }
         })?;
 
-        // Chrome tracing is enabled early in shim::run(). Here we just
-        // flush and generate the markdown summary.
         finalize_chrome_profile(self.logger, version);
 
         Ok(exit_code)
@@ -195,13 +191,10 @@ pub(crate) async fn run(
     if let Some(qs) = query_server {
         run_builder = run_builder.with_query_server(qs);
     }
-    // The inferred test tasks run the tests the change can affect.
     run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
         crate::commands::affected_tests::CargoAffectedTests,
     ));
 
-    // `--graph` prints the task graph and stops at the plan, before any run
-    // session, cache, network client, or UI opens.
     let result = if run_builder.graph_requested() {
         write_graph_plan(run_builder, telemetry, &frontend).await
     } else {
@@ -263,13 +256,6 @@ async fn run_with_ui(
 
     frontend.finish().await;
 
-    // `turbo run` ends the process right after this returns (see
-    // `process_exit::exit`, which already skips stack-local destructors).
-    // Dropping the run here would walk the package graph, lockfile, engine,
-    // and repo index only to free memory the OS reclaims at exit. Nothing in
-    // `Run` relies on `Drop` for cleanup: child processes, the cache,
-    // analytics, and the UI are shut down explicitly above or by the signal
-    // handler.
     std::mem::forget(run);
 
     result

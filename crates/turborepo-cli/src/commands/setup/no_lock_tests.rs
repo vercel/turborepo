@@ -18,12 +18,11 @@ fn tracked(f: &Fixture) -> Vec<(PathBuf, Vec<u8>)> {
 }
 #[test]
 fn no_lock_ci_repeat_preserves_24_0_pin_environment_and_zero_advance_metadata() {
-    // Plain --no-lock cannot install locked dependencies (TURBO-6229).
     let f = fresh();
     fs::write(f.owned.root().join(".nvmrc"), "24.x").unwrap();
     let before = tracked(&f);
     let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
-    assert_eq!(f.run(&u, NO_LOCK).unwrap(), 0); // Also run with actual CI=1.
+    assert_eq!(f.run(&u, NO_LOCK).unwrap(), 0);
     assert_eq!(u.hits(), 7);
     let pinned = selection(&f);
     let environment = current(&f).bin;
@@ -74,8 +73,6 @@ fn no_lock_targeted_drift_retains_unaffected_pins_and_removes_manager() {
     })
     .unwrap();
     f.run(&node, NO_LOCK).unwrap();
-    // pnpm's tree is reused beside any Node: no new package-manager
-    // resolution, selection or download.
     assert_eq!(node.hits(), 3);
     assert!(
         !paths
@@ -108,7 +105,6 @@ fn no_lock_existing_disk_lock_is_unchanged_and_stale_rejects_before_traffic_or_w
     let empty = LoopbackServer::new([], |_| {}).unwrap();
     f.run(&empty, NO_LOCK).unwrap();
     assert_eq!(empty.hits(), 0);
-    // The disk lock stays the resolution: no clone-local selection is kept.
     assert_eq!(selected(&f), pinned);
     assert!(current(&f).record.is_none());
     assert_eq!(tracked(&f), before);
@@ -162,9 +158,7 @@ fn no_lock_repairs_missing_or_damaged_installation_without_refreshing_pins() {
         let installed = current(&f);
         let env = installed.bin.parent().unwrap().to_owned();
         match case {
-            // The whole Node tree, seal included: only Node is downloaded.
             0 => fs::remove_dir_all(installed.tree("node").parent().unwrap()).unwrap(),
-            // Shims are rendered again from sealed trees, without traffic.
             1 => fs::remove_dir_all(&env).unwrap(),
             2 => {
                 fs::remove_file(env.join("bin/pnpm")).unwrap();
@@ -254,7 +248,6 @@ fn no_lock_original_snapshot_rejects_lock_source_and_policy_races_during_downloa
                     selection(&f).canonical_bytes().unwrap(),
                 )
                 .unwrap();
-                // Only a missing tree makes setup download again.
                 fs::remove_dir_all(current(&f).tree("node").parent().unwrap()).unwrap();
             }
             let before = f.manifest();
@@ -301,7 +294,6 @@ fn no_lock_sources_changed_before_recording_preserve_previous_selection() {
         let u = LoopbackServer::new(routes(&f, "24.1.0", "10.1.0"), |_| {}).unwrap();
         let envs = f.owned.home().join("envs");
         let fired = std::cell::Cell::new(false);
-        // Once the new environment is published, only the record remains.
         let result = dispatch(&f, &u, NO_LOCK, || {
             if fs::read_dir(&envs).unwrap().count() < 2 || fired.replace(true) {
                 return;
@@ -400,13 +392,10 @@ fn no_lock_records_clone_local_trust_that_a_committed_lock_never_inherits() {
     f.run(&empty, NO_LOCK).unwrap();
     assert_eq!(empty.hits(), 0);
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
-    // The same selection committed as turbo.lock is another resolution: stale
-    // for the hook and never authority for the locked plan.
     let lock = selection(&f).canonical_bytes().unwrap();
     fs::write(f.owned.root().join("turbo.lock"), &lock).unwrap();
     assert!(trust.recorded().unwrap().unwrap().stale);
     assert!(trust.authorize(&locked_plan(&f)).unwrap().is_none());
-    // Setup from that lock records its digest instead, for the same environment.
     f.run(&empty, NO_LOCK).unwrap();
     assert_eq!(empty.hits(), 0);
     assert_eq!(current(&f).bin, installed.bin);
@@ -422,7 +411,6 @@ fn no_lock_without_its_record_resolves_again_but_reuses_verified_trees() {
     f.run(&u, NO_LOCK).unwrap();
     let pinned = selection(&f);
     let old = current(&f).bin;
-    // The record holds the clone-local pins; without it they are gone.
     fs::remove_file(trusted(&f).0).unwrap();
     let trust = trust_store(&f);
     assert!(trust.recorded().unwrap().is_none());
@@ -433,8 +421,6 @@ fn no_lock_without_its_record_resolves_again_but_reuses_verified_trees() {
     })
     .unwrap();
     f.run(&resolve, NO_LOCK).unwrap();
-    // Resolution only: Node metadata, and pnpm metadata plus the tarball it
-    // hashes for the selection. The Node archive is never fetched again.
     assert_eq!(resolve.hits(), 4);
     assert!(
         !paths.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")),

@@ -44,17 +44,14 @@ pub enum Error {
          {command} to create a Turborepo session."
     )]
     VercelDpopLogin { command: StyledObject<&'static str> },
-    // User decided to not link the remote cache
     #[error("Link cancelled.")]
     NotLinking,
     #[error("Canceled.")]
     UserCanceled(#[source] dialoguer::Error),
     #[error("Could not get user information: {0}")]
     UserNotFound(#[source] turborepo_api_client::Error),
-    // We failed to fetch the team for whatever reason
     #[error("Could not get information for team: {1}")]
     TeamRequest(#[source] turborepo_api_client::Error, String),
-    // We fetched the team, but it doesn't exist.
     #[error("Could not find team: {0}")]
     TeamNotFound(String),
     #[error("Could not get teams information.")]
@@ -434,7 +431,6 @@ fn enable_caching(url: &str) -> Result<(), Error> {
 
     turborepo_stdio::stdoutln!("Visit {url} in your browser to enable Remote Caching");
 
-    // We return an error no matter what
     Err(Error::EnableCaching)
 }
 
@@ -492,8 +488,6 @@ mod test {
 
         let result = link::link(&ctx, None, false, false).await;
 
-        // Linking is the only thing that writes the local team, so a cache that
-        // can't be linked must never leave one behind.
         assert!(
             !repo_root
                 .join_components(&[".turbo", "config.json"])
@@ -645,11 +639,9 @@ mod test {
 
     #[tokio::test]
     async fn test_link_remote_cache() -> Result<()> {
-        // user config
         let user_config_file = NamedTempFile::new().unwrap();
         fs::write(user_config_file.path(), r#"{ "token": "hello" }"#).unwrap();
 
-        // repo
         let repo_root_tmp_dir = TempDir::new().unwrap();
         let handle = repo_root_tmp_dir.path();
         let repo_root = AbsoluteSystemPathBuf::try_from(handle).unwrap();
@@ -672,7 +664,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -709,7 +700,6 @@ mod test {
         );
         handle.abort();
 
-        // read the config
         let updated_config = TurborepoConfigBuilder::new(&ctx.repo_root)
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
         let team_id = updated_config.team_id();

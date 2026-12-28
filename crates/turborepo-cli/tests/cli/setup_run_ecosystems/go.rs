@@ -95,7 +95,6 @@ fn go_setup_then_plain_run_uses_the_locked_toolchain_without_host_go() {
         ],
         routes(),
     );
-    // Setup from a nested directory creates the lock; the repeat is frozen.
     journey.setup("app", LOCAL);
     journey.setup("", &["--frozen", "--tools-only"]);
     let bin = journey.bin();
@@ -110,7 +109,6 @@ fn go_setup_then_plain_run_uses_the_locked_toolchain_without_host_go() {
             "managed-gofmt -l .",
         ],
     );
-    // turbo's own discovery and identity probes ran the managed go, too.
     let calls = journey.calls();
     for probe in ["go work edit -json", "go env -json", "go version"] {
         assert!(calls.contains(probe), "{probe}: {calls}");
@@ -118,8 +116,6 @@ fn go_setup_then_plain_run_uses_the_locked_toolchain_without_host_go() {
     journey.discovers_managed("go env -json");
     journey.prunes_managed("app", "go env -json");
 
-    // A missing export is an installation repair; a changed declaration is a
-    // lock update. Neither falls back to a host go nor downloads.
     fs::remove_file(bin.join("go")).unwrap();
     journey.fails("build", "run turbo setup to repair the installation");
     journey.discovery_fails("run turbo setup to repair the installation", &[]);

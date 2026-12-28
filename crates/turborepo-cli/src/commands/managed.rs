@@ -80,9 +80,6 @@ pub(crate) fn select_tools(
     if !base.future_flags().experimental_setup {
         return Ok(None);
     }
-    // A `--no-lock` clone selects Node/npm/pnpm only, like `--no-lock` setup,
-    // so it must not probe unprovisioned native tools. turbo.lock mode
-    // activates the ecosystems setup captured instead.
     let flags = base.future_flags();
     let clone_local = || {
         std::fs::symlink_metadata(base.repo_root.join_component("turbo.lock")).is_err()
@@ -176,8 +173,6 @@ mod requirement_tests {
         };
         let requirement = peer_requirement(&snapshot);
         assert_eq!(requirement.schema(), SCHEMA_VERSION);
-        // This build advertises everything it selects: a same-build
-        // repository-local turbo is always compatible.
         if super::context().is_ok() {
             assert_eq!(Capabilities::current("v").shortfall(&requirement), None);
         }

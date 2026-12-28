@@ -150,12 +150,10 @@ fn frozen_setup_exports_uv_and_python_and_activation_pins_the_managed_interprete
         .collect();
     names.sort();
     assert_eq!(names, ["python.cmd", "uv.exe", "uvx.exe"]);
-    // uv runs as itself; python runs in place through its launcher.
     let path = std::env::join_paths([bin.clone(), system32()]).unwrap();
     assert_eq!(exit_code(&path, "uv /d /c exit 5"), Some(5));
     assert_eq!(exit_code(&path, "uvx /d /c exit 6"), Some(6));
     assert_eq!(exit_code(&path, "python /d /c exit 4"), Some(4));
-    // Every uv process gets the launchers' settings, with ordinary paths.
     let installed = repo.installed();
     let python_dir = &installed.trees["python"];
     assert_eq!(env["UV_PYTHON_INSTALL_DIR"], python_dir.to_str().unwrap());

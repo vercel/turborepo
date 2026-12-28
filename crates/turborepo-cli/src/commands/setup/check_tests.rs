@@ -5,8 +5,6 @@ use super::*;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Entry(PathBuf, u32, SystemTime, Vec<u8>, Option<PathBuf>);
 
-// All owned files, including the Git index, ignored generations, links,
-// directories and synthetic user/system state. No host inputs or exclusions.
 pub(super) fn snapshot(root: &Path) -> Vec<Entry> {
     fn visit(path: &Path, entries: &mut Vec<Entry>) {
         let metadata = fs::symlink_metadata(path).unwrap();
@@ -44,7 +42,6 @@ impl Fixture {
         let before = snapshot(self.owned.root().parent().unwrap());
         let args = self.args(flags);
         let result = crate::cli::dispatch_setup(&args, |args, setup| {
-            // An unreachable origin: check never downloads.
             let transports = self.transports("http://127.0.0.1:1");
             run_with_policy(args, setup, Some(transports), self.git.clone(), || {
                 Ok(self
@@ -126,7 +123,6 @@ fn install_repeat_and_check_all_readonly_modes_without_traffic_or_locks() {
     let sources = f.sources().unwrap();
     let writer = sources.guard().unwrap();
     let store = Installed::open(&f.owned);
-    // Held by another transaction. Check must neither wait for nor take locks.
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
         let fixture = &f;
@@ -232,7 +228,6 @@ fn check_rejects_a_locked_node_version_that_does_not_satisfy_native_declarations
     fs::write(f.owned.root().join(".nvmrc"), "26.0.0").unwrap();
     f.lock["tools"]["node"]["declarations"][0]["request"] = json!("26.0.0");
     f.save();
-    // Matching provenance cannot authorize a version outside the native request.
     assert!(matches!(
         f.check(CHECK),
         Err(Error::Activation(

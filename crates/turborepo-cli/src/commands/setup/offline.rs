@@ -42,19 +42,13 @@ fn inspect(
     let lock = sources.previous_lock().ok_or(SetupError::Unsupported(
         Unsupported::OfflineLockMissingOnline,
     ))?;
-    // Offline never resolves changed declarations, regardless of lock mode.
     if !lock.matches_native(sources.declarations())? || !sources.matches_additional(lock) {
         return Err(SetupError::Unsupported(
             Unsupported::OfflineDeclarationsChanged,
         ));
     }
-    // Reuse exactly the same native constraints, authored integrity and host
-    // mappings as locked provisioning, before looking at any local inventory.
     provision::plans(sources, lock)?;
     provision::storage(root)?;
-    // The only fixture override is already private to setup's test transport
-    // seam. Production always locates the user's tool store, never a
-    // repository-authored state path. Do NOT construct official transports.
     let fixture = transports.and_then(provision::Transports::tool_store);
     let authorization = match Authorization::inspect_with_host_env(
         root,
@@ -70,8 +64,6 @@ fn inspect(
         }
     };
     let store = super::trust::user_store(fixture.as_deref(), root)?;
-    // Unlike run, exec, and --check, setup should adopt a newly available host
-    // runtime even when the previously installed managed fallback still works.
     if !host_config.is_empty() {
         let selected = turborepo_setup::host_tools::probe_active_for_lock(
             sources,
@@ -83,14 +75,9 @@ fn inspect(
             return Ok(None);
         }
     }
-    // Keep the original discovery/source/lock expectations even though the
-    // authorization consumer captures its own snapshot. Recheck them BEFORE the
-    // final fresh external-evidence check, not after it or inside its callback.
     inputs()?;
     provision::storage(root)?;
     let checked = authorization.with_current(|plan, _| {
-        // Offline, the installed trees are the only reinstall source, so
-        // every byte is re-verified against its seal.
         store.check(plan.selection())?;
         Ok::<_, turborepo_tool_install::Error>(
             plan.tools()
@@ -150,7 +137,6 @@ pub(super) fn run(
     )? {
         return Ok(report(rows));
     }
-    // Name every tool the store lacks before taking a lock or writing.
     let lock = sources
         .previous_lock()
         .ok_or(SetupError::Unsupported(Unsupported::OfflineLockMissing))?;

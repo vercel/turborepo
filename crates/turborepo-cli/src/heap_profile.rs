@@ -365,9 +365,6 @@ mod tests {
         }
     }
 
-    // A checkout commits the companion name as a link to a host file, beside a
-    // regular profile. The summary replaces the link and the host file keeps
-    // its bytes.
     #[cfg(unix)]
     #[test]
     fn writes_a_summary_over_a_link_without_touching_its_target() {
