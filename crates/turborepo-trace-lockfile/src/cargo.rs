@@ -60,8 +60,6 @@ fn syntax(line: usize, message: impl Into<String>) -> Error {
     }
 }
 
-/// Parses a TOML basic string starting at `s[0] == '"'`. Returns the value and
-/// the rest.
 fn toml_string(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut chars = s.char_indices();
@@ -91,7 +89,6 @@ fn toml_string(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Collects the quoted strings of an array body (possibly spanning lines).
 fn array_items(mut s: &str, out: &mut Vec<String>) -> bool {
     loop {
         s = s.trim_start_matches([' ', '\t', ',', '\r']);
@@ -112,7 +109,6 @@ fn array_items(mut s: &str, out: &mut Vec<String>) -> bool {
 }
 
 /// Parses the raw `Cargo.lock` structure.
-// Invariant: the package section is entered only after a package is pushed.
 #[allow(clippy::expect_used)]
 pub fn parse_raw(contents: &str) -> Result<CargoLock> {
     #[derive(PartialEq)]
@@ -159,7 +155,6 @@ pub fn parse_raw(contents: &str) -> Result<CargoLock> {
         if section == Section::Other {
             continue;
         }
-        // key = value
         let (key, value) = if line.starts_with('"') {
             let (k, rest) = toml_string(line).ok_or_else(|| syntax(line_no, "unterminated key"))?;
             let rest = rest.trim_start();
@@ -198,7 +193,6 @@ pub fn parse_raw(contents: &str) -> Result<CargoLock> {
                     if key == "dependencies" && !array_items(body, &mut p.dependencies) {
                         in_array = Some(line_no);
                     } else if key != "dependencies" && !body.trim_end().ends_with(']') {
-                        // An unknown multi-line array: skip it.
                         in_array = None;
                     }
                     continue;
@@ -258,7 +252,6 @@ pub fn parse(contents: &str) -> Result<Lockfile> {
     Ok(to_lockfile(&raw))
 }
 
-/// The model id of each package: `Package(id)` or `Importer(path)`.
 fn ids(lock: &CargoLock) -> Vec<Target> {
     let mut count: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut path_names: BTreeMap<&str, usize> = BTreeMap::new();

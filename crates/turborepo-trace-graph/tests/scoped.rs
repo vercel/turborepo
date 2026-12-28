@@ -1,6 +1,3 @@
-//! Scoped (covered) uncertainty and the `eval_like` default.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_graph::{
@@ -8,13 +5,6 @@ use turborepo_trace_graph::{
     RefKind, UncertaintyKind, Verdict,
 };
 
-/// ```text
-/// test/scan.test.ts → src/scan.ts   (covered pattern_too_broad, scope data/**)
-/// test/open.test.ts → src/open.ts   (open computed_specifier)
-/// test/eval.test.ts → src/eval.ts   (eval_like)
-/// test/plain.test.ts → src/plain.ts
-/// data/a.json, other/b.json: files (not edges of src/scan.ts: beyond the match cap)
-/// ```
 fn graph() -> MemGraph {
     let mut b = MemGraph::builder();
     let t_scan = b.file("test/scan.test.ts");
@@ -87,14 +77,10 @@ const A: Verdict = Verdict::Affected;
 fn covered_uncertainty_selects_on_changes_inside_its_scope() {
     let g = graph();
     let opts = AffectedOptions::default();
-    // An edit outside every scope: only the open uncertainty selects (eval is
-    // ignored by default), not the covered one.
     assert_eq!(
         run(&g, &one(ChangeKind::Modified, "other/b.json"), &opts),
         [("test/open.test.ts".to_owned(), A)]
     );
-    // Edit, addition and deletion inside the scope select the covered test (and the
-    // open one, as on any change).
     for kind in [ChangeKind::Modified, ChangeKind::Added, ChangeKind::Deleted] {
         let path = if kind == ChangeKind::Added {
             "data/new/c.json"
@@ -107,7 +93,6 @@ fn covered_uncertainty_selects_on_changes_inside_its_scope() {
             "{kind:?} {path}"
         );
     }
-    // The cause names the scope.
     let e = Engine::new(&g);
     let rep = e.affected(
         &one(ChangeKind::Modified, "data/a.json"),
@@ -129,7 +114,6 @@ fn covered_uncertainty_selects_on_changes_inside_its_scope() {
         })
     );
     assert!(scan.uncertain.is_none());
-    // A path that only shares the directory's name prefix is outside.
     assert_eq!(
         selected(&g, &one(ChangeKind::Added, "data2/x.json"), &opts),
         ["test/open.test.ts"]
@@ -150,7 +134,6 @@ fn open_uncertainty_selects_on_any_change() {
         assert!(v.contains(&("test/open.test.ts".to_owned(), want)), "{v:?}");
         assert!(!v.iter().any(|(p, _)| p == "test/scan.test.ts"), "{v:?}");
     }
-    // Policy `ignore` keeps the scope's seeds: it only drops open uncertainty.
     let opts = AffectedOptions::default().policy(Policy::Ignore);
     assert_eq!(
         selected(&g, &one(ChangeKind::Modified, "data/a.json"), &opts),
@@ -167,7 +150,6 @@ fn eval_is_ignored_by_default_and_counted_when_strict() {
     let strict = selected(&g, &cs, &AffectedOptions::default().strict_eval(true));
     assert!(strict.contains(&"test/eval.test.ts".to_owned()));
 
-    // Reported: counts and per-entry notes.
     let e = Engine::new(&g);
     let c = e.uncertainty_counts(&AffectedOptions::default());
     assert_eq!((c.open, c.covered, c.ignored), (1, 1, 1));

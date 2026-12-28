@@ -1,42 +1,10 @@
-//! Edge marks for task mode (`turborepo_trace_graph::taskmode`): listing-only
-//! links and byte reads. Both are set on the traversal adjacency only; every
-//! evaluation except that of build-task entries ignores them.
-//!
-//! **Listing-only links.** Generated-file linking makes a node that lists a
-//! directory above a task's output depend on the task when the listing's
-//! pattern can match a file the output produces ([`super::may_list_output`]). A
-//! root-wide `**` or `*/*` can match anything, so one reader of such a listing
-//! (a lint config that walks the repository, the whole-package hub of an
-//! unknown command, the task-file discovery of every root task) was a consumer
-//! of every task with outputs, and followed every input of each. A listing
-//! *names* an output when its pattern says where the output is: its literal
-//! leading directories lead into it (`dist/**/*.js`, `.next/types/**/*.ts`), or
-//! one of its literal segments is the output's own name (`**/dist/*.js`). A
-//! link made only by listings that do not name the output is marked
-//! [`RefFlags::LISTED`]. So is every link of an unplaced write (`$OUT/
-//! pnpm-workspace.yaml`: a path with an unexpanded shell variable, which stands
-//! for no file anyone can name).
-//!
-//! **Byte reads.** A `fs_read` or `fs_read_dir` edge from one file to another
-//! file that no task regenerates is marked [`RefFlags::BYTES`]: the reader sees
-//! the target's bytes, and those change only with the target itself. Only
-//! tracked read calls count (`readFileSync`, `open`, `readdir`): an `asset`
-//! edge and a located path ([`RefFlags::LOCATED`]: `new URL(x,
-//! import.meta.url)`) say where a file is, not what is done with it (it may be
-//! handed to a process or a bundler), and stay plain. An edge to a file that an
-//! output of a task or task part covers stays plain: its bytes follow the
-//! producer's inputs.
-
 use turborepo_trace_core::glob::{expand_braces, is_glob, split_static_prefix};
 use turborepo_trace_graph::{Adjacency, EdgeAttr, NodeId, RefFlags, RefKind};
 
 use super::Graph;
 
-/// Marker on the target of an extra edge while links are collected: a
-/// listing-only link.
 pub(super) const LISTED_LINK: u32 = 1 << 30;
 
-/// The attribute of a listing-only link.
 pub(super) fn listed_attr() -> EdgeAttr {
     EdgeAttr::new(
         RefKind::Import,
@@ -45,10 +13,6 @@ pub(super) fn listed_attr() -> EdgeAttr {
     )
 }
 
-/// Whether an output path (repo-relative) is an unplaced write
-/// (`turborepo_trace_tasks::spec::unplaced`): one of its components holds a
-/// shell variable or a command substitution. Every link of such an output is
-/// listing-only.
 pub(super) fn unplaced(path: &str) -> bool {
     path.split('/').any(|c| {
         c.contains('`')
@@ -61,12 +25,7 @@ pub(super) fn unplaced(path: &str) -> bool {
     })
 }
 
-/// Whether a listing with glob `pattern` of a directory names the output at
-/// `rel` below it (`out_pattern`: the output's own glob below `rel`, if it has
-/// one). See the module docs.
 pub(super) fn names_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool {
-    // Where the output is: `rel`, extended by the literal leading directories of
-    // its own pattern (`<pkg>` with `dist/**` is at `<pkg>/dist`).
     let mut at = rel.trim_end_matches('/').to_owned();
     if let Some(op) = out_pattern {
         let (prefix, _) = split_static_prefix(op);
@@ -94,9 +53,6 @@ pub(super) fn names_output(pattern: &str, rel: &str, out_pattern: Option<&str>) 
 }
 
 impl Graph {
-    /// Marks byte reads on the traversal adjacency (see the module docs).
-    /// `produced`: the nodes an output of a task covers (sorted): files a
-    /// task regenerates.
     pub(super) fn mark_byte_reads(&mut self, produced: &[u32]) {
         let n = self.nodes.len();
         let (off, to, attrs) = self.fwd.parts();
@@ -147,7 +103,6 @@ mod tests {
 
     #[test]
     fn a_listing_names_an_output_by_its_literal_path_or_name() {
-        // Literal leading directories that lead into the output.
         assert!(names_output("dist/**/*.js", "dist", None));
         assert!(names_output(".next/types/**/*.ts", ".next", None));
         assert!(!names_output("**/*.ts", "", Some(".next/types/**")));
@@ -157,7 +112,6 @@ mod tests {
             "packages/ui",
             Some("dist/**")
         ));
-        // A literal segment that is the output's own name.
         assert!(names_output("**/dist/*.js", "packages/ui/dist", None));
         assert!(names_output(
             "*/*/dist/index.{js,mjs}",
@@ -169,7 +123,6 @@ mod tests {
             "src/generated/client.ts",
             None
         ));
-        // Wildcards alone: the listing would see the output, it does not name it.
         assert!(!names_output("**", "$OUT/pnpm-workspace.yaml", None));
         assert!(!names_output("*/*", "packages/ui", Some("dist/**")));
         assert!(!names_output(
@@ -181,7 +134,6 @@ mod tests {
         assert!(!names_output("src/**/*.ts", "src/generated", None));
         assert!(!names_output("packages/ui/*", "packages/ui/dist", None));
         assert!(!names_output("**/__mocks__/**", "packages/ui/dist", None));
-        // A literal directory above the output is not its name.
         assert!(!names_output("packages/*/src/**", "packages/ui/dist", None));
     }
 }
