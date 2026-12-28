@@ -15,7 +15,11 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    io::{self, Write as _},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use itertools::Itertools;
@@ -23,12 +27,14 @@ use jsonc_parser::{
     CollectOptions,
     ast::{ObjectPropName, StringLit},
 };
-use serde_json::Value;
-use tokio::sync::watch::{Receiver, Sender};
-use tower_lsp::{
-    Client, LanguageServer, LspService, Server,
-    jsonrpc::{Error, Result as LspResult},
-    lsp_types::*,
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::{
+        mpsc, oneshot,
+        watch::{Receiver, Sender},
+    },
 };
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_daemon::{
@@ -44,8 +50,465 @@ use turborepo_repository::{
     native_tasks::observation_from_package_json, package_graph::PackageGraph,
     package_json::PackageJson,
 };
+use url::Url;
 
 const TURBO_EXTENDS: &str = "$TURBO_EXTENDS$";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Position {
+    line: u32,
+    character: u32,
+}
+
+#[cfg(test)]
+impl Position {
+    fn new(line: u32, character: u32) -> Self {
+        Self { line, character }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Range {
+    start: Position,
+    end: Position,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Location {
+    uri: Url,
+    range: Range,
+}
+
+impl Location {
+    fn new(uri: Url, range: Range) -> Self {
+        Self { uri, range }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TextDocumentIdentifier {
+    uri: Url,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextDocumentPositionParams {
+    text_document: TextDocumentIdentifier,
+    position: Position,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferenceParams {
+    text_document_position: TextDocumentPositionParams,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodeLensParams {
+    text_document: TextDocumentIdentifier,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct CodeActionParams {
+    context: CodeActionContext,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct CodeActionContext {
+    diagnostics: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeParams {
+    root_uri: Option<Url>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DidOpenTextDocumentParams {
+    text_document: TextDocumentItem,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TextDocumentItem {
+    uri: Url,
+    text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DidChangeTextDocumentParams {
+    text_document: VersionedTextDocumentIdentifier,
+    content_changes: Vec<TextDocumentContentChangeEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct VersionedTextDocumentIdentifier {
+    uri: Url,
+    version: i32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TextDocumentContentChangeEvent {
+    range: Option<Range>,
+    text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DidSaveTextDocumentParams {
+    text_document: TextDocumentIdentifier,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DidCloseTextDocumentParams {
+    text_document: TextDocumentIdentifier,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+struct MessageType(u8);
+
+impl MessageType {
+    const ERROR: Self = Self(1);
+    const WARNING: Self = Self(2);
+    const INFO: Self = Self(3);
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+struct DiagnosticSeverity(u8);
+
+impl DiagnosticSeverity {
+    const ERROR: Self = Self(1);
+    const HINT: Self = Self(4);
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+struct CompletionItemKind(u8);
+
+impl CompletionItemKind {
+    const FIELD: Self = Self(5);
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostic {
+    range: Range,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<DiagnosticSeverity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CompletionItem {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<CompletionItemKind>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Command {
+    title: String,
+    command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<Vec<Value>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CodeLens {
+    range: Range,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Command>,
+}
+
+#[derive(Default, Serialize)]
+struct WorkspaceEdit {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishDiagnosticsParams {
+    uri: Url,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<i32>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Deserialize)]
+struct ApplyWorkspaceEditResponse {
+    applied: bool,
+}
+
+#[derive(Clone, Default)]
+struct TextBuffer {
+    text: String,
+}
+
+impl TextBuffer {
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn line_of_byte(&self, byte: usize) -> usize {
+        self.text
+            .as_bytes()
+            .iter()
+            .take(byte.min(self.text.len()))
+            .filter(|&&byte| byte == b'\n')
+            .count()
+    }
+
+    fn byte_of_line(&self, line: usize) -> usize {
+        if line == 0 {
+            return 0;
+        }
+        let mut current_line = 0;
+        for (index, byte) in self.text.bytes().enumerate() {
+            if byte == b'\n' {
+                current_line += 1;
+                if current_line == line {
+                    return index + 1;
+                }
+            }
+        }
+        self.text.len()
+    }
+
+    fn replace(&mut self, range: std::ops::Range<usize>, replacement: String) {
+        let len = self.text.len();
+        let mut start = range.start.min(len);
+        let mut end = range.end.min(len);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        while start > 0 && !self.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end < len && !self.text.is_char_boundary(end) {
+            end += 1;
+        }
+        self.text.replace_range(start..end, &replacement);
+    }
+}
+
+impl From<String> for TextBuffer {
+    fn from(text: String) -> Self {
+        Self { text }
+    }
+}
+
+impl From<&str> for TextBuffer {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+impl RpcError {
+    fn invalid_params(message: impl Into<String>) -> Self {
+        Self {
+            code: -32602,
+            message: message.into(),
+        }
+    }
+
+    fn internal_error() -> Self {
+        Self {
+            code: -32603,
+            message: "Internal error".to_string(),
+        }
+    }
+
+    fn method_not_found(method: &str) -> Self {
+        Self {
+            code: -32601,
+            message: format!("Method not found: {method}"),
+        }
+    }
+
+    fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    fn from_json(error: &Value) -> Self {
+        Self {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown error")
+                .to_string(),
+        }
+    }
+}
+
+fn invalid_params(error: serde_json::Error) -> RpcError {
+    RpcError::invalid_params(format!("invalid params: {error}"))
+}
+
+fn response_value<T: Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value)
+        .map_err(|error| RpcError::internal_error().with_message(error.to_string()))
+}
+
+fn write_message(message: &Value) -> io::Result<()> {
+    let payload = serde_json::to_vec(message)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut stdout = turborepo_stdio::stdout().lock();
+    let header = format!("Content-Length: {}\r\n\r\n", payload.len());
+    stdout.write_all(header.as_bytes())?;
+    stdout.write_all(&payload)?;
+    stdout.flush()
+}
+
+type RpcResponse = Result<Value, RpcError>;
+type PendingRequests = Arc<Mutex<HashMap<i64, oneshot::Sender<RpcResponse>>>>;
+
+struct Client {
+    pending: PendingRequests,
+    next_id: AtomicI64,
+}
+
+impl Client {
+    fn new(pending: PendingRequests) -> Self {
+        Self {
+            pending,
+            next_id: AtomicI64::new(1),
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        let _ = write_message(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }));
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        lock_or_recover(&self.pending).insert(id, sender);
+        if let Err(error) = write_message(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })) {
+            lock_or_recover(&self.pending).remove(&id);
+            return Err(RpcError::internal_error()
+                .with_message(format!("failed to write request: {error}")));
+        }
+        match receiver.await {
+            Ok(result) => result,
+            Err(_) => Err(RpcError::internal_error().with_message("client connection closed")),
+        }
+    }
+
+    async fn log_message(&self, message_type: MessageType, message: impl Into<String>) {
+        self.notify(
+            "window/logMessage",
+            json!({ "type": message_type, "message": message.into() }),
+        );
+    }
+
+    async fn show_message(&self, message_type: MessageType, message: impl Into<String>) {
+        self.notify(
+            "window/showMessage",
+            json!({ "type": message_type, "message": message.into() }),
+        );
+    }
+
+    async fn publish_diagnostics(
+        &self,
+        uri: Url,
+        diagnostics: Vec<Diagnostic>,
+        version: Option<i32>,
+    ) {
+        self.notify(
+            "textDocument/publishDiagnostics",
+            json!(PublishDiagnosticsParams {
+                uri,
+                version,
+                diagnostics,
+            }),
+        );
+    }
+
+    async fn apply_edit(&self, edit: WorkspaceEdit) -> Result<ApplyWorkspaceEditResponse, String> {
+        let result = self
+            .request("workspace/applyEdit", json!({ "edit": edit }))
+            .await
+            .map_err(|error| error.message)?;
+        serde_json::from_value(result).map_err(|error| error.to_string())
+    }
+}
+
+async fn read_messages(
+    mut reader: BufReader<tokio::io::Stdin>,
+    pending: PendingRequests,
+    incoming: mpsc::UnboundedSender<Value>,
+) {
+    loop {
+        let mut content_length = None;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("Content-Length")
+            {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+        let Some(length) = content_length else {
+            continue;
+        };
+        let mut payload = vec![0u8; length];
+        if reader.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&payload) else {
+            continue;
+        };
+        if message.get("method").is_none() {
+            if let Some(id) = message.get("id").and_then(Value::as_i64)
+                && let Some(sender) = lock_or_recover(&pending).remove(&id)
+            {
+                let result = match message.get("error") {
+                    Some(error) => Err(RpcError::from_json(error)),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = sender.send(result);
+            }
+            continue;
+        }
+        if incoming.send(message).is_err() {
+            return;
+        }
+    }
+}
 
 /// Script source joined to identity and paths supplied by `PackageGraph`.
 ///
@@ -256,7 +719,7 @@ impl LspPackages {
                         }
                         _ => None,
                     })?;
-                let rope = crop::Rope::from(source);
+                let rope = TextBuffer::from(source);
                 let range = convert_ranges(&rope, range);
                 let uri = Url::from_file_path(&package.source_path).ok()?;
                 Some(Location::new(uri, range))
@@ -340,10 +803,10 @@ fn package_sort_key(package: &LspPackage) -> (u8, &str) {
     }
 }
 
-pub struct Backend {
+struct Backend {
     client: Client,
     repo_root: Arc<Mutex<Option<AbsoluteSystemPathBuf>>>,
-    files: Mutex<HashMap<Url, crop::Rope>>,
+    files: Mutex<HashMap<Url, TextBuffer>>,
     initializer: Sender<Option<DaemonClient<DaemonConnector>>>,
     daemon: Receiver<Option<DaemonClient<DaemonConnector>>>,
     packages: LspPackageCache,
@@ -369,32 +832,37 @@ pub fn run_lsp_server() {
 }
 
 pub async fn run_lsp() {
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    let (incoming, mut messages) = mpsc::unbounded_channel();
+    let reader = BufReader::new(tokio::io::stdin());
+    tokio::spawn(read_messages(reader, pending.clone(), incoming));
 
-    let (service, socket) = LspService::new(Backend::new);
-    Server::new(stdin, stdout, socket).serve(service).await;
+    let backend = Backend::new(Client::new(pending));
+    while let Some(message) = messages.recv().await {
+        if backend.handle_message(message).await {
+            break;
+        }
+    }
 }
 
-#[tower_lsp::async_trait]
-impl LanguageServer for Backend {
-    async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
+impl Backend {
+    async fn initialize(&self, params: InitializeParams) -> Result<Value, RpcError> {
         if let Some(uri) = params.root_uri {
             if uri.scheme() != "file" {
-                return Err(Error::invalid_params("root is not a local file"));
+                return Err(RpcError::invalid_params("root is not a local file"));
             }
 
             let repo_root = uri
                 .to_file_path()
-                .map_err(|_| Error::invalid_params("root is not a local file"))?;
+                .map_err(|_| RpcError::invalid_params("root is not a local file"))?;
             let repo_root = repo_root
                 .as_os_str()
                 .to_str()
-                .ok_or(Error::invalid_params("root is not a valid utf-8 path"))?;
+                .ok_or(RpcError::invalid_params("root is not a valid utf-8 path"))?;
 
             // convert uri file:///absolute-path to AbsoluteSystemPathBuf
             let repo_root = AbsoluteSystemPathBuf::new(repo_root)
-                .map_err(|_| Error::invalid_params("root is not an absolute path"))?;
+                .map_err(|_| RpcError::invalid_params("root is not an absolute path"))?;
 
             // Walk up from the editor's root_uri to find the actual monorepo
             // root. In multi-root VSCode workspaces the editor can send a
@@ -409,8 +877,8 @@ impl LanguageServer for Backend {
             lock_or_recover(&self.repo_root).replace(repo_root.clone());
 
             let paths = DaemonPaths::from_repo_root(&repo_root).map_err(|err| {
-                let mut error = Error::internal_error();
-                error.message = format!("failed to construct daemon paths: {err}").into();
+                let mut error = RpcError::internal_error();
+                error.message = format!("failed to construct daemon paths: {err}");
                 error
             })?;
 
@@ -465,9 +933,7 @@ impl LanguageServer for Backend {
                         .await;
 
                     // in this case, just say we don't support any features
-                    return Ok(InitializeResult {
-                        ..Default::default()
-                    });
+                    return Ok(json!({ "capabilities": {} }));
                 }
                 Err(e) => {
                     self.client
@@ -483,15 +949,13 @@ impl LanguageServer for Backend {
                             format!("failed to connect to daemon: {e}"),
                         )
                         .await;
-                    return Ok(InitializeResult {
-                        ..Default::default()
-                    });
+                    return Ok(json!({ "capabilities": {} }));
                 }
             };
 
             self.initializer
                 .send(Some(daemon))
-                .map_err(|_| Error::internal_error())?;
+                .map_err(|_| RpcError::internal_error())?;
 
             let mut lock = pidlock::Pidlock::new(paths.lsp_pid_file.as_std_path().to_owned());
 
@@ -525,67 +989,38 @@ impl LanguageServer for Backend {
                             format!("Failed to acquire pidlock: {e}"),
                         )
                         .await;
-                    return Ok(InitializeResult {
-                        ..Default::default()
-                    });
+                    return Ok(json!({ "capabilities": {} }));
                 }
             }
         }
 
-        Ok(InitializeResult {
-            server_info: None,
-            capabilities: ServerCapabilities {
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::INCREMENTAL,
-                )),
-                completion_provider: Some(CompletionOptions {
-                    resolve_provider: Some(false),
-                    trigger_characters: Some(vec![".".to_string()]),
-                    work_done_progress_options: Default::default(),
-                    all_commit_characters: None,
-                    ..Default::default()
-                }),
-                execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec![
-                        // "turbo.run".to_string(),
-                        // todo: port these from JS land
-                        // "turbo.daemon.start".to_string(),
-                        // "turbo.daemon.status".to_string(),
-                        // "turbo.daemon.stop".to_string(),
-                    ],
-                    work_done_progress_options: Default::default(),
-                }),
-                workspace: Some(WorkspaceServerCapabilities {
-                    workspace_folders: Some(WorkspaceFoldersServerCapabilities {
-                        supported: Some(true),
-                        change_notifications: Some(OneOf::Left(true)),
-                    }),
-                    file_operations: None,
-                }),
-                code_lens_provider: Some(CodeLensOptions {
-                    resolve_provider: None,
-                }),
-                code_action_provider: Some(CodeActionProviderCapability::Options(
-                    CodeActionOptions {
-                        code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
-                        resolve_provider: None,
-                        work_done_progress_options: WorkDoneProgressOptions {
-                            work_done_progress: None,
-                        },
+        Ok(json!({
+            "capabilities": {
+                "textDocumentSync": 2,
+                "completionProvider": {
+                    "resolveProvider": false,
+                    "triggerCharacters": ["."],
+                },
+                "executeCommandProvider": {
+                    "commands": [],
+                },
+                "workspace": {
+                    "workspaceFolders": {
+                        "supported": true,
+                        "changeNotifications": true,
                     },
-                )),
-                references_provider: Some(OneOf::Right(ReferencesOptions {
-                    work_done_progress_options: WorkDoneProgressOptions {
-                        work_done_progress: None,
-                    },
-                })),
-                ..ServerCapabilities::default()
+                },
+                "codeLensProvider": {},
+                "codeActionProvider": {
+                    "codeActionKinds": ["quickfix"],
+                },
+                "referencesProvider": {},
             },
-        })
+        }))
     }
 
     /// Find which projects / scripts are affected by a given pipeline item
-    async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>, RpcError> {
         self.client
             .log_message(MessageType::INFO, "references!")
             .await;
@@ -600,9 +1035,9 @@ impl LanguageServer for Backend {
                 .to_owned() // cloning is cheap
             };
 
-            let text = rope.chunks().join("");
+            let text = rope.as_str();
             let parse = jsonc_parser::parse_to_ast(
-                &text,
+                text,
                 &CollectOptions {
                     comments: true,
                     tokens: true,
@@ -666,8 +1101,8 @@ impl LanguageServer for Backend {
 
                 // there aren't really any other errors we can return here, other than
                 // an internal error
-                let mut error = Error::internal_error();
-                error.message = "failed to get package list from the daemon".into();
+                let mut error = RpcError::internal_error();
+                error.message = "failed to get package list from the daemon".to_string();
                 return Err(error);
             }
         };
@@ -676,7 +1111,7 @@ impl LanguageServer for Backend {
     }
 
     /// Add code lens items for running a particular task in the turbo.json
-    async fn code_lens(&self, params: CodeLensParams) -> LspResult<Option<Vec<CodeLens>>> {
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>, RpcError> {
         self.client
             .log_message(MessageType::INFO, "code lens!")
             .await;
@@ -690,9 +1125,9 @@ impl LanguageServer for Backend {
             .to_owned() // cloning is cheap
         };
 
-        let text = rope.chunks().join("");
+        let text = rope.as_str();
         let parse = jsonc_parser::parse_to_ast(
-            &text,
+            text,
             &CollectOptions {
                 comments: true,
                 tokens: true,
@@ -734,7 +1169,6 @@ impl LanguageServer for Backend {
                     arguments: Some(vec![Value::String(task.name.as_str().to_string())]),
                 }),
                 range: convert_ranges(&rope, range),
-                data: None,
             });
         }
 
@@ -743,7 +1177,7 @@ impl LanguageServer for Backend {
 
     /// Given a list of diagnistics that we previously reported, produce code
     /// actions that the user can run
-    async fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<Vec<Value>>, RpcError> {
         self.client
             .log_message(MessageType::INFO, format!("{params:#?}"))
             .await;
@@ -751,62 +1185,57 @@ impl LanguageServer for Backend {
         let mut code_actions = vec![];
 
         for diag in params.context.diagnostics {
-            match &diag.code {
-                Some(NumberOrString::String(s)) if s == "deprecated:env-var" => {
-                    code_actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: "Apply codemod".to_string(),
-                        command: Some(Command {
-                            title: "Apply codemod".to_string(),
-                            command: "turbo.codemod".to_string(),
-                            arguments: Some(vec![Value::String(
-                                "migrate-env-var-dependencies".to_string(),
-                            )]),
-                        }),
-                        diagnostics: Some(vec![diag]),
-                        kind: Some(CodeActionKind::QUICKFIX),
-                        is_preferred: Some(true),
-                        ..Default::default()
-                    }))
-                }
-                _ => {}
+            if diag.get("code").and_then(Value::as_str) != Some("deprecated:env-var") {
+                continue;
             }
+            code_actions.push(json!({
+                "title": "Apply codemod",
+                "command": {
+                    "title": "Apply codemod",
+                    "command": "turbo.codemod",
+                    "arguments": ["migrate-env-var-dependencies"],
+                },
+                "diagnostics": [diag],
+                "kind": "quickfix",
+                "isPreferred": true,
+            }));
         }
 
         Ok(Some(code_actions))
     }
 
-    async fn initialized(&self, _: InitializedParams) {
+    async fn initialized(&self) {
         self.client
             .log_message(MessageType::INFO, "initialized!")
             .await;
     }
 
-    async fn shutdown(&self) -> LspResult<()> {
+    async fn shutdown(&self) -> Result<(), RpcError> {
         Ok(())
     }
 
-    async fn did_change_workspace_folders(&self, _: DidChangeWorkspaceFoldersParams) {
+    async fn did_change_workspace_folders(&self) {
         self.packages.invalidate();
         self.client
             .log_message(MessageType::INFO, "workspace folders changed!")
             .await;
     }
 
-    async fn did_change_configuration(&self, _: DidChangeConfigurationParams) {
+    async fn did_change_configuration(&self) {
         self.packages.invalidate();
         self.client
             .log_message(MessageType::INFO, "configuration changed!")
             .await;
     }
 
-    async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
+    async fn did_change_watched_files(&self) {
         self.packages.invalidate();
         self.client
             .log_message(MessageType::INFO, "watched files have changed!")
             .await;
     }
 
-    async fn execute_command(&self, _: ExecuteCommandParams) -> LspResult<Option<Value>> {
+    async fn execute_command(&self) -> Result<Option<Value>, RpcError> {
         self.client
             .log_message(MessageType::INFO, "command executed!")
             .await;
@@ -829,7 +1258,7 @@ impl LanguageServer for Backend {
             )
             .await;
 
-        let rope = crop::Rope::from(document.text_document.text);
+        let rope = TextBuffer::from(document.text_document.text);
 
         {
             let mut map = lock_or_recover(&self.files);
@@ -864,7 +1293,7 @@ impl LanguageServer for Backend {
 
                         rope.replace(start_offset..end_offset, change.text);
                     }
-                    None => *rope = crop::Rope::from(change.text),
+                    None => *rope = TextBuffer::from(change.text),
                 }
             }
 
@@ -905,11 +1334,11 @@ impl LanguageServer for Backend {
     /// - produce all unique script names
     /// - flatmap producing all package#script combos
     /// - chain them
-    async fn completion(&self, _: CompletionParams) -> LspResult<Option<CompletionResponse>> {
+    async fn completion(&self) -> Result<Option<Vec<CompletionItem>>, RpcError> {
         let packages = self
             .package_discovery()
             .await
-            .map_err(|_e| Error::internal_error())?;
+            .map_err(|_e| RpcError::internal_error())?;
 
         let items = packages
             .completion_labels()
@@ -917,16 +1346,108 @@ impl LanguageServer for Backend {
             .map(|label| CompletionItem {
                 label,
                 kind: Some(CompletionItemKind::FIELD),
-                ..Default::default()
             })
             .collect();
 
-        Ok(Some(CompletionResponse::Array(items)))
+        Ok(Some(items))
+    }
+
+    async fn handle_message(&self, message: Value) -> bool {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return false;
+        };
+        let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(id) = id {
+            let response = match self.handle_request(method, params).await {
+                Ok(result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }),
+                Err(error) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                    },
+                }),
+            };
+            let _ = write_message(&response);
+            false
+        } else {
+            self.handle_notification(method, params).await
+        }
+    }
+
+    async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        match method {
+            "initialize" => {
+                let params: InitializeParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                self.initialize(params).await
+            }
+            "shutdown" => {
+                self.shutdown().await?;
+                Ok(Value::Null)
+            }
+            "textDocument/references" => {
+                let params: ReferenceParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                response_value(self.references(params).await?)
+            }
+            "textDocument/codeLens" => {
+                let params: CodeLensParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                response_value(self.code_lens(params).await?)
+            }
+            "textDocument/codeAction" => {
+                let params: CodeActionParams =
+                    serde_json::from_value(params).map_err(invalid_params)?;
+                response_value(self.code_action(params).await?)
+            }
+            "textDocument/completion" => response_value(self.completion().await?),
+            "workspace/executeCommand" => response_value(self.execute_command().await?),
+            _ => Err(RpcError::method_not_found(method)),
+        }
+    }
+
+    async fn handle_notification(&self, method: &str, params: Value) -> bool {
+        match method {
+            "exit" => return true,
+            "initialized" => self.initialized().await,
+            "workspace/didChangeWorkspaceFolders" => self.did_change_workspace_folders().await,
+            "workspace/didChangeConfiguration" => self.did_change_configuration().await,
+            "workspace/didChangeWatchedFiles" => self.did_change_watched_files().await,
+            "textDocument/didOpen" => {
+                if let Ok(params) = serde_json::from_value(params) {
+                    self.did_open(params).await;
+                }
+            }
+            "textDocument/didChange" => {
+                if let Ok(params) = serde_json::from_value(params) {
+                    self.did_change(params).await;
+                }
+            }
+            "textDocument/didSave" => {
+                if let Ok(params) = serde_json::from_value(params) {
+                    self.did_save(params).await;
+                }
+            }
+            "textDocument/didClose" => {
+                if let Ok(params) = serde_json::from_value(params) {
+                    self.did_close(params).await;
+                }
+            }
+            _ => {}
+        }
+        false
     }
 }
 
 impl Backend {
-    pub fn new(client: Client) -> Self {
+    fn new(client: Client) -> Self {
         let (rx, tx) = tokio::sync::watch::channel(None);
 
         Self {
@@ -982,7 +1503,7 @@ impl Backend {
     }
 
     /// Handle a file update to a rope, emitting diagnostics if necessary.
-    async fn handle_file_update(&self, uri: Url, rope: Option<crop::Rope>, version: Option<i32>) {
+    async fn handle_file_update(&self, uri: Url, rope: Option<TextBuffer>, version: Option<i32>) {
         let rope = match rope {
             Some(rope) => rope,
             None => match lock_or_recover(&self.files).get(&uri) {
@@ -992,7 +1513,7 @@ impl Backend {
             .clone(),
         };
 
-        let contents = rope.chunks().join("");
+        let contents = rope.as_str();
 
         let packages = self.package_discovery().await;
         let tasks = packages.as_ref().map(|packages| packages.task_index());
@@ -1017,7 +1538,7 @@ impl Backend {
         // before we send the diagnostics. easiest way is just to scope it
         {
             let parse =
-                jsonc_parser::parse_to_ast(&contents, &Default::default(), &Default::default());
+                jsonc_parser::parse_to_ast(contents, &Default::default(), &Default::default());
 
             let parse = match parse {
                 Ok(parse) => parse,
@@ -1111,9 +1632,7 @@ impl Backend {
                                         message: "A task cannot depend on itself.".to_string(),
                                         range: convert_ranges(&rope, string.range),
                                         severity: Some(DiagnosticSeverity::ERROR),
-                                        code: Some(NumberOrString::String(
-                                            "turbo:self-dependency".to_string(),
-                                        )),
+                                        code: Some("turbo:self-dependency".to_string()),
                                         ..Default::default()
                                     });
                                     continue;
@@ -1132,9 +1651,7 @@ impl Backend {
                                         collapse_string_range(suffix.range),
                                     ),
                                     severity: Some(DiagnosticSeverity::ERROR),
-                                    code: Some(NumberOrString::String(
-                                        "deprecated:env-var".to_string(),
-                                    )),
+                                    code: Some("deprecated:env-var".to_string()),
                                     ..Default::default()
                                 });
                                 suffix
@@ -1185,7 +1702,7 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn convert_ranges(rope: &crop::Rope, range: jsonc_parser::common::Range) -> Range {
+fn convert_ranges(rope: &TextBuffer, range: jsonc_parser::common::Range) -> Range {
     let start_line = rope.line_of_byte(range.start);
     let end_line = rope.line_of_byte(range.end);
 
@@ -1249,7 +1766,7 @@ fn report_invalid_packages_and_tasks(
     tasks: &HashMap<String, Vec<Option<String>>>,
     transit_nodes: &HashSet<String>,
     packages: &HashSet<&str>,
-    rope: &crop::Rope,
+    rope: &TextBuffer,
     diagnostics: &mut Vec<Diagnostic>,
     package_task: &StringLit,
 ) {
@@ -1268,7 +1785,7 @@ fn report_invalid_packages_and_tasks(
                 message: format!("The package `{package}` does not exist in {packages:?}"),
                 range,
                 severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String("turbo:no-such-package".to_string())),
+                code: Some("turbo:no-such-package".to_string()),
                 ..Default::default()
             });
         }
@@ -1285,9 +1802,7 @@ fn report_invalid_packages_and_tasks(
                 message: format!("The task `{task}` does not exist in the package `{package}`."),
                 range,
                 severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String(
-                    "turbo:no-such-task-in-package".to_string(),
-                )),
+                code: Some("turbo:no-such-task-in-package".to_string()),
                 ..Default::default()
             });
         }
@@ -1300,7 +1815,7 @@ fn report_invalid_packages_and_tasks(
                 message: format!("The task `{task}` does not exist."),
                 range,
                 severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String("turbo:no-such-task".to_string())),
+                code: Some("turbo:no-such-task".to_string()),
                 ..Default::default()
             });
         }
@@ -1311,7 +1826,7 @@ fn report_invalid_packages_and_tasks(
                 message: format!("The task `{task}` does not exist in the package `{package}`."),
                 range,
                 severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String("turbo:no-such-task".to_string())),
+                code: Some("turbo:no-such-task".to_string()),
                 ..Default::default()
             });
         }
@@ -1334,15 +1849,14 @@ mod tests {
 
     use jsonc_parser::{ast::StringLit, common::Range};
     use serde_json::json;
-    use tower_lsp::lsp_types::{Diagnostic, NumberOrString};
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
         package_graph::PackageName, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::{
-        GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackageCache, LspPackages,
-        PackageSource, collect_transit_node_tasks, is_turbo_extends_sentinel,
+        Diagnostic, GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackageCache, LspPackages,
+        PackageSource, Position, TextBuffer, collect_transit_node_tasks, is_turbo_extends_sentinel,
         report_invalid_packages_and_tasks, retain_unique_named,
     };
 
@@ -1458,7 +1972,7 @@ mod tests {
 
     #[test]
     fn does_not_report_missing_task_for_transit_node() {
-        let rope = crop::Rope::from(r#""topology""#);
+        let rope = TextBuffer::from(r#""topology""#);
         let mut diagnostics = Vec::new();
         let transit_nodes = HashSet::from(["topology".to_string()]);
         let tasks = HashMap::new();
@@ -1478,7 +1992,7 @@ mod tests {
 
     #[test]
     fn reports_missing_task_when_not_a_transit_node() {
-        let rope = crop::Rope::from(r#""topology""#);
+        let rope = TextBuffer::from(r#""topology""#);
         let mut diagnostics = Vec::new();
 
         report_invalid_packages_and_tasks(
@@ -1601,11 +2115,11 @@ mod tests {
         let key_start = stale_source.rfind("\"source-task\"").unwrap();
         assert_eq!(
             references[0].range.start,
-            tower_lsp::lsp_types::Position::new(0, key_start as u32)
+            Position::new(0, key_start as u32)
         );
         assert_eq!(
             references[0].range.end,
-            tower_lsp::lsp_types::Position::new(0, (key_start + "\"source-task\"".len()) as u32)
+            Position::new(0, (key_start + "\"source-task\"".len()) as u32)
         );
         assert_eq!(
             references[0].uri.to_file_path().ok(),
@@ -1901,9 +2415,6 @@ mod tests {
     }
 
     fn diagnostic_code(diagnostic: &Diagnostic) -> Option<&str> {
-        match diagnostic.code.as_ref()? {
-            NumberOrString::String(code) => Some(code.as_str()),
-            NumberOrString::Number(_) => None,
-        }
+        diagnostic.code.as_deref()
     }
 }
