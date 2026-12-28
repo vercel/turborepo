@@ -417,6 +417,46 @@ fn lockfile_diffs_mark_packages() {
         ],
     );
     assert_eq!(lines(&o), ["test/a.test.js", "test/c.test.js"]);
+    let v: serde_json::Value = serde_json::from_str(&ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "package-lock.json",
+            "--format",
+            "json",
+        ],
+    ))
+    .unwrap();
+    let packages = v["packages"].as_array().unwrap();
+    assert!(
+        packages.iter().any(|p| p["name"] == "dep-a"),
+        "lockfile packages missing from JSON: {v}"
+    );
+    assert!(
+        packages.iter().all(|p| p["source"] == "package-lock.json"
+            && p["reason"] == "lockfile changed, no base"
+            && p["importers"]
+                .as_array()
+                .is_some_and(|importers| !importers.is_empty())),
+        "lockfile packages lost scope or source: {v}"
+    );
+    let o = run(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "package-lock.json",
+            "--stats",
+        ],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("changed package link(s)"), "{err}");
+    assert!(!err.contains(", 0 changed package link(s)"), "{err}");
     // The same with --changed-from and --since (the harness's selector template).
     write(r, "changes.txt", "M\tpackage-lock.json\n");
     let o = ok(
