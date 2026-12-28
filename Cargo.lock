@@ -1576,12 +1576,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "go-parse-duration"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558b88954871f5e5b2af0e62e2e176c8bde7a6c2c4ed41b13d138d96da2e2cbd"
-
-[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1785,12 +1779,6 @@ name = "human_format"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3b1f728c459d27b12448862017b96ad4767b1ec2ec5e6434e99f1577f085b8"
-
-[[package]]
-name = "humantime"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
 
 [[package]]
 name = "hybrid-array"
@@ -5905,9 +5893,7 @@ dependencies = [
  "find-msvc-tools",
  "flate2",
  "futures",
- "go-parse-duration",
  "http",
- "humantime",
  "insta",
  "itertools 0.14.0",
  "libc",
@@ -6339,8 +6325,6 @@ name = "turborepo-lsp"
 version = "0.1.0"
 dependencies = [
  "globwalk",
- "go-parse-duration",
- "humantime",
  "itertools 0.14.0",
  "jsonc-parser",
  "pidlock",
