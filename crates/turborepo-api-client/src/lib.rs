@@ -300,8 +300,6 @@ pub struct APIClient {
     use_preflight: bool,
     timeout: Option<Duration>,
     upload_timeout: Option<Duration>,
-    // Kept on APIClient, not the shared reqwest client: different API clients
-    // (and different teams/tokens on the same client) must not block each other.
     artifact_rate_limits: Arc<Mutex<HashMap<ArtifactRateLimitKey, retry::RateLimit>>>,
 }
 
@@ -812,7 +810,6 @@ impl APIClient {
         team_id: Option<&str>,
         team_slug: Option<&str>,
     ) -> retry::RateLimit {
-        // Keep credentials out of the map, which lives for the lifetime of this client.
         let key = (
             team_id.map(str::to_owned),
             team_slug.map(str::to_owned),
@@ -1503,8 +1500,6 @@ mod test {
                 })
                 .await;
             let mut transport = APIClient::build_http_client(None)?;
-            // Exercise saved credentials' redirect policy with a generic test token
-            // so the loopback server does not need an exception to the origin allowlist.
             transport.normal = transport.no_redirect.clone();
             let client =
                 APIClient::new_with_client(transport, server.base_url(), None, None, "test", false);
@@ -1769,7 +1764,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1806,8 +1800,6 @@ mod test {
             )
             .await;
 
-        // Since PreflightResponse returns a Url,
-        // do_preflight would error if the Url is relative
         assert!(response.is_ok());
 
         let response = client
@@ -1898,7 +1890,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1943,7 +1934,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1985,7 +1975,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -2014,7 +2003,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -2331,7 +2319,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // Ensure separate timeout and upload_timeout both work
         let client = APIClient::new(
             &base_url,
             Some(Duration::from_secs(5)),
@@ -2341,11 +2328,9 @@ mod test {
         )?;
         let token = Credential::generic("test-token".to_string().into());
 
-        // Regular API calls should work (uses client with regular timeout)
         let user = client.get_user(&token).await?;
         assert_eq!(user.user.id, turborepo_vercel_api_mock::EXPECTED_USER_ID);
 
-        // Cache upload should work (uses cache_client with upload timeout)
         let body = b"upload timeout test";
         let artifact_body = tokio_stream::once(Ok(Bytes::copy_from_slice(body)));
         client
@@ -2375,7 +2360,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // No timeout specified — should still work
         let client = APIClient::new(&base_url, None, None, "2.0.0", false)?;
         let token = Credential::generic("test-token".to_string().into());
 

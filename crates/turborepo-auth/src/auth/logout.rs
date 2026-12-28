@@ -34,7 +34,6 @@ impl<T: TokenClient> LogoutOptions<T> {
         saved_vercel: bool,
         revoker: &impl TokenClient,
     ) -> Result<(), Error> {
-        // Read the existing content from the global configuration path
         if path.read_to_string().is_err() {
             return Ok(());
         }
@@ -51,7 +50,6 @@ impl<T: TokenClient> LogoutOptions<T> {
                     };
                     token.invalidate(revoker).await?
                 }
-                // If token doesn't exist, don't do anything.
                 Err(Error::TokenNotFound | Error::InvalidTokenFileFormat { .. }) => {}
                 Err(err) => return Err(err),
             }
@@ -59,11 +57,6 @@ impl<T: TokenClient> LogoutOptions<T> {
 
         match AuthTokens::clear_from_config_file(path) {
             Ok(()) => {
-                // Non-object JSON (such as `null` or `[]`) and empty files pass
-                // through `unset_path` unchanged, leaving `turborepo/auth.json`
-                // classified as invalid instead of an explicit `{}` logout
-                // marker. Normalize auth files so subsequent reads do not fall
-                // back to a preserved legacy credential.
                 if saved_vercel
                     && !matches!(
                         crate::read_auth_file_state(path)?,

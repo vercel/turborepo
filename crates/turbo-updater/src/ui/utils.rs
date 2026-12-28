@@ -62,16 +62,12 @@ pub(crate) fn render_message(
     full_message_width: usize,
 ) {
     match layout {
-        // Left aligned text with no border.
-        // Used when term width is unknown.
         Layout::Unknown => {
             for line in lines.iter() {
                 turborepo_stdio::stdoutln!("{line}");
             }
         }
 
-        // Left aligned text with top and bottom border.
-        // Used when text cannot be centered without wrapping
         Layout::Small => {
             x_border(width, BorderAlignment::Divider);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
@@ -84,9 +80,6 @@ pub(crate) fn render_message(
             x_border(width, BorderAlignment::Divider);
         }
 
-        // Centered text with top and bottom border.
-        // Used when text can be centered without wrapping, but
-        // there isn't enough room to include the box with padding.
         Layout::Medium => {
             x_border(width, BorderAlignment::Divider);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
@@ -94,7 +87,6 @@ pub(crate) fn render_message(
                     turborepo_stdio::stdoutln!("{}", SPACE.repeat(width));
                 } else {
                     let line_padding = (width - line_display_width) / 2;
-                    // for lines of odd length, tack the reminder to the end
                     let line_padding_remainder = width - (line_padding * 2) - line_display_width;
                     turborepo_stdio::stdoutln!(
                         "{}{}{}",
@@ -107,7 +99,6 @@ pub(crate) fn render_message(
             x_border(width, BorderAlignment::Divider);
         }
 
-        // Centered text with border on all sides
         Layout::Large => {
             x_border(full_message_width, BorderAlignment::Top);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
@@ -120,7 +111,6 @@ pub(crate) fn render_message(
                     );
                 } else {
                     let line_padding = (full_message_width - line_display_width) / 2;
-                    // for lines of odd length, tack the reminder to the end
                     let line_padding_remainder =
                         full_message_width - (line_padding * 2) - line_display_width;
                     turborepo_stdio::stdoutln!(

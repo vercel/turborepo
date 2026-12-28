@@ -60,7 +60,6 @@ impl EventBuilder for RepoEventBuilder {
     }
 }
 
-// events
 impl RepoEventBuilder {
     pub fn new(repo_identifier: &str, telemetry: Telemetry) -> Self {
         if telemetry.is_disabled() {

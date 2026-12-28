@@ -284,8 +284,6 @@ impl FromStr for LogOrder {
 
 impl LogOrder {
     pub fn compatible_with_tui(&self) -> bool {
-        // If the user requested a specific order to the logs, then this isn't
-        // compatible with the TUI and means we cannot use it.
         matches!(self, Self::Auto)
     }
 }
@@ -391,7 +389,6 @@ pub enum ResolvedLogPrefix {
 impl From<LogPrefix> for ResolvedLogPrefix {
     fn from(value: LogPrefix) -> Self {
         match value {
-            // We default to task-prefixed logs
             LogPrefix::Auto | LogPrefix::Task => ResolvedLogPrefix::Task,
             LogPrefix::None => ResolvedLogPrefix::None,
         }
@@ -936,7 +933,6 @@ mod tests {
                 assert!(paths.insert(unix.as_str().to_lowercase()), "{name}#{task}");
             }
         }
-        // Delimiter-like names must not alias a different identity tuple.
         assert_ne!(
             sharable_workspace_relative_log_file("bc", Some("a")),
             sharable_workspace_relative_log_file("c", Some("ab")),
@@ -1002,7 +998,6 @@ mod tests {
 
         let result = task_def.hashable_outputs("build", None);
 
-        // Log file should be included and outputs should be sorted
         assert!(
             result
                 .inclusions
@@ -1024,7 +1019,6 @@ mod tests {
 
         let result = task_def.hashable_outputs("build", None);
 
-        // Should be sorted
         assert_eq!(
             result.inclusions,
             vec![
@@ -1343,67 +1337,32 @@ pub struct TaskDefinition {
     pub outputs: TaskOutputs,
     pub cache: bool,
 
-    // This field is custom-marshalled from `env` and `depends_on`
     pub env: Vec<String>,
 
     pub pass_through_env: Option<Vec<String>>,
 
-    // TopologicalDependencies are tasks from package dependencies.
-    // E.g. "build" is a topological dependency in:
-    // dependsOn: ['^build'].
-    // This field is custom-marshalled from rawTask.DependsOn
     pub topological_dependencies: Vec<Spanned<TaskName<'static>>>,
 
-    // TaskDependencies are anything that is not a topological dependency
-    // E.g. both something and //whatever are TaskDependencies in:
-    // dependsOn: ['something', '//whatever']
-    // This field is custom-marshalled from rawTask.DependsOn
     pub task_dependencies: Vec<Spanned<TaskName<'static>>>,
 
-    // Inputs indicate the list of files this Task depends on. If any of those files change
-    // we can conclude that any cached outputs or logs for this Task should be invalidated.
     pub inputs: TaskInputs,
 
-    // OutputMode determines how we should log the output.
     pub output_logs: OutputLogsMode,
 
-    // Persistent indicates whether the Task is expected to exit or not
-    // Tasks marked Persistent do not exit (e.g. watch mode or dev servers)
     pub persistent: bool,
 
-    // Indicates whether a persistent task can be interrupted in the middle of execution
-    // by watch mode
     pub interruptible: bool,
 
-    // Interactive marks that a task can have its stdin written to.
-    // Tasks that take stdin input cannot be cached as their outputs may depend on the
-    // input.
     pub interactive: bool,
 
-    // Override for global env mode setting
     pub env_mode: Option<EnvMode>,
 
-    // Tasks that will get added to the graph if this one is
-    // It contains no guarantees regarding ordering, just that this will also get run.
-    // It will also not affect the task's hash aside from the definition getting folded into the
-    // hash.
     pub with: Option<Vec<Spanned<TaskName<'static>>>>,
 
-    // Experimental CI configuration. Not interpreted by turborepo; carried
-    // through resolution so tooling can read it (e.g. via `turbo query`).
     pub experimental_ci: Option<ExperimentalCIConfig>,
 
-    // The task's resolved `command` override, when one applies to this
-    // package. `None` means the toolchain resolves the command as usual;
-    // per-toolchain map defaults have already been fanned out to their
-    // packages by the engine builder.
     pub command: Option<TaskCommandOverride>,
 
-    // Arguments the run adds to the command the toolchain resolves, after the
-    // command's own arguments and before the pass-through arguments: what
-    // narrows `cargo test --workspace` to the crates whose tests a change can
-    // affect. Never from turbo.json, and never with an argv `command`. Part
-    // of the task's hash.
     pub added_args: Vec<String>,
 
     /// Dry-run information for Cargo shards. Missing packages require all
@@ -1637,9 +1596,6 @@ pub fn sharable_workspace_relative_log_file(
     match namespace {
         None => log_dir.join_component(&task_log_filename(task_name)),
         Some(namespace) => {
-            // Length framing makes the original identity tuple unambiguous.
-            // Readable labels are sanitized and bounded; the short digest
-            // disambiguates sanitization, truncation, and case-folding aliases.
             let hash = Sha256::new()
                 .chain_update(b"turborepo-task-log-v1\0")
                 .chain_update((namespace.len() as u64).to_le_bytes())
@@ -1689,15 +1645,6 @@ impl TaskDefinition {
         hashable
     }
 }
-
-// ============================================================================
-// Extension Traits for TaskDefinition and TaskOutputs
-// ============================================================================
-//
-// These extension traits provide additional functionality for TaskDefinition
-// and TaskOutputs that requires dependencies not available in the core type
-// definitions. They are defined here in turborepo-types so they can be used
-// across multiple crates.
 
 /// Extension trait for TaskDefinition providing path and output methods.
 pub trait TaskDefinitionExt {
@@ -1778,16 +1725,6 @@ impl TaskOutputsExt for TaskOutputs {
             .collect()
     }
 }
-
-// ============================================================================
-// Cross-Crate Abstraction Traits
-// ============================================================================
-//
-// These traits define interfaces that allow higher-level crates (like
-// turborepo-run-summary) to depend on abstractions rather than concrete
-// implementations from lower-level crates (like turborepo-task-graph,
-// turborepo-task-hash). This enables proper dependency direction where
-// infrastructure crates don't need to depend on reporting/presentation crates.
 
 /// Trait for accessing engine information (task definitions, dependencies).
 ///
@@ -1948,7 +1885,6 @@ impl TaskDefinitionHashInfo for TaskDefinition {
     }
 
     fn hashable_outputs(&self, task_id: &TaskId, namespace: Option<&str>) -> TaskOutputs {
-        // Delegate to the canonical implementation in TaskDefinition
         TaskDefinition::hashable_outputs(self, task_id.task(), namespace)
     }
 }

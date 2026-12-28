@@ -83,13 +83,14 @@ fn globals(root: Option<&ConfigFile>) -> TurboGlobals {
 }
 
 fn future_flags(root: Option<&ConfigFile>) -> TurboFutureFlags {
-    let f = root.and_then(|r| r.value.get("futureFlags"));
-    let on = |k: &str| f.and_then(|f| f.get(k)) == Some(&Value::Bool(true));
-    TurboFutureFlags {
-        cargo: on("experimentalCargoWorkspaces"),
-        python: on("experimentalPythonWorkspaces"),
-        go: on("experimentalGoWorkspaces"),
-    }
+    let Some(flags) = root.and_then(|r| r.value.get("futureFlags")) else {
+        return TurboFutureFlags::default();
+    };
+    TurboFutureFlags::from_toolchains(
+        turborepo_ecosystems::registry_from_flags(flags)
+            .enabled_ids()
+            .map(|id| id.as_str().to_owned()),
+    )
 }
 
 fn tasks_of(v: &Value) -> Option<&serde_json::Map<String, Value>> {

@@ -118,10 +118,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     head: Option<String>,
     affected_packages: &HashMap<PackageName, PackageInclusionReason>,
 ) -> Result<Vec<AffectedTask>, Error> {
-    // Check if this is an "all packages changed" scenario. With
-    // `globalConfiguration`, `global.inputs` are prepended to each task's
-    // inputs, so a global input change is not a global change: each task's own
-    // inputs decide, and a task's negation glob can exclude the file.
     let global_deps_are_task_inputs = run
         .workspace()
         .root_turbo_json()
@@ -140,7 +136,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     });
 
     if let Some(all_reason) = all_packages_reason {
-        // Every task in the engine is affected
         let description = match &all_reason {
             AllPackageChangeReason::GlobalDepsChanged { file } => {
                 return Ok(run
@@ -194,14 +189,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
 
-    // The change mapper returns the global-input reason before it compares
-    // resolution files, so a range that changes both hides every package whose
-    // resolved dependencies moved. Discarding the reason cannot recover that
-    // comparison, so select every task rather than drop a task whose hash
-    // changed.
     if global_deps_reason_skipped
         && resolution_file_changed(run.workspace().pkg_dep_graph(), &changed_files)
     {
@@ -217,9 +206,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // A resolution fallback input is a global hash input: without a readable
-    // lockfile the root manifest stands in for external resolution, so its
-    // change moves every task hash even though no lockfile path changed.
     if let Some(fallback) = run
         .workspace()
         .pkg_dep_graph()
@@ -238,9 +224,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // Phase 1: Direct task affectedness — check each task's inputs against
-    // changed files. The run side owns the engine-specific matching and returns
-    // only task identities and matching file paths.
     let matched = match run.match_tasks_against_changed_files(&changed_files) {
         Ok(matched) => matched,
         Err(error) => {
@@ -290,10 +273,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         }
     }
 
-    // Discarding the global-input reason also discarded the root dependency
-    // projection the mapper never reached, so a package that inherits the root's
-    // dependencies is selected here instead of dropping a task whose hash
-    // changed.
     let inheriting_root_dependencies: HashSet<String> =
         if global_deps_reason_skipped && touches_root_internal_dependency(run, &changed_files) {
             run.workspace()
@@ -363,8 +342,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         }
     }
 
-    // Phase 2: Propagate through the task dependency graph via BFS.
-    // If task B depends on task A and A is affected, B is also affected.
     let mut visited: HashSet<QueryTaskId> = affected.keys().cloned().collect();
     let mut queue: VecDeque<QueryTaskId> = affected.keys().cloned().collect();
 
@@ -431,8 +408,6 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
-        // A lockfile that parses keeps external resolution exact, so the root
-        // manifest is not a global-hash fallback.
         std::fs::write(
             repo_root.join_component("package-lock.json"),
             r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
@@ -657,8 +632,6 @@ mod tests {
         }
     }
 
-    // These packages intentionally have no manifest dependency edges. Only the
-    // explicit task edges connect app-a to lib-a and the unchanged lib-b.
     async fn affected_packages_query_run(
         root: &AbsoluteSystemPath,
         affected_using_task_inputs: bool,
@@ -903,8 +876,6 @@ mod tests {
                 .len(),
             2
         );
-        // The injected engine entry is visible, but does not invent a native
-        // module-only build command or a test task for this aggregate scope.
         assert_eq!(
             workspace["tasks"]["items"],
             serde_json::json!([{
@@ -1857,9 +1828,6 @@ mod tests {
                 file: AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
             }),
         )]);
-        // The mapper reports the global-input reason before it compares the
-        // lockfile, so a range that changes both cannot name the packages whose
-        // resolved dependencies moved.
         mock.changed_files = HashSet::from([
             AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
             AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
@@ -1929,8 +1897,6 @@ mod tests {
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine,
             workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
-            // The mapper returns this reason before it projects root dependency
-            // affectedness for `packages/tools/index.js`.
             affected_packages: HashMap::from([(
                 PackageName::from("tools"),
                 PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
@@ -2208,8 +2174,6 @@ mod tests {
         );
     }
 
-    // Exercise the query projection with full Cargo task observations, but no
-    // cargo metadata process, CLI invocation, or on-disk Cargo workspace.
     struct QueryCargoContributor {
         root: turbopath::AbsoluteSystemPathBuf,
     }
@@ -2446,9 +2410,6 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let run =
             affected_packages_query_run(root, true, false, &["packages/lib-a/src/index.ts"]).await;
-        // Dependency counts follow the shared manifest relationship policy and
-        // exclude the structural root sentinel, so app-a has no direct
-        // dependencies on either lib.
         let data = query_data(
             run,
             r#"{
@@ -2525,8 +2486,6 @@ mod tests {
             let mut run = affected_packages_query_run(root, true, false, &[]).await;
             Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([
                 (PackageName::from("lib-a"), reason),
-                // Legacy package propagation must not replace the task graph's
-                // explanation for app-a with an unrelated package dependency.
                 (
                     PackageName::from("app-a"),
                     PackageInclusionReason::DependencyChanged {
@@ -2597,8 +2556,6 @@ mod tests {
             ),
         ] {
             let mut run = affected_packages_query_run(root, true, false, &[]).await;
-            // Only the taskless package appears in the legacy map. Its global
-            // reason applies to raw task owners, but it must not join the result.
             Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([(
                 PackageName::from("no-tasks"),
                 PackageInclusionReason::All(reason),
@@ -2710,9 +2667,7 @@ mod tests {
         let b_build = TaskId::new("lib-b", "build");
 
         let engine = make_engine(&[
-            // lib-a: default inputs (matches files in packages/lib-a/**)
             (a_build.clone(), TaskDefinition::default()),
-            // lib-b: has a $TURBO_ROOT$ input that resolved to ../../config.txt
             (
                 b_build.clone(),
                 TaskDefinition {
@@ -2726,8 +2681,6 @@ mod tests {
             ),
         ]);
 
-        // Only lib-a is in the affected packages set (a source file changed).
-        // lib-b is NOT affected at the package level.
         let mut affected_packages = HashMap::new();
         affected_packages.insert(
             PackageName::from("lib-a"),
@@ -2736,7 +2689,6 @@ mod tests {
             },
         );
 
-        // Changed files: a root-level config file AND a file in lib-a.
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["config.txt", "packages/lib-a/src/index.ts"]
                 .iter()
@@ -2854,8 +2806,6 @@ mod tests {
             ),
         ]);
 
-        // lib-b's only changed file is outside lib-b#typecheck's inputs, so only
-        // the lockfile invalidation can select the task.
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["packages/lib-b/README.md", "pnpm-lock.yaml"]
                 .iter()
@@ -2967,8 +2917,6 @@ mod tests {
         }
     }
 
-    // Query projection coverage uses the same graph and engine seams as the
-    // affected-task tests, but supplies native Python facts without running uv.
     struct QueryPythonContributor {
         root: turbopath::AbsoluteSystemPathBuf,
     }
