@@ -1208,8 +1208,8 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     // changed for the nodes that read its values too
     // (crate::configdiff::config_imports).
     {
-        let all_importers: Vec<PackageId> = (0..g.package_count())
-            .map(PackageId)
+        let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
+            .map(turborepo_trace_graph::PackageId)
             .filter(|&p| {
                 matches!(
                     g.package_info(p).version,
