@@ -53,6 +53,7 @@ pub(super) fn narrow(
         cache_dir: &cx.cache_dir,
     };
     let mut workspace_has_tests = HashMap::new();
+    let mut refreshed = false;
     selected.retain(|id, _| {
         let Some(def) = run.task_definition(id) else {
             return true;
@@ -107,6 +108,7 @@ pub(super) fn narrow(
         *workspace_has_tests
             .entry(id.package.clone())
             .or_insert_with(|| {
+                refreshed = true;
                 let Ok(Some(selection)) = affected_cargo_packages(
                     &repo,
                     members,
@@ -123,4 +125,13 @@ pub(super) fn narrow(
                     .any(|name| contract.includes_tests(name))
             })
     });
+    // The selector refreshes the persistent graph and its per-machine caches;
+    // apply the same retention as Session::select_if after the selection.
+    if refreshed && (cx.cache_max_age.is_some() || cx.cache_max_size.is_some()) {
+        turborepo_trace::evict_graph(
+            workspace.repo_root().as_std_path(),
+            cx.cache_max_age,
+            cx.cache_max_size,
+        );
+    }
 }

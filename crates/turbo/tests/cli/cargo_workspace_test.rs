@@ -2192,6 +2192,100 @@ fn workspace_tests_follow_source_consumers_across_mixed_edits() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn query_test_selection_applies_trace_cache_retention() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let app = dir.join("crates/app/src/main.rs");
+    let lib = dir.join("crates/lib-a/src/lib.rs");
+    fs::write(&lib, "// header\npub fn value() -> u32 { 1 }\n").unwrap();
+    fs::write(&app, "fn main() {}\n").unwrap();
+    commit_changes(dir);
+    fs::write(&app, "fn main() { panic!() }\n").unwrap();
+
+    let xdg_cache = dir.join(".test-home").join("cache");
+    let xdg_cache_str = xdg_cache.to_str().unwrap();
+    let query = |extra_env: &[(&str, &str)]| -> Vec<String> {
+        let mut env = vec![("XDG_CACHE_HOME", xdg_cache_str)];
+        env.extend_from_slice(extra_env);
+        let output = inferred_test_run_with_env(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+            &env,
+        );
+        assert_command_success(&output, "query affected tasks");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut names: Vec<String> = json["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let cache = if cfg!(target_os = "macos") {
+        dir.join(".test-home/Library/Caches/turbo/trace")
+    } else {
+        xdg_cache.join("turbo/trace")
+    };
+    let first = query(&[]);
+    assert!(
+        first.iter().any(|name| name.starts_with("acme#test")),
+        "{first:?}"
+    );
+    let mut files = Vec::new();
+    walk_files(&cache, &mut files);
+    assert!(
+        files.iter().any(|name| name != "graph-dir"),
+        "query wrote no trace caches in {}: {files:?}",
+        cache.display()
+    );
+
+    let second = query(&[("TURBO_CACHE_MAX_SIZE", "1B")]);
+    assert_eq!(second, first);
+    let mut remaining = Vec::new();
+    walk_files(&cache, &mut remaining);
+    let remaining: Vec<String> = remaining
+        .into_iter()
+        .filter(|name| name != "graph-dir")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "query left trace cache files past cacheMaxSize: {remaining:?}"
+    );
+    assert!(dir.join(".turbo/trace/graph.json").is_file());
+}
+
+#[cfg(unix)]
+fn walk_files(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            walk_files(&entry.path(), out);
+        } else {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+}
+
 #[test]
 fn workspace_test_inputs_follow_harnesses() {
     let temp = cargo_tempdir();
@@ -3324,13 +3418,19 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 /// The fixture is outside the checkout, so rustup cannot see the repo's
 /// nightly override. Use the same toolchain that built the tests.
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
+    inferred_test_run_with_env(dir, args, &[])
+}
+
+fn inferred_test_run_with_env(
+    dir: &Path,
+    args: &[&str],
+    environment: &[(&str, &str)],
+) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    run_turbo_with_env(
-        &dir,
-        args,
-        &[("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)],
-    )
+    let mut all = vec![("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)];
+    all.extend_from_slice(environment);
+    run_turbo_with_env(&dir, args, &all)
 }
 
 fn workspace_test_task(dir: &Path) -> serde_json::Value {

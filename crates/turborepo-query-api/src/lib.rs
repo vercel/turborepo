@@ -86,6 +86,10 @@ pub struct TestTraceContext<'a> {
     pub config: &'a turbopath::AbsoluteSystemPath,
     pub cache_dir: turbopath::AbsoluteSystemPathBuf,
     pub probe_env: turborepo_repository::toolchain::ProbeEnv,
+    /// `cacheMaxAge` for evicting the trace graph's caches after selection.
+    pub cache_max_age: Option<std::time::Duration>,
+    /// `cacheMaxSize` for evicting the trace graph's caches after selection.
+    pub cache_max_size: Option<u64>,
 }
 
 /// The interface that the query layer requires from a run context.

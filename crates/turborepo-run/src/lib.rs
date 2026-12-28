@@ -1023,6 +1023,8 @@ impl turborepo_query_api::QueryRun for TaskPlan {
                 self.opts.cache_opts.cache_dir.clone(),
             ),
             probe_env,
+            cache_max_age: self.opts.cache_opts.cache_max_age,
+            cache_max_size: self.opts.cache_opts.cache_max_size,
         })
     }
 
