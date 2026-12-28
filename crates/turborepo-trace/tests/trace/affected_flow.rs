@@ -1,8 +1,3 @@
-//! `affected` on files whose reads the value-flow engine resolves
-//! (`crates/turborepo-trace-lang-js/src/flow`): the target edit selects the
-//! test, an unrelated edit selects nothing, and what stays unknown keeps the
-//! test on the floor.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -15,7 +10,6 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// The jest tests affected by `changed`, sorted.
 fn affected(root: &Path, changed: &[&str]) -> Vec<String> {
     affected_env(root, changed, &[])
 }
@@ -55,8 +49,6 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
-/// A helper function builds the fixture path from a parameter; every call is in
-/// the file (through a `describe.each` table).
 #[test]
 fn fixture_helper_called_with_a_table() {
     let d = repo();
@@ -83,8 +75,6 @@ fn fixture_helper_called_with_a_table() {
     );
 }
 
-/// A local helper reads a directory given as a parameter and every file in it;
-/// it is only called with directories next to the file.
 #[test]
 fn local_reader_of_known_directories() {
     let d = repo();
@@ -112,7 +102,6 @@ fn local_reader_of_known_directories() {
         affected(r, &["defs/queries/a.gql"]),
         ["src/collect.test.js"]
     );
-    // A new file in a listed directory changes what the helper reads.
     write(r, "defs/fragments/new.gql", "fragment N on T { n }\n");
     assert_eq!(
         affected(r, &["defs/fragments/new.gql"]),
@@ -120,7 +109,6 @@ fn local_reader_of_known_directories() {
     );
 }
 
-/// Even a guarded path can point into the repository.
 #[test]
 fn an_unassigned_environment_path_stays_open() {
     let d = repo();
@@ -142,7 +130,6 @@ fn an_unassigned_environment_path_stays_open() {
     assert_eq!(affected(r, &["src/client.js"]), ["src/client.test.js"]);
 }
 
-/// Scratch files in the temporary directory are not dependencies.
 #[test]
 fn temporary_files_are_no_dependencies() {
     let d = repo();
@@ -159,10 +146,6 @@ fn temporary_files_are_no_dependencies() {
     assert_eq!(affected(r, &["unrelated.txt"]), Vec::<String>::new());
 }
 
-/// A value the engine cannot evaluate keeps its record: a path from parsed
-/// data, and a parameter of an exported function nobody in the file calls. The
-/// reads are then bounded by names (tests/affected_names.rs); without that
-/// layer they select their tests on every change.
 #[test]
 fn unknown_values_stay_open() {
     let d = repo();

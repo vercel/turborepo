@@ -1,14 +1,3 @@
-//! What `next/jest` reads besides the jest config
-//! (`crates/turborepo-trace-frameworks/src/jest.rs`,
-//! `crates/turborepo-trace/src/nextconfigdiff.rs`).
-//!
-//! `nextJest({ dir })(custom)` loads the Next.js config of `dir` (its
-//! `transpilePackages`, `modularizeImports`, `compiler` and
-//! `experimental.swcPlugins` become options of the SWC transform) and the env
-//! files of test mode. Neither is imported by a test. What the config loads
-//! while it runs is an input of the tests like the config itself; a module that
-//! only route functions use, and whose load only defines things, is not.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -58,7 +47,6 @@ fn repo() -> tempfile::TempDir {
         "apps/site/lib/a.test.ts",
         "import { a } from './a';\n\ntest('a', () => {\n  expect(a).toBe(1);\n});\n",
     );
-    // A plain jest project next to it.
     write(
         r,
         "apps/plain/package.json",
@@ -110,7 +98,6 @@ fn the_next_config_and_the_test_env_files_are_inputs_of_the_tests() {
     let r = d.path();
     assert_eq!(selected(r, "apps/site/next.config.mjs"), SITE_TEST);
     assert_eq!(selected(r, "apps/site/.env.test"), SITE_TEST);
-    // An env file that appears.
     write(r, "apps/site/.env", "FLAG=1\n");
     assert_eq!(selected(r, "apps/site/.env"), SITE_TEST);
 }
@@ -119,9 +106,6 @@ fn the_next_config_and_the_test_env_files_are_inputs_of_the_tests() {
 fn without_a_base_revision_a_module_the_next_config_loads_counts() {
     let d = repo();
     let r = d.path();
-    // `--changed` names a path and nothing else: whether the module did more than
-    // define route rules before the edit cannot be shown, so the config's
-    // process loaded a module that changed.
     assert_eq!(selected(r, "apps/site/config/redirects.mjs"), SITE_TEST);
 }
 
@@ -140,7 +124,6 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
-/// The jest tests affected by the working tree against `HEAD`.
 fn since(root: &Path, env: &[(&str, &str)]) -> Vec<String> {
     let args = [
         "affected",
@@ -169,8 +152,6 @@ fn since(root: &Path, env: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
-/// An app's config: values `next/jest` reads, code that runs at load, route
-/// rules inside `rewrites()`, and a plugin around it.
 fn app_config(rewrites: &str, transpile: &str) -> String {
     format!(
         "import fs from 'node:fs';\nimport {{ withPlugin }} from 'next-plugin';\n\nif \
@@ -187,7 +168,6 @@ const RULE_B: &str = "        {\n          source: '/:team/:project/c/:id',\n   
 const CONFIG_TEST: &str = "apps/site/test/next-config.test.ts";
 const A_TEST: &str = "apps/site/lib/a.test.ts";
 
-/// [`repo`] with [`app_config`] and a test of the config itself, committed.
 fn app() -> tempfile::TempDir {
     let d = repo();
     let r = d.path();
@@ -213,9 +193,6 @@ fn app() -> tempfile::TempDir {
 fn a_route_rule_of_the_next_config_is_not_an_input_of_the_tests() {
     let d = app();
     let r = d.path();
-    // One rule of `rewrites()` goes away. `next/jest` loads the config and never
-    // calls `rewrites()`: the jest config it returns is the same. The test that
-    // imports the config calls it.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -226,14 +203,12 @@ fn a_route_rule_of_the_next_config_is_not_an_input_of_the_tests() {
         since(r, &[("TURBO_TRACE_DEBUG_CONFIG_FIELDS", "0")]),
         [A_TEST, CONFIG_TEST]
     );
-    // A value `next/jest` hands to the transform.
     write(
         r,
         "apps/site/next.config.mjs",
         &app_config(&format!("{RULE_A}{RULE_B}"), "'@scope/ui', '@scope/icons'"),
     );
     assert_eq!(since(r, &[]), [A_TEST, CONFIG_TEST]);
-    // Code that runs when the config loads.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -241,7 +216,6 @@ fn a_route_rule_of_the_next_config_is_not_an_input_of_the_tests() {
             .replace("console.warn(", "throw new Error("),
     );
     assert_eq!(since(r, &[]), [A_TEST, CONFIG_TEST]);
-    // A rule that does not parse breaks the load.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -258,17 +232,10 @@ fn a_jest_project_without_next_jest_does_not_read_them() {
     let d = repo();
     let r = d.path();
     assert!(selected(r, "apps/plain/next.config.mjs").is_empty());
-    // Not loaded in test mode.
     write(r, "apps/site/.env.local", "SECRET=1\n");
     assert!(selected(r, "apps/site/.env.local").is_empty());
 }
 
-/// A config that loads modules in every way the table of `nextconfigdiff` tells
-/// apart: `packages.mjs` computes a field the transform reads (through
-/// `shared.mjs`), `routes.mjs` is used only inside `redirects()` and only
-/// defines a function, `flagged.mjs` is used only inside `rewrites()` but sets
-/// a variable when it loads, `lazy.mjs` is loaded inside `rewrites()`,
-/// `data.json` is read when the config loads.
 const LOADING_CONFIG: &str = r#"import fs from 'node:fs';
 import { withPlugin } from 'next-plugin';
 import { packages } from './config/packages.mjs';
@@ -374,7 +341,6 @@ fn what_the_next_config_loads_is_an_input_of_the_tests() {
     let d = loading_app();
     let r = d.path();
     let off = [("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "0")];
-    // A module whose value becomes a field the transform reads.
     write(
         r,
         "apps/site/config/packages.mjs",
@@ -390,10 +356,8 @@ fn what_the_next_config_loads_is_an_input_of_the_tests() {
         ),
         "{err}"
     );
-    // The reading before: what the config imports was not followed.
     assert!(since(r, &off).is_empty());
     reset(r);
-    // A module that module loads in turn.
     write(
         r,
         "apps/site/config/shared.mjs",
@@ -402,11 +366,9 @@ fn what_the_next_config_loads_is_an_input_of_the_tests() {
     assert_eq!(since(r, &[]), SITE_TEST);
     assert!(since(r, &off).is_empty());
     reset(r);
-    // A file the config reads when it loads.
     write(r, "apps/site/config/data.json", "{ \"name\": \"other\" }\n");
     assert_eq!(since(r, &[]), SITE_TEST);
     reset(r);
-    // A change that is only in types and comments is no change of a loaded module.
     write(
         r,
         "apps/site/config/shared.mjs",
@@ -420,8 +382,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     let d = loading_app();
     let r = d.path();
     let all = [("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "all")];
-    // One more redirect: `next/jest` never calls `redirects()`, and loading the
-    // module (and the one it loads) only defines values.
     write(
         r,
         ROUTES,
@@ -440,12 +400,9 @@ fn a_module_only_route_functions_use_is_not_an_input() {
         ),
         "{err}"
     );
-    // Without the narrowing, and under --strict (a wrapper might call the
-    // function).
     assert_eq!(since(r, &all), SITE_TEST);
     assert!(stats(r, &["--strict"]).contains(A_TEST));
     reset(r);
-    // The module it loads in turn, the same way.
     write(
         r,
         "apps/site/config/paths.mjs",
@@ -454,7 +411,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     assert!(since(r, &[]).is_empty());
     assert_eq!(since(r, &all), SITE_TEST);
     reset(r);
-    // A load inside a route function never runs.
     write(
         r,
         "apps/site/config/lazy.mjs",
@@ -463,7 +419,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     assert!(since(r, &[]).is_empty());
     assert_eq!(since(r, &all), SITE_TEST);
     reset(r);
-    // The edit makes loading the module do something: the tests' process sees it.
     write(
         r,
         ROUTES,
@@ -471,7 +426,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
          routes() {\n  return [{ source: paths.old, destination: '/b', permanent: false }];\n}\n",
     );
     assert_eq!(since(r, &[]), SITE_TEST);
-    // And the other way round: the edit removes what loading it did.
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "-m", "routes sets a variable"]);
     write(
@@ -482,7 +436,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     );
     assert_eq!(since(r, &[]), SITE_TEST);
     reset(r);
-    // A module only a route function uses, whose load sets a variable: it counts.
     write(
         r,
         "apps/site/config/flagged.mjs",
@@ -491,8 +444,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     );
     assert_eq!(since(r, &[]), SITE_TEST);
     reset(r);
-    // A module that starts to load a package: what loading a package does is not
-    // known.
     write(
         r,
         "apps/site/config/paths.mjs",
@@ -500,7 +451,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     );
     assert_eq!(since(r, &[]), SITE_TEST);
     reset(r);
-    // The config starts to use the module outside the route function.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -518,9 +468,6 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     assert_eq!(since(r, &[]), SITE_TEST);
 }
 
-/// A computed call of a route function, a static getter read while a route-only
-/// helper loads, a renamed export, and a require destructuring default are
-/// load-time changes of the jest tests.
 #[test]
 fn load_time_calls_and_links_select_the_jest_tests() {
     let d = loading_app();
@@ -585,9 +532,6 @@ fn load_time_calls_and_links_select_the_jest_tests() {
     assert_eq!(since(r, &[]), SITE_TEST);
 }
 
-/// A helper of an application's config: it takes its own
-/// location when it loads, and a function that only `rewrites()` calls reads a
-/// file and lists the application's directories with a class of a package.
 const SITEMAP: &str = r#"import fs from 'node:fs';
 import { SiteMap } from '@acme/sitemap/config';
 
@@ -633,9 +577,6 @@ fn a_helper_that_reads_the_application_inside_a_function() {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "-m", "base"]);
     let all = [("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "all")];
-    // What the function reads and lists is not read when the config loads: the
-    // helper's top level calls nothing of the repository, so `delegated` runs
-    // only in `rewrites()`.
     write(
         r,
         "apps/site/app/blog/page.js",
@@ -643,15 +584,10 @@ fn a_helper_that_reads_the_application_inside_a_function() {
     );
     write(r, "apps/site/sitemap.jsonc", "{ \"paths\": [\"blog\"] }\n");
     assert!(since(r, &[]).is_empty(), "{}", stats(r, &[]));
-    // Nor does the config's location name what the helper's function lists (a read
-    // with a computed path, bounded by names): no such read runs when the
-    // config loads.
     assert!(since_default(r).is_empty(), "{}", stats(r, &[]));
-    // Counting every load, the helper is affected through what its function reads.
     assert_eq!(since(r, &all), SITE_TEST);
     reset(r);
     std::fs::remove_dir_all(r.join("apps/site/app/blog")).unwrap();
-    // An edit inside the function.
     write(
         r,
         "apps/site/sitemap.mjs",
@@ -666,7 +602,6 @@ fn a_helper_that_reads_the_application_inside_a_function() {
          an input change for 1 jest test(s)"
     ));
     assert_eq!(since(r, &all), SITE_TEST);
-    // An edit of what runs when the helper loads.
     write(
         r,
         "apps/site/sitemap.mjs",
@@ -676,8 +611,6 @@ fn a_helper_that_reads_the_application_inside_a_function() {
         ),
     );
     assert_eq!(since(r, &[]), SITE_TEST);
-    // The helper starts to call its function when it loads: what the function reads
-    // is read at load, and nothing about the helper is left out.
     write(
         r,
         "apps/site/sitemap.mjs",
@@ -702,9 +635,6 @@ fn a_file_the_config_reads_in_the_working_directory() {
     let d = repo();
     let r = d.path();
     write(r, ".gitignore", ".turbo/trace/\n");
-    // A file of the working directory, read when
-    // the config loads. The config loads in the jest process, whose working
-    // directory is the tests'.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -718,7 +648,6 @@ fn a_file_the_config_reads_in_the_working_directory() {
     git(r, &["init", "-q"]);
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "-m", "base"]);
-    // Another file of the package is not that file.
     write(r, "apps/site/lib/b.ts", "export const b = 3;\n");
     assert!(since(r, &[]).is_empty(), "{}", stats(r, &[]));
     reset(r);
@@ -727,7 +656,6 @@ fn a_file_the_config_reads_in_the_working_directory() {
     assert!(since(r, &[("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "0")]).is_empty());
 }
 
-/// `affected --since HEAD` under the default policy for open uncertainty.
 fn since_default(root: &Path) -> Vec<String> {
     let args = ["affected", "--tests", "jest", "--since", "HEAD"];
     let o = Command::new(support::harness())
@@ -764,12 +692,10 @@ fn a_directory_the_config_lists_in_the_working_directory() {
     git(r, &["init", "-q"]);
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "-m", "base"]);
-    // A path that only starts like the directory is not in it.
     write(r, "apps/site/contents.md", "still not\n");
     assert!(since(r, &[]).is_empty(), "{}", stats(r, &[]));
     assert!(since_default(r).is_empty(), "{}", stats(r, &[]));
     reset(r);
-    // A file that appears in the listed directory.
     write(r, "apps/site/content/b.md", "b\n");
     assert_eq!(since(r, &[]), SITE_TEST, "{}", stats(r, &[]));
     assert_eq!(since_default(r), SITE_TEST);
@@ -780,8 +706,6 @@ fn a_computed_path_in_the_working_directory_is_bounded_by_names() {
     let d = repo();
     let r = d.path();
     write(r, ".gitignore", ".turbo/trace/\n");
-    // The name is not known: which file of the working directory the config reads
-    // is open, and so is whether a change in the package reaches the tests.
     write(
         r,
         "apps/site/next.config.mjs",
@@ -795,19 +719,14 @@ fn a_computed_path_in_the_working_directory_is_bounded_by_names() {
     git(r, &["init", "-q"]);
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "-m", "base"]);
-    // The read is bounded by the names of the code loaded with it ('data'): the
-    // names layer runs for the config as it does for an entry.
     write(r, "apps/site/data/a.json", "{\"a\": 1}\n");
     assert_eq!(since_default(r), SITE_TEST, "{}", stats(r, &[]));
     assert_eq!(since(r, &[]), SITE_TEST, "{}", stats(r, &[]));
     assert!(since(r, &[("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "0")]).is_empty());
     reset(r);
-    // The working directory is a name too, of every path in it: as for a test with
-    // such a read, any file of the application counts.
     write(r, "apps/site/lib/b.ts", "export const b = 3;\n");
     assert_eq!(since_default(r), SITE_TEST, "{}", stats(r, &[]));
     reset(r);
-    // A file of another package is not named.
     write(r, "apps/plain/src/p.js", "module.exports = 2;\n");
     assert_eq!(since_default(r), ["apps/plain/src/p.test.js"]);
 }

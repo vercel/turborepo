@@ -1,14 +1,3 @@
-//! `affected --since`: export-level tracking of a modified file.
-//! Only the exports whose definition changed are followed, an importer passes
-//! the change on through the exports that read it, and a file whose top level
-//! runs code is still tracked this way when what it does at load time is the
-//! same at both revisions.
-//!
-//! Two setups: a utility module from which an unused export is removed,
-//! reached by many tests through a chain of non-pure modules; and a one-file
-//! error predicate with a load-time `Symbol.for` call, imported by a fetch
-//! wrapper that most tests load.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -128,7 +117,6 @@ const UTILS: &str =
      hasChoice(choices: Record<string, string>): boolean {\n  return \
      Object.keys(choices).some((k) => isOptFlag(k) || isPurpose(k));\n}\n";
 
-/// The utility module without `isRegion` and what only it used.
 const UTILS_WITHOUT_REGION: &str =
     "import { PURPOSES } from './constants';\nimport type { PurposeKey, OptKey } from \
      './types';\n\nexport const isPurpose = (p: string): p is PurposeKey => {\n  return p in \
@@ -136,11 +124,6 @@ const UTILS_WITHOUT_REGION: &str =
      p.startsWith('opt_');\n};\n\nexport function hasChoice(choices: Record<string, string>): \
      boolean {\n  return Object.keys(choices).some((k) => isOptFlag(k) || isPurpose(k));\n}\n";
 
-/// The tracking package: `utils.ts` is read by `upgrade.ts` (module state, not
-/// pure), which `resolve.ts`, `build.ts` and `service.ts` (a class, a load-time
-/// `new`) pass on. `test/service.test.ts` uses the service,
-/// `test/build.test.ts` only a constant of `build.ts`, `test/utils.test.ts` one
-/// predicate.
 fn tracking() -> tempfile::TempDir {
     commit(&[
         (
@@ -201,8 +184,6 @@ fn a_removed_unused_export_selects_nothing() {
     let r = d.path();
     write(r, "src/audience/utils.ts", UTILS_WITHOUT_REGION);
     assert_eq!(affected(r), Vec::<String>::new());
-    // Without the export-level comparison (as before): every test that loads the
-    // file.
     assert_eq!(
         affected_env(
             r,
@@ -268,9 +249,6 @@ fn explain_escapes_control_characters_in_reader_paths() {
 
 #[test]
 fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
-    // The body of `hasChoice`: the service test runs it (service -> build ->
-    // resolve -> upgrade), the test of a constant in `build.ts` and the test of
-    // another predicate don't.
     let d = tracking();
     let r = d.path();
     write(
@@ -289,7 +267,6 @@ fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
             && e.contains("src/service.ts"),
         "{e}"
     );
-    // Which export changed, and the file whose load-time code reads it.
     assert!(
         e.contains("  src/audience/utils.ts: only hasChoice changed\n")
             && e.contains(
@@ -298,7 +275,6 @@ fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
             ),
         "{e}"
     );
-    // And why a test that loads the file is not selected.
     let e = explain(r, "test/build.test.ts");
     assert!(
         e.contains("unaffected test/build.test.ts")
@@ -308,21 +284,16 @@ fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
             ),
         "{e}"
     );
-    // Without definition-level facts of importers, a side-effect-free importer
-    // passes the change on through all of its exports: the test of a constant
-    // in `build.ts` is selected too.
     assert_eq!(
         affected_env(r, &[("TURBO_TRACE_DEBUG_SYMBOLS", "0")]),
         ["test/build.test.ts", "test/service.test.ts"]
     );
-    // A predicate that both `hasChoice` and a test use.
     write(
         r,
         "src/audience/utils.ts",
         &UTILS.replace("startsWith('opt_')", "startsWith('opt-')"),
     );
     assert_eq!(affected(r), ["test/service.test.ts", "test/utils.test.ts"]);
-    // A comment and spacing: no export changed.
     write(
         r,
         "src/audience/utils.ts",
@@ -333,8 +304,6 @@ fn a_changed_export_selects_the_tests_that_use_it_through_importers() {
 
 #[test]
 fn an_importer_that_reads_the_change_at_load_time_selects_its_dependents() {
-    // `registry.ts` calls `hasChoice` while it loads: whatever a test uses of it,
-    // the change can show.
     let d = tracking();
     let r = d.path();
     write(
@@ -383,8 +352,6 @@ const PREDICATE: &str =
      return code === 'MOVED' || code === 'MISSING';\n}\n\nexport function describe(error: \
      unknown): string {\n  return String(error);\n}\n";
 
-/// The error predicate (a load-time `Symbol.for`) behind a fetch wrapper:
-/// `getJson` calls it, `asOffline` does not; a hook uses `getJson`.
 fn fetching() -> tempfile::TempDir {
     commit(&[
         ("src/is-expected-error.ts", PREDICATE),
@@ -424,7 +391,6 @@ fn fetching() -> tempfile::TempDir {
 fn load_time_code_that_did_not_change_does_not_hide_which_export_changed() {
     let d = fetching();
     let r = d.path();
-    // One more code in the predicate, and a reworded comment.
     write(
         r,
         "src/is-expected-error.ts",
@@ -436,7 +402,6 @@ fn load_time_code_that_did_not_change_does_not_hide_which_export_changed() {
             .replace("gives the same symbol", "yields one symbol"),
     );
     assert_eq!(affected(r), ["test/tenant.test.ts"]);
-    // As before: a file with a load-time call is a whole-file change.
     assert_eq!(
         affected_env(
             r,
@@ -459,7 +424,6 @@ fn load_time_code_that_did_not_change_does_not_hide_which_export_changed() {
         ),
         "{e}"
     );
-    // An export nobody uses.
     write(
         r,
         "src/is-expected-error.ts",
@@ -472,16 +436,12 @@ fn load_time_code_that_did_not_change_does_not_hide_which_export_changed() {
 fn changed_load_time_code_is_a_whole_file_change() {
     let d = fetching();
     let r = d.path();
-    // `Symbol.for` only makes a value: changing its argument changes the export
-    // that reads the symbol, nothing else.
     write(
         r,
         "src/is-expected-error.ts",
         &PREDICATE.replace("'lib.defer'", "'lib.defer.v2'"),
     );
     assert_eq!(affected(r), ["test/tenant.test.ts"]);
-    // A lookup that runs code at load time (a member access can be a getter): the
-    // statement itself changes.
     let lookup = PREDICATE.replace("Symbol.for('lib.defer')", "globalThis.symbols.defer");
     write(r, "src/is-expected-error.ts", &lookup);
     git(r, &["commit", "-q", "-am", "lookup"]);
@@ -515,7 +475,6 @@ fn changed_load_time_code_is_a_whole_file_change() {
         ),
         "{e}"
     );
-    // A new load-time statement.
     write(
         r,
         "src/is-expected-error.ts",
@@ -533,12 +492,6 @@ fn changed_load_time_code_is_a_whole_file_change() {
 
 #[test]
 fn a_load_time_difference_the_comparison_finds_is_a_whole_file_change() {
-    // `m.ts` stops using its import of `log.ts` as a value: a transpiler drops the
-    // import, and `log.ts`, which logs when it is loaded, no longer runs. Both
-    // versions of `m.ts` are free of side effects and import the same modules
-    // as written, so barrel pruning alone would track `m.ts` by its exports and
-    // skip a test that loads it without naming one. The comparison knows that
-    // the module's loads differ.
     let d = commit(&[
         (
             "src/log.ts",
@@ -569,7 +522,6 @@ fn a_load_time_difference_the_comparison_finds_is_a_whole_file_change() {
         v["pruning"]["load_time_changes"][0]["what"],
         "an import is used as a value at one revision only (a transpiler drops an unused import)"
     );
-    // A change of `a` that keeps the import in use is a change of `a` only.
     write(
         r,
         "src/m.ts",
@@ -580,9 +532,6 @@ fn a_load_time_difference_the_comparison_finds_is_a_whole_file_change() {
 
 #[test]
 fn a_mock_of_a_builder_selects_the_tests_that_load_a_file_relying_on_it() {
-    // `declareFlag` only builds a value, so a changed declaration changes `flagX`
-    // and nothing else. A test that mocks the module `declareFlag` comes from
-    // sees the call and its argument whatever it reads.
     let d = commit(&[
         (
             "src/declare.ts",
@@ -618,8 +567,6 @@ fn a_mock_of_a_builder_selects_the_tests_that_load_a_file_relying_on_it() {
         "import { declareFlag } from './declare';\nexport const flagX = declareFlag({ key: 'y' \
          });\nexport const other = 1;\n",
     );
-    // Not the test that reads `other` without a mock, and not the one that mocks
-    // the builder without loading the file that calls it.
     assert_eq!(affected(r), ["test/mocked.test.ts"]);
     let e = explain(r, "test/mocked.test.ts");
     assert!(
@@ -640,8 +587,6 @@ fn a_mock_of_a_builder_selects_the_tests_that_load_a_file_relying_on_it() {
 
 #[test]
 fn a_mock_naming_an_index_module_by_its_file_selects_the_tests_relying_on_it() {
-    // The builder is the index module of `src/declare`, and the mocks name it
-    // by its file as well as by its directory.
     let d = commit(&[
         (
             "src/declare/index.ts",
@@ -692,8 +637,6 @@ fn a_mock_naming_an_index_module_by_its_file_selects_the_tests_relying_on_it() {
 
 #[test]
 fn a_mock_naming_the_root_index_module_by_the_root_selects_the_tests_relying_on_it() {
-    // The builder is the `index` of the repository: a request for the root
-    // names it by the root, not by a name.
     let d = commit(&[
         (
             "index.ts",
@@ -737,9 +680,6 @@ fn a_mock_naming_the_root_index_module_by_the_root_selects_the_tests_relying_on_
 
 #[test]
 fn a_function_that_reads_this_reads_the_namespace_of_a_barrel() {
-    // `api.viaThis()` hands the namespace of the barrel to `viaThis`, which reads
-    // `hidden` from it: a change of `hidden` reaches the test although it names
-    // only `viaThis`.
     let d = commit(&[
         (
             "src/a.ts",
@@ -772,14 +712,11 @@ fn a_function_that_reads_this_reads_the_namespace_of_a_barrel() {
         "src/c.ts",
         "export function hidden() {\n  return 2;\n}\n",
     );
-    // A named import calls the function without a receiver, and a namespace that is
-    // only read member by member is handed to nobody.
     assert_eq!(affected(r), ["test/ns.test.ts"]);
 }
 
 #[test]
 fn a_modified_test_always_runs() {
-    // Only a comment and an unused helper change in a test file.
     let d = fetching();
     let r = d.path();
     write(
@@ -793,8 +730,6 @@ fn a_modified_test_always_runs() {
 
 #[test]
 fn whole_module_uses_of_an_importer_select() {
-    // A test that mocks the fetch wrapper, and one that takes its namespace apart
-    // at run time: both can observe any export of it.
     let d = fetching();
     let r = d.path();
     write(
@@ -830,10 +765,6 @@ fn whole_module_uses_of_an_importer_select() {
     );
 }
 
-/// [`fetching`] plus load-time wrappers: a route handler
-/// wrapped by a first-party tracing wrapper that returns a closure, a data
-/// loader wrapped by React's `cache`, and a registry whose `register` keeps its
-/// argument.
 fn wrappers() -> tempfile::TempDir {
     let d = fetching();
     let r = d.path();
@@ -902,11 +833,6 @@ fn a_load_time_call_that_only_builds_a_value_passes_the_change_on_by_name() {
             "code === 'MOVED' || code === 'STALLED' ||",
         ),
     );
-    // `GET = withTrace(...)` wraps a function that reaches the change: its own test
-    // runs, the test of the constant next to it doesn't. `register(...)` keeps
-    // its argument in module state: everything that loads that file.
-    // `getProduct = cache(...)` too: React's `cache` is not in every React
-    // build (18 stable has none), so a call of it is load-time code.
     assert_eq!(
         affected(r),
         [
@@ -926,7 +852,6 @@ fn a_load_time_call_that_only_builds_a_value_passes_the_change_on_by_name() {
         .map(|r| r["reason"].as_str().unwrap())
         .collect();
     assert_eq!(reasons, ["a call of cache", "a call of register"]);
-    // Without the rule every load-time call ends the walk.
     assert_eq!(
         affected_env(r, &[("TURBO_TRACE_DEBUG_PURE_CALLS", "0")]),
         [
@@ -942,9 +867,6 @@ fn a_load_time_call_that_only_builds_a_value_passes_the_change_on_by_name() {
 
 #[test]
 fn a_changed_wrapper_is_load_time_code_of_its_callers() {
-    // The wrapper itself changes (it now calls the handler once while wrapping):
-    // what its callers do at load time changed, so every test that loads a
-    // caller runs.
     let d = wrappers();
     let r = d.path();
     let trace = std::fs::read_to_string(r.join("src/trace.ts")).unwrap();
@@ -959,11 +881,6 @@ fn a_changed_wrapper_is_load_time_code_of_its_callers() {
     assert_eq!(affected(r), ["test/dynamic.test.ts", "test/route.test.ts"]);
 }
 
-/// A flag registry and what can stand around it: a
-/// declarator in its own file that hands its argument and an adapter to the
-/// flags SDK, the adapter made by the SDK's factory, a registry of one
-/// declaration per export, a schema file built with zod, and a route table
-/// whose labels use an imported constant.
 fn registry() -> tempfile::TempDir {
     commit(&[
         (
@@ -1063,7 +980,6 @@ fn a_flag_added_to_a_registry_selects_nothing_else() {
     let d = registry();
     let r = d.path();
     let server = std::fs::read_to_string(r.join("src/flags/server.ts")).unwrap();
-    // One flag goes away with its only reader gone already, another is new.
     let without = server.replace(
         "export const enableUsageCache = declareFlag<boolean>({\n  key: 'usage-cache',\n  \
          defaultValue: true,\n});\n\n",
@@ -1079,8 +995,6 @@ fn a_flag_added_to_a_registry_selects_nothing_else() {
         ),
     );
     assert_eq!(affected(r), Vec::<String>::new());
-    // Before: declaring a flag is a load-time call, the registry a whole-file
-    // change.
     assert_eq!(
         affected_env(r, &BEFORE),
         ["test/comments.test.ts", "test/logs.test.ts"]
@@ -1090,7 +1004,6 @@ fn a_flag_added_to_a_registry_selects_nothing_else() {
         v["pruning"]["changed_exports"][0]["names"],
         serde_json::json!(["enableRequestDetails", "enableUsageCache"])
     );
-    // A changed default selects the readers of that flag.
     write(
         r,
         "src/flags/server.ts",
@@ -1112,7 +1025,6 @@ fn a_registry_entry_that_runs_code_is_load_time_code() {
     let d = registry();
     let r = d.path();
     let server = std::fs::read_to_string(r.join("src/flags/server.ts")).unwrap();
-    // The new declaration computes its key by a call nothing is known about.
     write(
         r,
         "src/flags/server.ts",
@@ -1126,8 +1038,6 @@ fn a_registry_entry_that_runs_code_is_load_time_code() {
         json(r)["pruning"]["load_time_changes"][0]["what"],
         "a call of lookupKey is new or changed"
     );
-    // The declarator itself changes (it now reports every declaration): its
-    // callers' load-time behaviour changed.
     let d = registry();
     let r = d.path();
     let declare = std::fs::read_to_string(r.join("src/flags/declare.ts")).unwrap();
@@ -1140,9 +1050,6 @@ fn a_registry_entry_that_runs_code_is_load_time_code() {
         ),
     );
     assert_eq!(affected(r), ["test/comments.test.ts", "test/logs.test.ts"]);
-    // The adapter is made differently: the declarator is no longer taken on trust
-    // at the base revision, so a flag added in the same change is a whole-file
-    // change again.
     let d = registry();
     let r = d.path();
     write(
@@ -1166,8 +1073,6 @@ fn a_registry_entry_that_runs_code_is_load_time_code() {
 fn schema_builders_and_tables_over_constants_are_compared_by_export() {
     let d = registry();
     let r = d.path();
-    // A schema nobody else uses is removed from the schema file, another one
-    // tightened.
     let schemas = std::fs::read_to_string(r.join("src/schemas.ts")).unwrap();
     write(
         r,
@@ -1182,9 +1087,6 @@ fn schema_builders_and_tables_over_constants_are_compared_by_export() {
         affected_env(r, &BEFORE),
         ["test/query.test.ts", "test/row.test.ts"]
     );
-    // That a zod builder only builds a value is an assumption about a package: it
-    // is stated for the test that is not selected, and `--strict` does not make
-    // it.
     let e = explain(r, "test/query.test.ts");
     assert!(
         e.contains("unaffected test/query.test.ts")
@@ -1196,8 +1098,6 @@ fn schema_builders_and_tables_over_constants_are_compared_by_export() {
             ),
         "{e}"
     );
-    // (`--strict` also opens the imports of packages that are not installed here,
-    // so the list has more than these two; what the rule did is in the JSON.)
     let strict: serde_json::Value = serde_json::from_str(&ok_env(
         r,
         &[
@@ -1206,8 +1106,6 @@ fn schema_builders_and_tables_over_constants_are_compared_by_export() {
         &[],
     ))
     .unwrap();
-    // The schema file's own builder calls are load-time code now, and one of them
-    // changed: the file counts as a whole.
     let changes = &strict["pruning"]["load_time_changes"];
     assert_eq!(changes[0]["path"], "src/schemas.ts", "{changes}");
     assert!(
@@ -1225,20 +1123,16 @@ fn schema_builders_and_tables_over_constants_are_compared_by_export() {
         .filter_map(|e| e["entry"].as_str())
         .collect();
     assert!(selected.contains(&"test/query.test.ts"), "{selected:?}");
-    // The one switch of the rule.
     assert_eq!(
         affected_env(r, &[("TURBO_TRACE_DEBUG_EXPORTS", "0")]),
         ["test/query.test.ts", "test/row.test.ts"]
     );
-    // A schema that is parsed while the file loads is load-time code.
     write(
         r,
         "src/schemas.ts",
         &format!("{schemas}\nexport const fallback = level.parse('info');\n"),
     );
     assert_eq!(affected(r), ["test/query.test.ts", "test/row.test.ts"]);
-    // An entry added to the route table: the table's readers, not the readers of a
-    // function next to it.
     let d = registry();
     let r = d.path();
     let routes = std::fs::read_to_string(r.join("src/routes.ts")).unwrap();
@@ -1255,13 +1149,10 @@ fn schema_builders_and_tables_over_constants_are_compared_by_export() {
         affected_env(r, &BEFORE),
         ["test/known.test.ts", "test/routes.test.ts"]
     );
-    // The constant in a label changes too: it is what the template is made from.
     write(r, "src/constants.ts", "export const BOT_NAME = 'Helper';\n");
     assert_eq!(affected(r), ["test/known.test.ts", "test/routes.test.ts"]);
 }
 
-/// The shape of a permissions enum in a shared types file: most code reads one
-/// member.
 fn permissions() -> tempfile::TempDir {
     commit(&[
         (
@@ -1318,8 +1209,6 @@ fn a_member_added_to_an_enum_selects_the_code_that_enumerates_it() {
             "  Project = 'project',\n  Rules = 'rules',\n",
         ),
     );
-    // Only `allResources` takes the enum as a whole; the others read members that
-    // did not change.
     assert_eq!(affected(r), ["test/all.test.ts"]);
     assert_eq!(
         affected_env(r, &BEFORE),
@@ -1335,7 +1224,6 @@ fn a_member_added_to_an_enum_selects_the_code_that_enumerates_it() {
         e.contains("src/permissions.ts skipped: only") && e.contains("Resource.Rules"),
         "{e}"
     );
-    // A member's value: its readers, and the code that enumerates.
     write(
         r,
         "src/permissions.ts",
@@ -1349,14 +1237,12 @@ fn a_member_added_to_an_enum_selects_the_code_that_enumerates_it() {
             "test/tenant.test.ts"
         ]
     );
-    // A member of the other enum, read by one function.
     write(
         r,
         "src/permissions.ts",
         &src.replace("Write = 'write'", "Write = 'w'"),
     );
     assert_eq!(affected(r), ["test/tenant.test.ts"]);
-    // An enum whose members get their values from their position is one value.
     let d = permissions();
     let r = d.path();
     let numbered = src.replace(
@@ -1381,10 +1267,6 @@ fn a_member_added_to_an_enum_selects_the_code_that_enumerates_it() {
     );
 }
 
-/// Without definition-level facts (here: switched off) the names a barrel
-/// forwards are not compared, so a changed re-export list keeps the file a
-/// whole-file change. Found by the exports oracle with the rule off: the
-/// importer of a dropped name was not selected.
 #[test]
 fn a_dropped_reexport_selects_its_importers_without_facts() {
     let d = commit(&[

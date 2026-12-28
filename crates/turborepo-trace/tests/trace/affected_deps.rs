@@ -1,13 +1,3 @@
-//! `affected --since`: a dependency edit in a `package.json` selects
-//! the consumers of that dependency, including the ones that use it without an
-//! import (the JSX runtime, a preset named in a config string, a binary run by
-//! a script, `@types`). A dependency nobody in the package references selects
-//! nothing and is reported.
-//!
-//! The repository has no `node_modules`, like a fresh clone: packages are
-//! linked through the lockfile, and every edit changes the manifest and the
-//! lockfile together.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -57,7 +47,6 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
-/// The dependencies of `packages/ui` at the base revision: `(name, version)`.
 const BASE: [(&str, &str); 9] = [
     ("@types/used-lib", "1.0.0"),
     ("babel-preset-fancy", "1.0.0"),
@@ -129,12 +118,6 @@ const PLAIN: &str = "packages/ui/test/plain.test.ts";
 const BABEL: &str = "packages/ui/babel.config.js";
 const ENTRIES: [&str; 4] = [BUTTON, USES, PLAIN, BABEL];
 
-/// `@acme/ui`: `button.tsx` is JSX without an import of `react` (the automatic
-/// runtime), `uses.ts` imports `used-lib`, `plain.ts` nothing;
-/// `babel.config.js` names `babel-preset-fancy` by its short name; the `deploy`
-/// script runs the binary of `cli-tool`; `tsconfig.json` sets
-/// `jsxImportSource`; `.babelrc` (not a source file) names `macros-thing`.
-/// `gone-lib` and `unreferenced` are named nowhere.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -182,8 +165,6 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
-/// Writes the manifest and the lockfile with `name` at `version` (`None`:
-/// removed).
 fn set(r: &Path, name: &str, version: Option<&str>) {
     let mut deps: Vec<(&str, &str)> = BASE.iter().copied().filter(|(n, _)| *n != name).collect();
     if let Some(v) = version {
@@ -236,29 +217,22 @@ fn stats(r: &Path) -> String {
     String::from_utf8_lossy(&run_env(r, &args, &[]).stderr).into_owned()
 }
 
-/// Dependency edits as whole-file changes.
 const NODEPS: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_CONFIG_FIELDS", "nodeps")];
 
 #[test]
 fn consumers_without_an_import() {
     let d = repo();
     let r = d.path();
-    // The JSX runtime: `react` is used by every JSX file, with no import to show
-    // it.
     set(r, "react", Some("18.1.0"));
     assert_eq!(since_env(r, &NODEPS), [BABEL, BUTTON, PLAIN, USES]);
     assert_eq!(since(r), [BUTTON]);
-    // The package a config names as `jsxImportSource`.
     set(r, "fancy-jsx", Some("1.1.0"));
     assert_eq!(since(r), [BUTTON]);
-    // An imported package: its importer.
     set(r, "used-lib", Some("1.1.0"));
     assert_eq!(since(r), [USES]);
-    // A binary run by a script: the script's task.
     set(r, "cli-tool", Some("1.1.0"));
     assert!(since(r).is_empty());
     assert_eq!(tasks(r), ["task:packages/ui#deploy"]);
-    // `@types/<n>`: type checking of the files that link `<n>`.
     set(r, "@types/used-lib", Some("1.1.0"));
     assert_eq!(since(r), [USES]);
 }
@@ -267,7 +241,6 @@ fn consumers_without_an_import() {
 fn a_dependency_nobody_references_selects_nothing() {
     let d = repo();
     let r = d.path();
-    // Removed, and nothing in the package refers to it.
     set(r, "gone-lib", None);
     assert_eq!(since_env(r, &NODEPS), [BABEL, BUTTON, PLAIN, USES]);
     assert!(since(r).is_empty());
@@ -276,9 +249,6 @@ fn a_dependency_nobody_references_selects_nothing() {
         err.contains("none found for gone-lib (not linked, probed or named in the package"),
         "{err}"
     );
-    // Bumped or added with the lockfile: what the install changes is the lockfile
-    // diff's to say (a peer of another dependency); no file of the package
-    // names it.
     set(r, "unreferenced", Some("2.0.0"));
     assert!(since(r).is_empty());
     set(r, "brand-new", Some("1.0.0"));
@@ -298,7 +268,6 @@ fn a_dependency_nobody_references_selects_nothing() {
     assert_eq!(c["field_level"], true);
     assert_eq!(c["unconsumed"], serde_json::json!(["brand-new"]));
 
-    // Removed while a file still imports it: that file.
     set(r, "used-lib", None);
     assert_eq!(since(r), [USES]);
 }
@@ -307,8 +276,6 @@ fn a_dependency_nobody_references_selects_nothing() {
 fn unknown_consumers_keep_the_whole_file() {
     let d = repo();
     let r = d.path();
-    // Named by a tool's config (`.babelrc`): the tool applies to files that have no
-    // edge to its config, so who consumes the plugin is not known.
     set(r, "macros-thing", Some("1.1.0"));
     assert_eq!(since(r), [BABEL, BUTTON, PLAIN, USES]);
     let err = stats(r);
@@ -318,12 +285,8 @@ fn unknown_consumers_keep_the_whole_file() {
         ),
         "{err}"
     );
-    // The same for a preset under the short name babel accepts (`fancy` in
-    // `babel.config.js` is `babel-preset-fancy`).
     set(r, "babel-preset-fancy", Some("1.1.0"));
     assert_eq!(since(r), [BABEL, BUTTON, PLAIN, USES]);
-    // A config that imports the package is a linker like any file: only it is
-    // seeded.
     git(r, &["checkout", "-q", "--", "."]);
     write(
         r,
@@ -334,8 +297,6 @@ fn unknown_consumers_keep_the_whole_file() {
     git(r, &["commit", "-q", "-m", "config imports"]);
     set(r, "used-lib", Some("1.2.0"));
     assert_eq!(since(r), [BABEL, USES]);
-    // A range edit without a lockfile change: nothing says what an install would
-    // do.
     git(r, &["checkout", "-q", "--", "."]);
     let mut deps = BASE.to_vec();
     deps.retain(|(n, _)| *n != "unreferenced");

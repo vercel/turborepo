@@ -1,8 +1,3 @@
-//! Every file a command keeps in the graph's caches is one the eviction knows
-//! ([`turborepo_trace_store::CACHE_FILES`]): a cache added without a name there
-//! is never aged out and does not count toward `cacheMaxSize`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -16,10 +11,6 @@ fn write(root: &Path, rel: &str, contents: &str) {
     std::fs::write(p, contents).unwrap();
 }
 
-/// A repository whose build and query write the caches of the walk's hashes and
-/// setup files, composition, the derived layers (environment, manual mocks,
-/// cross-file binding) and the cross-file facts: `table.ts` loads a module
-/// through a key its caller passes, and the tests of `packages/x` reach it.
 fn repo() -> tempfile::TempDir {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
@@ -75,7 +66,6 @@ fn repo() -> tempfile::TempDir {
     t
 }
 
-/// The names in the cache directory of `out`.
 fn cache_names(out: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(turborepo_trace_store::cache_dir(out, None))
         .map(|d| {
@@ -88,11 +78,6 @@ fn cache_names(out: &Path) -> Vec<String> {
     names
 }
 
-/// `affected` writes every cache of a build and of a query, and the eviction
-/// knows all of them. The walk, the observation cache and the names layer's
-/// data are not among them: a fresh fixture's walk is not trusted (its files
-/// are younger than the walk cache's racy window) and it has no computed read
-/// the names layer can name, so those three are written by other runs.
 #[test]
 fn every_cache_a_command_writes_is_one_eviction_knows() {
     let t = repo();
@@ -111,8 +96,6 @@ fn every_cache_a_command_writes_is_one_eviction_knows() {
     affected(cmd, &(), &mut std::io::sink()).unwrap();
 
     let names = cache_names(&out);
-    // The run wrote these: without them the check below would pass for the wrong
-    // reason.
     for name in [
         cache_file::HASHES,
         cache_file::MANIFESTS,
@@ -132,7 +115,6 @@ fn every_cache_a_command_writes_is_one_eviction_knows() {
     }
     let unknown: Vec<&String> = names
         .iter()
-        // The note naming the graph directory a per-machine cache belongs to.
         .filter(|name| name.as_str() != "graph-dir")
         .filter(|name| !turborepo_trace_store::CACHE_FILES.contains(&name.as_str()))
         .collect();

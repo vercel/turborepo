@@ -1,13 +1,3 @@
-//! `affected`: changes a test cannot observe when its runner only
-//! transpiles.
-//!
-//! - Erased-equal changes (`--since`): a modified file whose runtime JavaScript
-//!   is the same at the base revision and in the working tree (only types,
-//!   comments or formatting changed) does not select tests that load it as a
-//!   module.
-//! - Type-only edges per entry: such tests don't follow `import type` edges;
-//!   build roots, tasks and type-checking runners do.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -62,12 +52,6 @@ const JEST_CONFIG: &str = "module.exports = { testMatch: ['**/test/**/*.test.ts'
 const TYPES: &str = "export interface User {\n  id: string;\n}\nexport enum Role {\n  Admin = \
                      'admin',\n}\nexport const DEFAULT_ROLE = Role.Admin;\n";
 
-/// A jest repo, committed:
-/// - `src/types.ts`: an interface, an enum and a constant;
-/// - `src/model.ts` imports `{ DEFAULT_ROLE, User }` from it (a value import);
-/// - `src/view.ts` has only `import type { User }` from it;
-/// - `test/model.test.ts` loads `model.ts`, `test/view.test.ts` loads
-///   `view.ts`, `test/other.test.ts` loads neither.
 fn repo(extra: &[(&str, &str)]) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -159,7 +143,6 @@ const NONE: [&str; 0] = [];
 fn type_only_change_selects_no_transpiled_test() {
     let d = repo(&[]);
     let r = d.path();
-    // A new field, a new interface, a new alias and a comment: no runtime change.
     write(
         r,
         "src/types.ts",
@@ -184,10 +167,6 @@ fn type_only_change_selects_no_transpiled_test() {
     assert_eq!(v["pruning"]["erased"], serde_json::json!(["src/types.ts"]));
     assert_eq!(v["pruning"]["erased_skipped"][0]["path"], "src/types.ts");
     assert_eq!(v["pruning"]["erased_skipped"][0]["entries_skipped"], 1);
-    // The off switches. Without the erased-equal rule the change is still found to
-    // be one of type exports only, which `model.ts` reads as types
-    // (`turborepo_trace_lang_js::symbols`); without that as well, it is a
-    // change of everything `types.ts` exports.
     assert_eq!(affected_env(r, &[("TURBO_TRACE_DEBUG_ERASE", "0")]), NONE);
     assert_eq!(
         affected_env(
@@ -199,7 +178,6 @@ fn type_only_change_selects_no_transpiled_test() {
         ),
         ["test/model.test.ts"]
     );
-    // An entry that is not a test (a build root) sees every change.
     let out = ok_env(
         r,
         &["affected", "--since", "HEAD", "src/model.ts", "src/view.ts"],
@@ -226,7 +204,6 @@ fn formatting_and_comment_changes_select_nothing() {
 
 #[test]
 fn runtime_changes_select() {
-    // A changed value.
     let d = repo(&[]);
     let r = d.path();
     write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
@@ -244,7 +221,6 @@ fn runtime_changes_select() {
         "runtime code differs"
     );
 
-    // A new enum member is runtime code.
     let d = repo(&[]);
     let r = d.path();
     write(
@@ -257,7 +233,6 @@ fn runtime_changes_select() {
     );
     assert_eq!(affected(r), ["test/model.test.ts"]);
 
-    // A new import is a new module load, even if only a type uses it.
     let d = repo(&[]);
     let r = d.path();
     write(
@@ -267,7 +242,6 @@ fn runtime_changes_select() {
     );
     assert_eq!(affected(r), ["test/model.test.ts"]);
 
-    // A syntax error breaks the tests that load the file.
     let d = repo(&[]);
     let r = d.path();
     write(r, "src/types.ts", &format!("{TYPES}export type = ;\n"));
@@ -292,14 +266,12 @@ fn types_next_to_decorators_select() {
         ),
     ]);
     let r = d.path();
-    // emitDecoratorMetadata would emit the parameter's type.
     write(
         r,
         "src/service.ts",
         &service.replace("private user: User", "private user: object"),
     );
     assert_eq!(affected(r), ["test/service.test.ts"]);
-    // A comment is still not a change.
     write(r, "src/service.ts", &format!("// The service.\n{service}"));
     assert_eq!(affected(r), NONE);
 }
@@ -475,7 +447,6 @@ fn type_checking_runners_select() {
         ),
     ]);
     let r = d.path();
-    // A type-only change: ts-jest type-checks, and follows `import type`.
     write(
         r,
         "src/types.ts",
@@ -489,7 +460,6 @@ fn import_type_edges_are_not_followed_for_transpiled_tests() {
     let d = repo(&[]);
     let r = d.path();
     write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
-    // test/view.test.ts reaches types.ts only through `import type`.
     assert_eq!(affected(r), ["test/model.test.ts"]);
     let e = explain(r, "test/view.test.ts");
     assert!(
@@ -500,7 +470,6 @@ fn import_type_edges_are_not_followed_for_transpiled_tests() {
             ),
         "{e}"
     );
-    // The off switch, and the mode in JSON.
     assert_eq!(
         affected_env(r, &[("TURBO_TRACE_DEBUG_TYPE_EDGES", "0")]),
         ["test/model.test.ts", "test/view.test.ts"]
@@ -522,7 +491,6 @@ fn import_type_edges_are_not_followed_for_transpiled_tests() {
             )
         })
         .collect();
-    // The build root follows the type-only edge; the test does not.
     assert_eq!(
         edges,
         [
@@ -530,7 +498,6 @@ fn import_type_edges_are_not_followed_for_transpiled_tests() {
             ("test/model.test.ts".to_owned(), "runtime".to_owned()),
         ]
     );
-    // Without a base revision the rule applies as well.
     let out = ok_env(
         r,
         &["affected", "--tests", "jest", "--changed", "src/types.ts"],
