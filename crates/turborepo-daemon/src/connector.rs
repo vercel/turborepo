@@ -1,7 +1,6 @@
 use std::{
     ffi::OsStr,
     process::Stdio,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,11 +10,10 @@ use pidlock::PidFileError;
 use sysinfo::{Pid, ProcessExt, ProcessRefreshKind, RefreshKind, SystemExt};
 use thiserror::Error;
 use tokio::{sync::mpsc, time::timeout};
-use tonic::transport::Endpoint;
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
-use super::{DaemonClient, Paths, proto::turbod_client::TurbodClient};
+use super::{DaemonClient, Paths, client::DaemonConnection};
 use crate::DaemonError;
 
 #[derive(Error, Debug)]
@@ -31,7 +29,7 @@ pub enum DaemonConnectorError {
     NotRunning,
     /// There was an issue connecting to the socket.
     #[error("unable to connect to socket: {0}")]
-    Socket(#[from] tonic::transport::Error),
+    Socket(#[from] std::io::Error),
     /// There was an issue performing the handshake.
     #[error("unable to make handshake: {0}")]
     Handshake(#[from] Box<DaemonError>),
@@ -251,42 +249,18 @@ impl DaemonConnector {
     async fn get_connection(
         &self,
         path: turbopath::AbsoluteSystemPathBuf,
-    ) -> Result<TurbodClient<tonic::transport::Channel>, DaemonConnectorError> {
+    ) -> Result<DaemonConnection, DaemonConnectorError> {
         // windows doesn't treat sockets as files, so don't attempt to wait
         #[cfg(not(target_os = "windows"))]
         self.wait_for_socket().await?;
 
         debug!("connecting to socket: {}", path);
-        let path = Arc::new(path);
-
-        #[cfg(not(target_os = "windows"))]
-        let make_service = move |_| {
-            // we clone the reference counter here and move it into the async closure
-            let path = path.clone();
-            async move {
-                let stream = tokio::net::UnixStream::connect(path.as_path()).await?;
-                super::endpoint::authorize_peer(&stream)?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        };
-
-        #[cfg(target_os = "windows")]
-        let make_service = move |_| {
-            let path = path.clone();
-            async move {
-                super::endpoint::validate_socket_owner(&path)?;
-                win(path)
-            }
-        };
-
-        // note, this endpoint is just a placeholder. the actual path is passed in via
-        // make_service
-        Endpoint::from_static("http://[::]:50051")
-            .timeout(Self::CONNECT_TIMEOUT)
-            .connect_with_connector(tower::service_fn(make_service))
-            .await
-            .map(TurbodClient::new)
-            .map_err(DaemonConnectorError::Socket)
+        let stream = timeout(
+            Self::CONNECT_TIMEOUT,
+            super::endpoint::connect_socket(&path),
+        )
+        .await??;
+        Ok(DaemonConnection::new(stream))
     }
 
     /// Kills a currently active server by shutting it down and waiting for it
@@ -365,23 +339,6 @@ impl DaemonConnector {
     fn pid_lock(&self) -> pidlock::Pidlock {
         pidlock::Pidlock::new(self.paths.pid_file.clone().into())
     }
-}
-
-#[cfg(target_os = "windows")]
-fn win(
-    path: Arc<turbopath::AbsoluteSystemPathBuf>,
-) -> Result<
-    hyper_util::rt::TokioIo<
-        tokio_util::compat::Compat<async_io::Async<super::endpoint::SafeUnixStream>>,
-    >,
-    std::io::Error,
-> {
-    use tokio_util::compat::FuturesAsyncReadCompatExt;
-    uds_windows::UnixStream::connect(&*path)
-        .map(super::endpoint::SafeUnixStream)
-        .and_then(async_io::Async::new)
-        .map(FuturesAsyncReadCompatExt::compat)
-        .map(hyper_util::rt::TokioIo::new)
 }
 
 #[derive(Debug, Error)]
@@ -491,16 +448,15 @@ enum WaitAction {
 mod test {
     use std::assert_matches;
 
-    use tokio::{
-        select,
-        sync::{Mutex, oneshot::Sender},
-    };
-    use tower::ServiceBuilder;
-    use tracing::info;
     use turbopath::AbsoluteSystemPathBuf;
 
     use super::*;
-    use crate::{default_timeout_layer::DefaultTimeoutLayer, proto};
+    use crate::{
+        client::DaemonConnection,
+        endpoint::DaemonStream,
+        proto,
+        rpc::{RpcError, RpcRequest, RpcResponse, read_frame, write_frame},
+    };
 
     #[cfg(not(target_os = "windows"))]
     const NODE_EXE: &str = "node";
@@ -685,125 +641,59 @@ mod test {
         );
     }
 
-    struct DummyServer {
-        shutdown: Mutex<Option<Sender<bool>>>,
-    }
-
-    #[tonic::async_trait]
-    impl proto::turbod_server::Turbod for DummyServer {
-        async fn shutdown(
-            &self,
-            req: tonic::Request<proto::ShutdownRequest>,
-        ) -> tonic::Result<tonic::Response<proto::ShutdownResponse>> {
-            info!("shutdown request: {:?}", req);
-            self.shutdown
-                .lock()
-                .await
-                .take()
-                .unwrap()
-                .send(true)
-                .unwrap();
-            Ok(tonic::Response::new(proto::ShutdownResponse {}))
-        }
-
-        async fn hello(
-            &self,
-            request: tonic::Request<proto::HelloRequest>,
-        ) -> tonic::Result<tonic::Response<proto::HelloResponse>> {
-            let client_version = request.into_inner().version;
-            Err(tonic::Status::failed_precondition(format!(
-                "version mismatch. Client {} Server test-version",
-                client_version
-            )))
-        }
-
-        async fn status(
-            &self,
-            _req: tonic::Request<proto::StatusRequest>,
-        ) -> tonic::Result<tonic::Response<proto::StatusResponse>> {
-            unimplemented!()
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-            _req: tonic::Request<proto::DiscoverPackagesRequest>,
-        ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-            unimplemented!()
-        }
-    }
-
     #[tokio::test]
     async fn handles_kill_live_server() {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let client_stream = DaemonStream::new(client_io);
+        let server_stream = DaemonStream::new(server_io);
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-
-        // set up the server
-        let stream = async_stream::stream! {
-            loop {
-                let Some(item) = rx.recv().await else { break };
-                yield item;
+        let server_task = tokio::spawn(async move {
+            let mut shutdown_tx = Some(shutdown_tx);
+            let (mut reader, mut writer) = tokio::io::split(server_stream);
+            while let Some(frame) = read_frame(&mut reader).await.unwrap() {
+                let response = match serde_json::from_slice::<RpcRequest>(&frame).unwrap() {
+                    RpcRequest::Hello(request) => {
+                        RpcResponse::Error(RpcError::failed_precondition(format!(
+                            "version mismatch. Client {} Server test-version",
+                            request.version
+                        )))
+                    }
+                    RpcRequest::Shutdown => {
+                        shutdown_tx.take().unwrap().send(()).unwrap();
+                        RpcResponse::Shutdown(proto::ShutdownResponse {})
+                    }
+                    _ => RpcResponse::Error(RpcError::unimplemented()),
+                };
+                write_frame(&mut writer, &response).await.unwrap();
             }
-        };
-
-        let service = ServiceBuilder::new().layer(DefaultTimeoutLayer).service(
-            proto::turbod_server::TurbodServer::new(DummyServer {
-                shutdown: Mutex::new(Some(shutdown_tx)),
-            }),
-        );
-
-        let server_fut = tonic::transport::Server::builder().serve_with_incoming(service, stream);
+        });
 
         let tmp_dir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
         let connector = DaemonConnector::new(false, false, &repo_root, None).unwrap();
 
-        let mut client = Endpoint::try_from("http://[::]:50051")
-            .expect("this is a valid uri")
-            .connect_with_connector(tower::service_fn(move |_| {
-                // when a connection is made, create a duplex stream and send it to the server
-                let tx = tx.clone();
-                async move {
-                    let (client, server) = tokio::io::duplex(1024);
-                    // Server expects tokio::io::DuplexStream (implements Connected + AsyncRead +
-                    // AsyncWrite)
-                    let server: Result<_, anyhow::Error> = Ok(server);
-                    let client = hyper_util::rt::TokioIo::new(client);
-                    tx.send(server).await.unwrap();
-                    Ok::<_, anyhow::Error>(client)
-                }
-            }))
-            .await
-            .map(TurbodClient::new)
-            .unwrap();
-
-        // spawn the future for the server so that it responds to
-        // the hello request
-        let server_fut = tokio::spawn(server_fut);
-
-        let hello_resp: DaemonError = client
+        let connection = DaemonConnection::new(client_stream);
+        let hello_resp = connection
             .hello(proto::HelloRequest {
                 version: "version-mismatch".to_string(),
                 ..Default::default()
             })
             .await
-            .unwrap_err()
-            .into();
+            .unwrap_err();
         assert_matches!(hello_resp, DaemonError::VersionMismatch(_));
-        let client = DaemonClient::new(client);
 
-        let shutdown_fut = connector.kill_live_server(client, Pid::from(1000));
-
-        // drive the futures to completion
-        select! {
-            _ = shutdown_fut => {}
-            _ = server_fut => panic!("server should not have shut down first"),
-        }
+        let client = DaemonClient::new(connection);
+        connector
+            .kill_live_server(client, Pid::from(1000))
+            .await
+            .unwrap();
 
         assert!(
             shutdown_rx.await.is_ok(),
             "shutdown should have been received"
-        )
+        );
+        server_task.await.unwrap();
     }
 
     #[test]

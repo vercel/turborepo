@@ -13,12 +13,8 @@ workspace = true
 [dependencies]
 command-group = { version = "2.1.0", features = ["with-tokio"] }
 futures = { workspace = true }
-futures-core = "0.3.30"
 hex = { workspace = true }
-http-body = "1"
-hyper-util = { workspace = true }
 notify = { workspace = true }
-prost = "0.14"
 semver = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
@@ -28,9 +24,6 @@ time = { version = "0.3.20", features = ["formatting"] }
 tokio = { workspace = true, features = ["full", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["compat"] }
-tonic = { workspace = true, features = ["transport", "codegen"] }
-tonic-prost = "0.14"
-tower = "0.5"
 tracing = { workspace = true }
 turborepo-ecosystems = { workspace = true }
 turborepo-stdio = { workspace = true }
@@ -63,14 +56,7 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-[build-dependencies]
-tonic-prost-build = "0.14"
-
 [dev-dependencies]
-anyhow = { workspace = true }
-async-stream = "0.3.4"
-bytes.workspace = true
-http-body-util = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

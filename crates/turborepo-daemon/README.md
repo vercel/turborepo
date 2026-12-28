@@ -8,10 +8,10 @@ Background daemon that watches files and pre-computes data to speed up turbo exe
 
 ```
 turborepo-daemon
-    ├── gRPC server (tonic)
-    │   ├── File hash queries
-    │   ├── Package change notifications
-    │   └── Output tracking
+    ├── JSON RPC server over UDS
+    │   ├── Version handshake
+    │   ├── Lifecycle (status, shutdown)
+    │   └── Blocking package discovery
     ├── FileWatching
     │   ├── FileSystemWatcher (notify)
     │   ├── GlobWatcher - glob-filtered events
@@ -21,7 +21,7 @@ turborepo-daemon
 
 Communication:
 - `DaemonConnector` - Connects to running daemon
-- `DaemonClient` - gRPC client interface
+- `DaemonClient` - JSON RPC client interface
 
 ## Notes
 

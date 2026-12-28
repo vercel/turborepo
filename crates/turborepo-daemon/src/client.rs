@@ -1,8 +1,8 @@
-use std::io;
+use std::{io, sync::Arc, time::Duration};
 
 use miette::Diagnostic;
 use thiserror::Error;
-use tonic::{Code, Status};
+use tokio::sync::Mutex;
 use tracing::info;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_repository::{
@@ -16,8 +16,9 @@ use turborepo_repository::{
 use super::{
     Paths,
     connector::{DaemonConnector, DaemonConnectorError},
-    endpoint::SocketOpenError,
+    endpoint::{DaemonStream, SocketOpenError},
     proto::DiscoverPackagesResponse,
+    rpc::{RpcError, RpcErrorCode, RpcRequest, RpcResponse, read_frame, write_frame},
 };
 use crate::proto;
 
@@ -57,14 +58,105 @@ fn repository_discovery_from_proto(
     })
 }
 
+fn rpc_error(error: RpcError) -> DaemonError {
+    match error.code {
+        RpcErrorCode::FailedPrecondition => DaemonError::VersionMismatch(error.message),
+        RpcErrorCode::Unimplemented => {
+            DaemonError::VersionMismatch("rpc not implemented on daemon".to_string())
+        }
+        RpcErrorCode::Unavailable => DaemonError::Unavailable(error.message),
+        code => DaemonError::RpcFailure(format!("{code:?}: {}", error.message)),
+    }
+}
+
+/// A JSON RPC connection to the daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonConnection {
+    stream: Arc<Mutex<DaemonStream>>,
+}
+
+#[allow(clippy::result_large_err)]
+impl DaemonConnection {
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+    pub(crate) fn new(stream: DaemonStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(stream)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn call(&self, request: RpcRequest) -> Result<RpcResponse, DaemonError> {
+        let mut stream = self.stream.lock().await;
+        let exchange = async {
+            write_frame(&mut *stream, &request)
+                .await
+                .map_err(|err| DaemonError::Transport(err.to_string()))?;
+            let frame = read_frame(&mut *stream)
+                .await
+                .map_err(|err| DaemonError::Transport(err.to_string()))?
+                .ok_or_else(|| DaemonError::Transport("daemon closed connection".to_string()))?;
+            serde_json::from_slice::<RpcResponse>(&frame)
+                .map_err(|_| DaemonError::MalformedResponse)
+        };
+        tokio::time::timeout(Self::REQUEST_TIMEOUT, exchange)
+            .await
+            .map_err(|_| DaemonError::Timeout)?
+    }
+
+    pub async fn hello(
+        &self,
+        request: proto::HelloRequest,
+    ) -> Result<proto::HelloResponse, DaemonError> {
+        match self.call(RpcRequest::Hello(request)).await? {
+            RpcResponse::Hello(response) => Ok(response),
+            RpcResponse::Error(error) => Err(rpc_error(error)),
+            _ => Err(DaemonError::MalformedResponse),
+        }
+    }
+
+    pub async fn shutdown(
+        &self,
+        _request: proto::ShutdownRequest,
+    ) -> Result<proto::ShutdownResponse, DaemonError> {
+        match self.call(RpcRequest::Shutdown).await? {
+            RpcResponse::Shutdown(response) => Ok(response),
+            RpcResponse::Error(error) => Err(rpc_error(error)),
+            _ => Err(DaemonError::MalformedResponse),
+        }
+    }
+
+    pub async fn status(
+        &self,
+        _request: proto::StatusRequest,
+    ) -> Result<proto::StatusResponse, DaemonError> {
+        match self.call(RpcRequest::Status).await? {
+            RpcResponse::Status(response) => Ok(response),
+            RpcResponse::Error(error) => Err(rpc_error(error)),
+            _ => Err(DaemonError::MalformedResponse),
+        }
+    }
+
+    pub async fn discover_packages_blocking(
+        &self,
+        _request: proto::DiscoverPackagesRequest,
+    ) -> Result<proto::DiscoverPackagesResponse, DaemonError> {
+        match self.call(RpcRequest::DiscoverPackagesBlocking).await? {
+            RpcResponse::DiscoverPackagesBlocking(response) => Ok(response),
+            RpcResponse::Error(error) => Err(rpc_error(error)),
+            _ => Err(DaemonError::MalformedResponse),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonClient<T> {
-    client: proto::turbod_client::TurbodClient<tonic::transport::Channel>,
+    client: DaemonConnection,
     connect_settings: T,
 }
 
 impl DaemonClient<()> {
-    pub fn new(client: proto::turbod_client::TurbodClient<tonic::transport::Channel>) -> Self {
+    pub fn new(client: DaemonConnection) -> Self {
         Self {
             client,
             connect_settings: (),
@@ -108,7 +200,7 @@ impl<T> DaemonClient<T> {
 
     /// Stops the daemon and closes the connection, returning
     /// the connection settings that were used to connect.
-    pub async fn stop(mut self) -> Result<T, DaemonError> {
+    pub async fn stop(self) -> Result<T, DaemonError> {
         info!("Stopping daemon");
         self.client.shutdown(proto::ShutdownRequest {}).await?;
         Ok(self.connect_settings)
@@ -119,7 +211,6 @@ impl<T> DaemonClient<T> {
         self.client
             .status(proto::StatusRequest {})
             .await?
-            .into_inner()
             .daemon_status
             .ok_or(DaemonError::MalformedResponse)
     }
@@ -130,8 +221,7 @@ impl<T> DaemonClient<T> {
         let response = self
             .client
             .discover_packages_blocking(proto::DiscoverPackagesRequest {})
-            .await?
-            .into_inner();
+            .await?;
 
         Ok(response)
     }
@@ -166,12 +256,12 @@ pub enum DaemonError {
     #[error("version mismatch: {0}")]
     #[diagnostic(help("try restarting the daemon with `turbo daemon restart`."))]
     VersionMismatch(String),
-    /// There is an issue with the underlying grpc transport.
-    #[error("bad grpc transport: {0}")]
-    GrpcTransport(#[from] tonic::transport::Error),
-    /// The daemon returned an unexpected status code.
-    #[error("bad grpc status code: {0}")]
-    GrpcFailure(tonic::Code),
+    /// There is an issue with the underlying RPC transport.
+    #[error("bad rpc transport: {0}")]
+    Transport(String),
+    /// The daemon returned an unexpected error code.
+    #[error("bad rpc status code: {0}")]
+    RpcFailure(String),
     /// The daemon returned a malformed response.
     #[error("malformed response")]
     MalformedResponse,
@@ -182,6 +272,9 @@ pub enum DaemonError {
     #[error("invalid timeout specified ({0})")]
     #[allow(dead_code)]
     InvalidTimeout(String),
+
+    #[error("request timed out")]
+    Timeout,
 
     #[error("unable to display output: {0}")]
     DisplayError(#[from] serde_json::Error),
@@ -209,19 +302,6 @@ pub enum DaemonError {
 
     #[error("could not find log file")]
     LogFileNotFound,
-}
-
-impl From<Status> for DaemonError {
-    fn from(status: Status) -> DaemonError {
-        match status.code() {
-            Code::FailedPrecondition => DaemonError::VersionMismatch(status.message().to_owned()),
-            Code::Unimplemented => {
-                DaemonError::VersionMismatch("rpc not implemented on daemon".to_string())
-            }
-            Code::Unavailable => DaemonError::Unavailable(status.message().to_string()),
-            c => DaemonError::GrpcFailure(c),
-        }
-    }
 }
 
 #[cfg(test)]

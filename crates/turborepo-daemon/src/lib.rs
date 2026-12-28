@@ -2,7 +2,7 @@
 //! execution. Each repository has a separate daemon instance.
 //!
 //! # Architecture
-//! The daemon consists of a gRPC server that can be queried by a client.
+//! The daemon consists of an RPC server that can be queried by a client.
 
 //! The server spins up a `FileWatching` struct, which contains a struct
 //! responsible for watching the repository (`FileSystemWatcher`), and the
@@ -25,13 +25,13 @@
 #![deny(clippy::all)]
 #![allow(clippy::disallowed_macros)]
 mod bump_timeout;
-mod bump_timeout_layer;
 mod client;
 mod connector;
-mod default_timeout_layer;
 pub mod endpoint;
 mod lifecycle;
 mod package_changes_watcher;
+pub mod proto;
+mod rpc;
 mod server;
 
 use std::path::PathBuf;
@@ -173,26 +173,6 @@ mod tests {
             Err(PathError::FromPathBufError(_))
         ));
     }
-}
-
-pub mod proto {
-
-    tonic::include_proto!("turbodprotocol");
-    /// The version of the protocol that this library implements.
-    ///
-    /// Protocol buffers aim to be backward and forward compatible at a protocol
-    /// level, however that doesn't mean that our daemon will have the same
-    /// logical API. We may decide to change the API in the future, and this
-    /// version number will be used to indicate that.
-    ///
-    /// Changes are driven by the server changing its implementation.
-    ///
-    /// Guideline for bumping the daemon protocol version:
-    /// - Bump the major version if making backwards incompatible changes.
-    /// - Bump the minor version if adding new features, such that clients can
-    ///   mandate at least some set of features on the target server.
-    /// - Bump the patch version if making backwards compatible bug fixes.
-    pub const VERSION: &str = "4.0.0";
 }
 
 #[cfg(test)]

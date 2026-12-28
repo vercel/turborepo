@@ -1,14 +1,68 @@
-use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(windows)]
 use std::{io::ErrorKind, sync::atomic::Ordering, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use futures::Stream;
 #[cfg(unix)]
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tonic::transport::server::Connected;
 use tracing::{debug, trace};
 use turbopath::AbsoluteSystemPath;
+
+pub(crate) trait AsyncSocket: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncSocket for T {}
+
+/// A platform UDS stream with peer ownership already verified.
+pub struct DaemonStream(Box<dyn AsyncSocket>);
+
+impl DaemonStream {
+    pub(crate) fn new<T: AsyncSocket + 'static>(inner: T) -> Self {
+        Self(Box::new(inner))
+    }
+}
+
+impl std::fmt::Debug for DaemonStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DaemonStream")
+    }
+}
+
+impl AsyncRead for DaemonStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DaemonStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum SocketOpenError {
@@ -85,8 +139,7 @@ pub async fn listen_socket(
 ) -> Result<
     (
         pidlock::Pidlock,
-        impl Stream<Item = Result<impl Connected + AsyncWrite + AsyncRead + use<>, std::io::Error>>
-        + use<>,
+        impl Stream<Item = Result<DaemonStream, std::io::Error>> + use<>,
     ),
     SocketOpenError,
 > {
@@ -128,7 +181,7 @@ pub async fn listen_socket(
                 |accepted| async {
                     match accepted {
                         Ok(stream) => match authorize_peer(&stream) {
-                            Ok(()) => Some(Ok(AuthorizedUnixStream(stream))),
+                            Ok(()) => Some(Ok(DaemonStream::new(AuthorizedUnixStream(stream)))),
                             Err(err) => {
                                 debug!("rejecting daemon connection: {}", err);
                                 None
@@ -193,7 +246,8 @@ pub async fn listen_socket(
                     .map(SafeUnixStream)
                     .and_then(async_io::Async::new)
                     .map(FuturesAsyncReadCompatExt::compat)
-                    .map(UdsWindowsStream);
+                    .map(UdsWindowsStream)
+                    .map(DaemonStream::new);
 
                 Some((result, listener))
             }
@@ -201,6 +255,31 @@ pub async fn listen_socket(
 
         Ok((lock, stream))
     }
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_socket(
+    path: &AbsoluteSystemPath,
+) -> Result<DaemonStream, std::io::Error> {
+    let stream = tokio::net::UnixStream::connect(path.as_std_path()).await?;
+    authorize_peer(&stream)?;
+    Ok(DaemonStream::new(AuthorizedUnixStream(stream)))
+}
+
+#[cfg(windows)]
+pub(crate) async fn connect_socket(
+    path: &AbsoluteSystemPath,
+) -> Result<DaemonStream, std::io::Error> {
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    validate_socket_owner(path)?;
+    let stream = uds_windows::UnixStream::connect(path.as_std_path())
+        .map(SafeUnixStream)
+        .and_then(async_io::Async::new)
+        .map(FuturesAsyncReadCompatExt::compat)
+        .map(UdsWindowsStream)
+        .map(DaemonStream::new)?;
+    Ok(stream)
 }
 
 #[cfg(windows)]
@@ -624,12 +703,6 @@ impl AsyncWrite for AuthorizedUnixStream {
     }
 }
 
-#[cfg(unix)]
-impl Connected for AuthorizedUnixStream {
-    type ConnectInfo = ();
-    fn connect_info(&self) -> Self::ConnectInfo {}
-}
-
 /// An adaptor over uds_windows that implements AsyncRead and AsyncWrite.
 ///
 /// It utilizes structural pinning to forward async read and write
@@ -692,12 +765,6 @@ impl<T: AsyncWrite> AsyncWrite for UdsWindowsStream<T> {
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         self.project().poll_shutdown(cx)
     }
-}
-
-#[cfg(windows)]
-impl<T> Connected for UdsWindowsStream<T> {
-    type ConnectInfo = ();
-    fn connect_info(&self) -> Self::ConnectInfo {}
 }
 
 #[cfg(test)]

@@ -13,17 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::Future;
-use prost::UnknownEnumValue;
+use futures::{Future, StreamExt};
 use semver::Version;
 use tokio::{
     select,
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
-use tonic::{server::NamedService, transport::Server};
-use tower::ServiceBuilder;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope};
 use turborepo_repository::package_manager;
@@ -32,8 +29,9 @@ use turborepo_scm::{FileHashMode, ScmOptions};
 
 use super::{bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
 use crate::{
-    PackageChangesWatcher, PackageChangesWatcherArgs, Paths, bump_timeout_layer::BumpTimeoutLayer,
-    default_timeout_layer::DefaultTimeoutLayer, endpoint::listen_socket,
+    PackageChangesWatcher, PackageChangesWatcherArgs, Paths,
+    endpoint::{DaemonStream, listen_socket},
+    rpc::{RpcError, RpcRequest, RpcResponse, read_frame, write_frame},
 };
 
 #[derive(Debug)]
@@ -137,8 +135,10 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
     }
 }
 
-/// Timeout for every RPC the server handles
+/// Maximum time the server waits for any RPC response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default timeout for non-blocking RPCs.
+const NON_BLOCKING_REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct TurboGrpcService<S, W>
 where
@@ -158,7 +158,7 @@ where
     S: Future<Output = CloseReason>,
     W: PackageChangesWatcher + 'static,
 {
-    /// Create a gRPC server providing the Turbod interface. external_shutdown
+    /// Create an RPC server providing the Turbod interface. external_shutdown
     /// can be used to deliver a signal to shutdown the server. This is expected
     /// to be wired to signal handling. By default, the server will set up a
     /// file system watcher for the purposes of managing package discovery
@@ -229,41 +229,52 @@ where
 
         let bump_timeout = Arc::new(BumpTimeout::new(timeout));
         let timeout_fut = bump_timeout.wait();
+        let service = Arc::new(service);
+        let mut incoming = Box::pin(stream);
+        let mut connections = JoinSet::new();
 
-        // when one of these futures complete, let the server gracefully shutdown
-        let (grpc_shutdown_tx, shutdown_reason) = oneshot::channel();
         let shutdown_fut = async move {
             select! {
-                _ = shutdown_signal.recv() => grpc_shutdown_tx.send(CloseReason::Shutdown).ok(),
-                _ = timeout_fut => grpc_shutdown_tx.send(CloseReason::Timeout).ok(),
-                reason = external_shutdown => grpc_shutdown_tx.send(reason).ok(),
-            };
+                _ = shutdown_signal.recv() => CloseReason::Shutdown,
+                _ = timeout_fut => CloseReason::Timeout,
+                reason = external_shutdown => reason,
+            }
         };
+        tokio::pin!(shutdown_fut);
 
-        let server_fut = {
-            let service = ServiceBuilder::new()
-                .layer(BumpTimeoutLayer::new(bump_timeout.clone()))
-                .layer(DefaultTimeoutLayer)
-                .service(proto::turbod_server::TurbodServer::new(service));
-
-            Server::builder()
-                // we respect the timeout specified by the client if it is set, but
-                // have a default timeout for non-blocking calls of 100ms, courtesy of
-                // `DefaultTimeoutLayer`. the REQUEST_TIMEOUT, however, is the
-                // maximum time we will wait for a response, regardless of the client's
-                // preferences. it cannot be exceeded.
-                .timeout(REQUEST_TIMEOUT)
-                .serve_with_incoming_shutdown(service, stream, shutdown_fut)
-        };
-        // Wait for the server to exit.
-        // This can be triggered by timeout, root watcher, or an RPC
         tracing::debug!("server started");
-        let _ = server_fut.await;
+        let close_reason = 'serve: loop {
+            select! {
+                reason = &mut shutdown_fut => break 'serve reason,
+                item = incoming.next() => {
+                    let Some(item) = item else {
+                        break 'serve CloseReason::ServerClosed;
+                    };
+                    match item {
+                        Ok(stream) => {
+                            let service = service.clone();
+                            let bump_timeout = bump_timeout.clone();
+                            connections.spawn(async move {
+                                handle_connection(stream, service, bump_timeout).await;
+                            });
+                        }
+                        Err(error) => {
+                            trace!("failed to accept daemon connection: {error}");
+                        }
+                    }
+                }
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = joined {
+                        trace!("daemon connection task ended: {error}");
+                    }
+                }
+            }
+        };
         tracing::debug!("server exited");
         // Ensure our timer will exit
         running.store(false, Ordering::SeqCst);
-        // We expect to have a signal from the grpc server on what triggered the exit
-        let close_reason = shutdown_reason.await.unwrap_or(CloseReason::ServerClosed);
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
         // Now that the server has exited, the TurboGrpcService instance should be
         // dropped. The root watcher still has a reference to a receiver, keeping
         // the filewatcher alive. Trigger the root watcher to exit. We don't care
@@ -291,7 +302,7 @@ type TurboGrpcServiceInnerInit<W> = Result<
     WatchError,
 >;
 
-// we have a grpc service that uses watching package discovery, and where the
+// we have a service that uses watching package discovery, and where the
 // watching package hasher also uses watching package discovery as well as
 // falling back to a local package hasher
 impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
@@ -336,11 +347,6 @@ impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
             exit_root_watch,
             watch_root_handle,
         ))
-    }
-
-    async fn trigger_shutdown(&self) {
-        info!("triggering shutdown");
-        let _ = self.shutdown.send(()).await;
     }
 }
 
@@ -422,14 +428,8 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
     Ok(())
 }
 
-#[tonic::async_trait]
-impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboGrpcServiceInner<W> {
-    async fn hello(
-        &self,
-        request: tonic::Request<proto::HelloRequest>,
-    ) -> Result<tonic::Response<proto::HelloResponse>, tonic::Status> {
-        let request = request.into_inner();
-
+impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
+    async fn hello(&self, request: proto::HelloRequest) -> Result<proto::HelloResponse, RpcError> {
         let client_version = request.version;
         let server_version = proto::VERSION;
 
@@ -439,60 +439,125 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
             Version::parse(server_version),
         ) {
             // if we fail to parse, or the constraint is invalid, we have a version mismatch
-            (_, Err(_), _) | (_, _, Err(_)) | (Err(UnknownEnumValue(_)), _, _) => false,
+            (Err(_), _, _) | (_, Err(_), _) | (_, _, Err(_)) => false,
             (Ok(range), Ok(client), Ok(server)) => compare_versions(client, server, range),
         };
 
         if passes_version_check {
-            Ok(tonic::Response::new(proto::HelloResponse {}))
+            Ok(proto::HelloResponse {})
         } else {
-            Err(tonic::Status::failed_precondition(format!(
+            Err(RpcError::failed_precondition(format!(
                 "version mismatch. Client {client_version} Server {server_version}"
             )))
         }
     }
 
-    async fn shutdown(
-        &self,
-        _request: tonic::Request<proto::ShutdownRequest>,
-    ) -> Result<tonic::Response<proto::ShutdownResponse>, tonic::Status> {
-        self.trigger_shutdown().await;
-
-        // if Some(Ok), then the server is shutting down now
-        // if Some(Err), then the server is already shutting down
-        // if None, then someone has already called shutdown
-        Ok(tonic::Response::new(proto::ShutdownResponse {}))
+    async fn shutdown(&self) -> Result<proto::ShutdownResponse, RpcError> {
+        Ok(proto::ShutdownResponse {})
     }
 
-    async fn status(
-        &self,
-        _request: tonic::Request<proto::StatusRequest>,
-    ) -> Result<tonic::Response<proto::StatusResponse>, tonic::Status> {
-        Ok(tonic::Response::new(proto::StatusResponse {
+    async fn status(&self) -> Result<proto::StatusResponse, RpcError> {
+        Ok(proto::StatusResponse {
             daemon_status: Some(proto::DaemonStatus {
                 uptime_msec: self.start_time.elapsed().as_millis() as u64,
                 log_file: self.log_file.to_string(),
             }),
-        }))
+        })
     }
 
     async fn discover_packages_blocking(
         &self,
-        _request: tonic::Request<proto::DiscoverPackagesRequest>,
-    ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
+    ) -> Result<proto::DiscoverPackagesResponse, RpcError> {
         match self
             .file_watching
             .get_or_init_package_changes_watcher()
             .repository_discovery_blocking()
             .await
         {
-            Ok(snapshot) => Ok(tonic::Response::new(discovery_response(&snapshot))),
-            Err(crate::RepositoryDiscoveryError::Unavailable) => Err(tonic::Status::unavailable(
-                "repository discovery unavailable",
-            )),
-            Err(crate::RepositoryDiscoveryError::InvalidState(reason)) => {
-                Err(tonic::Status::failed_precondition(reason))
+            Ok(snapshot) => Ok(discovery_response(&snapshot)),
+            Err(crate::RepositoryDiscoveryError::Unavailable) => {
+                Err(RpcError::unavailable("repository discovery unavailable"))
             }
+            Err(crate::RepositoryDiscoveryError::InvalidState(reason)) => {
+                Err(RpcError::failed_precondition(reason))
+            }
+        }
+    }
+
+    async fn trigger_shutdown(&self) {
+        info!("triggering shutdown");
+        let _ = self.shutdown.send(()).await;
+    }
+}
+
+async fn dispatch<W: PackageChangesWatcher + 'static>(
+    service: &TurboGrpcServiceInner<W>,
+    request: RpcRequest,
+) -> RpcResponse {
+    match request {
+        RpcRequest::Hello(request) => match service.hello(request).await {
+            Ok(response) => RpcResponse::Hello(response),
+            Err(error) => RpcResponse::Error(error),
+        },
+        RpcRequest::Shutdown => match service.shutdown().await {
+            Ok(response) => RpcResponse::Shutdown(response),
+            Err(error) => RpcResponse::Error(error),
+        },
+        RpcRequest::Status => match service.status().await {
+            Ok(response) => RpcResponse::Status(response),
+            Err(error) => RpcResponse::Error(error),
+        },
+        RpcRequest::DiscoverPackagesBlocking => match service.discover_packages_blocking().await {
+            Ok(response) => RpcResponse::DiscoverPackagesBlocking(response),
+            Err(error) => RpcResponse::Error(error),
+        },
+        RpcRequest::Unknown => RpcResponse::Error(RpcError::unimplemented()),
+    }
+}
+
+async fn handle_connection<W: PackageChangesWatcher + 'static>(
+    stream: DaemonStream,
+    service: Arc<TurboGrpcServiceInner<W>>,
+    bump_timeout: Arc<BumpTimeout>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                debug!("failed to read daemon request: {error}");
+                break;
+            }
+        };
+        bump_timeout.reset();
+        let request = match serde_json::from_slice::<RpcRequest>(&frame) {
+            Ok(request) => request,
+            Err(error) => {
+                debug!("invalid daemon rpc request: {error}");
+                let response = RpcResponse::Error(RpcError::invalid_request("invalid rpc request"));
+                if write_frame(&mut writer, &response).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let is_shutdown = matches!(request, RpcRequest::Shutdown);
+        let timeout = if matches!(request, RpcRequest::DiscoverPackagesBlocking) {
+            REQUEST_TIMEOUT
+        } else {
+            NON_BLOCKING_REQUEST_TIMEOUT
+        };
+        let response = match tokio::time::timeout(timeout, dispatch(&service, request)).await {
+            Ok(response) => response,
+            Err(_) => RpcResponse::Error(RpcError::timeout()),
+        };
+        if write_frame(&mut writer, &response).await.is_err() {
+            break;
+        }
+        if is_shutdown {
+            service.trigger_shutdown().await;
+            break;
         }
     }
 }
@@ -520,10 +585,6 @@ fn compare_versions(client: Version, server: Version, constraint: proto::Version
     }
 }
 
-impl<W: PackageChangesWatcher + 'static> NamedService for TurboGrpcServiceInner<W> {
-    const NAME: &'static str = "turborepo.Daemon";
-}
-
 #[cfg(test)]
 mod test {
     use std::{
@@ -540,7 +601,8 @@ mod test {
     use super::compare_versions;
     use crate::{
         CloseReason, PackageChangeEvent, PackageChangesWatcher, Paths, TurboGrpcService,
-        proto::VersionRange,
+        proto::{HelloRequest, VersionRange},
+        rpc::{RpcErrorCode, RpcRequest, RpcResponse},
     };
 
     // A simple mock for PackageChangesWatcher for testing
@@ -857,7 +919,7 @@ mod test {
     async fn removed_rpcs_return_unimplemented_and_reject_old_protocol_version() {
         let (_tempdir, repo_root) = create_temp_workspace();
         let paths = Paths::from_repo_root(&repo_root).unwrap();
-        let (trigger_shutdown, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let (trigger_shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
         let (inner, exit_root_watch, watch_root_handle) = super::TurboGrpcServiceInner::new(
             repo_root,
             trigger_shutdown,
@@ -868,83 +930,30 @@ mod test {
         )
         .unwrap();
 
-        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(8);
-        let incoming = async_stream::stream! {
-            while let Some(item) = conn_rx.recv().await {
-                yield item;
-            }
-        };
-
-        let server_handle = tokio::spawn(
-            tonic::transport::Server::builder()
-                .serve_with_incoming_shutdown(
-                    crate::proto::turbod_server::TurbodServer::new(inner),
-                    incoming,
-                    async move {
-                        let _ = shutdown_rx.recv().await;
-                    },
-                ),
+        let removed = super::dispatch(&inner, RpcRequest::Unknown).await;
+        assert_matches!(
+            removed,
+            RpcResponse::Error(error) if error.code == RpcErrorCode::Unimplemented
         );
 
-        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
-            .unwrap()
-            .connect_with_connector(tower::service_fn(move |_| {
-                let conn_tx = conn_tx.clone();
-                async move {
-                    let (client, server) = tokio::io::duplex(4096);
-                    let server: Result<_, std::io::Error> = Ok(server);
-                    conn_tx.send(server).await.unwrap();
-                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(client))
-                }
-            }))
-            .await
-            .unwrap();
+        let unknown_method: RpcRequest =
+            serde_json::from_str(r#"{"method":"get_file_hashes"}"#).unwrap();
+        let response = super::dispatch(&inner, unknown_method).await;
+        assert_matches!(
+            response,
+            RpcResponse::Error(error) if error.code == RpcErrorCode::Unimplemented
+        );
 
-        let mut raw_client = crate::proto::turbod_client::TurbodClient::new(channel.clone());
-        let hello_err = raw_client
-            .hello(crate::proto::HelloRequest {
+        let hello_err = inner
+            .hello(HelloRequest {
                 version: "3.1.0".to_string(),
                 supported_version_range: VersionRange::Minor.into(),
                 ..Default::default()
             })
             .await
             .expect_err("pre-removal protocol version must fail handshake");
-        assert_eq!(hello_err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(hello_err.code, RpcErrorCode::FailedPrecondition);
 
-        let mut grpc = tonic::client::Grpc::new(channel);
-        for removed_path in [
-            "/turbodprotocol.Turbod/NotifyOutputsWritten",
-            "/turbodprotocol.Turbod/GetChangedOutputs",
-            "/turbodprotocol.Turbod/GetFileHashes",
-            "/turbodprotocol.Turbod/PackageChanges",
-            "/turbodprotocol.Turbod/DiscoverPackages",
-        ] {
-            grpc.ready().await.unwrap();
-            let path = tonic::codegen::http::uri::PathAndQuery::from_static(removed_path);
-            let codec = tonic_prost::ProstCodec::<
-                crate::proto::DiscoverPackagesRequest,
-                crate::proto::DiscoverPackagesResponse,
-            >::default();
-            let status = grpc
-                .unary(
-                    tonic::Request::new(crate::proto::DiscoverPackagesRequest {}),
-                    path,
-                    codec,
-                )
-                .await
-                .expect_err("removed RPC must return Unimplemented");
-            assert_eq!(
-                status.code(),
-                tonic::Code::Unimplemented,
-                "expected Unimplemented for {removed_path}"
-            );
-        }
-
-        raw_client
-            .shutdown(crate::proto::ShutdownRequest {})
-            .await
-            .unwrap();
-        let _ = server_handle.await;
         let _ = exit_root_watch.send(());
         let _ = watch_root_handle.await;
     }
