@@ -36,7 +36,6 @@ pub struct PackageJson {
     pub pnpm: Option<PnpmConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patched_dependencies: Option<BTreeMap<String, RelativeUnixPathBuf>>,
-    // Unstructured fields kept for round trip capabilities
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
 }
@@ -46,7 +45,6 @@ pub struct PackageJson {
 pub struct PnpmConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patched_dependencies: Option<BTreeMap<String, RelativeUnixPathBuf>>,
-    // Unstructured config options kept for round trip capabilities
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
 }
@@ -96,7 +94,6 @@ where
     }
 }
 
-/// The production manifest loader, preserving the usual filesystem behavior.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FileSystemPackageJsonLoader;
 
@@ -137,7 +134,6 @@ impl PackageJson {
         crate::manifest_parser::parse(contents, path)
     }
 
-    // Utility method for easy construction of package.json during testing
     pub fn from_value(value: serde_json::Value) -> Result<PackageJson, Error> {
         let contents = serde_json::to_string(&value)?;
         let package_json: PackageJson = Self::load_from_str(&contents, "package.json")?;
@@ -159,8 +155,6 @@ impl PackageJson {
         // npm lets an `optionalDependencies` entry override a same-named
         // `dependencies` entry (Yarn applies optional dependencies last for the
         // same reason), so the optional declaration is the effective one.
-        // Consumers keep the first declaration of a name, so drop the shadowed
-        // entry here instead of letting it win classification and resolution.
         let shadowed_by_optional = |name: &String| {
             self.optional_dependencies
                 .as_ref()
@@ -251,9 +245,6 @@ mod test {
         assert_eq!(actual, json);
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/13197
-    // Unterminated string literals used to panic inside biome during
-    // deserialization instead of producing a parse error.
     #[test_case("{\"name\": \"\n}" ; "quote before newline")]
     #[test_case("{\"dependencies\": {\"turbo\": \"" ; "quote at eof")]
     fn test_unterminated_string_reports_parse_error(contents: &str) {
@@ -268,12 +259,10 @@ mod test {
             "devDependencies": { "shared-pkg": "1.0.0", "dev-only": "1.0.0" }
         });
         let pkg: PackageJson = PackageJson::from_value(json).unwrap();
-        // Simulate the first-occurrence-wins dedup used by Dependencies::new.
         let mut deduped = std::collections::BTreeMap::new();
         for (k, v) in pkg.all_dependencies() {
             deduped.entry(k.as_str()).or_insert(v.as_str());
         }
-        // dependencies version must win over devDependencies
         assert_eq!(deduped.get("shared-pkg"), Some(&"2.0.0"));
         assert_eq!(deduped.get("dev-only"), Some(&"1.0.0"));
     }
@@ -292,7 +281,6 @@ mod test {
             .filter(|(k, _)| k.as_str() == "shared-pkg")
             .map(|(_, v)| v.as_str())
             .collect();
-        // dependencies must come first, then devDependencies, then peer
         assert_eq!(versions, vec!["2.0.0", "1.0.0", "*"]);
     }
 

@@ -45,7 +45,6 @@ use wax::walk::{Entry, EntryResidue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WalkError {
-    // note: wax 0.5 has a lifetime in the BuildError, so we can't use it here
     #[error("bad pattern {0}: {1}")]
     BadPattern(String, Box<BuildError>),
     #[error("invalid path")]
@@ -92,8 +91,6 @@ fn preprocess_paths_and_globs<S: AsRef<str>>(
         let mut lowest = usize::MAX;
         for s in include {
             let mut fixed = fix_glob_pattern(s.as_ref()).into_owned();
-            // We need to check inclusion globs before the join
-            // as to_slash doesn't preserve Windows drive names.
             add_doublestar_to_dir(base_path, &mut fixed, follow_links);
             let joined = join_unix_like_paths(&base_path_slash, &fixed);
             if let Some((collapsed, segment)) = collapse_path(&joined) {
@@ -106,10 +103,7 @@ fn preprocess_paths_and_globs<S: AsRef<str>>(
 
     let base_path = base_path
         .components()
-        .take(
-            // this can be usize::MAX if there are no include paths
-            lowest_segment.saturating_add(1),
-        )
+        .take(lowest_segment.saturating_add(1))
         .collect::<PathBuf>();
 
     let mut exclude_paths = Vec::with_capacity(exclude.len() * 2);
@@ -125,8 +119,6 @@ fn preprocess_paths_and_globs<S: AsRef<str>>(
 }
 
 pub fn fix_glob_pattern(pattern: &str) -> Cow<'_, str> {
-    // On Unix, Path::new(pattern).to_slash() is a no-op that returns Cow::Borrowed.
-    // Skip the roundtrip entirely on Unix to avoid the overhead.
     #[cfg(not(windows))]
     let p0: Cow<'_, str> = Cow::Borrowed(pattern);
 
@@ -145,10 +137,6 @@ pub fn fix_glob_pattern(pattern: &str) -> Cow<'_, str> {
         }
     };
 
-    // Most patterns already use standalone, non-consecutive globstars. None
-    // of the rewrites below can match those patterns (or patterns without a
-    // globstar), so avoid initializing their Unicode regexes on the common
-    // startup path. Ambiguous forms still use the original rewrites.
     let mut previous_globstar = false;
     let needs_rewrite = p0.split('/').any(|component| {
         let globstar = component == "**";
@@ -161,56 +149,28 @@ pub fn fix_glob_pattern(pattern: &str) -> Cow<'_, str> {
         return p0;
     }
 
-    // Chain regex replacements, taking advantage of Cow<str>:
-    // - If no match, replace() returns Cow::Borrowed pointing to the input
-    // - If match, replace() returns Cow::Owned with the replacement
-    // This avoids allocations when patterns don't need modification.
     let p1 = regex!(r"\*\*(?:/\*\*)+").replace(&p0, "**");
     let p2 = regex!(r"\*\*(?P<suffix>[^*/]+)").replace(&p1, "**/*$suffix");
     let p3 = regex!(r"(?P<prefix>[^*/]+)\*\*").replace(&p2, "$prefix*/**");
 
-    // Determine if we can return a borrowed reference to the original pattern.
-    // On Unix, if no regex matched, all Cows in the chain are Borrowed and
-    // transitively reference `pattern`. We can detect this by checking if
-    // p3's pointer equals pattern's pointer.
-    //
-    // On Windows, p0 may be Owned (if path conversion changed something), so
-    // we can only return Borrowed if p0 was also Borrowed.
     match p3 {
-        Cow::Borrowed(s) if std::ptr::eq(s, pattern) => {
-            // No allocations occurred anywhere in the chain
-            Cow::Borrowed(pattern)
-        }
-        Cow::Borrowed(s) => {
-            // p3 is borrowed from an intermediate owned string (some regex matched).
-            // We need to allocate to return an owned copy.
-            Cow::Owned(s.to_string())
-        }
+        Cow::Borrowed(s) if std::ptr::eq(s, pattern) => Cow::Borrowed(pattern),
+        Cow::Borrowed(s) => Cow::Owned(s.to_string()),
         Cow::Owned(s) => Cow::Owned(s),
     }
 }
 
-/// collapse a path, returning a new path with all the dots and dotdots removed
-///
-/// also returns the position in the path of the first encountered collapse,
-/// for the purposes of calculating the new base path
 fn collapse_path(path: &str) -> Option<(Cow<'_, str>, usize)> {
     let mut stack: Vec<&str> = vec![];
     let mut changed = false;
     let is_root = path.starts_with('/');
 
-    // the index of the lowest segment that was collapsed
-    // this is defined as the lowest stack size after a collapse
     let mut lowest_index = None;
 
     for segment in path.trim_start_matches('/').split('/') {
         match segment {
             ".." => {
                 stack.pop()?;
-                // Set this value post-pop so that we capture
-                // the remaining prefix, and not the segment we're
-                // about to remove. Note that this gets papered over
-                // below when we compare against the current stack length.
                 lowest_index.get_or_insert(stack.len());
                 changed = true;
             }
@@ -239,9 +199,6 @@ fn collapse_path(path: &str) -> Option<(Cow<'_, str>, usize)> {
     }
 }
 
-/// Adds the patterns the walker matches for the exclusion `glob`. Unless it
-/// already ends in `/**`, an exclusion also excludes everything under the
-/// paths it matches (`X` becomes `X` and `X/**`).
 fn add_trailing_double_star(exclude_paths: &mut Vec<String>, glob: &str) {
     if let Some(stripped) = glob.strip_suffix('/') {
         if stripped.ends_with("**") {
@@ -252,8 +209,6 @@ fn add_trailing_double_star(exclude_paths: &mut Vec<String>, glob: &str) {
     } else if glob.ends_with("/**") {
         exclude_paths.push(glob.to_string());
     } else {
-        // Match Go globby behavior. If the glob doesn't already end in /**, add it
-        // We use the unix style operator as wax expects unix style paths
         exclude_paths.push(format!("{glob}/**"));
         exclude_paths.push(glob.to_string());
     }
@@ -308,9 +263,7 @@ fn add_doublestar_to_dir(base: &AbsoluteSystemPath, glob: &mut String, follow_li
         return;
     };
 
-    // Globs are given in unix style
     let Ok(glob_path) = RelativeUnixPath::new(&*glob) else {
-        // Glob isn't valid relative unix path so can't check if dir
         debug!("'{glob}' isn't valid path");
         return;
     };
@@ -333,7 +286,6 @@ fn add_doublestar_to_dir(base: &AbsoluteSystemPath, glob: &mut String, follow_li
 
     debug!("'{path}' is a directory");
 
-    // Glob points to a dir, must add **
     *glob = tree;
 }
 
@@ -353,11 +305,6 @@ pub struct GlobError {
 
 #[derive(Debug, Default, Copy, Clone)]
 pub struct Settings {
-    /// Don't recurse into a directory if it contains a `package.json` file.
-    /// NOTE: If globbing from the root of a workspace, this setting will cause
-    /// us to not recurse into the individual packages. Therefore, only use this
-    /// setting if you are globbing in an individual package at not at the
-    /// workspace root.
     ignore_nested_packages: bool,
     links: LinkMode,
 }
@@ -401,8 +348,6 @@ impl Settings {
     }
 }
 
-/// ValidatedGlob.
-///
 /// Represents an input string that we have either validated or
 /// modified to fit our constraints. It does not _yet_ validate that the glob is
 /// a valid glob pattern, just that we have checked for unix format, ':'s, clean
@@ -428,20 +373,11 @@ impl FromStr for ValidatedGlob {
     type Err = GlobError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Valid globs:
-        // 1. are to_slash'd,
-        // 2. are relative
-        // 3. directory traversals are leading or not at all
-        // 4. single `.`s removed
-        // 5. colons escaped on unix, error on windows
-
         #[cfg(not(windows))]
         {
-            // Fast path: check if cleaning is needed by looking for `.` or `..` segments
             let needs_cleaning = needs_path_cleaning(s);
 
             let cleaned: Cow<'_, str> = if needs_cleaning {
-                // Only allocate when we actually need to clean
                 let path = Path::new(s);
                 let cleaned_path = path.clean();
                 let Some(cleaned_str) = cleaned_path.to_str() else {
@@ -455,10 +391,8 @@ impl FromStr for ValidatedGlob {
                 Cow::Borrowed(s)
             };
 
-            // Strip leading slashes
             let without_leading_slash = cleaned.trim_start_matches('/');
 
-            // Only allocate for colon escaping if colons are present (rare case)
             let result = if without_leading_slash.contains(':') {
                 without_leading_slash.replace(':', "\\:")
             } else {
@@ -470,11 +404,9 @@ impl FromStr for ValidatedGlob {
 
         #[cfg(windows)]
         {
-            // On Windows, we need to convert backslashes to forward slashes
             let needs_slash_conversion = s.contains('\\');
             let needs_cleaning = needs_path_cleaning(s);
 
-            // If we need either conversion, we have to allocate
             let processed: Cow<'_, str> = if needs_slash_conversion || needs_cleaning {
                 let path = Path::new(s);
                 let cleaned_path = path.clean();
@@ -493,7 +425,6 @@ impl FromStr for ValidatedGlob {
                 Cow::Borrowed(s)
             };
 
-            // Check for invalid ':' character on Windows
             if let Some(index) = processed.find(':') {
                 return Err(GlobError {
                     raw_input: s.to_owned(),
@@ -510,26 +441,19 @@ impl FromStr for ValidatedGlob {
     }
 }
 
-/// Check if a path string needs cleaning (contains `.` or `..` segments).
-/// This is a fast check to avoid allocations in the common case.
 #[inline]
 fn needs_path_cleaning(s: &str) -> bool {
-    // We need to check for actual path segments, not just any dot
-    // A segment is defined by being surrounded by '/' or at start/end
     let bytes = s.as_bytes();
     let len = bytes.len();
 
     let mut i = 0;
     while i < len {
-        // Check for segment start (beginning of string or after '/')
         let at_segment_start = i == 0 || bytes[i - 1] == b'/';
 
         if at_segment_start && bytes[i] == b'.' {
-            // Check for "." segment (single dot followed by '/' or end)
             if i + 1 == len || bytes[i + 1] == b'/' {
                 return true;
             }
-            // Check for ".." segment (double dot followed by '/' or end)
             if i + 1 < len && bytes[i + 1] == b'.' && (i + 2 == len || bytes[i + 2] == b'/') {
                 return true;
             }
@@ -550,11 +474,9 @@ pub fn literal_prefix(pattern: &str) -> Result<PathBuf, WalkError> {
 /// Returns true if the pattern contains glob metacharacters (*, ?, [, {).
 /// Literal file paths return false.
 pub fn is_glob_pattern(pattern: &str) -> bool {
-    // Check for unescaped glob metacharacters
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            // Skip escaped character
             chars.next();
             continue;
         }
@@ -736,13 +658,6 @@ impl PatternSet {
     }
 }
 
-/// The spelling the walker matches for a pattern: it joins the pattern onto
-/// the base path and collapses `.` and `..` segments, so the matcher collapses
-/// the same relative segments and drops leading slashes before compiling.
-/// `wax` treats `.` as a literal segment, which would make `./pkg/src/**` miss
-/// every path the walker yields. A pattern that climbs above the base reaches
-/// an ancestor; when a globstar follows the `..` segments it absorbs the base's
-/// own path, so `../**` selects the same paths as `**` inside the base.
 fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
     let trimmed = pattern.trim_start_matches('/');
     if trimmed.len() == pattern.len() && !needs_path_cleaning(pattern) {
@@ -751,10 +666,6 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
     if let Some((collapsed, _)) = collapse_path(&format!("/{trimmed}")) {
         return Cow::Owned(collapsed.trim_start_matches('/').to_owned());
     }
-    // The pattern climbs above the base model. A globstar reached after the
-    // `..` segments consumes the base path, so the remainder selects inside
-    // the base. Anything else names an ancestor path that no base-relative
-    // path can spell.
     let segments: Vec<&str> = trimmed.split('/').collect();
     match segments.iter().position(|segment| *segment != "..") {
         Some(index) if segments[index] == "**" => Cow::Owned(segments[index..].join("/")),
@@ -849,10 +760,6 @@ impl Matcher {
         let mut single_inclusion_invariant = include.len() == 1;
         let mut tree_widened = false;
         for pattern in include {
-            // `PatternSet::new` has already fixed the stored pattern once; the
-            // walker fixes it again in `preprocess_paths_and_globs`, so a
-            // walker-shaped matcher applies the same second pass before
-            // compiling. An exact matcher compiles the spelling as stored.
             let fixed = fix_glob_pattern(pattern);
             let normalized = match include_literal {
                 IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
@@ -911,8 +818,6 @@ impl Matcher {
     }
 }
 
-/// The shapes [`Matcher`] decides without wax. Everything else keeps a
-/// compiled glob, so the matcher selects exactly what wax's walk selects.
 #[derive(Clone)]
 enum MatcherPattern {
     Tree(String),
@@ -976,8 +881,6 @@ pub fn globwalk(
 }
 
 fn is_too_many_open_files(err: &WalkError) -> bool {
-    // visit_file converts all walkdir/wax errors into WalkError::IO,
-    // so this is the only variant we need to check.
     let WalkError::IO { source: e, .. } = err else {
         return false;
     };
@@ -985,11 +888,11 @@ fn is_too_many_open_files(err: &WalkError) -> bool {
     #[cfg(unix)]
     {
         e.raw_os_error() == Some(24)
-    } // EMFILE
+    }
     #[cfg(windows)]
     {
         e.raw_os_error() == Some(4)
-    } // ERROR_TOO_MANY_OPEN_FILES
+    }
     #[cfg(not(any(unix, windows)))]
     {
         false
@@ -1020,7 +923,6 @@ where
         }
     }
 
-    // Final attempt — propagate whatever happens.
     f()
 }
 
@@ -1028,56 +930,24 @@ struct CompiledGlobs {
     base_path: PathBuf,
     link_bound: Option<LinkBound>,
     include_patterns: Vec<Glob<'static>>,
-    /// For each entry of `include_patterns`, the literal directory prefix
-    /// when the pattern has the `<literal-prefix>/**/<tail>` shape (see
-    /// [`tree_walk_split`]), whose wax walk can never prune below the prefix.
     include_tree_prefixes: Vec<Option<PathBuf>>,
-    /// Include patterns classified as `<prefix>/**/*`, with their raw
-    /// pattern string for the wax fallback. They never went through wax
-    /// compilation.
     recursive_children: Vec<(PathBuf, String)>,
-    /// Include patterns classified from their raw strings as literal paths;
-    /// they never went through wax compilation. Absolute, like the strings
-    /// `preprocess_paths_and_globs` produces.
     literal_paths: Vec<PathBuf>,
-    /// Include patterns classified from their raw strings as
-    /// `<prefix>/*/<suffix>` shapes; they never went through wax
-    /// compilation.
     shallow_wildcards: Vec<(PathBuf, PathBuf)>,
-    /// Include patterns classified from their raw strings as
-    /// `<literal-prefix>/**` shapes; they never went through wax
-    /// compilation.
     recursive_all: Vec<PathBuf>,
-    /// Exclusion patterns made only of plain segments (`<prefix>/**` trees
-    /// and literal paths); matched by path comparison instead of wax. They
-    /// are absent from `ex_patterns`/`ex_filter`.
     plain_exclusions: Vec<PlainExclusion>,
     ex_patterns: Vec<Glob<'static>>,
     ex_filter: FilterAny,
 }
 
-/// An exclusion pattern classified from its raw string as a literal path or
-/// a `<literal-prefix>/**` tree. Exclusions are the dominant input shape for
-/// Cargo crates (`!../../crates/<dep>/.turbo/**` per path dependency), and
-/// compiling plus matching each one as a separate wax regex for every walked
-/// entry dwarfs the walk itself.
 #[derive(Clone, Debug)]
 struct PlainExclusion {
     path: PathBuf,
-    /// `<path>/**`: matches `path` itself and everything beneath it.
-    /// Otherwise the pattern matches exactly `path`.
     tree: bool,
-    /// `<path>/**/<segment>` (with `tree`: `<path>/**/<segment>/**`), the
-    /// shape of package managers' default `**/node_modules/**` workspace
-    /// exclusions once joined onto the walk root. See
-    /// [`segment_exclusion_matches`].
     segment: Option<OsString>,
 }
 
 impl PlainExclusion {
-    /// Mirrors wax's `is_match` for the classified pattern. Wax encodes a
-    /// trailing tree wildcard as `(?:/?|/.*)$` without the `s` flag, so a
-    /// remainder containing a newline does not match.
     fn matches(&self, candidate: &Path) -> bool {
         if let Some(segment) = &self.segment {
             return candidate.strip_prefix(&self.path).is_ok_and(|rest| {
@@ -1097,21 +967,12 @@ impl PlainExclusion {
         }
     }
 
-    /// Whether this exclusion can match `root` or any path beneath it.
     fn may_match_under(&self, root: &Path) -> bool {
         self.path.starts_with(root)
             || ((self.tree || self.segment.is_some()) && root.starts_with(&self.path))
     }
 }
 
-/// Whether the remainder `rest` of a path below an exclusion's literal prefix
-/// (separators normalized to `/`, no leading separator) is matched by
-/// `<prefix>/**/<segment>`, or by `<prefix>/**/<segment>/**` when `tree`.
-///
-/// Wax encodes the inner tree wildcard as `(?:/|/(.*/))` and a trailing one as
-/// `(?:/?|/(.*))`, both without the `s` flag. So `segment` must be a whole
-/// component of `rest` (the last one unless `tree`), and because `.*` covers
-/// every other byte of `rest`, `rest` must not contain a newline.
 fn segment_exclusion_matches(rest: &[u8], segment: &[u8], tree: bool) -> bool {
     if rest.is_empty() || rest.contains(&b'\n') {
         return false;
@@ -1124,12 +985,6 @@ fn segment_exclusion_matches(rest: &[u8], segment: &[u8], tree: bool) -> bool {
     }
 }
 
-/// Classifies a preprocessed (absolute) exclusion of the shape
-/// `<plain-prefix>/**/<plain-segment>` or
-/// `<plain-prefix>/**/<plain-segment>/**` (e.g. `/repo/**/node_modules/**`).
-/// Like [`classify_simple_pattern`], it is deliberately conservative: the
-/// prefix must be non-empty and every segment must consist of bytes wax treats
-/// literally.
 fn classify_segment_exclusion(pattern: &str) -> Option<PlainExclusion> {
     let (body, tree) = match pattern.strip_suffix("/**") {
         Some(body) => (body, true),
@@ -1152,52 +1007,25 @@ fn classify_segment_exclusion(pattern: &str) -> Option<PlainExclusion> {
     })
 }
 
-/// Wax matches literals case-insensitively by default on Windows, which the
-/// byte-wise comparisons of [`PlainExclusion`] and [`matches_literal_tree`]
-/// do not replicate; keep compiling exclusions with wax there.
 const PLAIN_EXCLUSIONS_SUPPORTED: bool = !cfg!(windows);
 
 fn excluded_by_plain(exclusions: &[PlainExclusion], candidate: &Path) -> bool {
     exclusions.iter().any(|ex| ex.matches(candidate))
 }
 
-/// Repeated `<prefix>/**` patterns each walk the same tree only for the
-/// result set to deduplicate the files afterwards, so duplicate prefixes are
-/// pure repeated I/O. Keep the first occurrence of each prefix.
 fn deduplicate_recursive_all_prefixes(prefixes: &mut Vec<PathBuf>) {
     let mut seen = HashSet::new();
     prefixes.retain(|prefix| seen.insert(prefix.clone()));
 }
 
-/// A preprocessed include pattern classified from its raw string, without
-/// wax compilation. Compiling a wax glob costs 1-2ms of regex
-/// construction, and workspace discovery hands us ~20 patterns during the
-/// most CPU-contended window of startup — while the overwhelmingly common
-/// shapes (`packages/foo/package.json`, `packages/*/package.json`) need no
-/// pattern matching at all to evaluate.
 enum SimplePattern {
-    /// No metacharacters anywhere: a concrete path, resolvable by one stat.
     Literal(PathBuf),
-    /// Exactly one bare `*` segment with a non-empty literal suffix:
-    /// resolvable by one readdir plus a stat per child.
     Shallow(PathBuf, PathBuf),
-    /// A literal prefix followed by a single trailing `**` segment
-    /// (e.g. `/repo/packages/foo/src/**`): every entry under the prefix
-    /// matches, so the walk needs no pattern matching at all. This is the
-    /// most common `inputs`/`outputs` shape (`src/**`, `dist/**`).
     RecursiveAll(PathBuf),
-    /// A literal prefix followed by `**/*` (e.g.
-    /// `/repo/packages/foo/src/**/*`): every entry strictly below the
-    /// prefix matches (see [`TreeMatcher::Children`]), so the pattern needs
-    /// no wax compilation.
     RecursiveChildren(PathBuf),
-    /// Anything else — compile with wax as before.
     Complex,
 }
 
-/// A path segment made purely of bytes that wax treats literally. Used both
-/// to classify simple patterns and to find the literal directory prefix of a
-/// complex pattern.
 fn plain_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment.bytes().all(|b| {
@@ -1205,21 +1033,11 @@ fn plain_segment(segment: &str) -> bool {
         })
 }
 
-/// Classify a preprocessed (absolute) glob pattern string. Deliberately
-/// conservative: every byte outside a small known-plain set (or a segment
-/// that is anything other than exactly `*`) sends the pattern to wax, so
-/// escapes, character classes, alternations, and wax's extended syntax are
-/// never reinterpreted here.
 fn classify_simple_pattern(pattern: &str) -> SimplePattern {
-    // Windows drive prefixes (`C:`) contain a colon; the leading empty
-    // segment from the root `/` is skipped.
     let segments: Vec<&str> = pattern.split('/').skip_while(|s| s.is_empty()).collect();
     if segments.is_empty() {
         return SimplePattern::Complex;
     }
-    // `<literal-prefix>/**`: a single trailing tree wildcard after plain
-    // segments. Checked before the generic scan since `**` is neither a
-    // plain segment nor a bare `*`.
     if segments.len() >= 2
         && segments[segments.len() - 1] == "**"
         && segments[..segments.len() - 1]
@@ -1231,7 +1049,6 @@ fn classify_simple_pattern(pattern: &str) -> SimplePattern {
     {
         return SimplePattern::RecursiveAll(simple_path(&pattern[..pattern.len() - 3]));
     }
-    // `<literal-prefix>/**/*`.
     if segments.len() >= 3
         && segments[segments.len() - 1] == "*"
         && segments[segments.len() - 2] == "**"
@@ -1253,7 +1070,6 @@ fn classify_simple_pattern(pattern: &str) -> SimplePattern {
             }
             star_index = Some(index);
         } else if index == 0 && is_plain_windows_drive(segment) {
-            // Allowed: `C:`-style prefix opening a Windows absolute pattern.
         } else if !plain_segment(segment) {
             return SimplePattern::Complex;
         }
@@ -1261,8 +1077,6 @@ fn classify_simple_pattern(pattern: &str) -> SimplePattern {
 
     match star_index {
         None => SimplePattern::Literal(simple_path(pattern)),
-        // Require at least one suffix segment after the star — `dir/*`
-        // matches files directly and keeps the full walker.
         Some(index) if index + 1 < segments.len() && index > 0 => {
             let Some((prefix, suffix)) = pattern.split_once("/*/") else {
                 return SimplePattern::Complex;
@@ -1273,7 +1087,6 @@ fn classify_simple_pattern(pattern: &str) -> SimplePattern {
     }
 }
 
-/// `C:`-style drive segment at the start of a Windows absolute pattern.
 fn is_plain_windows_drive(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
@@ -1283,9 +1096,6 @@ fn is_plain_windows_drive(segment: &str) -> bool {
             && bytes[2] == b':')
 }
 
-/// Convert a preprocessed plain glob path into a filesystem path. Wax requires
-/// Windows drive colons to be escaped, but filesystem APIs require the raw
-/// drive prefix.
 fn simple_path(pattern: &str) -> PathBuf {
     let bytes = pattern.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'\\' && bytes[2] == b':' {
@@ -1298,25 +1108,6 @@ fn simple_path(pattern: &str) -> PathBuf {
     }
 }
 
-/// Split a complex pattern into `(literal_prefix, rest)` when its first
-/// wildcard segment is exactly `**`, e.g.
-/// `/repo/packages/app-store/**/api/**` becomes
-/// `("/repo/packages/app-store", "**/api/**")`. `rest` is either `**` or
-/// `**/<tail>`.
-///
-/// A `**` segment can absorb any number of path components, so a wax walk
-/// for such a pattern can never prune below the literal prefix: it always
-/// visits the *entire* prefix subtree. That makes patterns with the same
-/// prefix perfectly redundant to walk separately, which is what
-/// [`compile_complex_globs`] exploits.
-///
-/// Deliberately conservative, mirroring [`classify_simple_pattern`]:
-/// - the prefix must consist of [`plain_segment`]s (plus an optional leading
-///   Windows drive), so escapes and metacharacters never end up in the literal
-///   prefix;
-/// - patterns containing `,` anywhere are rejected: a literal comma (or a comma
-///   inside wax's repetition syntax) would be reinterpreted as an alternative
-///   separator inside a synthesized alternation.
 fn tree_walk_split(pattern: &str) -> Option<(&str, &str)> {
     if pattern.contains(',') {
         return None;
@@ -1328,8 +1119,6 @@ fn tree_walk_split(pattern: &str) -> Option<(&str, &str)> {
         let start = offset;
         offset += segment.len() + 1;
         if segment.is_empty() {
-            // Only the leading empty segment of an absolute unix path is
-            // expected; anything else (`a//b`, trailing `/`) is left to wax.
             if start == 0 {
                 continue;
             }
@@ -1347,9 +1136,6 @@ fn tree_walk_split(pattern: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Canonical-target deduplication is only sound when the remaining matches
-/// and exclusions do not depend on the logical route used to reach a target.
-/// Keep other Follow walks on their original, route-preserving behavior.
 fn route_independent_link_walk(
     glob: &Glob<'_>,
     exclusions: &[PlainExclusion],
@@ -1368,48 +1154,17 @@ fn route_independent_link_walk(
             .all(|exclusion| exclusion.segment.is_some() && prefix.starts_with(&exclusion.path))
 }
 
-/// Compile the complex include patterns, merging patterns that would walk
-/// the same subtree into a single wax alternation.
-///
-/// Each compiled include pattern gets its own full directory walk in
-/// [`walk_compiled_globs`]. Patterns of the shape `<literal-prefix>/**/<tail>`
-/// always traverse the entire prefix subtree (see [`tree_walk_split`]), so
-/// several of them sharing one prefix re-read identical directories once per
-/// pattern — e.g. cal.com's `packages/app-store/**/{api,components,lib,…}`
-/// task inputs walk a ~470-directory tree six times. Rewriting such a group
-/// as `<literal-prefix>/**/{tail1,…,tailN}` walks the subtree once and
-/// matches each entry against the alternation, whose matches are exactly the
-/// union of the individual patterns' matches — and the walk results are
-/// unioned into a set anyway. The tree wildcard is hoisted out of the group
-/// because wax rejects alternatives that begin at a component boundary.
-///
-/// Patterns whose first wildcard segment is not `**` are never merged: their
-/// dedicated walkers may prune differently, and separate walks of disjoint
-/// subtrees keep their rayon parallelism. If a synthesized alternation fails
-/// to compile (wax enforces rules this conservative split cannot fully
-/// prove), the group falls back to individual compilation, preserving both
-/// behavior and per-pattern error reporting.
 fn compile_complex_globs(
     complex_paths: Vec<String>,
 ) -> Result<Vec<(Glob<'static>, Option<PathBuf>)>, WalkError> {
-    // Compile every original pattern exactly as before merging existed, so an
-    // invalid pattern surfaces the identical contextual error. Validating the
-    // synthesized alternation alone would not be equivalent: the inserted
-    // commas and braces can "heal" malformed patterns across alternative
-    // boundaries (e.g. tails `[` and `]x` forming a valid character class
-    // around the separator), silently accepting an invalid configuration.
     let compiled_originals: Vec<Glob<'static>> = complex_paths
         .par_iter()
         .map(glob_with_contextual_error)
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Group merge-eligible patterns by literal prefix. BTreeMap keeps the
-    // synthesized patterns deterministic.
     let mut groups: std::collections::BTreeMap<&str, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (index, path) in complex_paths.iter().enumerate() {
-        // `rest` is `**` or `**/<tail>`; only the latter can donate a
-        // non-empty alternative to a synthesized group.
         if let Some((prefix, rest)) = tree_walk_split(path)
             && rest.len() > 3
         {
@@ -1425,11 +1180,8 @@ fn compile_complex_globs(
         }
         let tails = indices
             .iter()
-            // Skip the leading `<prefix>/**/` to get the tail.
             .map(|&index| &complex_paths[index][prefix.len() + 4..])
             .join(",");
-        // The group's original globs were already validated above; if wax
-        // rejects the synthesized alternation itself, keep them as-is.
         if let Ok(glob) = glob_with_contextual_error(format!("{prefix}/**/{{{tails}}}")) {
             compiled.push((glob, Some(simple_path(prefix))));
             for index in indices {
@@ -1461,8 +1213,6 @@ fn compile_globs<S: AsRef<str>>(
     let (base_path_new, include_paths, exclude_paths) =
         preprocess_paths_and_globs(base_path, include, exclude, settings.follows_links())?;
 
-    // Plain-segment exclusions always compile and are matched exactly by
-    // path comparison (see `PlainExclusion::matches`), so skip wax for them.
     let mut plain_exclusions = Vec::new();
     let mut complex_exclusions = Vec::new();
     for path in exclude_paths {
@@ -1480,9 +1230,6 @@ fn compile_globs<S: AsRef<str>>(
                     segment: None,
                 })
             }
-            // `**/node_modules/**` and friends. Pruning on a bare
-            // `<prefix>/**/<segment>` match is exact for the same reason as for
-            // literals: `add_trailing_double_star` always emits its `/**` twin.
             _ => match classify_segment_exclusion(&path) {
                 Some(exclusion) if PLAIN_EXCLUSIONS_SUPPORTED => plain_exclusions.push(exclusion),
                 _ => complex_exclusions.push(path),
@@ -1498,9 +1245,6 @@ fn compile_globs<S: AsRef<str>>(
     let ex_filter = FilterAny::any(ex_patterns.clone())
         .map_err(|e| WalkError::BadPattern("exclusion".into(), Box::new(e)))?;
 
-    // Evaluate simple shapes without wax: compiling a glob costs 1-2ms of
-    // regex construction each, which dwarfs the walk itself for the common
-    // literal and `<prefix>/*/<suffix>` workspace patterns.
     let mut literal_paths = Vec::new();
     let mut shallow_wildcards = Vec::new();
     let mut recursive_all = Vec::new();
@@ -1510,16 +1254,10 @@ fn compile_globs<S: AsRef<str>>(
         match classify_simple_pattern(&path) {
             SimplePattern::Literal(path) => literal_paths.push(path),
             SimplePattern::Shallow(prefix, suffix) => shallow_wildcards.push((prefix, suffix)),
-            // The manual RecursiveAll walker implements wax's default
-            // no-follow link behavior only. When a caller asks to follow
-            // symlinks, send the pattern through wax, which handles
-            // ReadTarget semantics including symlink-cycle detection.
             SimplePattern::RecursiveAll(prefix) if !settings.follows_links() => {
                 recursive_all.push(prefix)
             }
             SimplePattern::RecursiveAll(_) => complex_paths.push(path),
-            // The tree walker implements wax's default walk behavior only;
-            // other settings keep the wax walk.
             SimplePattern::RecursiveChildren(prefix)
                 if !settings.follows_links() && !settings.ignore_nested_packages =>
             {
@@ -1558,27 +1296,12 @@ fn compile_globs<S: AsRef<str>>(
     })
 }
 
-/// Try to decompose a glob pattern relative to `base_path` into
-/// `(literal_prefix, literal_suffix)` separated by a single `*` segment.
-///
-/// For example, with base `/repo` and glob pattern matching
-/// `/repo/packages/*/package.json`, this returns
-/// `Some(("/repo/packages", "package.json"))`.
-///
-/// Returns `None` if the pattern doesn't have exactly one `*` wildcard segment
-/// or contains `**`, `?`, `[`, or `{` metacharacters.
 fn try_decompose_shallow_wildcard(
     _base_path: &Path,
     glob: &Glob<'_>,
 ) -> Option<(PathBuf, PathBuf)> {
-    // Wax glob patterns are relative to the base path that `walk` is called
-    // with, but `preprocess_paths_and_globs` joins them with the absolute base
-    // path before compilation. So `glob.to_string()` returns an absolute path
-    // like `/repo/packages/*/package.json`. We need to work with the full
-    // absolute path and extract the prefix/suffix around the `*`.
     let pattern = glob.to_string();
 
-    // Quick reject: skip patterns with complex metacharacters.
     if pattern.contains("**")
         || pattern.contains('?')
         || pattern.contains('[')
@@ -1587,8 +1310,6 @@ fn try_decompose_shallow_wildcard(
         return None;
     }
 
-    // Split on '/' and find segments containing `*`. Filter out empty segments
-    // (leading '/' on absolute paths creates one).
     let segments: Vec<&str> = pattern.split('/').collect();
     let star_positions: Vec<usize> = segments
         .iter()
@@ -1597,7 +1318,6 @@ fn try_decompose_shallow_wildcard(
         .map(|(i, _)| i)
         .collect();
 
-    // Must have exactly one segment containing `*`, and it must be exactly `*`.
     if star_positions.len() != 1 {
         return None;
     }
@@ -1606,20 +1326,14 @@ fn try_decompose_shallow_wildcard(
         return None;
     }
 
-    // Require at least one suffix segment after the star — patterns like `dir/*`
-    // match files directly and need the full walker.
     if star_idx + 1 >= segments.len() {
         return None;
     }
 
-    // Build the literal prefix from the segments before the star.
-    // For absolute paths like "/repo/packages", rejoin with '/' separator.
     let prefix: PathBuf = segments[..star_idx].join("/").into();
 
-    // Build the literal suffix from segments after the star.
     let suffix: PathBuf = segments[star_idx + 1..].iter().collect();
 
-    // The prefix must be an existing directory.
     if !prefix.is_dir() {
         return None;
     }
@@ -1627,8 +1341,6 @@ fn try_decompose_shallow_wildcard(
     Some((prefix, suffix))
 }
 
-/// Below this many shallow-wildcard candidates, they are checked on the calling
-/// thread instead of the rayon pool.
 const PARALLEL_STAT_MIN_CANDIDATES: usize = 32;
 
 fn walk_compiled_globs(
@@ -1636,14 +1348,6 @@ fn walk_compiled_globs(
     walk_type: WalkType,
     settings: Settings,
 ) -> Result<HashSet<AbsoluteSystemPathBuf>, WalkError> {
-    // Partition globs into three categories for optimal dispatch:
-    //
-    // 1. Invariant (no wildcards) — resolved via a single stat syscall.
-    // 2. Shallow wildcard (`<prefix>/*/<suffix>`) — expanded via readdir on the
-    //    prefix dir, then each child is checked in parallel. This avoids the
-    //    walkdir overhead for patterns like `packages/*/package.json` where a
-    //    single glob walker would sequentially traverse hundreds of entries.
-    // 3. General variant — full wax directory walk (one rayon task per pattern).
     let mut literal_results: Vec<AbsoluteSystemPathBuf> = Vec::new();
     let mut shallow_wildcards: Vec<(PathBuf, PathBuf)> = compiled.shallow_wildcards.clone();
     let mut variant_globs: Vec<&Glob<'static>> = Vec::new();
@@ -1666,13 +1370,8 @@ fn walk_compiled_globs(
         check_literal(compiled.base_path.join(path));
     }
 
-    // `<prefix>/**/<tail>` globs are read by the parallel tree walker when
-    // it reproduces wax's walk exactly (default walk behavior, and no
-    // symlinked ancestor that would move wax's walk root).
     let tree_walks_supported = !settings.follows_links() && !settings.ignore_nested_packages;
     let mut tree_walks: Vec<(&Path, TreeMatcher<'_>)> = Vec::new();
-    // `<prefix>/**/*` patterns that cannot use the tree walker are compiled
-    // here, on demand, for the wax walk.
     let mut fallback_globs: Vec<Glob<'static>> = Vec::new();
     for (prefix, raw) in &compiled.recursive_children {
         if prefix_crosses_symlink(prefix, &compiled.base_path) {
@@ -1689,7 +1388,6 @@ fn walk_compiled_globs(
         .zip(&compiled.include_tree_prefixes)
     {
         if let Some(path) = glob.variance().path() {
-            // Invariant: no wildcards at all — single stat.
             check_literal(compiled.base_path.join(path));
         } else if let Some(decomposed) = try_decompose_shallow_wildcard(&compiled.base_path, glob) {
             shallow_wildcards.push(decomposed);
@@ -1703,9 +1401,6 @@ fn walk_compiled_globs(
         }
     }
 
-    // Expand shallow wildcards: readdir each prefix, then stat candidates in
-    // parallel. This turns one slow sequential walk (e.g. 54ms for 603 dirs)
-    // into a batch of parallel stat calls spread across all rayon workers.
     let shallow_candidates: Vec<PathBuf> = shallow_wildcards
         .iter()
         .flat_map(|(prefix, suffix)| {
@@ -1734,10 +1429,6 @@ fn walk_compiled_globs(
         if excluded_by_plain(plain_exclusions, candidate) {
             return None;
         }
-        // Check exclusion patterns. Exclusion globs are compiled from
-        // absolute paths (e.g. `/repo/**/node_modules/**`), so match
-        // against the full candidate path using slash-normalized form for
-        // cross-platform correctness.
         if !ex_patterns.is_empty() {
             let candidate_str = candidate.to_slash_lossy();
             if ex_patterns
@@ -1749,8 +1440,6 @@ fn walk_compiled_globs(
         }
         AbsoluteSystemPathBuf::try_from(candidate.as_path()).ok()
     };
-    // A handful of stats is faster on the calling thread than fanned out
-    // across the rayon pool, which wakes every worker.
     let shallow_results: Vec<AbsoluteSystemPathBuf> =
         if shallow_candidates.len() < PARALLEL_STAT_MIN_CANDIDATES {
             shallow_candidates
@@ -1782,16 +1471,10 @@ fn walk_compiled_globs(
         })
         .collect::<Result<HashSet<_>, _>>()?;
 
-    // Each `<prefix>/**` subtree is walked independently (Cargo crates list
-    // one per path dependency), so walk them in parallel. Results are
-    // consumed in prefix order, so the first error reported is the same one
-    // a sequential walk would have stopped at.
     let recursive_results: Vec<Result<Vec<AbsoluteSystemPathBuf>, WalkError>> = compiled
         .recursive_all
         .par_iter()
         .map(|prefix| {
-            // Only exclusions that share a path with this subtree can match
-            // anything in it.
             let relevant_exclusions: Vec<PlainExclusion> = plain_exclusions
                 .iter()
                 .filter(|ex| ex.may_match_under(prefix))
@@ -1840,20 +1523,6 @@ fn walk_compiled_globs(
     Ok(results)
 }
 
-/// Walk every entry under `prefix` for a `<literal-prefix>/**` pattern
-/// without any pattern matching, mirroring the wax walk semantics used by
-/// [`walk_glob`]:
-///
-/// - the prefix itself matches (a tree wildcard matches zero components);
-/// - symlinks are yielded as files and never followed (wax's default
-///   `LinkBehavior::ReadFile`), except at the walk root, which walkdir follows
-///   by default — patterns compiled with [`Settings::follow_links`] never reach
-///   this function, `compile_globs` routes them through wax instead;
-/// - exclusions are matched per entry against the absolute slash path;
-/// - with `ignore_nested_packages`, any non-base directory containing a
-///   `package.json` is discarded along with its subtree;
-/// - missing and permission-denied paths are skipped, other IO errors propagate
-///   (EMFILE is retried by the caller via [`retry_on_emfile`]).
 fn walk_recursive_all(
     prefix: &Path,
     walk_type: WalkType,
@@ -1898,8 +1567,6 @@ fn walk_recursive_all(
     let mut yield_entry = |path: &Path, is_file: bool, is_symlink: bool| -> Result<(), WalkError> {
         let wanted = match walk_type {
             WalkType::Files => is_file || is_symlink,
-            // Preserve the existing wax-backed behavior, which only filters
-            // entries for WalkType::Files.
             WalkType::Folders => true,
             WalkType::All => true,
         };
@@ -1968,15 +1635,8 @@ fn walk_recursive_all(
     Ok(())
 }
 
-/// How [`TreeWalk`] decides whether an entry below its root matches.
 enum TreeMatcher<'a> {
-    /// `<root>/**/*`, which wax encodes as `^<root>(?:/|/(.*/))([^/]*)$`:
-    /// every entry strictly below the root, except that the intermediate
-    /// directories (matched by `.*`, which excludes newlines) must not
-    /// contain a newline.
     Children,
-    /// A compiled `<root>/**/<tail>` glob, matched against the full path
-    /// exactly as wax's walker matches each entry.
     Glob(&'a Glob<'static>),
 }
 
@@ -1998,11 +1658,6 @@ impl TreeMatcher<'_> {
     }
 }
 
-/// Mirrors the symlink check in wax's walk anchoring: when any ancestor of
-/// the invariant prefix (up to the walk directory) is a symlink, wax starts
-/// its walk above that symlink instead of at the prefix, and — since links
-/// are not followed — finds nothing beneath it. [`TreeWalk`] always starts
-/// at the prefix, so such patterns keep the wax walk.
 fn prefix_crosses_symlink(prefix: &Path, walk_directory: &Path) -> bool {
     let mut current = prefix;
     while let Some(parent) = current.parent() {
@@ -2017,18 +1672,6 @@ fn prefix_crosses_symlink(prefix: &Path, walk_directory: &Path) -> bool {
     false
 }
 
-/// A parallel replacement for the wax walk of a `<root>/**/<tail>` pattern
-/// (with wax's default walk behavior: links read as files, never followed
-/// below the root).
-///
-/// A leading tree wildcard means wax's walk can never prune by pattern below
-/// the root — it reads the whole subtree and matches every entry against the
-/// complete pattern — so reading the subtree here and matching each entry the
-/// same way yields exactly the same set. Exclusions use wax's own
-/// [`FilterAny`] residue (pruning on exhaustive matches) plus the plain
-/// exclusions, which prune exactly as `not_any` would (see [`walk_glob`]).
-/// Directories are read in parallel, which matters for large trees like
-/// cal.com's `packages/app-store/**/...` inputs.
 struct TreeWalk<'a> {
     root: &'a Path,
     matcher: TreeMatcher<'a>,
@@ -2139,8 +1782,6 @@ impl TreeWalk<'_> {
     }
 }
 
-/// Missing and permission-denied paths are skipped by every walker, matching
-/// `visit_file`'s handling of wax walk errors.
 fn ignorable_walk_error(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -2189,11 +1830,6 @@ fn walk_glob(
     let mut results = if filtered {
         iter.filter_entry(|entry| {
             let path = entry.path();
-            // Pruning a matching directory discards exactly the entries
-            // `not_any` would have discarded: a `<prefix>/**` exclusion
-            // matches every path beneath it, and `add_trailing_double_star`
-            // only emits a literal exclusion together with its `<literal>/**`
-            // twin.
             if excluded_by_plain(plain_exclusions, path) {
                 return Some(EntryResidue::Tree);
             }
@@ -2236,33 +1872,22 @@ fn walk_glob(
     results
 }
 
-/// What a walk does with a directory link it found below its root.
 enum LinkUse {
-    /// Follow the link target.
     Follow,
-    /// Yield the link as an entry and prune its subtree.
     YieldOnly,
-    /// Prune the link without yielding it.
     Skip,
 }
 
 struct LinkGate {
-    /// The walk base, as given: the logical root that `node_modules` is
-    /// measured from.
     base: PathBuf,
     bound: LinkBound,
-    /// The pattern this walk matches, used to tell a link a pattern names from
-    /// one it only reaches through a wildcard.
     pattern: String,
     entered: HashSet<PathBuf>,
 }
 
-/// Which link targets a walk enters, and how often.
 #[derive(Clone)]
 enum LinkBound {
-    /// Any target, wherever it resolves, entered once.
     AnyTarget,
-    /// Only a target inside this canonical root, entered once.
     WithinBase(PathBuf),
 }
 
@@ -2281,10 +1906,6 @@ impl LinkGate {
             && package_manager_link(&self.base, link)
             && !pattern_names_path(&self.pattern, link)
         {
-            // Package managers own the links they create under `node_modules`,
-            // and the lockfile and the package graph already capture those
-            // dependencies. Such a link is not part of an input unless the
-            // pattern names it.
             return LinkUse::Skip;
         }
         if self.enter(link) {
@@ -2294,10 +1915,6 @@ impl LinkGate {
         }
     }
 
-    /// Enter `link`'s target when the bound allows it and this walk has not
-    /// entered that target yet. A target reached through a second alias is
-    /// yielded as a link instead of walked again, so the walk costs one
-    /// traversal per real directory rather than one per route to it.
     fn enter(&mut self, link: &Path) -> bool {
         let Ok(target) = std::fs::canonicalize(link) else {
             return false;
@@ -2318,7 +1935,6 @@ impl LinkGate {
     }
 }
 
-/// Whether `link` sits under a `node_modules` directory below the walk base.
 fn package_manager_link(base: &Path, link: &Path) -> bool {
     link.strip_prefix(base).is_ok_and(|relative| {
         relative
@@ -2327,8 +1943,6 @@ fn package_manager_link(base: &Path, link: &Path) -> bool {
     })
 }
 
-/// Whether `pattern` names `path` through literal components only, as in
-/// `node_modules/@scope/dep/src/**/*.txt`.
 fn pattern_names_path(pattern: &str, path: &Path) -> bool {
     let path = path.to_slash_lossy();
     let mut pattern_components = pattern.split('/');
@@ -2340,8 +1954,6 @@ fn pattern_names_path(pattern: &str, path: &Path) -> bool {
     })
 }
 
-/// The text a pattern component matches literally, or `None` when it can match
-/// more than one path component. An escaped character is itself.
 fn literal_component(component: &str) -> Option<String> {
     let mut literal = String::with_capacity(component.len());
     let mut chars = component.chars();
@@ -2371,7 +1983,6 @@ fn visit_file(
         Err(e) => {
             let io_err = std::io::Error::from(e);
             match io_err.kind() {
-                // Ignore missing file and permission errors
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => None,
                 _ => Some(Err(crate::WalkError::IO {
                     operation: "visit_file",
@@ -2417,8 +2028,6 @@ mod pattern_names_path_test {
 
     #[test]
     fn test_escaped_components_are_literal() {
-        // The walk base escapes glob specials, including a Windows drive's
-        // colon.
         assert!(pattern_names_path(
             "/C\\:/repo/node_modules/dep",
             Path::new("/C:/repo/node_modules/dep")
@@ -2501,22 +2110,17 @@ mod classify_test {
     #[test]
     fn test_complex_falls_through_to_wax() {
         for pattern in [
-            // Star without a suffix matches files directly.
             "/repo/packages/*",
-            // Multiple or embedded stars.
             "/repo/*/x/*/package.json",
             "/repo/pkg-*/package.json",
             "/repo/packages/**/package.json",
-            // Star as the first segment has no readdir prefix.
             "*/package.json",
-            // Metacharacters, escapes, and wax extended syntax.
             "/repo/p?g/package.json",
             "/repo/p[ab]g/package.json",
             "/repo/{a,b}/package.json",
             "/repo/a\\*b/package.json",
             "/repo/<a:1,2>/package.json",
             "/repo/a!b/package.json",
-            // Trailing slash and empty input.
             "/repo/pkg/",
             "",
         ] {
@@ -2550,7 +2154,7 @@ mod test {
     #[cfg(unix)]
     const GLOB_ROOT: &str = "/";
     #[cfg(windows)]
-    const GLOB_ROOT: &str = "C\\:/"; // in globs, expect an escaped ':' token
+    const GLOB_ROOT: &str = "C\\:/";
 
     #[test_case("a", "a" ; "no change")]
     #[test_case("**/**", "**")]
@@ -2603,8 +2207,6 @@ mod test {
         ] {
             check(input);
         }
-        // Exhaustive short inputs include overlapping globstars and Unicode
-        // boundaries, where a too-permissive fast path could skip a rewrite.
         let alphabet = ["*", "/", "a", "猫"];
         for len in 0..=7u32 {
             for mut code in 0..4usize.pow(len) {
@@ -2622,22 +2224,18 @@ mod test {
     #[cfg(not(windows))]
     fn test_fix_glob_pattern_returns_borrowed_when_no_change() {
         use std::borrow::Cow;
-        // On Unix, when no regex matches, we should get a borrowed reference
-        // to the original string, avoiding allocation.
         let input = "packages/*/src/**/*.ts";
         let output = fix_glob_pattern(input);
         assert!(
             matches!(output, Cow::Borrowed(_)),
             "expected Cow::Borrowed for pattern that needs no modification"
         );
-        // Verify it's actually the same memory
         assert!(std::ptr::eq(output.as_ref(), input));
     }
 
     #[test]
     fn test_fix_glob_pattern_returns_owned_when_changed() {
         use std::borrow::Cow;
-        // When a regex matches, we should get an owned string
         let input = "**/**";
         let output = fix_glob_pattern(input);
         assert!(
@@ -2729,7 +2327,6 @@ mod test {
         }
     }
 
-    /// set up a globwalk test in a tempdir, returning the path to the tempdir
     fn setup() -> tempfile::TempDir {
         let tmp = tempfile::TempDir::with_prefix("globwalk").unwrap();
 
@@ -2768,7 +2365,6 @@ mod test {
 
         #[cfg(unix)]
         {
-            // these files/symlinks won't work on Windows
             std::fs::File::create(tmp.path().join("-")).unwrap();
             std::fs::File::create(tmp.path().join("]")).unwrap();
 
@@ -2852,29 +2448,15 @@ mod test {
         )
     }
 
-    // these tests were configured to only run on unix, and not on windows
     #[cfg(unix)]
-    // cannot use * as a path token on windows
     #[test_case("a\\*b", 0 => matches None ; "escaped star mismatch")]
     #[test_case("[\\]a]", 2 => matches None ; "escaped bracket match")]
     #[test_case("[\\-]", 1  => matches None; "escaped dash match")]
     #[test_case("[x\\-]", 2  => matches None; "escaped dash in character class match")]
     #[test_case("[\\-x]", 2  => matches None; "escaped dash and character match")]
-    // #[test_case("[-]", Some(WalkError::BadPattern("[-]".into())), 0 ; "bare dash in character
-    // class match")] #[test_case("[x-]", Some(WalkError::BadPattern("[x-]".into())), 0 ;
-    // "trailing dash in character class match 2")] #[test_case("[-x]",
-    // Some(WalkError::BadPattern("[-x]".into())), 0 ; "leading dash in character class match 2")]
-    // #[test_case("[a-b-d]", Some(WalkError::BadPattern("[a-b-d]".into())), 0 ; "dash within
-    // character class range match 3")] #[test_case("\\",
-    // Some(WalkError::BadPattern("\\".into())), 0 ; "single backslash error")]
     #[test_case("a/\\**", 0  => matches None; "a followed by escaped double star and subdirectories mismatch")]
     #[test_case("a/\\[*\\]", 0  => matches None; "a followed by escaped character class and pattern mismatch")]
-    // in the go implementation, broken-symlink is yielded,
-    // however in symlink mode, walkdir yields broken symlinks as errors.
-    // Note that walkdir _always_ follows root symlinks. We handle this in the layer
-    // above wax.
     #[test_case("broken-symlink", 1 => matches None ; "broken symlinks should be yielded")]
-    // globs that match across a symlink should not follow the symlink
     #[test_case("working-symlink/c/*", 0 => matches None ; "working symlink should not be followed")]
     #[test_case("working-sym*/*", 0 => matches None ; "working symlink should not be followed 2")]
     fn glob_walk_unix(pattern: &str, result_count: usize) -> Option<WalkError> {
@@ -3250,7 +2832,6 @@ mod test {
         &[
             "/repos/some-app/dist",
             "/repos/some-app/dist/index.html",
-            // "/repos/some-app/dist/js",
         ],
         &["/repos/some-app/dist/index.html",],
         Default::default()
@@ -3717,8 +3298,6 @@ mod test {
 
     #[test]
     fn workspace_globbing_includes_dotfiles() {
-        // Wax's `*` matches dot-prefixed directories. The shallow wildcard
-        // fast path must preserve this behavior.
         let files = &["apps/visible/package.json", "apps/.hidden/package.json"];
         let tmp = setup_files(files);
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
@@ -3795,8 +3374,6 @@ mod test {
 
         deduplicate_recursive_all_prefixes(&mut prefixes);
 
-        // Each distinct prefix is walked once, no matter how often it is
-        // declared.
         assert_eq!(prefixes, vec![PathBuf::from("src"), PathBuf::from("other")]);
     }
 
@@ -4011,15 +3588,12 @@ mod test {
             let tmp = tempfile::TempDir::with_prefix("symlink-discovery").unwrap();
             let root = tmp.path();
 
-            // Real packages (not behind symlinks)
             std::fs::create_dir_all(root.join("apps/web")).unwrap();
             std::fs::File::create(root.join("apps/web/package.json")).unwrap();
 
-            // Package in an external location, symlinked into the workspace
             std::fs::create_dir_all(root.join("external/widget-a")).unwrap();
             std::fs::File::create(root.join("external/widget-a/package.json")).unwrap();
 
-            // Nested package behind symlink (for ** pattern testing)
             std::fs::create_dir_all(root.join("external/nested/deep-pkg")).unwrap();
             std::fs::File::create(root.join("external/nested/deep-pkg/package.json")).unwrap();
 
@@ -4035,7 +3609,6 @@ mod test {
 
         #[test]
         fn shallow_wildcard_finds_symlinked_package() {
-            // Pattern: widgets/*/package.json (shallow wildcard optimization path)
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4068,7 +3641,6 @@ mod test {
 
         #[test]
         fn doublestar_finds_symlinked_package() {
-            // Pattern: packages/**/package.json (general walk path with follow_links)
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4104,8 +3676,6 @@ mod test {
 
         #[test]
         fn doublestar_without_follow_links_misses_symlinked_package() {
-            // Confirms the default behavior: ** does NOT follow symlinks.
-            // This documents the pre-fix behavior for regression awareness.
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4134,10 +3704,6 @@ mod test {
 
         #[test]
         fn trailing_doublestar_with_follow_links_finds_symlinked_files() {
-            // Pattern: packages/** — the RecursiveAll shape. With
-            // follow_links requested, it must NOT take the manual fast path
-            // (which never descends into symlinked dirs) and instead go
-            // through wax so files behind symlinked dirs are found.
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4174,8 +3740,6 @@ mod test {
 
         #[test]
         fn trailing_doublestar_without_follow_links_yields_symlink_as_file() {
-            // Pattern: packages/** via the RecursiveAll fast path: the
-            // symlinked dir itself is yielded as a file and not descended.
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4208,7 +3772,6 @@ mod test {
 
         #[test]
         fn mixed_real_and_symlinked_packages() {
-            // Both real and symlinked packages should be found together.
             let tmp = setup_symlinked_workspace();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
@@ -4277,7 +3840,6 @@ mod test {
             std::fs::create_dir_all(root.join("packages/real-pkg")).unwrap();
             std::fs::File::create(root.join("packages/real-pkg/package.json")).unwrap();
 
-            // Create a cycle: packages/loop -> packages
             std::os::unix::fs::symlink("..", root.join("packages/loop")).unwrap();
 
             let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
@@ -4288,7 +3850,6 @@ mod test {
                 .unwrap();
             let exclude: &[ValidatedGlob] = &[];
 
-            // Should not hang or panic. walkdir detects cycles.
             let result = globwalk_with_settings(
                 &root,
                 &include,
@@ -4297,8 +3858,6 @@ mod test {
                 Settings::default().follow_links(),
             );
 
-            // Either succeeds with the real package or returns an error — neither
-            // is a hang or panic, which is the important part.
             match result {
                 Ok(paths) => {
                     let found: Vec<String> = paths
@@ -4313,9 +3872,7 @@ mod test {
                         "should still find the real package despite cycle, got: {found:?}"
                     );
                 }
-                Err(_) => {
-                    // An error from the cycle is also acceptable behavior
-                }
+                Err(_) => {}
             }
         }
 
@@ -4373,9 +3930,6 @@ mod test {
             }
         }
 
-        /// Two aliases per level make a compact acyclic graph whose route count
-        /// doubles per level. Every real directory must be entered once, so a
-        /// single manifest is discovered rather than one per route.
         #[test]
         fn shared_symlink_targets_are_entered_once() {
             const DEPTH: usize = 12;
@@ -4437,24 +3991,16 @@ mod combine_test {
             tree_walk_split("C\\:/repo/src/**/*.ts"),
             Some(("C\\:/repo/src", "**/*.ts"))
         );
-        // First wildcard segment is `*`, not `**`: a dedicated walker may
-        // prune, so never merge.
         assert_eq!(tree_walk_split("/repo/*/src/**"), None);
         assert_eq!(tree_walk_split("/repo/src/*.ts"), None);
-        // Comma anywhere: could be reinterpreted as an alternative separator.
         assert_eq!(tree_walk_split("/repo/a{b,c}/**"), None);
         assert_eq!(tree_walk_split("/repo/src/**/a,b.ts"), None);
-        // Non-plain segment before the tree wildcard.
         assert_eq!(tree_walk_split("/repo/sr?c/**/*.ts"), None);
         assert_eq!(tree_walk_split("/repo/s\\*rc/**/*.ts"), None);
-        // No literal prefix, or no tree wildcard at all.
         assert_eq!(tree_walk_split("/**/foo"), None);
         assert_eq!(tree_walk_split("/repo/src/foo.ts"), None);
     }
 
-    /// A malformed pattern must fail with its own contextual error even when
-    /// merging could synthesize a *valid* alternation around it (e.g. tails
-    /// `[` and `]x` form a valid character class across the `,` separator).
     #[test]
     fn malformed_patterns_are_not_healed_by_merging() {
         let err = compile_complex_globs(vec![
@@ -4470,8 +4016,6 @@ mod combine_test {
         );
     }
 
-    /// The synthesized alternation must actually compile: a wax rule
-    /// rejection here would silently fall back to one walk per pattern.
     #[test]
     fn same_prefix_tree_patterns_compile_to_one_glob() {
         let compiled = compile_complex_globs(vec![
@@ -4484,7 +4028,6 @@ mod combine_test {
             "/repo/*/mixed/**".to_owned(),
         ])
         .unwrap();
-        // app-store group + src group + the unmergeable `*` pattern.
         assert_eq!(compiled.len(), 3);
     }
 
@@ -4540,19 +4083,13 @@ mod combine_test {
     ];
 
     const INCLUDES: &[&str] = &[
-        // Three merge-eligible patterns sharing the `store` prefix.
         "store/**/api/**",
         "store/**/lib/**",
         "store/**/config.json",
-        // Merge-eligible with a different prefix: stays a lone group.
         "src/**/*.ts",
-        // Not merge-eligible (first wildcard segment is `*`).
         "src/*.tsx",
     ];
 
-    /// One globwalk over all patterns (which merges same-prefix `**`
-    /// patterns into an alternation) must return exactly the union of
-    /// walking each pattern individually (which never merges).
     #[test]
     fn combined_walk_equals_individual_walks() {
         let tmp = setup_files(FILES);
@@ -4585,8 +4122,6 @@ mod combine_test {
         );
     }
 
-    /// Patterns containing commas are never merged into an alternation, where
-    /// a comma separates alternatives.
     #[test]
     fn comma_patterns_are_not_reinterpreted() {
         let tmp = setup_files(&["src/a,b.ts", "src/inner/x.ts", "src/b.ts"]);
@@ -4657,8 +4192,6 @@ mod plain_exclusion_test {
             };
             let glob = Glob::new(pattern).unwrap();
             for candidate in CANDIDATES {
-                // Candidates never carry trailing slashes (they come from
-                // directory reads); `Path` equality would ignore them.
                 if candidate.ends_with('/') {
                     continue;
                 }
@@ -4740,8 +4273,6 @@ mod plain_exclusion_test {
         }
     }
 
-    /// Plain and wax-compiled exclusions must produce identical walk results
-    /// for every walker: recursive-all, shallow wildcards, and wax walks.
     #[test]
     fn plain_exclusions_walk_like_wax_exclusions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4779,8 +4310,6 @@ mod plain_exclusion_test {
                     .map(|ex| ValidatedGlob::from_str(ex).unwrap())
                     .collect();
                 let plain = globwalk(&root, &include, &exclude, walk_type).unwrap();
-                // Force every exclusion through wax by compiling it the way
-                // `compile_globs` did before plain exclusions existed.
                 let mut compiled =
                     compile_globs(&root, &include, &exclude, Settings::default()).unwrap();
                 let (_, _, exclude_paths) =
@@ -4799,9 +4328,6 @@ mod plain_exclusion_test {
         }
     }
 
-    /// A compiled exclusion and a plain exclusion that both match the same
-    /// directory prune it once. Pruning a directory twice discards the walk of
-    /// the directory above it, so its unexcluded children stop being walked.
     #[test]
     fn overlapping_compiled_and_plain_exclusions_prune_once() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4817,9 +4343,6 @@ mod plain_exclusion_test {
         }
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let include = [ValidatedGlob::from_str("{crates,packages}/**").unwrap()];
-        // `crates/a*/**` compiles to a wax exclusion (its `a*` segment is not
-        // plain); `crates/a1/**` is matched by path comparison. Both match
-        // `crates/a1`, and only that directory is excluded.
         let exclude: Vec<ValidatedGlob> = ["crates/a*/**", "crates/a1/**"]
             .into_iter()
             .map(|ex| ValidatedGlob::from_str(ex).unwrap())
@@ -4863,8 +4386,6 @@ mod segment_exclusion_test {
 
     const SEGMENTS: &[&str] = &["node_modules", "bower_components", ".git", "a b+c@d"];
 
-    /// Paths below `/repo` built around each segment: whole components,
-    /// substrings, case variants, nesting, newlines before, inside, and after.
     fn candidates(segment: &str) -> Vec<String> {
         let upper = segment.to_uppercase();
         let rels = [
@@ -4992,9 +4513,6 @@ mod segment_exclusion_test {
         }
     }
 
-    /// Walks with segment exclusions must equal walks with every exclusion
-    /// compiled by wax, for each walker and the settings package discovery
-    /// and hashing use.
     #[test]
     fn segment_exclusions_walk_like_wax_exclusions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5020,7 +4538,6 @@ mod segment_exclusion_test {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "{}").unwrap();
         }
-        // A symlinked package directory and a symlink named node_modules.
         std::os::unix::fs::symlink("a", tmp.path().join("packages/linked")).unwrap();
         std::os::unix::fs::symlink(
             "../a/node_modules",
@@ -5132,8 +4649,6 @@ mod tree_walk_test {
             .collect()
     }
 
-    /// The pre-tree-walker behavior: every include walked by wax, every
-    /// exclusion compiled with wax.
     fn wax_walk(
         root: &AbsoluteSystemPath,
         include: &[&str],
@@ -5272,8 +4787,6 @@ mod pattern_set_test {
         tmp
     }
 
-    /// Every file and directory in the tree, relative to its root. Read with
-    /// `walkdir` so the candidate set does not come from the code under test.
     fn entries(root: &Path) -> Vec<String> {
         walkdir::WalkDir::new(root)
             .into_iter()
@@ -5453,8 +4966,6 @@ mod pattern_set_test {
         );
     }
 
-    /// The set root, written `""` or `"."`, selects every path. The walker
-    /// yields the base path itself as well, which no relative path names.
     #[test]
     fn root_selection_matches_every_path() {
         let tmp = setup();
@@ -5481,8 +4992,6 @@ mod pattern_set_test {
         }
     }
 
-    /// Windows matches literals case-insensitively through wax and keeps no
-    /// fast path (see `PLAIN_EXCLUSIONS_SUPPORTED`); unix compares bytes.
     #[test]
     fn matcher_follows_the_platform_case_rules() {
         let patterns = PatternSet::new(&["pkg/src/**"], &["**/node_modules/**"]);

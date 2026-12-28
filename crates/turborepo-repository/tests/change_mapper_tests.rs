@@ -1,5 +1,3 @@
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-// do.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -240,8 +238,6 @@ mod test {
             );
         }
 
-        // Non-Berry package managers do not treat `.yarnrc.yml` as a default global
-        // file.
         let pnpm_graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::pnpm9())
             .with_package_jsons(Some(HashMap::new()))

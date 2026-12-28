@@ -106,8 +106,6 @@ impl StartedWatcher {
                             let previous_controls = refresh.previous_controls;
                             let git_control_changed = refresh.invalidates_consumers;
 
-                            // Filter ancestor events before manual recursive watching so we
-                            // never add watches to siblings of ancestors along the path to root.
                             ancestors::filter_relevant(&self.watch_root, &mut event);
 
                             if matches!(event.kind, EventKind::Remove(_)) {
@@ -289,9 +287,6 @@ pub(crate) async fn start(
     )
     .await?;
 
-    // Apply any physical interests registered before readiness so explicit
-    // watches are installed before Ready is published and never desync from
-    // explicit_watched.
     let mut acknowledgements = Vec::new();
     while let Ok(WatcherControl::Refresh(ack)) = watch_control_rx.try_recv() {
         acknowledgements.extend(ack);
