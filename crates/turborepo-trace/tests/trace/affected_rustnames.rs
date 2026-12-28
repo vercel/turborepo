@@ -1,15 +1,3 @@
-//! `affected` and Rust reads with a computed path:
-//! `std::fs::read_to_string(path)` on a parameter is bounded by the path-like
-//! strings of the code loaded with it, like the same reads in JS and Go,
-//! instead of selecting the test on every change. All under the default policy.
-//!
-//! The repository is `fixtures/rust/names`, a made-up workspace of two crates:
-//!
-//! | Crate | Shape |
-//! |---|---|
-//! | `loader` | a function that reads its `path` parameter, and one that reads `schemas/job.json` below the working directory; its unit tests read a fixture found from `CARGO_MANIFEST_DIR` (outside the crate) and a file below the package directory |
-//! | `report` | calls `loader` with a directory it is given; its unit test passes `templates`, its integration test a directory found from `CARGO_MANIFEST_DIR` |
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -41,7 +29,6 @@ struct Repo {
     root: PathBuf,
 }
 
-/// A copy of the fixture with its graph built.
 fn repo() -> Repo {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
@@ -77,7 +64,6 @@ impl Repo {
         std::fs::write(p, content).unwrap();
     }
 
-    /// The Rust tests a change of `path` selects, default policy.
     fn affected(&self, path: &str) -> Vec<String> {
         self.run(
             &["affected", "--tests", "cargo-test", "--changed", path],
@@ -88,8 +74,6 @@ impl Repo {
         .collect()
     }
 
-    /// The tasks matching `glob` that a change of `path` selects, default
-    /// policy.
     fn affected_tasks(&self, glob: &str, path: &str) -> Vec<String> {
         self.run(&["affected", "--tasks", glob, "--changed", path], &[])
             .lines()
@@ -106,8 +90,6 @@ fn computed_reads_in_rust_leave_no_floor() {
         floor.starts_with("uncertainty floor: 0 of 3 entries"),
         "{floor}"
     );
-    // Without the names the read is open and every test that reaches it is on the
-    // floor.
     let open = r.run(
         &["floor", "--tests", "cargo-test"],
         &[("TURBO_TRACE_DEBUG_NAMES", "0")],
@@ -116,9 +98,7 @@ fn computed_reads_in_rust_leave_no_floor() {
         open.starts_with("uncertainty floor: 3 of 3 entries"),
         "{open}"
     );
-    // An unrelated edit selects nothing.
     assert_eq!(r.affected("docs/notes.md"), [""; 0]);
-    // Code still selects through the modules and the crates that link it.
     assert_eq!(r.affected(LOADER), [LOADER, REPORT, RENDER]);
     assert_eq!(r.affected(REPORT), [REPORT, RENDER]);
 }
@@ -126,29 +106,20 @@ fn computed_reads_in_rust_leave_no_floor() {
 #[test]
 fn a_file_the_code_of_a_crate_names_selects_what_links_the_crate() {
     let r = repo();
-    // `schemas/job.json` is a string of `loader`'s own code, which `report` is
-    // built with: a file of that shape in `loader` selects the tests of both.
     assert_eq!(
         r.affected("crates/loader/schemas/job.json"),
         [LOADER, REPORT, RENDER]
     );
-    // The same shape in a package neither runs for names nothing.
     assert_eq!(r.affected("docs/schemas/job.json"), [""; 0]);
 }
 
 #[test]
 fn what_the_tests_of_a_crate_name_selects_only_them() {
     let r = repo();
-    // `loader`'s unit tests find this directory from `CARGO_MANIFEST_DIR`. A crate
-    // that depends on `loader` is built without its tests: `report` is not
-    // selected, though it links the file and reaches the same read.
     assert_eq!(r.affected("fixtures/loader/one.txt"), [LOADER]);
-    // A file added there too: the tests take the name from an argument.
     r.write("fixtures/loader/added.txt", "added\n");
     assert_eq!(r.affected("fixtures/loader/added.txt"), [LOADER]);
-    // Another directory of that name is not the one the location leads to.
     assert_eq!(r.affected("docs/fixtures/loader/one.txt"), [""; 0]);
-    // A string of the tests, and the package directory they run in.
     assert_eq!(r.affected("crates/loader/testdata/local.txt"), [LOADER]);
     assert_eq!(r.affected("crates/loader/notes.txt"), [LOADER]);
 }
@@ -363,7 +334,6 @@ fn render() {
 #[test]
 fn canonical_parent_preserves_a_dynamic_filename() {
     let r = repo();
-    // Isolate the pattern from the shared loader's unrelated computed read.
     r.write(
         LOADER,
         "pub fn load(_: &std::path::Path) -> String { String::new() }",
@@ -390,7 +360,6 @@ fn canonical_parent_preserves_a_dynamic_filename() {
 #[test]
 fn strict_selection_keeps_the_fixture_prefix_of_a_canonicalized_pattern() {
     let r = repo();
-    // Strict mode would otherwise select every caller of the fixture loader.
     r.write(
         LOADER,
         "pub fn load(_: &std::path::Path) -> String { String::new() }",
@@ -529,7 +498,6 @@ fn unit_test_names_do_not_reach_an_integration_test_linking_the_library() {
     r.write(REPORT, &format!("{original}\n{helper}"));
     assert_eq!(r.affected("shared/fixture.txt"), [REPORT, RENDER]);
 
-    // A module's nearest Cargo.toml need not own the test that compiles it.
     r.write("crates/loader/src/shared.rs", helper);
     r.write(
         REPORT,
@@ -559,8 +527,6 @@ fn a_computed_read_must_be_compiled_into_the_test_target() {
     );
     assert_eq!(r.affected(fixture), [REPORT]);
 
-    // The library's test-only helper can be the first witness even when a
-    // production module also reads the fixture. Retry with that module.
     r.write("crates/report/src/production.rs", &format!("pub {read}"));
     r.write(
         REPORT,
@@ -572,7 +538,6 @@ fn a_computed_read_must_be_compiled_into_the_test_target() {
     );
     assert_eq!(r.affected(fixture), [REPORT, RENDER]);
 
-    // Two reads in the same file, even on the same line, have distinct spans.
     r.write(
         REPORT,
         &format!("{lib}\n#[cfg(test)] {read} pub mod production {{ pub {read} }}"),
@@ -583,9 +548,6 @@ fn a_computed_read_must_be_compiled_into_the_test_target() {
 #[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
-    // The unit test passes `templates`, the integration test a directory below
-    // `tests/`: both are tests of `report` and run in its directory, so a file
-    // there selects them, and no test of `loader`.
     assert_eq!(
         r.affected("crates/report/templates/report.txt"),
         [REPORT, RENDER]
@@ -598,8 +560,6 @@ fn the_tests_of_a_crate_run_in_its_directory() {
 
 #[test]
 fn tasks_running_cargo_tests_receive_their_scoped_names() {
-    // 1. Native Cargo workspace tasks (`experimentalCargoWorkspaces`), where each
-    //    crate has its own `test` and `build` tasks.
     let r = repo();
     r.write(
         "turbo.json",
@@ -638,8 +598,6 @@ mod tests {
     r.write("extra/one.txt", "one\n");
     r.write("crates/report/templates/other.txt", "other\n");
     r.run(&["graph", "build"], &[]);
-    // `crates/report/templates/other.txt` is outside Cargo's conventional data
-    // directories and is only named by `report`'s `#[cfg(test)]` code.
     assert_eq!(
         r.affected_tasks("**#test", "crates/report/templates/other.txt"),
         ["task:crates/report#test"]
@@ -648,15 +606,11 @@ mod tests {
         r.affected_tasks("**#build", "crates/report/templates/other.txt"),
         [""; 0]
     );
-    // `extra/one.txt` is outside both the crate and Cargo's conventional data
-    // directories, reached only via `loader`'s test-only `CARGO_MANIFEST_DIR`.
     assert_eq!(
         r.affected_tasks("**#test", "extra/one.txt"),
         ["task:crates/loader#test"]
     );
     assert_eq!(r.affected_tasks("**#build", "extra/one.txt"), [""; 0]);
-    // `crates/loader/notes.txt` is below `loader`'s package directory (where its
-    // tests run), not `report`'s.
     assert_eq!(
         r.affected_tasks("**#test", "crates/loader/notes.txt"),
         ["task:crates/loader#test"]
@@ -665,10 +619,8 @@ mod tests {
         r.affected_tasks("**#build", "crates/loader/notes.txt"),
         [""; 0]
     );
-    // Unrelated edits select no task.
     assert_eq!(r.affected_tasks("**#test", "docs/notes.md"), [""; 0]);
 
-    // 2. A root package script running `cargo test` for the whole workspace.
     let r = repo();
     r.write(
         "package.json",

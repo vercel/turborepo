@@ -1,7 +1,3 @@
-//! `affected` end to end for module loads the per-file analysis
-//! cannot bound on its own: paths relative to the test runner's working
-//! directory in shared helpers.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -19,7 +15,6 @@ fn write(root: &Path, rel: &str, content: &str) {
 
 fn run_env(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(support::harness());
-    // The hints file of these tests (`turbo trace` reads none).
     c.args(args)
         .current_dir(root)
         .env("TURBO_TRACE_DEBUG_HINTS", root.join("hints.toml"));
@@ -49,17 +44,6 @@ fn affected(root: &Path, extra: &[&str]) -> Vec<String> {
     ok(root, &args).lines().map(str::to_owned).collect()
 }
 
-/// A monorepo whose services share a test helper that loads `<cwd>/src/routes`,
-/// the way a service's endpoint tests load that service's route table:
-///
-/// ```text
-/// packages/helper/setup.js      require(process.cwd() + '/src/routes'), reads <cwd>/fixtures/seed.json
-/// services/a/{jest.config.js, src/routes.js → src/handler.js, test/a.test.js, fixtures/seed.json}
-/// services/b/{jest.config.js, src/routes.js, test/b.test.js}
-/// services/c/{jest.config.js, test/c.test.js}          no routes (yet)
-/// services/c/test/plain.test.js                        does not use the helper
-/// tools/run.js                                         uses the helper; not a test
-/// ```
 fn services_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -129,12 +113,7 @@ const C: &str = "services/c/test/c.test.js";
 fn cwd_relative_loads_resolve_per_test() {
     let d = services_repo();
     let r = d.path();
-    // An unrelated change selects nothing: the helper's `cwd_dependent` loads are
-    // resolved for every jest test that reaches it.
     assert!(affected(r, &["--changed", "README.md"]).is_empty());
-    // Without the per-test resolution (and without the bound that names give the
-    // helper's reads) every test that reaches the helper is selected on every
-    // change.
     let off: Vec<String> = ok_env(
         r,
         &["affected", "--tests", "jest", "--changed", "README.md"],
@@ -148,25 +127,21 @@ fn cwd_relative_loads_resolve_per_test() {
     .collect();
     assert_eq!(off, [A, B, C]);
 
-    // A service's routes, and what they import, select that service's test only.
     assert_eq!(affected(r, &["--changed", "services/a/src/routes.js"]), [A]);
     assert_eq!(
         affected(r, &["--changed", "services/a/src/handler.js"]),
         [A]
     );
     assert_eq!(affected(r, &["--changed", "services/b/src/routes.js"]), [B]);
-    // The file read below the working directory.
     assert_eq!(
         affected(r, &["--changed", "services/a/fixtures/seed.json"]),
         [A]
     );
-    // The helper itself selects every test that uses it.
     assert_eq!(
         affected(r, &["--changed", "packages/helper/setup.js"]),
         [A, B, C]
     );
 
-    // The witness names the working directory and the helper's line.
     let o = ok(
         r,
         &[
@@ -193,7 +168,6 @@ fn cwd_relative_loads_resolve_per_test() {
         ["services/a/src/handler.js", "services/a/src/routes.js", A]
     );
 
-    // An entry that is not a test has no known working directory: still uncertain.
     let o = ok(
         r,
         &[
@@ -222,9 +196,6 @@ fn cwd_targets_that_appear_or_disappear_select_the_test() {
     let d = services_repo();
     let r = d.path();
     ok(r, &["graph", "build"]);
-    // Service c has no routes. Adding them (in any module form) selects its helper
-    // test, matched through the probes recorded on the test; `plain.test.js` is
-    // not selected.
     for added in [
         "services/c/src/routes.js",
         "services/c/src/routes.ts",
@@ -241,26 +212,16 @@ fn cwd_targets_that_appear_or_disappear_select_the_test() {
     write(r, "changes.txt", "A\tservices/c/src/other.js\n");
     assert!(affected(r, &["--no-refresh", "--changed-from", "changes.txt"]).is_empty());
 
-    // With a refreshed graph the new file is a node and an edge of the test.
     write(
         r,
         "services/c/src/routes.js",
         "module.exports = { routes: [] };\n",
     );
     assert_eq!(affected(r, &["--changed", "services/c/src/routes.js"]), [C]);
-    // Deleting a service's routes selects its test (the graph is refreshed first:
-    // the test then probes the missing path).
     std::fs::remove_file(r.join("services/b/src/routes.js")).unwrap();
     assert_eq!(affected(r, &["--changed", "services/b/src/routes.js"]), [B]);
 }
 
-/// A helper that loads `<cwd>/src/<name>`: a pattern below the working
-/// directory, in two services. From the repository root the pattern matches
-/// nothing, which says nothing about the directory a test runs in. (The record
-/// used to become "no files match", which counts as covered: a test was not
-/// selected for a change of the file it loads.) The pattern is resolved per
-/// test like a literal path: each test depends on the modules below the `src`
-/// of its own working directory.
 fn pattern_repo(helper: &str) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -311,8 +272,6 @@ fn a_pattern_below_the_working_directory_is_resolved_per_test() {
          'src', name));\n",
     );
     let r = d.path();
-    // The file a test loads, and what that file imports, select the test of that
-    // service.
     assert_eq!(
         affected(r, &["--changed", "services/a/src/handler.js"]),
         [A]
@@ -322,10 +281,8 @@ fn a_pattern_below_the_working_directory_is_resolved_per_test() {
         affected(r, &["--changed", "services/b/src/handler.js"]),
         [B]
     );
-    // Nothing else does: the load is bounded, not open.
     assert!(affected(r, &["--changed", "README.md"]).is_empty());
     assert!(affected(r, &["--changed", "services/a/lib/unrelated.js"]).is_empty());
-    // A module added below the directory can be the one that is loaded.
     write(r, "changes.txt", "A\tservices/b/src/added.js\n");
     assert_eq!(
         affected(r, &["--no-refresh", "--changed-from", "changes.txt"]),
@@ -337,8 +294,6 @@ fn a_pattern_below_the_working_directory_is_resolved_per_test() {
 
 #[test]
 fn a_pattern_over_the_working_directory_itself_stays_open() {
-    // `<cwd>/<name>` names no directory below the working directory: every test
-    // that reaches the helper is selected on every change.
     let d = pattern_repo(
         "const path = require('path');\nexports.load = (name) => require(path.join(process.cwd(), \
          name));\n",
@@ -352,17 +307,6 @@ fn a_pattern_over_the_working_directory_itself_stays_open() {
     );
 }
 
-/// A chain behind a framework that loads route tables and imports the
-/// handler modules they name by path, with the two sites the analysis cannot
-/// bound declared in the hints file:
-///
-/// ```text
-/// packages/framework/expand.js      import(entry)              (entry: a handler path from a route table)
-/// packages/helper/setup.js          for (const p of paths) require(p)   (<cwd>/src/routes, collected in a Set)
-/// services/a/src/routes.js          { handler: 'services/a/src/handlers/get' }
-/// services/a/src/handlers/get.js → ../lib.js
-/// services/b/…                      likewise
-/// ```
 fn framework_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -427,8 +371,6 @@ fn framework_repo() -> tempfile::TempDir {
     d
 }
 
-/// The two sites declared, without `depends-on`: the handler paths in the route
-/// tables are module strings, which the tracer turns into edges by itself.
 const SITE_HINTS: &str = r#"
 [[hint]]
 files = "packages/helper/setup.js"
@@ -444,7 +386,6 @@ loads = "module-strings"
 fn module_strings_link_route_tables_to_handlers() {
     let d = framework_repo();
     let r = d.path();
-    // A route table depends on the handlers it names, with no hint.
     let deps = ok(r, &["deps", "services/a/src/routes.js"]);
     assert!(
         deps.lines().any(|l| l == "services/a/src/handlers/get.js")
@@ -461,8 +402,6 @@ fn module_strings_link_route_tables_to_handlers() {
     );
     assert_eq!(affected(r, &["--changed", "services/b/src/lib.js"]), [B]);
 
-    // A table can name a handler before its file exists: adding the file (in any
-    // module form) selects the tests that load the table.
     write(
         r,
         "services/b/src/routes.js",
@@ -506,13 +445,10 @@ depends-on = ["./handlers/**"]
 fn hints_bound_dynamic_loads() {
     let d = framework_repo();
     let r = d.path();
-    // Without hints both tests reach two open module loads: selected on every
-    // change.
     assert_eq!(affected(r, &["--changed", "README.md"]), [A, B]);
 
     write(r, "hints.toml", HINTS);
     assert!(affected(r, &["--changed", "README.md"]).is_empty());
-    // test → helper → <cwd>/src/routes → the handlers it names → what they import.
     assert_eq!(affected(r, &["--changed", "services/a/src/routes.js"]), [A]);
     assert_eq!(
         affected(r, &["--changed", "services/a/src/handlers/get.js"]),
@@ -523,16 +459,12 @@ fn hints_bound_dynamic_loads() {
         affected(r, &["--changed", "packages/framework/expand.js"]),
         [A, B]
     );
-    // A handler added to a service's directory (the hint's membership).
     ok(r, &["graph", "build"]);
     write(r, "changes.txt", "A\tservices/b/src/handlers/post.js\n");
     assert_eq!(
         affected(r, &["--no-refresh", "--changed-from", "changes.txt"]),
         [B]
     );
-    // An entry that is not a test: the helper's load has no working directory to
-    // resolve against, so it stays uncertain; the framework's site is bounded
-    // for everyone.
     let o = ok(
         r,
         &[
@@ -551,8 +483,6 @@ fn hints_bound_dynamic_loads() {
         "packages/helper/setup.js"
     );
 
-    // The hints file can live elsewhere (replaying commits that predate it), or be
-    // off.
     std::fs::rename(r.join("hints.toml"), r.join("elsewhere.toml")).unwrap();
     let elsewhere = r.join("elsewhere.toml");
     let env = [("TURBO_TRACE_DEBUG_HINTS", elsewhere.to_str().unwrap())];
@@ -564,7 +494,6 @@ fn hints_bound_dynamic_loads() {
             .collect::<Vec<_>>(),
         [A, B]
     );
-    // A malformed hints file is an error, not silently ignored.
     write(r, "hints.toml", "[[hint]]\nfiles = \"x\"\nload = []\n");
     let o = run_env(r, &args, &[]);
     assert!(!o.status.success());

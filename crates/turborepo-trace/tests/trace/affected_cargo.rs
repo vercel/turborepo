@@ -1,16 +1,3 @@
-//! Automatic Cargo test narrowing for workspace members whose test targets
-//! live outside their package directory.
-//!
-//! Cargo accepts a `[lib]` or `[[test]]` `path` outside the package directory
-//! (`../shared/src/lib.rs`). The `cargo-test` adapter discovers tests only
-//! below the package directory, so such a target is no entry of the trace's
-//! test inventory and none of its inputs are traced. Narrowing a workspace
-//! whose selection cannot see every target Cargo tests would skip unchanged
-//! failing tests: the command must run unchanged instead.
-//!
-//! Each workspace is `app` depending on `lib-a`; `lib-a` has the test target
-//! under test and no in-package test target. Test code: helpers outside
-//! `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -56,7 +43,6 @@ fn cargo(root: &Path, args: &[&str]) {
     );
 }
 
-/// The workspace members `cargo metadata` reports: package id to crate name.
 fn members(root: &Path) -> HashMap<String, String> {
     let out = Command::new("cargo")
         .current_dir(root)
@@ -95,8 +81,6 @@ fn members(root: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-/// What automatic narrowing selects for the workspace at `root`: `None` leaves
-/// `cargo test --workspace --locked` unchanged.
 fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
@@ -123,8 +107,6 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
     .map(|selection| selection.packages)
 }
 
-/// The committed workspace: `app` depends on `lib-a`, whose manifest is
-/// `lib_a_toml`.
 fn workspace(root: &Path, lib_a_toml: &str) {
     write(root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
     write(
@@ -158,7 +140,6 @@ fn commit(root: &Path, message: &str) {
     git(root, &["commit", "-qm", message]);
 }
 
-/// Commits the current tree, then modifies `rel`.
 fn change(root: &Path, rel: &str, text: &str) {
     let before = std::fs::read_to_string(root.join(rel)).unwrap();
     write(root, rel, &format!("{before}{text}"));
@@ -170,11 +151,8 @@ fn temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, root)
 }
 
-/// `rel` under `crates/`, as a target path from a `crates/<member>` package.
 fn sibling_path(root: &Path, rel: &str, absolute: bool) -> String {
     if absolute {
-        // The path is interpolated into a TOML double-quoted string, where a
-        // backslash starts an escape. Double it so Windows paths stay paths.
         root.join("crates")
             .join(rel)
             .display()
