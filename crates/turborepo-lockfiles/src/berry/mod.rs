@@ -15,7 +15,6 @@ use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
-use rustc_hash::FxHashMap;
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
