@@ -1,3 +1,11 @@
+//! In-place formatting scripts as task dependencies
+//! ([`turborepo_trace_tasks::format`]). Fixture: `fixtures/tasks/format-deps/`,
+//! with a service whose `generate` script formats what it generated through a
+//! root script (`pnpm -w format:files "$PWD/src/gen"`):
+//! the root script, a formatter without path arguments, depends on the whole
+//! repository.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -24,6 +32,7 @@ fn task<'a>(set: &'a TaskSet, id: &str) -> &'a Task {
         .unwrap_or_else(|| panic!("no task {id}"))
 }
 
+/// The root scripts `id` depends on, with whether the dependency is in place.
 fn root_deps(set: &TaskSet, id: &str) -> Vec<(String, bool)> {
     task(set, id)
         .spec
@@ -41,6 +50,8 @@ fn root_deps(set: &TaskSet, id: &str) -> Vec<(String, bool)> {
 #[test]
 fn the_root_format_script_depends_on_the_repository() {
     let (root, set) = set();
+    // The formatter is recognized (no unknown command); without path arguments its
+    // file set is its working directory: the repository.
     for id in ["task:.#format:files", "task:.#fmt", "task:.#fmt:check"] {
         let t = task(&set, id);
         assert!(t.spec.uncertainties.is_empty(), "{id}: {:?}", t.spec);
@@ -53,6 +64,7 @@ fn the_root_format_script_depends_on_the_repository() {
             t.spec.memberships
         );
     }
+    // Write mode rewrites in place: recorded, never a producer.
     assert!(
         task(&set, "task:.#format:files")
             .spec
@@ -61,6 +73,8 @@ fn the_root_format_script_depends_on_the_repository() {
             .all(|o| !o.links_producer())
     );
     assert!(task(&set, "task:.#fmt:check").spec.outputs.is_empty());
+    // A wrapper around the format script only formats too: it has no outputs of its
+    // own, so it keeps the dependency (and with it the formatter's file set).
     assert_eq!(
         task(&set, "task:.#fmt:all")
             .spec
@@ -80,6 +94,8 @@ fn the_root_format_script_depends_on_the_repository() {
 #[test]
 fn a_generator_does_not_depend_on_the_formatter_it_calls() {
     let (_, set) = set();
+    // The generate script runs a shell script that formats its
+    // output directory through the root script.
     let relay = task(&set, "task:svc/relay#generate");
     assert!(
         relay.spec.outputs.iter().any(|o| o.links_producer()),
@@ -87,20 +103,25 @@ fn a_generator_does_not_depend_on_the_formatter_it_calls() {
         relay.spec.outputs
     );
     assert_eq!(root_deps(&set, "task:svc/relay#generate"), []);
+    // `gen && pnpm -w fmt`, with a formatter that takes the whole repository.
     assert_eq!(root_deps(&set, "task:svc/api#generate"), []);
 }
 
 #[test]
 fn checks_linters_and_tasks_without_outputs_keep_the_dependency() {
     let (_, set) = set();
+    // `--check` fails the caller on any unformatted file.
     assert_eq!(
         root_deps(&set, "task:svc/chk#generate"),
         [("fmt:check".to_owned(), false)]
     );
+    // A linter with `--fix` reports what it can't fix.
     assert_eq!(
         root_deps(&set, "task:svc/chk#generate:fix"),
         [("lint:fix".to_owned(), false)]
     );
+    // A task without outputs: nothing links to it, and its verdict is the
+    // formatter's.
     assert_eq!(
         root_deps(&set, "task:svc/chk#format"),
         [("format:files".to_owned(), true)]

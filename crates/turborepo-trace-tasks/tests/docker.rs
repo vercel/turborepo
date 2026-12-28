@@ -1,3 +1,10 @@
+//! Docker task source fixtures (`fixtures/tasks/docker/<case>`): every
+//! `docker:` task (and every task whose commands the docker recognizer handled)
+//! with resolved deps and spec, plus the recognition of each `RUN` command.
+//! Paths are shown relative to the fixture root. Also a no-panic test of the
+//! Dockerfile parser and analysis over random input.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -88,6 +95,8 @@ fn runs(ws: &Workspace, root: &Path, dockerfile: &str) -> String {
     out
 }
 
+/// Whether a membership of `spec` (or an input) names `needle` (a
+/// context-relative source).
 fn copies(spec: &turborepo_trace_tasks::spec::TaskSpec, needle: &str) -> bool {
     spec.inputs.iter().any(|p| p.ends_with(needle))
         || spec.memberships.iter().any(|m| m.pattern.contains(needle))
@@ -112,12 +121,15 @@ fn node_multistage() {
     let df = "docker:apps/web/Dockerfile";
     assert_eq!(deps(&set, df), [format!("{df}#runner")]);
     assert_eq!(deps(&set, &format!("{df}#runner")), [format!("{df}#build")]);
+    // RUN commands became task deps (turbo --filter, `pnpm build` in the mapped
+    // WORKDIR).
     let build_deps = deps(&set, &format!("{df}#build"));
     assert!(
         build_deps.contains(&"task:apps/web#build".to_string()),
         "{build_deps:?}"
     );
     assert!(build_deps.contains(&format!("{df}#deps")));
+    // The context was inferred as the repo root; `COPY . .` honours .dockerignore.
     let build = set.get(&format!("{df}#build").parse().unwrap()).unwrap();
     let m = build
         .spec
@@ -127,6 +139,8 @@ fn node_multistage() {
         .expect("COPY . membership");
     assert_eq!(m.dir, root);
     assert!(m.exclude.iter().any(|e| e.contains("docs")));
+    // `docker build -f apps/web/Dockerfile .` links to the task; another context
+    // inlines.
     assert_eq!(deps(&set, "task:.#docker:web"), [df]);
     assert_eq!(
         deps(&set, "task:.#docker:web:build-stage"),
@@ -160,6 +174,8 @@ fn compose() {
     let api = set
         .get(&"docker:compose.yaml#api".parse().unwrap())
         .unwrap();
+    // `args` from the merge key and the service: APP=api; target runtime includes
+    // build.
     assert!(copies(&api.spec, "api/package.json"));
     assert!(api.spec.toolchain.iter().any(|t| t.name == "node:22-slim"));
     assert!(
@@ -171,12 +187,16 @@ fn compose() {
         .get(&"docker:compose.yaml#worker".parse().unwrap())
         .unwrap();
     assert!(copies(&worker.spec, "requirements.txt"));
+    // The worker's own Dockerfile task (context: its directory) exists too.
     assert!(
         set.get(&"docker:worker/Dockerfile".parse().unwrap())
             .is_some()
     );
 }
 
+/// `RUN` command recognition over the Dockerfiles of a repository you name:
+/// `TURBO_TRACE_DEBUG_DOCKER_COVERAGE=<repo> cargo test -p
+/// turborepo-trace-tasks --test docker -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn run_coverage() {

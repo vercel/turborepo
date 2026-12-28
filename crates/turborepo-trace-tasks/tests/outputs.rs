@@ -1,3 +1,10 @@
+//! Output classification ([`OutputKind`]): which task outputs take part in
+//! generated-file linking. Fixture: `fixtures/tasks/outputs/`, with a scheduled
+//! workflow job that would make every change select every test if its
+//! `mv … package.json` made the root manifest an output of a job that depends
+//! on the whole repository.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -33,6 +40,7 @@ fn task<'a>(set: &'a TaskSet, id: &str) -> &'a Task {
         .unwrap_or_else(|| panic!("no task {id}"))
 }
 
+/// `(path relative to root, kind)` of every output of `id`.
 fn outputs(set: &TaskSet, root: &Path, id: &str) -> Vec<(String, OutputKind)> {
     task(set, id)
         .spec
@@ -79,6 +87,8 @@ fn snapshot() {
 fn ci_job_is_never_a_producer() {
     let (root, set) = set();
     let job = task(&set, CRON);
+    // The job still depends on the whole repo (`jq` is unknown): a valid `--tasks`
+    // entry.
     assert!(
         job.spec
             .memberships
@@ -95,6 +105,8 @@ fn ci_job_is_never_a_producer() {
         ]
     );
     assert!(job.spec.outputs.iter().all(|o| !o.links_producer()));
+    // Nothing produces the root manifest, so tests reaching it do not reach every
+    // file.
     let producers: Vec<String> = set
         .producers_of(&root.join("package.json"))
         .iter()
@@ -106,6 +118,8 @@ fn ci_job_is_never_a_producer() {
 #[test]
 fn in_place_edits_do_not_link() {
     let (root, set) = set();
+    // The same steps in a package script: the existing manifest is edited in place,
+    // the temporary file is an artifact.
     assert_eq!(
         outputs(&set, &root, "task:.#bump"),
         [
@@ -113,11 +127,13 @@ fn in_place_edits_do_not_link() {
             ("package.json.new".to_string(), OutputKind::Artifact),
         ]
     );
+    // A formatter rewrites its files in place.
     assert_eq!(
         outputs(&set, &root, "task:.#format"),
         [("src".to_string(), OutputKind::InPlace)]
     );
     assert!(set.producers_of(&root.join("src/index.ts")).is_empty());
+    // A copy into a build dir is an artifact.
     assert_eq!(
         outputs(&set, &root, "task:.#copy-assets"),
         [("dist/logo.svg".to_string(), OutputKind::Artifact)]
@@ -127,6 +143,8 @@ fn in_place_edits_do_not_link() {
 #[test]
 fn generated_and_declared_outputs_link() {
     let (root, set) = set();
+    // A code generator's output links, even when committed (`src/generated/api.ts`
+    // exists).
     assert_eq!(
         outputs(&set, &root, "task:.#gen"),
         [("src/generated/api.ts".to_string(), OutputKind::Generated)]
@@ -144,6 +162,7 @@ fn generated_and_declared_outputs_link() {
         .map(|t| t.id.to_string())
         .collect();
     assert_eq!(producers, ["task:.#gen"]);
+    // turbo `outputs` are declared.
     assert_eq!(
         outputs(&set, &root, "task:.#build"),
         [("dist/**".to_string(), OutputKind::Declared)]
@@ -167,6 +186,12 @@ fn docker_build_outputs_are_side_effects() {
     );
 }
 
+/// Fixture `fixtures/tasks/turbo-scope/`: a test server's build
+/// declares `$TURBO_ROOT$/**/dist/**/*` (collecting its dependencies' `dist/`
+/// for the cache) and a root task `//#keep-buildinfo`
+/// declares other packages' `dist/.tsbuildinfo`. Declared outputs link only
+/// inside the declaring package: every `dist/` is produced by its own package's
+/// build, and still is (soundness).
 #[test]
 fn declared_outputs_are_scoped_to_their_package() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -198,6 +223,7 @@ fn declared_outputs_are_scoped_to_their_package() {
         ["task:packages/server#build"],
         "the in-package part of the glob still links"
     );
+    // The cross-package declarations are recorded, but don't link.
     assert_eq!(
         outputs(&set, &root, "task:packages/server#build"),
         [
@@ -209,6 +235,7 @@ fn declared_outputs_are_scoped_to_their_package() {
             ("packages/server/dist/**".to_string(), OutputKind::Declared),
         ]
     );
+    // `echo` only: the task writes nothing, so none of its declared outputs link.
     let cache = outputs(&set, &root, "task:.#keep-buildinfo");
     assert!(
         cache
@@ -220,7 +247,12 @@ fn declared_outputs_are_scoped_to_their_package() {
         cache.iter().all(|(_, k)| *k == OutputKind::CacheOnly),
         "{cache:?}"
     );
+    // An `echo` that writes a file is not "no file effect": its declared output
+    // links.
     assert_eq!(producers("stamp.txt"), ["task:.#stamp"]);
+    // A `watch:types` task (`tsc --build --watch`, turbo `persistent: true`): its
+    // outputs are recorded but never link, so `lib/dist` is produced by `build`
+    // only.
     let dev = task(&set, "task:packages/lib#watch:types");
     assert!(dev.spec.persistent);
     assert!(!dev.spec.outputs.is_empty(), "tsc -b writes outputs");
@@ -234,6 +266,8 @@ fn declared_outputs_are_scoped_to_their_package() {
     );
 }
 
+/// `(path relative to root[/pattern], part relative to root)` of every linking
+/// output of `id`.
 fn linking_outputs(set: &TaskSet, root: &Path, id: &str) -> Vec<(String, Option<String>)> {
     let rel = |p: &Path| p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
     task(set, id)
@@ -252,6 +286,17 @@ fn linking_outputs(set: &TaskSet, root: &Path, id: &str) -> Vec<(String, Option<
         .collect()
 }
 
+/// Fixture `fixtures/tasks/tsc-solution/`: a
+/// root `tsc -b` over a solution tsconfig, apps whose `type-check` is `tsc -b`
+/// with references to the packages they use, and packages consumed through
+/// their built `dist/`.
+///
+/// Every `tsc -b` that reaches a project writes that project's `outDir`.
+/// Recorded as outputs of the whole task, an importer of
+/// `packages/icons/dist/index.js` depended on every source of every project of
+/// every such task (the root solution: the whole repository). The outputs of a
+/// project now belong to the project's part: its config chain, its sources and
+/// the projects it references.
 #[test]
 fn tsc_build_outputs_belong_to_their_project() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -266,6 +311,7 @@ fn tsc_build_outputs_belong_to_their_project() {
     let ui = part("packages/ui/tsconfig.json");
     let o = |s: &str| s.to_string();
 
+    // The root solution: every output is owned by its project, none by the task.
     let solution = linking_outputs(&set, &root, "task:.#tsc:all");
     assert_eq!(
         solution,
@@ -282,12 +328,16 @@ fn tsc_build_outputs_belong_to_their_project() {
             (o("packages/icons/dist/.tsbuildinfo"), icons.clone()),
             (o("packages/patched/dist"), patched.clone()),
             (o("packages/patched/dist/.tsbuildinfo"), patched.clone()),
+            // `emitDeclarationOnly` (inherited): declarations, not the `index.js` that
+            // runtime importers load. A `noEmit` app (inherited too) emits nothing but its
+            // build info.
             (o("packages/ui/dist/**/*.d.*ts"), ui.clone()),
             (o("packages/ui/dist/**/*.d.*ts.map"), ui.clone()),
             (o("packages/ui/dist/.tsbuildinfo"), ui.clone()),
         ]
     );
     let t = task(&set, "task:.#tsc:all");
+    // The task itself still depends on everything (a valid `--tasks` entry).
     for dir in [
         "apps/web",
         "apps/docs",
@@ -300,6 +350,8 @@ fn tsc_build_outputs_belong_to_their_project() {
             t.spec.memberships
         );
     }
+    // The part of `packages/ui`: its own config chain and sources, and the project
+    // it references. Nothing of the apps.
     let p = t
         .spec
         .parts
@@ -334,6 +386,12 @@ fn tsc_build_outputs_belong_to_their_project() {
     );
     assert!(p.toolchain.iter().any(|t| t.name == "typescript"));
 
+    // An app's `tsc -b` (turbo `dependsOn: ["^build", "^type-check", "typegen"]`):
+    // the packages' outputs belong to the packages' projects. So does the app's
+    // own project: `web` has no `typegen` script, and the tasks of other
+    // packages (`^build`) don't write into this one. Every output belongs to a
+    // part; none links to the task, so an importer does not inherit the task's
+    // dependency chain.
     let web = linking_outputs(&set, &root, "task:apps/web#type-check");
     assert!(
         web.contains(&(o("packages/icons/dist"), icons.clone())),
@@ -350,6 +408,10 @@ fn tsc_build_outputs_belong_to_their_project() {
         "{web:?}"
     );
     assert!(web.iter().all(|(_, p)| p.is_some()), "{web:?}");
+    // `pnpm typegen && tsc -b` in `docs`, which has a `typegen` script: running
+    // another task first changes nothing for the packages' projects. The app's
+    // own project stays an output of the task as well: a task of the same
+    // package may generate its sources or rewrite what it emits.
     let docs = linking_outputs(&set, &root, "task:apps/docs#type-check");
     assert!(
         docs.contains(&(o("packages/ui/dist/**/*.d.*ts"), ui.clone())),
@@ -366,6 +428,8 @@ fn tsc_build_outputs_belong_to_their_project() {
         "{docs:?}"
     );
 
+    // Soundness. `tsc -p` with the package's own build config is that package's
+    // task.
     let build = linking_outputs(&set, &root, "task:packages/icons#build");
     assert!(
         build.contains(&(o("packages/icons/dist"), None)),
@@ -378,10 +442,17 @@ fn tsc_build_outputs_belong_to_their_project() {
             .is_empty(),
         "tsc -p has no parts"
     );
+    // The `build` config of `ui` turns `emitDeclarationOnly` off: it emits the
+    // JavaScript.
     assert!(
         linking_outputs(&set, &root, "task:packages/ui#build")
             .contains(&(o("packages/ui/dist"), None)),
     );
+    // `tsc -b && node scripts/patch-dist.js`: the script may rewrite what `tsc`
+    // wrote for the package's own project, so those outputs stay outputs of the
+    // whole task (which depends on the script). The project it references in
+    // another package is not its to rewrite: `icons/dist` belongs to the
+    // `icons` project only.
     let patch = task(&set, "task:packages/patched#build");
     let outs = linking_outputs(&set, &root, "task:packages/patched#build");
     assert!(
@@ -409,6 +480,10 @@ fn tsc_build_outputs_belong_to_their_project() {
     );
 }
 
+/// A root script may write anywhere in the repository: with a command whose
+/// writes are unknown next to `tsc -b` (`node scripts/gen.js && tsc -b`), every
+/// output stays an output of the whole task, also those of projects in
+/// workspace packages.
 #[test]
 fn opaque_root_task_keeps_its_outputs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -423,6 +498,7 @@ fn opaque_root_task_keeps_its_outputs() {
         linking_outputs(&set, &root, "task:.#build"),
         [("packages/lib/dist".to_string(), None)]
     );
+    // The same solution built by a transparent task has its parts.
     assert_eq!(
         linking_outputs(&set, &root, "task:.#type-check"),
         [(
@@ -438,6 +514,10 @@ fn write_at(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// A package bin that runs `tsc -b` and then patches the emit from a file the
+/// tsconfig does not include. Inferring the compiler is not proof the command
+/// has no other effect: the project's outputs stay outputs of the task, which
+/// also depends on the bin.
 #[test]
 fn an_inferred_compiler_wrapper_keeps_the_task_as_producer() {
     let root = std::env::temp_dir().join(format!(

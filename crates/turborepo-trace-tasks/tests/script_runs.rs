@@ -1,3 +1,7 @@
+//! The tests a package script starts (`turborepo_trace_tasks::runs`): the
+//! forms of `go test`, and a test runner started by a script file.
+
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -18,6 +22,7 @@ fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
         "trace-script-runs-{name}-{}-{nanos}",
         std::process::id()
     ));
+    // A directory of the test's own: never one that is already there.
     std::fs::create_dir(&dir).unwrap();
     for (rel, text) in files {
         let p = dir.join(rel);
@@ -31,6 +36,8 @@ fn tasks(root: &Path, rels: &[&str]) -> TaskSet {
     discover(&Workspace::from_roots(root, rels), &Options::default())
 }
 
+/// The runs of the `test` script of the package at `rel`, rendered:
+/// `tests:<fw>:<dir>`, a task reference, `unknown`, `computed`.
 fn runs(set: &TaskSet, root: &Path, rel: &str) -> Vec<String> {
     let t = set
         .get(&TaskId::script(rel, "test"))
@@ -65,6 +72,8 @@ fn manifest(name: &str, test: &str) -> String {
     serde_json::json!({ "name": name, "version": "1.0.0", "scripts": { "test": test } }).to_string()
 }
 
+/// A repository with one package per `(directory, test script)` of `scripts`,
+/// each with `extra` files (relative to the package).
 fn packages(name: &str, scripts: &[(&str, &str)], extra: &[(&str, &str)]) -> (PathBuf, TaskSet) {
     let mut files: Vec<(String, String)> = vec![(
         "package.json".into(),
@@ -99,6 +108,8 @@ const TEST_SH: (&str, &str) = (
     "#!/usr/bin/env bash\nset -eu\ngo test ./...\n",
 );
 
+/// `go test` starts the tests of the directory it runs in: the package's, the
+/// one a `cd` or `-C` names, or the ones of its package arguments.
 #[test]
 fn go_test_runs_where_the_command_says() {
     let forms: &[(&str, &str, &[&str])] = &[
@@ -151,6 +162,8 @@ fn go_test_runs_where_the_command_says() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// `gotestsum` is `go test` with a formatter: without arguments of its own it
+/// tests `./...`, and it can be a tool of the module.
 #[test]
 fn gotestsum_runs_go_test() {
     let forms: &[(&str, &str, &[&str])] = &[
@@ -196,11 +209,13 @@ fn gotestsum_runs_go_test() {
             "gotestsum --raw-command -- go test -json ./internal/...",
             &["tests:gotest:services/j/internal"],
         ),
+        // A program of the repository's own starts the tests: the task runs whole.
         (
             "k",
             "gotestsum --raw-command -- ./scripts/test.sh",
             &["unknown"],
         ),
+        // The packages come before `-args`: what follows it goes to the test binary.
         (
             "l",
             "gotestsum --packages=./internal/... -- -count=1 -args -verbose",
@@ -216,6 +231,7 @@ fn gotestsum_runs_go_test() {
             "gotestsum -- -args ./fixtures",
             &["tests:gotest:services/n"],
         ),
+        // A gotestsum started by a gotestsum is a program of its own.
         (
             "o",
             "gotestsum --raw-command -- gotestsum --raw-command -- go test -json ./internal/...",
@@ -239,6 +255,8 @@ fn gotestsum_runs_go_test() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A script that nests `gotestsum --raw-command` thousands of times is read in
+/// one step: its task runs whole.
 #[test]
 fn nested_raw_gotestsum_commands_are_read_once() {
     let script = format!(
@@ -257,6 +275,7 @@ fn nested_raw_gotestsum_commands_are_read_once() {
     assert_eq!(handle.join().unwrap(), ["unknown"]);
 }
 
+/// The Go files a task reads: `**/*.go` below a `./...` pattern.
 fn go_sources(set: &TaskSet, root: &Path, rel: &str) -> Vec<String> {
     let t = set.get(&TaskId::script(rel, "test")).unwrap();
     let mut out: Vec<String> = t
@@ -277,6 +296,8 @@ fn go_sources(set: &TaskSet, root: &Path, rel: &str) -> Vec<String> {
     out
 }
 
+/// The packages of the command are its inputs, also after a flag that takes no
+/// value and for gotestsum's default.
 #[test]
 fn go_test_reads_the_packages_it_names() {
     let forms: &[(&str, &str, &[&str])] = &[
@@ -297,6 +318,10 @@ fn go_test_reads_the_packages_it_names() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A script file without a shell extension is not read command by command:
+/// its text says what it starts. `./scripts/test` is that file, not the `test`
+/// builtin, and a runner named by the path of its installed binary
+/// (`./node_modules/.bin/jest`) is that runner.
 #[test]
 fn a_script_file_names_the_runner_by_its_installed_binary() {
     let script =
@@ -315,6 +340,7 @@ fn a_script_file_names_the_runner_by_its_installed_binary() {
         ),
         ("d", "jest --ci", &["tests:jest:."]),
         ("g", "go test ./...", &["tests:gotest:."]),
+        // Not a runner, and a file of the runner's package that is not its binary.
         ("e", "./node_modules/.bin/tsc -p .", &[]),
         ("f", "cat ./node_modules/jest/package.json", &[]),
     ];

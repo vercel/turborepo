@@ -1,5 +1,22 @@
 #![cfg(unix)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+//! `turbo trace` reads `turbo.json` itself (`turborepo-trace-tasks`,
+//! `sources/turbo.rs`) to know which task's outputs a test may read. Its
+//! `dependsOn` and `outputs` must cover what turbo resolves for every task
+//! (`TaskGraph::task_definition`, as `turbo run --dry=json` prints it under
+//! `resolvedTaskDefinition`), on every integration fixture turbo can plan:
+//! equal where one definition of the root `turbo.json` applies, and a superset
+//! where a package `turbo.json` or a root `<package>#<task>` adds to it (the
+//! trace unions their values instead of taking the more specific one). The
+//! trace's packages are those of its graph: the `package.json` workspaces and
+//! the crates, Go modules and Python projects. turbo's native packages (Cargo
+//! crates, Go modules, uv projects) have tasks turbo derives from the
+//! toolchain; the trace reads those of crates and Go modules
+//! (`sources/native.rs`), and an output turbo derives for one (the binary of
+//! `cargo build` or `go build`) is covered when it lies in what the trace reads
+//! the task's command to write. Of uv projects it reads only the tasks that
+//! start tests (`turbo trace` does not analyze Python): their other tasks are
+//! listed, not compared.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +29,7 @@ use turborepo_trace_tasks::{
     sources::{Fsx, SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
 
+/// `p` with `.` and `..` resolved lexically.
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -26,6 +44,8 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// What a task declares: `dependsOn` as turbo spells it, and the absolute
+/// output globs (`!` for an exclusion).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Declared {
     depends_on: BTreeSet<String>,
@@ -66,6 +86,7 @@ fn read_jsonc(p: &Path) -> Option<serde_json::Value> {
     turborepo_trace_core::jsonc::parse(&text)
 }
 
+/// The task names of every `turbo.json` of the workspace.
 fn task_names(root: &Path, ws: &Workspace) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for p in &ws.packages {
@@ -95,6 +116,10 @@ fn abs_glob(base: &Path, root: &Path, glob: &str) -> String {
     format!("{neg}{}", normalize(&p).to_string_lossy())
 }
 
+/// turbo's definitions: `(package directory, task)` of every task with a
+/// command, from `turbo run <task> --dry=json` for each task name (one at a
+/// time: a fixture may have a task that turbo refuses to plan, such as a root
+/// script that runs `turbo` again). `None` when turbo plans none of them.
 fn turbo_side(
     root: &Path,
     names: &BTreeSet<String>,
@@ -151,6 +176,8 @@ fn turbo_side(
     planned.then_some(out)
 }
 
+/// The JavaScript workspace members of `root`, through Turborepo's workspace
+/// globs.
 fn js_workspace_members(root: &Path) -> Vec<String> {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
@@ -200,6 +227,9 @@ fn js_workspace_members(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The trace's packages: the `package.json` workspaces, and the directories
+/// with a `Cargo.toml`, a `pyproject.toml` or a `go.mod` (the graph's crates,
+/// Python projects and Go modules).
 fn trace_workspace(root: &Path) -> Workspace {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -235,8 +265,14 @@ fn trace_workspace(root: &Path) -> Workspace {
     ws
 }
 
+/// What the trace reads a task's commands to write (absolute): the outputs of
+/// its specification that are not declared in `turbo.json`.
 type Written = BTreeSet<PathBuf>;
 
+/// The trace's reading of the same tasks, and whether more than the root's
+/// generic definition contributed to each (a package `turbo.json`, a root
+/// `<package>#<task>`); and the tasks of the trace's task model, with what
+/// their commands write.
 #[allow(clippy::type_complexity)]
 fn trace_side(
     ws: &Workspace,
@@ -286,6 +322,9 @@ fn trace_side(
                         .insert(format!("!{}", normalize(&o.path.join(x)).to_string_lossy()));
                 }
             }
+            // Contributions with one id are merged (the root's definition and the
+            // package's, or the root's `<package>#<task>`), as the task graph merges
+            // them: a union where turbo takes the more specific one.
             let key = (pkg.rel.clone(), t.name.clone());
             let several = out.contains_key(&key);
             let entry = out
@@ -310,6 +349,7 @@ fn depends_on_and_outputs_cover_turbos_task_definitions() {
         let dir = tempfile::tempdir().unwrap();
         setup::copy_fixture(&name, dir.path()).unwrap();
         setup::setup_git(dir.path()).unwrap();
+        // A workspace turbo can resolve: the fixture's package manager, else npm.
         let manifest = std::fs::read_to_string(dir.path().join("package.json")).unwrap_or_default();
         if !manifest.is_empty() && !manifest.contains("\"packageManager\"") {
             setup::setup_package_manager(dir.path(), "npm@10.5.0").unwrap();
@@ -328,6 +368,8 @@ fn depends_on_and_outputs_cover_turbos_task_definitions() {
         let (ours, model) = trace_side(&ws);
         compared += 1;
         for (key, t) in &theirs {
+            // A task of a uv project, or of the uv workspace (at the root, without a
+            // script of that name).
             let dir = root.join(&key.0);
             let script = read_jsonc(&dir.join("package.json"))
                 .is_some_and(|m| m["scripts"].get(&key.1).is_some());
@@ -336,6 +378,8 @@ fn depends_on_and_outputs_cover_turbos_task_definitions() {
                 continue;
             }
             tasks += 1;
+            // A native package's task is in the trace's task model (its `turbo.json`
+            // definition alone only augments a task some source defines).
             let none = Written::new();
             let written = match model.get(key) {
                 Some(w) => Some(w),
@@ -348,11 +392,14 @@ fn depends_on_and_outputs_cover_turbos_task_definitions() {
                 ));
                 continue;
             };
+            // An output turbo derives (not in `turbo.json`) lies in what the task's
+            // command writes.
             let output_covered = |g: &String| {
                 o.outputs.contains(g) || written.iter().any(|w| Path::new(g).starts_with(w))
             };
             let covered =
                 t.depends_on.is_subset(&o.depends_on) && t.outputs.iter().all(output_covered);
+            // Outputs the trace adds for nested packages are exclusions (`!<nested>/**`).
             let extra_outputs: BTreeSet<&String> = o
                 .outputs
                 .difference(&t.outputs)
