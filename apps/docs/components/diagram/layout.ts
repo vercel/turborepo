@@ -27,55 +27,126 @@ export function calculateDepths(
   nodeIds: Set<string>,
   edges: Edge[]
 ): Map<string, number> {
-  const depths = new Map<string, number>();
-  const incoming = new Map<string, number>();
-  const outgoing = new Map<string, Edge[]>();
+  const outgoing = new Map<string, string[]>();
+  const incoming = new Map<string, string[]>();
 
-  for (const edge of edges) {
-    incoming.set(edge.target, (incoming.get(edge.target) ?? 0) + 1);
-    const targets = outgoing.get(edge.source);
+  for (const { source, target } of edges) {
+    if (!nodeIds.has(source) || !nodeIds.has(target)) {
+      continue;
+    }
+    const targets = outgoing.get(source);
     if (targets) {
-      targets.push(edge);
+      targets.push(target);
     } else {
-      outgoing.set(edge.source, [edge]);
+      outgoing.set(source, [target]);
+    }
+    const sources = incoming.get(target);
+    if (sources) {
+      sources.push(source);
+    } else {
+      incoming.set(target, [source]);
     }
   }
 
-  const roots: string[] = [];
-  for (const id of nodeIds) {
-    if (!incoming.has(id)) {
-      roots.push(id);
-      depths.set(id, 0);
+  // Condense strongly connected components with iterative Kosaraju passes so
+  // dependency cycles become single DAG nodes without unbounded traversal.
+  const visited = new Set<string>();
+  const finishOrder: string[] = [];
+  for (const start of nodeIds) {
+    if (visited.has(start)) {
+      continue;
+    }
+    visited.add(start);
+    const stack: Array<{ id: string; nextNeighbor: number }> = [
+      { id: start, nextNeighbor: 0 }
+    ];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const neighbors = outgoing.get(frame.id) ?? [];
+      if (frame.nextNeighbor < neighbors.length) {
+        const neighbor = neighbors[frame.nextNeighbor];
+        frame.nextNeighbor += 1;
+        if (!visited.has(neighbor)) {
+          visited.add(neighbor);
+          stack.push({ id: neighbor, nextNeighbor: 0 });
+        }
+      } else {
+        stack.pop();
+        finishOrder.push(frame.id);
+      }
     }
   }
 
-  // BFS to assign depths. A node is re-enqueued whenever a longer path to it
-  // is discovered, so `depths` converges to the longest path from any root.
-  // The cursor consumes the queue in place instead of shifting, and each node
-  // only visits its own outgoing edges, so layout is O(V + E) overall.
-  const queue = roots;
+  const componentOf = new Map<string, number>();
+  let componentCount = 0;
+  for (let index = finishOrder.length - 1; index >= 0; index -= 1) {
+    const start = finishOrder[index];
+    if (componentOf.has(start)) {
+      continue;
+    }
+    componentOf.set(start, componentCount);
+    const stack: string[] = [start];
+    let cursor = 0;
+    while (cursor < stack.length) {
+      const current = stack[cursor];
+      cursor += 1;
+      for (const source of incoming.get(current) ?? []) {
+        if (!componentOf.has(source)) {
+          componentOf.set(source, componentCount);
+          stack.push(source);
+        }
+      }
+    }
+    componentCount += 1;
+  }
+
+  // Longest-path depths over the condensation DAG. Each component has one
+  // depth, which keeps cycle members together and bounds work plus queued
+  // memory to O(V + E).
+  const componentEdges = new Map<number, number[]>();
+  const indegree = new Array<number>(componentCount).fill(0);
+  for (const { source, target } of edges) {
+    const from = componentOf.get(source);
+    const to = componentOf.get(target);
+    if (from === undefined || to === undefined || from === to) {
+      continue;
+    }
+    const targets = componentEdges.get(from);
+    if (targets) {
+      targets.push(to);
+    } else {
+      componentEdges.set(from, [to]);
+    }
+    indegree[to] += 1;
+  }
+
+  const componentDepths = new Array<number>(componentCount).fill(0);
+  const queue: number[] = [];
+  for (let component = 0; component < componentCount; component += 1) {
+    if (indegree[component] === 0) {
+      queue.push(component);
+    }
+  }
   let cursor = 0;
   while (cursor < queue.length) {
     const current = queue[cursor];
     cursor += 1;
-    const currentDepth = depths.get(current) ?? 0;
-
-    for (const { target } of outgoing.get(current) ?? []) {
-      const existing = depths.get(target);
-      if (existing === undefined || existing < currentDepth + 1) {
-        depths.set(target, currentDepth + 1);
+    const nextDepth = componentDepths[current] + 1;
+    for (const target of componentEdges.get(current) ?? []) {
+      if (componentDepths[target] < nextDepth) {
+        componentDepths[target] = nextDepth;
+      }
+      indegree[target] -= 1;
+      if (indegree[target] === 0) {
         queue.push(target);
       }
     }
   }
 
-  // Orphans get depth 0
+  const depths = new Map<string, number>();
   for (const id of nodeIds) {
-    if (!depths.has(id)) {
-      depths.set(id, 0);
-    }
+    depths.set(id, componentDepths[componentOf.get(id) ?? 0]);
   }
-
   return depths;
 }
 
