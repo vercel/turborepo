@@ -166,7 +166,6 @@ pub fn propose(
     )
 }
 
-// Only the sealed baseline consumer can supply a nondisk previous selection.
 pub(crate) fn reconcile_previous(
     snapshot: &Snapshot,
     previous: Option<&Lock>,
@@ -211,10 +210,6 @@ fn coordinate(
         .chain(previous.into_iter().flat_map(|lock| lock.tools().keys()))
     {
         let old = previous.and_then(|lock| lock.tools().get(id));
-        // Provenance is a set, not declaration precedence. A noncanonical
-        // existing lock must not cause a floating version to refresh.
-        // Additional tools record their whole declaration, so any edit to a
-        // source, digest, layout, or platform list is drift.
         let same = match (old, current.get(id)) {
             _ if additional.contains_key(id) => old == additional.get(id),
             (Some(tool), Some(values)) => {
@@ -274,7 +269,6 @@ fn coordinate(
         .clone()
     };
     tools.extend(additional.clone());
-    // Revalidates the merged cohort, including executable collisions.
     let candidate = Lock::new(Document {
         schema_version: SCHEMA_VERSION,
         tools,
@@ -301,8 +295,6 @@ fn coordinate(
             }
         }
     }
-    // Every complete candidate, including unchanged/removal-only selections,
-    // must pass the consumer's host/plan validation BEFORE any writer exists.
     validate(&candidate).map_err(|source| StorageError::Io {
         operation: "coordinate",
         source,

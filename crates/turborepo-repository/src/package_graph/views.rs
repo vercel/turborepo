@@ -1,9 +1,3 @@
-//! Consumer-oriented views over one immutable package graph generation.
-//!
-//! Each view groups the queries for one concern and borrows the graph
-//! generation it belongs to. The historical `PackageGraph` methods forward to
-//! these views so existing callers keep working while they migrate.
-
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -455,8 +449,6 @@ impl PackageGraph {
     }
 }
 
-// Compatibility forwarders for the historical `PackageGraph` method names.
-// New code should call the views directly.
 impl PackageGraph {
     pub fn external_declarations<'a>(
         &'a self,

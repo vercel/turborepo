@@ -52,7 +52,6 @@ pub(crate) fn log_panel_area(area: Rect, event_count: usize) -> Rect {
         .max(MIN_WIDTH)
         .min(screen_width);
 
-    // +4 for border + padding, +1 for the empty-state message
     let content_lines = event_count.max(1);
     let popup_height = min((content_lines + 4) as u16, screen_height);
 

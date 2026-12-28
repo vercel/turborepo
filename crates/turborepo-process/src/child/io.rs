@@ -147,7 +147,6 @@ impl Child {
         mut stdout_pipe: impl Write,
         mut stdout_lines: R,
     ) -> Result<Option<ChildExit>, std::io::Error> {
-        // A channel keeps this from requiring `stdout_pipe` to be `Send`.
         let (byte_tx, mut byte_rx) = mpsc::channel(48);
         tokio::task::spawn_blocking(move || {
             let mut buffer = vec![0; OUTPUT_CHUNK_BYTES];
@@ -156,7 +155,6 @@ impl Child {
                 match stdout_lines.read(&mut buffer) {
                     Ok(0) => {
                         if !matches!(last_byte, Some(b'\n')) {
-                            // Ignore if this fails as we already are shutting down
                             byte_tx.blocking_send(vec![b'\n']).ok();
                         }
                         break;
@@ -166,8 +164,6 @@ impl Child {
                         bytes.extend_from_slice(&buffer[..n]);
                         last_byte = bytes.last().copied();
                         if byte_tx.blocking_send(bytes).is_err() {
-                            // A dropped receiver indicates that there was an issue writing to the
-                            // pipe. We can stop reading output.
                             break;
                         }
                     }
@@ -232,9 +228,6 @@ impl Child {
 
         let mut stdout_buffer = Vec::with_capacity(OUTPUT_CHUNK_BYTES);
         let mut stderr_buffer = Vec::with_capacity(OUTPUT_CHUNK_BYTES);
-        // Whether the last byte written for the stream was a newline. Used to
-        // append a trailing newline for partial output at EOF, matching
-        // the previous per-line reader's add_trailing_newline behavior.
         let mut stdout_ends_with_newline = true;
         let mut stderr_ends_with_newline = true;
 
@@ -264,9 +257,6 @@ impl Child {
                 }
                 else => {
                     trace!("flushing child stdout/stderr buffers");
-                    // Both streams are at EOF (or absent): forward a trailing
-                    // newline when the final chunk did not end with one, so
-                    // output from other tasks never shares the line.
                     if !stdout_ends_with_newline {
                         stdout_pipe.write_all(b"\n")?;
                     }
@@ -277,8 +267,6 @@ impl Child {
                 }
             }
         }
-        // The chunk buffers still hold the final chunk (already written);
-        // dropping them here is fine.
 
         self.cleanup_if_successful(exit_status);
         Ok(exit_status)
@@ -296,7 +284,6 @@ mod tests {
     use super::*;
     use crate::child::{ChildCommandChannel, ShutdownStyle};
 
-    // Make exit ready independently of output, without process-scheduling races.
     fn exited_child(status: ChildExit, closing: bool) -> Child {
         let (_, exit_channel) = watch::channel(Some(status));
         let (command_channel, _) = ChildCommandChannel::new();
@@ -335,9 +322,7 @@ mod tests {
                 Some(BufReader::new(stderr_rx)),
             );
             tokio::pin!(drain);
-            // Both reads are pending: the ready exit branch must run first.
             assert!(poll!(drain.as_mut()).is_pending());
-            // Held-open pipes must not cause an automatic early return.
             tokio::time::advance(std::time::Duration::from_secs(10)).await;
             assert!(poll!(drain.as_mut()).is_pending());
 

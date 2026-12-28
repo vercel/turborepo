@@ -126,7 +126,6 @@ impl<'a> DependencySplitter<'a> {
     }
 
     pub fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
-        // Resolve catalog: specifiers to their actual version strings
         let resolved;
         let version = if version.starts_with("catalog:") {
             if let Some(catalogs) = self.catalogs {
@@ -139,8 +138,6 @@ impl<'a> DependencySplitter<'a> {
             version
         };
 
-        // If link_workspace_packages isn't set any version without workspace protocol
-        // is considered external.
         if !self.link_workspace_packages && !version.starts_with("workspace:") {
             return None;
         }
@@ -148,8 +145,6 @@ impl<'a> DependencySplitter<'a> {
             .unwrap_or(WorkspacePackageSpecifier::Alias(name));
         let (workspace_name, manifest) = self.find_package(workspace_specifier)?;
         let is_internal = DependencyVersion::new(version).matches_workspace_package(
-            // This is the current Go behavior, in the future we might not want to paper over a
-            // missing version
             manifest
                 .and_then(|manifest| manifest.version.as_deref())
                 .unwrap_or_default(),
@@ -163,7 +158,6 @@ impl<'a> DependencySplitter<'a> {
         }
     }
 
-    // Find a package in workspace from a specifier
     fn find_package(
         &self,
         specifier: WorkspacePackageSpecifier,
@@ -175,10 +169,6 @@ impl<'a> DependencySplitter<'a> {
             }
             WorkspacePackageSpecifier::Path(path) => {
                 let package_path = self.workspace_dir.join_unix_path(path);
-                // There's a chance that the user provided path could escape the root, in which
-                // case we don't support packages outside of the workspace.
-                // Pnpm also doesn't support this so we defer to them to provide the error
-                // message.
                 let package_path = AnchoredSystemPathBuf::new(self.repo_root, package_path).ok()?;
                 self.workspace(&package_path).or_else(|| {
                     // Yarn4 allows for workspace root relative paths
@@ -195,8 +185,6 @@ impl<'a> DependencySplitter<'a> {
         &self,
         path: &AnchoredSystemPath,
     ) -> Option<(&PackageName, Option<&'a PackageJson>)> {
-        // Membership comes from repository knowledge; the manifest only
-        // supplies the declared version.
         let name = self.path_index.0.get(path)?;
         Some((name, self.workspaces.get(name)))
     }
@@ -278,8 +266,6 @@ impl<'a> ManifestRelationshipClassifier<'a> {
     }
 }
 
-/// Below this many manifests, dependency classification runs on the calling
-/// thread instead of the rayon pool.
 const PARALLEL_CLASSIFICATION_MIN_MANIFESTS: usize = 32;
 
 /// Classifies each manifest's declared dependencies against the repository's
@@ -342,8 +328,6 @@ pub fn classify_manifests(
     }
 }
 
-// A parsed variant of a package dependency that uses the workspace protocol
-// The specifier can either be a package name or a relative path
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspacePackageSpecifier<'a> {
     Alias(&'a str),
@@ -355,7 +339,6 @@ impl<'a> WorkspacePackageSpecifier<'a> {
         let version = version.strip_prefix("workspace:")?;
         match version.rsplit_once('@') {
             Some((name, "*")) | Some((name, "^")) | Some((name, "~")) => Some(Self::Alias(name)),
-            // No indication of different name for the package
             // We want to capture specifiers that have type "directory" by npa which boils down to
             // checking for slashes: https://github.com/pnpm/npm-package-arg/blob/main/npa.js#L79
             Some(_) | None if version.contains('/') => {
@@ -385,10 +368,6 @@ impl<'a> DependencyVersion<'a> {
         )
     }
 
-    /// Returns true if this dependency uses an npm alias (`npm:pkg@version`).
-    /// This is distinct from a plain npm range (`npm:^1.0.0`). When a package
-    /// name is present in the specifier, the user is explicitly requesting an
-    /// npm registry package, which should never resolve to a workspace.
     fn is_npm_alias(&self) -> bool {
         if self.protocol != Some("npm") {
             return false;
@@ -397,22 +376,16 @@ impl<'a> DependencyVersion<'a> {
         // A scoped package looks like `npm:@scope/pkg@version`, so we need to
         // handle the leading `@` carefully.
         let name_and_version = if let Some(rest) = self.version.strip_prefix('@') {
-            // Scoped: skip past scope to find the `@version` separator
             rest.find('@').map(|i| i + 1)
         } else {
             self.version.find('@')
         };
-        // If there's an `@` separating a package name from a version, and the
-        // part before it isn't empty, this is an alias.
         name_and_version.is_some_and(|i| i > 0)
     }
 
     fn is_external(&self) -> bool {
         // The npm protocol for yarn by default still uses the workspace package if the
         // workspace version is in a compatible semver range. See https://github.com/yarnpkg/berry/discussions/4015
-        // For now, we will just assume if the npm protocol is being used and the
-        // version matches its an internal dependency which matches the existing
-        // behavior before this additional logic was added.
 
         self.protocol.is_some_and(|p| p != "npm")
     }
@@ -424,44 +397,18 @@ impl<'a> DependencyVersion<'a> {
         root: &AbsoluteSystemPath,
     ) -> bool {
         match self.protocol {
-            Some("workspace") => {
-                // TODO: Since support at the moment is non-existent for workspaces that contain
-                // multiple versions of the same package name, just assume its a
-                // match and don't check the range for an exact match.
-                true
-            }
-            Some("file") | Some("link") => {
-                // Default to internal if we have the package but somehow cannot get the path
-                RelativeUnixPathBuf::new(self.version)
-                    .map(|file_path| cwd.join_unix_path(file_path))
-                    .map_or(true, |dep_path| root.contains(&dep_path))
-            }
-            Some(_) if self.is_external() => {
-                // Other protocols are assumed to be external references ("github:", etc)
-                false
-            }
-            // npm: alias syntax (e.g. `npm:buffer@6.0.3` or `npm:@scope/pkg@^1.0.0`)
-            // means the user explicitly wants the npm registry package, not a workspace.
+            Some("workspace") => true,
+            Some("file") | Some("link") => RelativeUnixPathBuf::new(self.version)
+                .map(|file_path| cwd.join_unix_path(file_path))
+                .map_or(true, |dep_path| root.contains(&dep_path)),
+            Some(_) if self.is_external() => false,
             Some("npm") if self.is_npm_alias() => false,
             _ if self.version == "*" => true,
-            _ if package_version.is_empty() => {
-                // The workspace version of this package does not contain a version, no version
-                // based constraints will match it so it must be external.
-                false
-            }
+            _ if package_version.is_empty() => false,
             _ => {
-                // If we got this far, then we need to check the workspace package version to
-                // see it satisfies the dependencies range to determine whether
-                // or not it's an internal or external dependency.
                 let constraint = node_semver::Range::parse(self.version);
                 let version = node_semver::Version::parse(package_version);
 
-                // For backwards compatibility with existing behavior, if we can't parse the
-                // version then we treat the dependency as an internal package
-                // reference and swallow the error.
-
-                // TODO: some package managers also support tags like "latest". Does extra
-                // handling need to be added for this corner-case
                 constraint
                     .ok()
                     .zip(version.ok())
@@ -579,9 +526,7 @@ mod test {
     #[test_case("2.3.4", None, "npm:^1.2.3", None, true ; "handles npm protocol with not satisfied semver range")]
     #[test_case("1.2.3", None, "npm:^1.2.3", None, false ; "transparent workspaces disabled")]
     #[test_case("1.2.3", None, "1.2.2-alpha-123abcd.0", None, true ; "handles pre-release versions")]
-    // for backwards compatibility with the code before versions were verified
     #[test_case("sometag", None, "1.2.3", Some("@scope/foo"), true ; "handles non-semver package version")]
-    // for backwards compatibility with the code before versions were verified
     #[test_case("1.2.3", None, "sometag", Some("@scope/foo"), true ; "handles non-semver dependency version")]
     #[test_case("1.2.3", None, "file:../libB", Some("@scope/foo"), true ; "handles file:.. inside repo")]
     #[test_case("1.2.3", None, "file:../../../otherproject", None, true ; "handles file:.. outside repo")]
@@ -697,8 +642,6 @@ mod test {
         let pkg_dir = root.join_components(&["apps", "web"]);
         let path_index = WorkspacePathIndex::from_knowledge(&knowledge);
 
-        // A package.json scope resolves as a workspace target even when the
-        // manifest that carries its version is not on hand.
         let without_manifest = HashMap::new();
         let name_index = WorkspaceNameIndex::from_knowledge(&knowledge, &without_manifest);
         let splitter = DependencySplitter::new(
@@ -725,7 +668,6 @@ mod test {
             "a non-package.json scope is never a JavaScript workspace target"
         );
 
-        // The manifest supplies the version the specifier is matched against.
         let with_manifest = HashMap::from([(
             PackageName::from("web"),
             PackageJson {
@@ -930,7 +872,6 @@ mod test {
             );
             map
         };
-        // catalog resolves to a semver range that matches the workspace package version
         let catalogs = make_catalogs(&[("pkg-b", "^1.0.0")], &[]);
         let path_index = path_index();
         let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
@@ -959,7 +900,6 @@ mod test {
         .unwrap();
         let pkg_dir = root.join_components(&["packages", "app-a"]);
         let workspaces = HashMap::new();
-        // "react" is not a workspace package
         let catalogs = make_catalogs(&[("react", "^18.2.0")], &[]);
         let path_index = path_index();
         let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
@@ -997,7 +937,6 @@ mod test {
         };
         let path_index = path_index();
         let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
-        // No catalogs - catalog: specifier can't be resolved, treated as external
         let splitter = DependencySplitter {
             repo_root: &root,
             workspace_dir: &pkg_dir,
@@ -1030,7 +969,6 @@ mod test {
             );
             map
         };
-        // "catalog:default" should resolve to the default catalog
         let catalogs = make_catalogs(&[("pkg-b", "workspace:*")], &[]);
         let path_index = path_index();
         let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
@@ -1080,8 +1018,6 @@ mod test {
             link_workspace_packages: true,
             catalogs: None,
         };
-        // `//` is the internal root sentinel, not a name that a dependency
-        // specifier can target, so it must never resolve to the root package.
         assert_eq!(splitter.is_internal("//", "workspace:*"), None);
     }
 }

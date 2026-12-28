@@ -1,19 +1,3 @@
-//! The repository conformance table, run against this crate's package manager
-//! resolution.
-//!
-//! `packages/turbo-workspaces/__tests__/repository-conformance.test.ts` runs
-//! the same table against the TypeScript packages. A row carries the answer
-//! both sides are expected to give; where they answer differently today the row
-//! names one of the table's `policies` and records both answers, so the
-//! disagreement is visible instead of being absorbed by whichever side answers
-//! first.
-//!
-//! The answer is the package manager's command (`npm`, `pnpm`, `yarn`, `bun`,
-//! `vlt`, `nub`, `aube`), not the Rust-only variant: `pnpm9` and `berry` pick a
-//! lockfile format here, and the TypeScript packages name one manager.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-// do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,9 +33,7 @@ enum Case {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum FileContents {
-    /// A file written verbatim.
     Text(String),
-    /// A JSON file, written pretty-printed.
     Json(serde_json::Value),
 }
 
@@ -151,9 +133,6 @@ fn repository_conformance() {
     check_rows(&table);
 }
 
-/// A divergence is a claim: the two sides answer differently, for a reason the
-/// table states once. Every policy has to explain at least one row, and every
-/// row has to name a policy the table defines.
 fn check_table(table: &Table) {
     let mut referenced = BTreeSet::new();
     for case in &table.cases {

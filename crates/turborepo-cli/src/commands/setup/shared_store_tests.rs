@@ -48,10 +48,8 @@ fn a_second_repository_with_the_same_lock_downloads_nothing_and_shares_the_envir
     assert_eq!(u.hits(), 3);
     let store = first.owned.home();
     assert_eq!(second.run_with(u.origin(), store, FROZEN).unwrap(), 0);
-    // No request at all: every tree is already sealed in the store.
     assert_eq!(u.hits(), 3);
     assert_eq!(env(store, &first), env(store, &second));
-    // Each repository's editor link resolves to that one environment.
     let bin = |f: &Fixture| fs::canonicalize(f.owned.root().join(".turbo/bin")).unwrap();
     assert_eq!(bin(&first), bin(&second));
     assert!(bin(&second).starts_with(fs::canonicalize(store).unwrap()));
@@ -102,7 +100,6 @@ fn offline_setup_in_a_second_repository_installs_from_the_store_without_network(
         );
         assert_eq!(env(store, &f), env(store, &seed));
         assert!(f.owned.root().join(".turbo/bin").exists());
-        // The new record makes the next offline setup a trusted repeat.
         assert_eq!(
             f.run_with(&unreachable_origin(), store, OFFLINE).unwrap(),
             0
@@ -138,7 +135,6 @@ fn offline_setup_names_each_tool_missing_from_the_store_and_publishes_nothing() 
     assert!(f.manifest().is_none());
     assert!(!f.owned.root().join(".turbo").exists());
 
-    // Another repository installed pnpm, but not this lock's Node.
     let seed = Fixture::new();
     let u = Upstream::new(&seed, false, None);
     assert_eq!(seed.run(&u, FROZEN).unwrap(), 0);

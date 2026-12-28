@@ -10,29 +10,18 @@
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
 
-/// A compressed artifact body shared between local and remote cache consumers
-/// so archives are built exactly once.
 pub(crate) mod artifact_body;
-/// A wrapper for the cache that uses a worker pool to perform cache operations
 mod async_cache;
-/// The core cache creation and restoration logic.
 mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
-/// On-disk file names for local cache entries.
 mod format;
-/// File system cache
 mod fs;
-/// Remote cache
 mod http;
-/// A wrapper that allows reads and writes from the file system and remote
-/// cache.
 mod multiplexer;
 mod outage_breaker;
 mod path_remap;
-/// Cache signature authentication lets users provide a private key to sign
-/// their cache payloads.
 mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;

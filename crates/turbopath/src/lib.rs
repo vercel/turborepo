@@ -85,7 +85,6 @@ pub fn is_git_metadata_component(name: &str) -> bool {
     is_git || is_short_name
 }
 
-// Lets windows know that we're going to be reading this file sequentially
 #[cfg(windows)]
 pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
 
@@ -222,7 +221,6 @@ struct PathValidation {
     windows_safe: bool,
 }
 
-// Checks if path is well formed and safe for Windows.
 pub(crate) fn check_path(name: &str) -> PathValidation {
     if name.is_empty() {
         return PathValidation {
@@ -234,37 +232,22 @@ pub(crate) fn check_path(name: &str) -> PathValidation {
     let mut well_formed = true;
     let mut windows_safe = true;
 
-    // Name is:
-    // - "."
-    // - ".."
     if well_formed && (name == "." || name == "..") {
         well_formed = false;
     }
 
-    // Name starts with:
-    // - `/`
-    // - `./`
-    // - `../`
     if well_formed && (name.starts_with('/') || name.starts_with("./") || name.starts_with("../")) {
         well_formed = false;
     }
 
-    // Name ends in:
-    // - `/.`
-    // - `/..`
     if well_formed && (name.ends_with("/.") || name.ends_with("/..")) {
         well_formed = false;
     }
 
-    // Name contains:
-    // - `//`
-    // - `/./`
-    // - `/../`
     if well_formed && (name.contains("//") || name.contains("/./") || name.contains("/../")) {
         well_formed = false;
     }
 
-    // Name contains: `\`
     if name.contains('\\') {
         windows_safe = false;
     }

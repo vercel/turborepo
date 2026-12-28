@@ -159,8 +159,6 @@ pub(super) fn discover_package_scopes(
         None
     };
 
-    // Membership is exact, so the scope identities can be trusted for
-    // routing: one scope per member, in `go.work` order.
     let members = collect_members(repo_root, &work.uses, root_module_path.as_deref())?;
 
     let mut scopes: Vec<DiscoveredPackageScope> = members
@@ -172,8 +170,6 @@ pub(super) fn discover_package_scopes(
             )
         })
         .collect();
-    // The workspace aggregate matches the authoritative observation: the same
-    // reserved name, rooted at the `go.work` manifest.
     scopes.push(
         DiscoveredPackageScope::new(Some(GO_WORKSPACE_NAME.to_string()), work_path)
             .into_aggregate(),
@@ -227,9 +223,6 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
         scan_directives(text).map_err(|reason| Error::MalformedGoWork { reason })?
     {
         if !GO_WORK_DIRECTIVES.contains(&keyword.as_ref()) {
-            // The go command rejects the same file, but this diagnostic comes
-            // from the inventory parser: it names the file and the offending
-            // directive without pretending any command ran.
             return Err(Error::UnknownGoWorkDirective {
                 path: work_path.to_string(),
                 directive: keyword.to_string(),
@@ -246,8 +239,6 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
                     .uses
                     .push(tokens.into_iter().next().unwrap_or_default());
             }
-            // Each is a single token and may appear once; the values belong
-            // to native discovery, which renders the pruned `go.work`.
             "go" | "toolchain" => {
                 let value = match tokens.len() {
                     1 => tokens.into_iter().next().unwrap_or_default(),
@@ -268,10 +259,6 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
                     });
                 }
             }
-            // `godebug` tunes runtime defaults and `replace` redirects
-            // module resolution; neither changes which modules the workspace
-            // contains, and replacement semantics are version-sensitive, so
-            // the inventory accepts both without interpreting them.
             "godebug" | "replace" => {}
             _ => {}
         }
@@ -289,11 +276,6 @@ fn parse_go_mod(text: &str, manifest_path: &AbsoluteSystemPath) -> Result<Parsed
 fn parse_go_mod_text(text: &str) -> Result<ParsedGoMod, String> {
     let mut parsed = ParsedGoMod::default();
     for (keyword, tokens) in scan_directives(text)? {
-        // `require`, `replace`, `exclude`, `retract`, `godebug`, `go`,
-        // and `toolchain` never decide which module this manifest
-        // declares, and their semantics are version- and
-        // toolchain-sensitive, so the inventory skips them: native
-        // discovery keeps every validation that depends on them.
         if keyword.as_ref() == "module" {
             if tokens.len() != 1 {
                 return Err(format!("`module` expects one path, found {}", tokens.len()));
@@ -680,8 +662,6 @@ mod tests {
         .unwrap()
     }
 
-    // ---- Root-only validation, without filesystem or toolchain discovery ----
-
     #[test]
     fn root_validation_does_not_require_or_read_members() {
         for contents in [
@@ -717,8 +697,6 @@ mod tests {
         }
     }
 
-    // ---- Inventory, without invoking `go` ----
-
     #[test]
     fn inventories_member_scopes_aggregate_and_root_without_go() {
         let (_tempdir, root) = temp_root();
@@ -733,9 +711,6 @@ mod tests {
         assert_eq!(roots[0].kind(), "go");
         assert_eq!(roots[0].path().as_str(), root.as_str());
 
-        // One scope per member, in `go.work` order, then the aggregate with
-        // the same reserved name and manifest the authoritative observation
-        // reports.
         let inventory: Vec<(Option<String>, String)> = scopes
             .scopes()
             .iter()
@@ -784,8 +759,6 @@ mod tests {
             write_member(&root, directory, module_path);
         }
 
-        // Inventory membership retains Go's identity even though public scope names
-        // shorten.
         let uses = directories
             .iter()
             .map(|directory| directory.to_string())
@@ -826,8 +799,6 @@ mod tests {
     #[test]
     fn inventory_without_go_work_is_empty() {
         let (_tempdir, root) = temp_root();
-        // A root go.mod alone is not a Go workspace: no scopes, no root, and
-        // no `go` invocation either way.
         root.join_component(GO_MOD)
             .create_with_contents("module example.com/root\n\ngo 1.22\n")
             .unwrap();
@@ -843,15 +814,12 @@ mod tests {
         write_work(&root, &["./module"]);
         write_member(&root, "module", "example.com/module");
 
-        // Go never reads this go.work for `module`: it is neither above the
-        // member nor inside it.
         let worktree = root.join_components(&[".claude", "worktrees", "copy"]);
         worktree.create_dir_all().unwrap();
         write_work(&worktree, &["./module"]);
         write_member(&worktree, "module", "example.com/module");
 
         let scopes = discover_package_scopes(&root).unwrap();
-        // The member, then the aggregate.
         assert_eq!(scopes.scopes().len(), 2);
     }
 
@@ -885,10 +853,6 @@ mod tests {
 
     #[test]
     fn inventory_skips_require_and_replace_interpretation() {
-        // Requirements and replacements — including version-sensitive ones
-        // whose resolution only `go` can decide — never change which modules
-        // the workspace contains, so the inventory lists scopes without
-        // interpreting them; native discovery keeps every validation.
         let (_tempdir, root) = temp_root();
         write_manifest(
             &root,
@@ -921,7 +885,6 @@ mod tests {
 
     #[test]
     fn inventory_preserves_membership_validation() {
-        // Duplicate module identity.
         let (_tempdir, root) = temp_root();
         write_work(&root, &["./a", "./b"]);
         write_member(&root, "a", "example.com/shared");
@@ -931,7 +894,6 @@ mod tests {
             Err(Error::DuplicateModuleIdentity { .. })
         ));
 
-        // Member outside the repository.
         let (_tempdir, root) = temp_root();
         root.join_component(GO_WORK)
             .create_with_contents("go 1.22\n\nuse ../outside\n")
@@ -941,7 +903,6 @@ mod tests {
             Err(Error::MemberOutsideRepository { .. })
         ));
 
-        // Vendored member.
         let (_tempdir, root) = temp_root();
         write_work(&root, &["./module"]);
         write_member(&root, "module", "example.com/module");
@@ -953,7 +914,6 @@ mod tests {
             Err(Error::VendoredModule { .. })
         ));
 
-        // Both a bare and a derived package name can collide with the aggregate.
         for module_path in [GO_WORKSPACE_NAME, "example.com/go-workspace"] {
             let (_tempdir, root) = temp_root();
             write_work(&root, &["./module"]);
@@ -967,7 +927,6 @@ mod tests {
             );
         }
 
-        // Root module definition collision.
         let (_tempdir, root) = temp_root();
         root.join_component(GO_MOD)
             .create_with_contents("module example.com/root\n\ngo 1.22\n")
@@ -978,7 +937,6 @@ mod tests {
             Err(Error::RootDefinitionCollision { .. })
         ));
 
-        // Secondary workspace.
         let (_tempdir, root) = temp_root();
         write_work(&root, &["./module"]);
         write_member(&root, "module", "example.com/module");
@@ -990,7 +948,6 @@ mod tests {
             Err(Error::SecondaryWorkspace { .. })
         ));
 
-        // Missing go.mod for a workspace member.
         let (_tempdir, root) = temp_root();
         root.join_component(GO_WORK)
             .create_with_contents("go 1.22\n\nuse ./missing\n")
@@ -1000,7 +957,6 @@ mod tests {
             Err(Error::MissingGoMod { .. })
         ));
 
-        // Unnamed module path.
         let (_tempdir, root) = temp_root();
         write_work(&root, &["./module"]);
         write_manifest(&root, "module", "go 1.22\n");
@@ -1009,7 +965,6 @@ mod tests {
             Err(Error::MissingModulePath { .. })
         ));
 
-        // Empty workspace.
         let (_tempdir, root) = temp_root();
         root.join_component(GO_WORK)
             .create_with_contents("go 1.22\n")
@@ -1042,8 +997,6 @@ mod tests {
             Err(Error::MemberOutsideRepository { .. })
         ));
     }
-
-    // ---- `go.work` and `go.mod` parsing ----
 
     #[test]
     fn preserves_utf8_bytes_and_all_inline_block_operands() {
@@ -1103,9 +1056,6 @@ replace (
 	example.com/c => ./api
 )
 "#;
-        // `replace` never decides membership and its semantics are
-        // version-sensitive, so its directives are accepted without being
-        // interpreted; only the `use` list is kept.
         let parsed = parse_go_work(work, &work_file()).unwrap();
         assert_eq!(parsed.uses, vec!["./api", "./lib", "./quoted dir", "./raw"]);
     }
@@ -1150,8 +1100,6 @@ replace (
 
     #[test]
     fn rejects_invalid_escapes_and_malformed_directives() {
-        // Unknown escape, incomplete hex, out-of-range octal, and a surrogate
-        // code point must all fail instead of corrupting a path.
         for work in [
             "go 1.22\n\nuse \"./a\\q\"\n",
             "go 1.22\n\nuse \"./a\\x6\"\n",
@@ -1163,8 +1111,6 @@ replace (
                 "accepted {work:?}"
             );
         }
-        // An unterminated block and an operand-less directive must fail
-        // instead of silently dropping the directive.
         assert!(parse_go_work("go 1.22\n\nuse (\n./a\n", &work_file()).is_err());
         assert!(parse_go_work("go 1.22\n\nuse\n", &work_file()).is_err());
         assert!(parse_go_work("go 1.22\n\nuse ./a ./b\n", &work_file()).is_err());
@@ -1176,8 +1122,6 @@ replace (
             )
             .is_err()
         );
-        // A second `module` directive is rejected rather than silently
-        // winning.
         assert!(
             parse_go_mod(
                 "module example.com/a\nmodule example.com/b\n",
@@ -1230,13 +1174,9 @@ replace (
 	example.com/three => `../three dir`
 )
 "#;
-        // Only the module identity matters to the inventory; require and
-        // replace forms are accepted without interpretation, and native
-        // discovery keeps their version-sensitive validations.
         let parsed = parse_go_mod(go_mod, &manifest_file()).unwrap();
         assert_eq!(parsed.module_path.as_deref(), Some("example.com/api"));
 
-        // Quoted module paths decode like Go string literals.
         let parsed = parse_go_mod("module \"example.com/quoted\"\n", &manifest_file()).unwrap();
         assert_eq!(parsed.module_path.as_deref(), Some("example.com/quoted"));
     }

@@ -1,7 +1,3 @@
-//! Port of pnpm `yaml_emit/flow.rs` and `yaml_emit/nesting.rs`: the v13 main
-//! document as tab-indented JSON with a trailing comma after every entry of a
-//! multi-line collection.
-
 use serde_yaml_ng::{Mapping, Value};
 
 use super::wire::{DOCUMENT_SEPARATOR, DOCUMENT_START};

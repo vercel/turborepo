@@ -1,50 +1,3 @@
-//! Composition: the shards of a manifest as one [`GraphView`].
-//!
-//! Loading reads every shard listed in `graph.json` into an aligned buffer and
-//! accesses it in place. Then, with no re-resolution:
-//!
-//! 1. One package per shard. Nodes: every file of a traced shard, one node per
-//!    opaque package (path `node_modules/<name>@<version>`, or
-//!    `<ecosystem>:<name>@<version>` for Python, Go and Rust packages), and one
-//!    leaf node per edge target that is not a traced file (assets, manifests,
-//!    untraced files of other packages), owned by the package whose shard names
-//!    it.
-//! 2. Node ids are dense and follow path order, so ids, outputs and exports are
-//!    deterministic and `node_by_path` is a binary search.
-//! 3. Edges are linked: `File(i)` through the shard's file table; `Cross {
-//!    name, version, subpath }` through a hash map from `(name, version)` (or
-//!    the workspace package name) to the target shard, then its file table or
-//!    the opaque package node.
-//! 4. The forward adjacency is built once in CSR form. Edge details (specifier,
-//!    line, span) and uncertainties are read straight from the archived shards.
-//!
-//! Probes and memberships are expanded to repo-relative paths lazily, on first
-//! use, into interned tables (the query engine builds its probe trie and
-//! membership index from them).
-//!
-//! Build tasks ([`crate::tasks`]): a task pseudo-file's node is named by its
-//! task id (`task:apps/web#build`), a membership hub's by
-//! `members:<dir>/<pattern>`. After linking, two kinds of edges are added that
-//! no single shard can know:
-//!
-//! - task → task, for each dependency id that names a task node;
-//! - node → task, for generated-file linking: every node an output of the task
-//!   covers, and every node that probes, reads (config input) or lists
-//!   (membership) a covered path. Such nodes lose their `generated_file`
-//!   uncertainties, and the `unresolved_specifier` uncertainties of relative
-//!   specifiers that point into a covered output (a gitignored generated file
-//!   that is not there yet), or of bare imports of an output package (Prisma's
-//!   default client `@prisma/client`, not installed): the link replaces them. A
-//!   committed file is not linked to a task that nothing in the repository runs
-//!   (a generator run by hand, its output checked in): the tests read the
-//!   committed bytes (`compose/tracked.rs`).
-//!
-//! An output package (`TaskSpec::output_package`) arrives as one output per
-//! `<dir>/node_modules/<name>` location, marked with the package name. Besides
-//! what any output links, it links the package's opaque node
-//! (`node_modules/<name>@<version>`), and only package outputs replace
-//! unresolved bare imports.
-
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -87,29 +40,14 @@ mod tables;
 mod tracked;
 
 const NONE: u32 = u32::MAX;
-/// Loose shards (not in the pack) a load tolerates before repacking (or 5% of
-/// the shards).
 const PACK_SLACK: usize = 64;
-/// Log bytes a load tolerates before compacting it into the pack (or a quarter
-/// of the pack): appended shards replace earlier versions, which a load still
-/// reads.
 const LOG_SLACK: u64 = 32 << 20;
 
-/// Per shard, per probe record: the string-table ids of the repo-relative paths
-/// the record expands to ([`Graph::build_tables`]).
 type ProbeIds = Vec<Vec<Vec<u32>>>;
 
-/// An output that produced links: repo-relative path, pattern, excludes, and
-/// the npm package name for an output package's location.
 type GenOutput = (String, Option<String>, Vec<String>, Option<String>);
 
-/// Set on a target in [`Graph::extra_to`]: a generated-file link made only by
-/// type-level references of the linked node ([`Graph::probed_by_types_only`]).
-/// The edge is `type_only`: entries that are evaluated without type-only edges
-/// (transpiled tests, `--runtime-only`) don't depend on the producer through
-/// it.
 pub(crate) const TYPE_ONLY_LINK: u32 = 1 << 31;
-/// `Node::file` of an opaque package node.
 const OPAQUE: u32 = u32::MAX - 1;
 
 #[derive(Clone, Debug)]
@@ -128,8 +66,6 @@ struct Node {
     lang: u8,
 }
 
-/// Probe records of one shard handled per parallel job when the tables are
-/// built.
 const PAR_RECORDS: usize = 256;
 
 /// Load timings in microseconds: read+check shards, build nodes, link edges.
@@ -169,45 +105,22 @@ pub struct Graph {
     edge_off: Vec<u32>,
     edge_to: Vec<u32>,
     fwd: Adjacency,
-    /// Task edges added after linking (see the module docs), CSR by node.
     extra_off: Vec<u32>,
     extra_to: Vec<u32>,
-    /// Membership hub nodes with the index of their expanded member list in
-    /// `hub_targets` (sorted by node); see [`crate::shard::HubRec`].
     hub_nodes: Vec<(u32, u32)>,
-    /// Expanded hub members (node ids in path order), one list per distinct
-    /// hub.
     hub_targets: Vec<Vec<u32>>,
-    /// Nodes linked to the producer of a generated file they use, with the
-    /// outputs (indexes into `gen_outputs`) they were linked through
-    /// (sorted by node).
     generated: Vec<(u32, Vec<u32>)>,
-    /// Outputs that produced links: repo-relative path, pattern, excludes,
-    /// output package.
     gen_outputs: Vec<GenOutput>,
     tables: OnceLock<Tables>,
     inverted: OnceLock<Inverted>,
-    /// The graph directory the graph was opened from.
     graph_dir: Option<std::path::PathBuf>,
-    /// `tables` in the graph's cache directory: [`Tables`] of this manifest,
-    /// reused across runs.
     tables_cache: Option<std::path::PathBuf>,
-    /// Background writes this graph started (the tables cache); joined when
-    /// the graph is dropped.
     writes: std::sync::Mutex<crate::CacheWrites>,
-    /// Entries that are not tests of a graph framework, with the directories
-    /// they run in ([`Graph::set_entry_cwds`]).
     entry_cwds: Vec<(u32, String)>,
-    /// [`Graph::set_cwd_root_always`].
     cwd_root_always: bool,
-    /// [`Graph::set_cwd_strict`].
     cwd_strict: bool,
-    /// [`Graph::cwd_assumed`]: `(entry, sentence)`.
     cwd_notes: std::sync::Mutex<Vec<(u32, String)>>,
-    /// [`Graph::cwd_dropped`].
     cwd_dropped: std::sync::Mutex<Vec<cwd::CwdDropped>>,
-    /// The snapshot whose composed parts this graph took over across an edit
-    /// ([`reuse`]), with the files that changed since ([`Graph::carried`]).
     carried: Option<derived::Carried>,
     stats: LoadStats,
 }
@@ -223,7 +136,6 @@ impl std::fmt::Debug for Graph {
     }
 }
 
-/// How an edge target links.
 enum Link {
     Node(u32),
     Path(String, u32),
@@ -264,18 +176,12 @@ impl Graph {
             .par_iter()
             .map(|e| shard::load_from(&store, pack.as_ref(), &e.key).map_err(Error::Shard))
             .collect::<Result<_, _>>()?;
-        // Compact when the log has grown (it keeps replaced versions of shards) or many
-        // shards are loose files (older stores): one pack of exactly this snapshot's
-        // shards.
         let loose = manifest
             .shards
             .iter()
             .filter(|e| !pack.as_ref().is_some_and(|p| p.contains(&e.key)))
             .count();
         let [main_bytes, log_bytes] = pack.as_ref().map_or([0, 0], |p| p.sizes());
-        // The previous snapshot's composed parts, when this one differs from it only in
-        // what composition does not read. Decided here: the compaction below
-        // drops the shards that were replaced.
         let mut reused = reuse::across_edit(out, &manifest, &shards, pack.as_ref(), cache);
         drop(pack);
         if loose > PACK_SLACK.max(manifest.shards.len() / 20)
@@ -297,10 +203,7 @@ impl Graph {
             ..Default::default()
         };
 
-        // Packages.
         let t1 = Instant::now();
-        // Roots come from the manifest: an opaque shard does not store its installed
-        // location.
         let packages: Vec<Pkg> = shards
             .iter()
             .zip(&manifest.shards)
@@ -320,7 +223,6 @@ impl Graph {
                 s.get().package.kind == kind::FIRST_PARTY && s.get().package.root.is_empty()
             })
             .unwrap_or(0) as u32;
-        // An unchanged manifest: the composed parts from the previous run.
         let ckey = cache::key(&manifest);
         let cpath = cache.join(crate::cache_file::COMPOSED);
         let use_cache = turborepo_trace_core::debug::var_os("NO_COMPOSED_CACHE").is_none();
@@ -378,7 +280,6 @@ impl Graph {
                     stats,
                 };
                 match previous {
-                    // Both caches again, under this manifest's keys.
                     Some(old) => {
                         let _ = crate::write_atomic(&cpath, &cache::Composed::encode(&g, ckey));
                         reuse::stamp(cache, &g.manifest);
@@ -410,11 +311,9 @@ impl Graph {
             }
         }
 
-        // Membership hubs: one member list per distinct hub, expanded from the walk.
         turborepo_trace_core::timing::mark("load: packages");
         let hubs = expand_hubs(out, &manifest, &shards)?;
         turborepo_trace_core::timing::mark("load: hubs");
-        // Nodes: files and opaque packages, then leaves.
         let mut langs: Vec<String> = Vec::new();
         for s in &shards {
             for f in s.get().files.iter() {
@@ -473,9 +372,6 @@ impl Graph {
                 ArchivedTargetRec::Outside(p) => Link::Path(p.to_string(), root_pkg),
             }
         };
-        // Per shard, in parallel: its file and package nodes, and its leaf candidates.
-        // `rank` 0 = file or package node, 1 = leaf; a leaf that is also a file is
-        // dropped.
         let per_shard: Vec<Vec<(String, u8, Node)>> = (0..shards.len())
             .into_par_iter()
             .map(|si| {
@@ -488,8 +384,6 @@ impl Graph {
                         .as_ref()
                         .map(|v| v.as_str())
                         .unwrap_or("unknown");
-                    // npm packages: `node_modules/<name>@<version>`; language packages
-                    // (namespaced `eco:name`): `<eco>:<name>@<version>`.
                     let name = a.package.name.as_str();
                     let path = if name.contains(':') {
                         format!("{name}@{v}")
@@ -545,8 +439,6 @@ impl Graph {
             .collect();
         turborepo_trace_core::timing::mark("load: node candidates");
         let mut cand: Vec<(String, u8, Node)> = per_shard.into_iter().flatten().collect();
-        // Hub members that are not files: leaves owned by the deepest first-party
-        // package containing them (as the stored edges' targets were).
         if !hubs.lists.is_empty() {
             let fp_roots: HashMap<&str, u32> = shards
                 .iter()
@@ -564,8 +456,6 @@ impl Graph {
                 }
                 fp_roots.get("").copied().unwrap_or(root_pkg)
             };
-            // One candidate per member path, whichever hubs list it (indexes into the
-            // sorted walk: sorted indexes are sorted paths).
             let mut members: Vec<u32> = hubs.lists.iter().flatten().copied().collect();
             if hubs.lists.len() > 1 {
                 members.par_sort_unstable();
@@ -586,7 +476,6 @@ impl Graph {
                 )
             }));
         }
-        // The same leaf named by several shards keeps the owner of the first shard.
         cand.par_sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1, a.2.pkg).cmp(&(b.0.as_str(), b.1, b.2.pkg))
         });
@@ -613,7 +502,6 @@ impl Graph {
         stats.nodes_us = t1.elapsed().as_micros() as u64;
         turborepo_trace_core::timing::mark("load: nodes");
 
-        // Edges: targets per shard in parallel, then the CSR in node order.
         let t2 = Instant::now();
         let mut g = Graph {
             root: manifest.root.clone(),
@@ -647,7 +535,6 @@ impl Graph {
             stats,
         };
         if !hubs.lists.is_empty() {
-            // Node of each member, looked up once per distinct member.
             let mut node_of: Vec<u32> = vec![NONE; hubs.files.len()];
             {
                 let mut members: Vec<u32> = hubs.lists.iter().flatten().copied().collect();
@@ -674,7 +561,6 @@ impl Graph {
             let mut hub_nodes: Vec<(u32, u32)> = Vec::new();
             for (si, s) in shards.iter().enumerate() {
                 for (h, &hi) in s.get().hubs.iter().zip(&hubs.of_shard[si]) {
-                    // A hub several shards define has one node (the first shard's).
                     if let Some(&n) = file_node[si].get(h.file.to_native() as usize)
                         && n != NONE
                     {
@@ -688,7 +574,6 @@ impl Graph {
             g.hub_targets = targets;
         }
         let gref = &g;
-        // Per shard: (edge offset per file, target per edge, attr per edge).
         type ShardEdges = (Vec<u32>, Vec<u32>, Vec<u16>);
         let per_shard: Vec<ShardEdges> = (0..shards.len())
             .into_par_iter()
@@ -706,9 +591,6 @@ impl Graph {
                                 ArchivedTargetRec::File(fi) => {
                                     let fi = fi.to_native() as usize;
                                     match file_node[si][fi] {
-                                        // A pseudo-file several shards define (a membership
-                                        // hub shared by their tasks) has one node, from the
-                                        // first shard: link to it by name.
                                         NONE => {
                                             let p =
                                                 node_path(a.package.root.as_str(), &a.files[fi]);
@@ -769,7 +651,6 @@ impl Graph {
                     }
                 }
             }
-            // Expanded hub edges follow the node's stored edges.
             let ni = edge_off.len() as u32 - 1;
             while hub_k < g.hub_nodes.len() && g.hub_nodes[hub_k].0 < ni {
                 hub_k += 1;
@@ -805,21 +686,14 @@ impl Graph {
         Ok(g)
     }
 
-    /// Adds task dependency edges and generated-file links (see the module
-    /// docs). `out`: the graph directory.
     fn link_tasks(&mut self, out: &Path) -> Vec<u32> {
         let mut extra: Vec<(u32, u32)> = Vec::new();
-        // Nodes an output covers: files a task (re)generates (`listed`), sorted.
         let mut produced: Vec<u32> = Vec::new();
-        // Generated-file links that exist only through type-level references.
         let mut weak: Vec<(u32, u32)> = Vec::new();
         let mut generated: Vec<(u32, u32)> = Vec::new();
-        // Links made only by listings that do not name the output (`listed`).
         let mut listed: Vec<(u32, u32)> = Vec::new();
         let mut gen_outputs: Vec<GenOutput> = Vec::new();
         let mut tables_us = 0u64;
-        // Task dependency edges, per shard in parallel (every task names its
-        // dependencies by path: many lookups).
         let deps: Vec<(Vec<(u32, u32)>, bool)> = self
             .shards
             .par_iter()
@@ -847,22 +721,16 @@ impl Graph {
         let any_output = deps.iter().any(|d| d.1);
         extra.extend(deps.into_iter().flat_map(|d| d.0));
         if any_output {
-            // Committed files of tasks that nothing runs are not linked (`tracked`).
             let tracked = tracked::Tracked::new(self, out, &extra);
             let tracked = &tracked;
             let t0 = Instant::now();
-            // With the tables built here (the usual case: they have the composed graph's
-            // key), the probe paths of every shard record are at hand as string ids.
             let mut probe_ids: Option<ProbeIds> = None;
             let t = self.tables_with(Some(&mut probe_ids));
             let probe_ids = probe_ids.as_ref();
             let inv = self.inverted();
             turborepo_trace_core::timing::mark("load: tables + inverted indexes (for task links)");
             tables_us = t0.elapsed().as_micros() as u64;
-            // Outputs in order (their indexes are stable), then linked in parallel.
             let mut work: Vec<(u32, u32)> = Vec::new();
-            // A task part defined by several shards (every `tsc -b` that builds the
-            // project) is one node: each of its outputs is linked once.
             let mut part_outputs: HashSet<(u32, GenOutput)> = HashSet::new();
             for (si, s) in self.shards.iter().enumerate() {
                 let a = s.get();
@@ -914,12 +782,9 @@ impl Graph {
                         xxhash_rust::xxh3::Xxh3Builder,
                     > = HashMap::with_hasher(xxhash_rust::xxh3::Xxh3Builder::new());
                     let (p, pattern, exclude, package) = gen_ref[oi as usize].clone();
-                    // A write to a path with an unexpanded variable (`$BUILD_DIR/x`): no
-                    // file anyone names; its listing links are listing-only.
                     let unplaced = listed::unplaced(&p);
                     {
                         {
-                            // An output package: its opaque nodes (any version).
                             if let Some(name) = &package {
                                 let prefix = format!("node_modules/{name}@");
                                 for i in self.lower_bound(&prefix)..self.nodes.len() {
@@ -933,7 +798,6 @@ impl Graph {
                                     }
                                 }
                             }
-                            // `output_covers` with the globs compiled once per output.
                             let inc = pattern.as_deref().map(Glob::new_lenient);
                             let exc: Vec<Glob> =
                                 exclude.iter().map(|e| Glob::new_lenient(e)).collect();
@@ -960,10 +824,6 @@ impl Graph {
                                         .strip_prefix(p.as_str())
                                         .is_some_and(|r| r.starts_with('/'))
                             };
-                            // Nodes covered by the output.
-                            // Paths under `p` are a subrange of those starting with `p`, which may
-                            // interleave with siblings such as `p.config.js` (`.` sorts before
-                            // `/`).
                             let start = self.lower_bound(&p);
                             for i in start..self.nodes.len() {
                                 let path = self.path_of(i);
@@ -983,7 +843,6 @@ impl Graph {
                                     generated.push((i as u32, oi));
                                 }
                             }
-                            // Probes and config inputs of covered paths.
                             let sstart = lower_bound_str(&t.strings, &p);
                             for id in sstart..t.strings.len() {
                                 let s = t.strings.get(id as u32);
@@ -997,9 +856,6 @@ impl Graph {
                                     (inv.probe_off[id] as usize, inv.probe_off[id + 1] as usize);
                                 for &n in &inv.probe_nodes[lo..hi] {
                                     if n != tn && !tracked.passing_probe(self, tn, n, s) {
-                                        // A path that only type-level references look for
-                                        // (`import type { Api } from './generated/api'`)
-                                        // links by a type-only edge.
                                         if self.probed_by_types_only(n, s, id as u32, probe_ids) {
                                             weak.push((n, tn));
                                         } else {
@@ -1017,13 +873,7 @@ impl Graph {
                                     }
                                 }
                             }
-                            // Listings of a directory inside the output (anything listed there is
-                            // produced), or containing it when the listing's pattern can match a
-                            // file the output produces.
                             let mut dirs: Vec<(u32, Option<String>)> = Vec::new();
-                            // A directory inside the output: its listing links only when an
-                            // entry it lists can be one the output produces (the output's
-                            // pattern and excludes; `None` below: everything there is).
                             let scoped = pattern.is_some() || !exclude.is_empty();
                             let mut inside: Vec<(u32, String)> = Vec::new();
                             for id in sstart..t.strings.len() {
@@ -1074,10 +924,6 @@ impl Graph {
                                     }
                                 }
                             }
-                            // Members of a directory are grouped by pattern: decide once per
-                            // pattern (memoized across outputs: a root `**/__mocks__/**` listing is
-                            // recorded on thousands of tests and every output has the root as an
-                            // ancestor), then link the whole run.
                             for (id, rel) in dirs {
                                 let (lo, hi) = (
                                     inv.member_off[id as usize] as usize,
@@ -1101,8 +947,6 @@ impl Graph {
                                             }),
                                     };
                                     if lists {
-                                        // A listing that reaches the output through
-                                        // wildcards alone links as listing-only.
                                         let names = !unplaced
                                             && rel.as_ref().is_none_or(|rel| {
                                                 listed::names_output(
@@ -1143,14 +987,11 @@ impl Graph {
         }
         extra.par_sort_unstable();
         extra.dedup();
-        // A link that anything else also makes is a full link.
         weak.sort_unstable();
         weak.dedup();
         listed.par_sort_unstable();
         listed.dedup();
         listed.retain(|e| extra.binary_search(e).is_err());
-        // A listing link was a full link before it was marked: a pair that a type-level
-        // probe makes as well stays one for every entry but tasks (listing-only wins).
         weak.retain(|e| extra.binary_search(e).is_err() && listed.binary_search(e).is_err());
         const MARKS: u32 = TYPE_ONLY_LINK | listed::LISTED_LINK;
         let mut extra: Vec<(u32, u32)> = extra
@@ -1184,9 +1025,6 @@ impl Graph {
             }
             off.push(to.len() as u32);
         }
-        // The forward adjacency with the extra edges appended per node. The
-        // listing-only mark lives there alone (`listed`): the stored extra
-        // edges keep the type-only mark.
         let listed_attr = listed::listed_attr();
         let attr = EdgeAttr(crate::convert::edge_attr(
             turborepo_trace_core::RefKind::Import,
@@ -1227,10 +1065,6 @@ impl Graph {
         produced
     }
 
-    /// Whether an uncertainty of node `n` (linked through outputs `outs`) is
-    /// replaced by its generated-file link: `generated_file`, or an
-    /// unresolved relative specifier whose target lies in one of those
-    /// outputs.
     fn replaced_by_link(
         &self,
         n: NodeId,
@@ -1240,15 +1074,11 @@ impl Graph {
         detail: &str,
     ) -> bool {
         if kind == generated_file_index() {
-            // Not an assumption record (a read below a temporary directory or a computed
-            // directory below a mount point), which says nothing about how the file itself
-            // is made.
             return assumption.is_none();
         }
         if kind != unresolved_index() {
             return false;
         }
-        // A Go import of a package directory that a task generates (`gogen`).
         if let Some(dir) = gogen::missing_package_dir(self.path_of(n.index()), detail, |p| {
             self.node_by_path(p).is_some()
         }) {
@@ -1256,7 +1086,6 @@ impl Graph {
                 .iter()
                 .any(|&o| gogen::below(&self.gen_outputs[o as usize].0, &dir));
         }
-        // `cannot resolve '<spec>' from <file>: ...`
         let Some(spec) = detail.split('\'').nth(1) else {
             return false;
         };
@@ -1291,9 +1120,6 @@ impl Graph {
         })
     }
 
-    /// Whether an unresolved bare specifier (`@prisma/client`,
-    /// `@prisma/client/edge`) names an output package of one of the outputs
-    /// `outs` a node was linked through.
     fn bare_spec_linked(&self, outs: &[u32], spec: &str) -> bool {
         outs.iter().any(|&o| {
             self.gen_outputs[o as usize]
@@ -1306,19 +1132,6 @@ impl Graph {
         })
     }
 
-    /// Whether every reference of node `n` that looked for the missing path
-    /// `path` is type-level (`import type`, a type-only re-export): then
-    /// the file a task produces at that path can only matter to `n` as
-    /// types. A reference counts when one of its probes expands to `path`;
-    /// the manifests its resolution consulted don't make it a runtime
-    /// reference.
-    ///
-    /// `id` is `path`'s id in the string table. With `probe_ids` (the expansion
-    /// of every probe record, kept from building the tables) a reference
-    /// looks for `path` when one of its probe records lists `id`. Without,
-    /// the records are expanded again and compared as strings: the same
-    /// answer, far slower (this runs for every pair of a probed path below
-    /// a task output and a node that probes it).
     fn probed_by_types_only(
         &self,
         n: u32,
@@ -1376,7 +1189,6 @@ impl Graph {
         any
     }
 
-    /// The first node index whose path is `>= p`.
     fn lower_bound(&self, p: &str) -> usize {
         let (mut lo, mut hi) = (0usize, self.nodes.len());
         while lo < hi {
@@ -1458,8 +1270,6 @@ impl Graph {
             .find(|t| t.file.to_native() == node.file)
     }
 
-    /// The expanded edges of a membership hub node (stored like any hub edge:
-    /// file-level, no specifier text, no span).
     fn hub_edges(&self, n: NodeId) -> impl Iterator<Item = Edge<'_>> + '_ {
         let ts: &[u32] = match self.hub_nodes.binary_search_by_key(&n.0, |x| x.0) {
             Ok(i) => &self.hub_targets[self.hub_nodes[i].1 as usize],
@@ -1477,7 +1287,6 @@ impl Graph {
         })
     }
 
-    /// The task edges of `n` added after linking.
     fn extra_edges(&self, n: NodeId) -> impl Iterator<Item = Edge<'_>> + '_ {
         let range = if self.extra_off.is_empty() {
             0..0
@@ -1659,14 +1468,6 @@ impl Graph {
         self.tables_with(None)
     }
 
-    /// [`Graph::tables`]. When this call builds them (they were neither built
-    /// before nor cached on disk), `probe_ids` receives the expansion of
-    /// every shard's probe records.
-    ///
-    /// The inverted indexes come with the tables: both are mapped from the
-    /// cache file, or built here and written to it (in the background: the
-    /// query does not wait for 100 MB to reach the page cache; the process
-    /// does before it exits).
     fn tables_with(&self, probe_ids: Option<&mut Option<ProbeIds>>) -> &Tables {
         crate::once::init_once(&self.tables, || {
             static READ: TimeSpan = TimeSpan::new("tables: map + check the cache");
@@ -1678,7 +1479,6 @@ impl Graph {
             if let Some(p) = &self.tables_cache
                 && let Some((t, inv)) = tables::open(p, key, self.nodes.len())
             {
-                // Published before the tables: whoever sees the tables finds the indexes.
                 let _ = self.inverted.set(inv);
                 return t;
             }
@@ -1716,13 +1516,10 @@ impl Graph {
         })
     }
 
-    /// What the tables are a function of: the shard keys in order.
     fn tables_key(&self) -> u128 {
         Graph::tables_key_of(&self.manifest, self.nodes.len())
     }
 
-    /// [`Graph::tables_key`] of a graph of `nodes` nodes composed from
-    /// `manifest`.
     fn tables_key_of(manifest: &Manifest, nodes: usize) -> u128 {
         let mut h = xxhash_rust::xxh3::Xxh3::new();
         h.update(TABLES_MAGIC);
@@ -1734,22 +1531,16 @@ impl Graph {
         h.digest128()
     }
 
-    // Invariant: the inverted indexes are set with the tables.
     #[allow(clippy::expect_used)]
     fn inverted(&self) -> &Inverted {
-        // Filled with the tables (`tables_with`), before they are published.
         self.tables();
         self.inverted
             .get()
             .expect("the inverted indexes are set with the tables")
     }
 
-    // Invariant: every looked-up string was interned into `all` above.
     #[allow(clippy::expect_used)]
     fn build_tables(&self) -> (Tables, ProbeIds) {
-        // 1. Per shard, in parallel: each probe and membership record expanded once
-        //    into repo-relative strings (records outside the repository expand to
-        //    nothing).
         struct Expanded {
             probes: Vec<Vec<String>>,
             members: Vec<Option<(String, String)>>,
@@ -1762,8 +1553,6 @@ impl Graph {
                 let a = s.get();
                 let root = a.package.root.as_str();
                 let walkups_ok = crate::normalize::walkups_ok(root, a.probes.as_slice());
-                // Also in parallel inside a shard: a repository with a few very large
-                // packages has most of its records in a handful of shards.
                 let probes = a
                     .probes
                     .as_slice()
@@ -1788,7 +1577,6 @@ impl Graph {
                 let configs = a
                     .configs
                     .iter()
-                    // A manifest's resolution view is the manifest, for queries.
                     .map(|c| join_repo(root, crate::normalize::config_path(c.as_str())))
                     .collect();
                 Expanded {
@@ -1799,8 +1587,6 @@ impl Graph {
             })
             .collect();
         turborepo_trace_core::timing::mark("tables: records expanded");
-        // 2. One sorted string table: ids follow string order, so every list sorted by
-        //    id is sorted by path.
         let mut all: Vec<&str> = expanded
             .par_iter()
             .flat_map_iter(|e| {
@@ -1846,7 +1632,6 @@ impl Graph {
             })
             .collect();
         turborepo_trace_core::timing::mark("tables: record ids");
-        // 3. Per node, in parallel: the union over its references.
         type NodeLists = (Vec<u32>, Vec<(u32, u32)>, Vec<u32>);
         let per_node: Vec<NodeLists> = self
             .nodes
@@ -1905,7 +1690,6 @@ impl Graph {
             inputs: inputs.into(),
         };
         let ids = rec_ids.into_iter().map(|r| r.0).collect();
-        // Over a million small strings: freed off the caller's critical path.
         drop(all);
         rayon::spawn(move || drop(expanded));
         turborepo_trace_core::timing::mark("tables: built");
@@ -1956,7 +1740,6 @@ impl Graph {
     }
 }
 
-/// The node path of a shard file: its repo path, or a pseudo-file's id.
 fn node_path(root: &str, f: &shard::ArchivedFileRec) -> String {
     if crate::tasks::is_pseudo_lang(f.lang.as_ref().map(|l| l.as_str())) {
         crate::tasks::pseudo_node_path(f.path.as_str()).to_owned()
@@ -1965,7 +1748,6 @@ fn node_path(root: &str, f: &shard::ArchivedFileRec) -> String {
     }
 }
 
-/// The first string id `>= p` in a sorted string table.
 fn lower_bound_str(t: &Interned, p: &str) -> usize {
     let (mut lo, mut hi) = (0usize, t.len());
     while lo < hi {
@@ -1979,11 +1761,6 @@ fn lower_bound_str(t: &Interned, p: &str) -> usize {
     lo
 }
 
-/// Whether a listing with glob `pattern` of a directory that contains an output
-/// at `rel` (relative to the listed directory) can match a file the output
-/// produces. Tested with representative names (common source extensions, and
-/// the output's own pattern), so that unrelated listings (`**/__mocks__/**`
-/// next to `dist/`) are not linked.
 fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool {
     const NAMES: &[&str] = &[
         "x",
@@ -2021,22 +1798,11 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
     let names = || NAMES.iter().copied().chain(derived.as_deref());
     let rel_last = rel.rsplit('/').next().unwrap_or(rel);
     let mut buf = String::new();
-    // `matches(pattern, c)` is `matches(alt, c)` for some brace alternative `alt`
-    // (each is a fixed point of the expansion), so each alternative is tested
-    // on its own, after exact prefilters (necessary conditions; the glob runs
-    // only on what passes). The candidates are `rel`, `rel/<name>` and
-    // `rel/x/<name>`. Without escapes, a segment with no wildcard matches
-    // exactly one whole path component (when every `**` is a whole segment: `a*
-    // */b` matches `ab`), so it must be a component of `rel`, `x` or a name; and
-    // the last segment's literal tail (after its last wildcard) must end the
-    // candidate.
     turborepo_trace_core::glob::expand_braces(pattern)
         .iter()
         .any(|alt| {
             let pat = alt.strip_prefix("./").unwrap_or(alt);
             let mut tail = "";
-            // Without `**`, every segment matches exactly one component: only candidates
-            // with as many components as the pattern has segments can match.
             let mut comps: Option<usize> = None;
             if !pat.contains(['{', '}', '\\']) {
                 if !pat.contains("**") && !pat.contains(['[', ']']) {
@@ -2089,12 +1855,6 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
         })
 }
 
-/// For a listing of the directory at `drel` inside an output (relative to the
-/// output's base), whether the output can produce anything in that directory:
-/// `false` only when that is provably impossible, because every alternative of
-/// the output's pattern diverges from `drel` before reaching it, or an exclude
-/// of the form `<prefix>/**` (or `**`) covers the whole directory. Anything
-/// else links, as before (sound).
 fn output_may_reach(drel: &str, out_pattern: Option<&str>, exclude: &[String]) -> bool {
     use turborepo_trace_core::glob::{expand_braces, matches};
     let comps: Vec<&str> = if drel.is_empty() {
@@ -2102,21 +1862,17 @@ fn output_may_reach(drel: &str, out_pattern: Option<&str>, exclude: &[String]) -
     } else {
         drel.split('/').collect()
     };
-    // One glob segment against one path component (no `/` on either side).
     let seg_matches = |seg: &str, comp: &str| -> bool {
         if seg.contains(['[', ']', '\\']) {
             return true;
         }
         matches(seg, comp)
     };
-    // Whether `alt` can match a path at or below `drel`.
     let reaches = |alt: &str| -> bool {
         let alt = alt.strip_prefix("./").unwrap_or(alt);
         let segs: Vec<&str> = alt.split('/').collect();
         for (i, comp) in comps.iter().enumerate() {
             let Some(seg) = segs.get(i) else {
-                // The pattern ends above the directory: it names the directory or an
-                // ancestor, never an entry inside it.
                 return false;
             };
             if seg.contains("**") {
@@ -2133,8 +1889,6 @@ fn output_may_reach(drel: &str, out_pattern: Option<&str>, exclude: &[String]) -
     {
         return false;
     }
-    // Whether exclude alternative `alt` (`<prefix>/**`) excludes every path below
-    // `drel`.
     let covers_dir = |alt: &str| -> bool {
         let alt = alt.strip_prefix("./").unwrap_or(alt);
         let Some(prefix) = alt.strip_suffix("**") else {
@@ -2155,8 +1909,6 @@ fn output_may_reach(drel: &str, out_pattern: Option<&str>, exclude: &[String]) -
         .any(|e| expand_braces(e).iter().all(|a| covers_dir(a)))
 }
 
-/// Whether a command line can run a program somewhere else than where it
-/// starts: `cd`, `pushd`, or a tool's option that names a directory to work in.
 fn changes_directory(line: &str) -> bool {
     line.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
         .any(|w| {
@@ -2169,10 +1921,6 @@ fn changes_directory(line: &str) -> bool {
         })
 }
 
-/// Whether the program of a command (after wrapper stripping; `None`: not
-/// recognized) is a shell or a script file run by its path (`bash gen.sh`,
-/// `./scripts/build`, `x.sh`): it can change directory before it starts the
-/// program that reads.
 fn starts_a_script(program: Option<&str>) -> bool {
     match program {
         None => true,
@@ -2187,8 +1935,6 @@ fn starts_a_script(program: Option<&str>) -> bool {
     }
 }
 
-/// Whether the output at repo-relative `p` (with an optional glob and excludes
-/// below it) covers the repo-relative `path`.
 fn output_covers(p: &str, pattern: Option<&str>, exclude: &[String], path: &str) -> bool {
     let rel = if path == p {
         ""
@@ -2205,7 +1951,6 @@ fn output_covers(p: &str, pattern: Option<&str>, exclude: &[String], path: &str)
         .any(|e| turborepo_trace_core::glob::matches(e, rel))
 }
 
-/// The stored index of the `unresolved_specifier` uncertainty kind.
 fn unresolved_index() -> u8 {
     crate::convert::UNCERTAINTY_KINDS
         .iter()
@@ -2213,7 +1958,6 @@ fn unresolved_index() -> u8 {
         .unwrap_or(usize::MAX) as u8
 }
 
-/// The stored index of the `generated_file` uncertainty kind.
 fn generated_file_index() -> u8 {
     crate::convert::UNCERTAINTY_KINDS
         .iter()
@@ -2221,8 +1965,6 @@ fn generated_file_index() -> u8 {
         .unwrap_or(usize::MAX) as u8
 }
 
-/// Attributes of a membership hub's edges ([`crate::tasks`]: a build-phase fs
-/// read).
 fn hub_edge_attr() -> EdgeAttr {
     EdgeAttr(crate::convert::edge_attr(
         turborepo_trace_core::RefKind::FsRead,
@@ -2231,17 +1973,12 @@ fn hub_edge_attr() -> EdgeAttr {
     ))
 }
 
-/// Distinct membership hubs of a snapshot with their members.
 struct Hubs {
-    /// The snapshot's walked files (repo-relative, sorted).
     files: Vec<String>,
-    /// Member paths per distinct hub: indexes into `files`, sorted.
     lists: Vec<Vec<u32>>,
-    /// Per shard, per [`crate::shard::HubRec`]: the index into `lists`.
     of_shard: Vec<Vec<u32>>,
 }
 
-/// Expands every distinct hub of `shards` against the snapshot's walked files.
 fn expand_hubs(out: &Path, manifest: &Manifest, shards: &[LoadedShard]) -> Result<Hubs, Error> {
     let mut of_shard: Vec<Vec<u32>> = vec![Vec::new(); shards.len()];
     if shards.iter().all(|s| s.get().hubs.is_empty()) {
@@ -2258,7 +1995,6 @@ fn expand_hubs(out: &Path, manifest: &Manifest, shards: &[LoadedShard]) -> Resul
         .and_then(|n| crate::manifest::read_files(&store, n))
         .ok_or_else(|| Error::NotBuilt(out.to_path_buf()))?;
     type Key<'a> = (&'a str, &'a str, Vec<&'a str>, Vec<&'a str>, bool);
-    // The package roots, for hubs of a package's own files (`crate::own`).
     let nested = crate::own::Nested::new(
         shards
             .iter()
@@ -2290,12 +2026,10 @@ fn expand_hubs(out: &Path, manifest: &Manifest, shards: &[LoadedShard]) -> Resul
             } else {
                 format!("{dir}/")
             };
-            // The files below `dir` are one contiguous run of the sorted walk.
             let start = files.partition_point(|f| f.as_str() < prefix.as_str());
             let len = files[start..].partition_point(|f| f.starts_with(prefix.as_str()));
             let pat = Glob::new_lenient(pattern);
             let exc: Vec<Glob> = exclude.iter().map(|e| Glob::new_lenient(e)).collect();
-            // A repo-wide hub scans every walked file: in parallel chunks, in order.
             (start..start + len)
                 .into_par_iter()
                 .with_min_len(4096)
@@ -2495,7 +2229,6 @@ impl GraphView for Graph {
         if ids.is_empty() {
             return;
         }
-        // (Of the strings below the path, the ones no node probes have no nodes here.)
         let inv = self.inverted();
         for id in ids {
             let (lo, hi) = (
@@ -2587,9 +2320,7 @@ mod tests {
     #[test]
     fn listings_inside_an_output_respect_its_pattern_and_excludes() {
         let ex = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // No pattern, no excludes: everything inside.
         assert!(output_may_reach("src/__mocks__", None, &[]));
-        // The pattern decides which directories can hold outputs.
         assert!(output_may_reach("", Some("dist/**"), &[]));
         assert!(output_may_reach("dist", Some("dist/**"), &[]));
         assert!(output_may_reach("dist/chunks", Some("dist/**"), &[]));
@@ -2603,11 +2334,8 @@ mod tests {
         assert!(output_may_reach("a/b/gen", Some("**/gen/*.ts"), &[]));
         assert!(output_may_reach("pkg-a/dist", Some("*/dist/*.js"), &[]));
         assert!(!output_may_reach("pkg-a/src", Some("*/dist/*.js"), &[]));
-        // A pattern naming the directory itself or an ancestor produces no entry inside
-        // it.
         assert!(!output_may_reach("dist/x", Some("dist"), &[]));
         assert!(output_may_reach("x", Some("[ab]/**"), &[]), "classes: link");
-        // Excludes of whole subtrees (nested packages excluded from `apps/**`).
         let nested = ex(&["web/**", "docs/**"]);
         assert!(!output_may_reach("web", Some("**"), &nested));
         assert!(!output_may_reach("web/src/__mocks__", Some("**"), &nested));
@@ -2615,13 +2343,10 @@ mod tests {
         assert!(output_may_reach("", Some("**"), &nested), "the base itself");
         assert!(!output_may_reach("a/b", None, &ex(&["**"])));
         assert!(!output_may_reach("pkgs/x/src", None, &ex(&["pkgs/*/**"])));
-        // Partial excludes never prove a directory empty.
         assert!(output_may_reach("web", None, &ex(&["web/**/*.ts"])));
         assert!(output_may_reach("web", None, &ex(&["**/*.map"])));
     }
 
-    /// The original `may_list_output`: every representative name, no
-    /// prefilters.
     fn reference(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool {
         const NAMES: &[&str] = &[
             "x",

@@ -23,17 +23,12 @@ impl RelativeUnixPath {
         if path.starts_with('/') {
             return Err(PathError::NotRelative(path.to_string()));
         }
-        // copied from stdlib path.rs: relies on the representation of
-        // RelativeUnixPath being just a str, the same way Path relies on
-        // just being an OsStr
         Ok(unsafe { &*(path as *const str as *const Self) })
     }
 
     pub(crate) fn to_system_path_buf(&self) -> Utf8PathBuf {
         #[cfg(unix)]
         {
-            // On unix, unix paths are already system paths. Copy the string
-            // but skip validation.
             Utf8PathBuf::from(&self.0)
         }
 
@@ -88,8 +83,6 @@ impl RelativeUnixPath {
         Ok(unsafe { &*(stripped_path as *const str as *const Self) })
     }
 
-    // NOTE: This only applies to full path components. If you
-    // want to check a file extension, use `RelativeUnixPathBuf::extension`.
     pub fn ends_with(&self, suffix: impl AsRef<str>) -> bool {
         self.0.ends_with(suffix.as_ref())
     }
@@ -119,10 +112,8 @@ mod test {
     fn test_to_anchored_system_path_buf() {
         let path = RelativeUnixPath::new("foo/bar/baz").unwrap();
         let expected = AnchoredSystemPath::new(if cfg!(windows) {
-            // Unix path separators should be converted
             "foo\\bar\\baz"
         } else {
-            // Unix paths already have correct separators
             "foo/bar/baz"
         })
         .unwrap();

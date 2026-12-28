@@ -325,18 +325,13 @@ pub struct SegmentClosure {
     pub soft: Vec<String>,
 }
 
-/// The files an expansion collects, either the route's own hard closure or the
-/// extra files a soft navigation from inside it renders.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Context {
-    /// Files the route renders on a hard navigation.
     Hard,
-    /// Files only a soft navigation from inside the route adds.
     Soft,
 }
 
 impl Context {
-    /// The [`ClosureWalk::seen`] record this context expands a route into.
     fn seen(self) -> usize {
         match self {
             Context::Hard => 0,
@@ -345,49 +340,24 @@ impl Context {
     }
 }
 
-/// A table's page routes, indexed by the `@slot` directory they render in.
 type Slots<'a> = HashMap<&'a str, SlotRoutes<'a>>;
 
-/// The page routes rendering in one `@slot` directory.
 #[derive(Default)]
 struct SlotRoutes<'a> {
-    /// Pages the slot renders on a hard navigation (not intercepting).
     hard: Vec<&'a Route>,
-    /// Intercepting pages, which only soft navigation renders.
     soft: Vec<&'a Route>,
 }
 
-/// The work one closure walk may spend, shared by every slot page it expands.
-///
-/// Sibling slots render one another. `@a/page.tsx` renders the best page of
-/// `@b`, whose closure expands `@a/page.tsx` again. Files are a set, so a route
-/// expanded at a depth at or below the one already visited has nothing to add,
-/// and the walk stops there. A checkout can still ask for more work than any
-/// set of files can hold, so the walk carries a bound of its own.
 struct ClosureWalk {
-    /// Files a soft navigation from inside the route adds.
     soft: BTreeSet<String>,
-    /// Route id → the shallowest depth it was expanded at, for hard and for
-    /// soft closures. A soft expansion's files are dropped once the hard
-    /// closure holds them, so it may be skipped for a hard one, never the
-    /// reverse.
     seen: [HashMap<String, u32>; 2],
-    /// Units of work left.
     left: u32,
-    /// The budget ran out, so the files the walk collected are partial.
     exhausted: bool,
 }
 
-/// How many units of work one closure walk may spend before it stops and
-/// answers with every file the table knows.
-///
-/// The bound is for a checkout built to make the walk wide, not for a real app.
-/// A route there spends tens of units. Sibling slots multiply, so twenty of
-/// them spend about five thousand and a hundred need more than this.
 const WALK_BUDGET: u32 = 65_536;
 
 impl ClosureWalk {
-    /// A walk that may spend `left` units.
     fn new(left: u32) -> ClosureWalk {
         ClosureWalk {
             soft: BTreeSet::new(),
@@ -397,7 +367,6 @@ impl ClosureWalk {
         }
     }
 
-    /// Takes one unit of work; `false` once the budget is spent.
     fn step(&mut self) -> bool {
         if self.left == 0 {
             self.exhausted = true;
@@ -407,12 +376,6 @@ impl ClosureWalk {
         true
     }
 
-    /// Whether the walk expands `route`, now at `depth`, for `context`.
-    ///
-    /// A route expanded at that depth or a shallower one has nothing more to
-    /// add. A soft expansion whose files the hard closure already holds is
-    /// skipped too, since those files are dropped from `soft` at the end. A
-    /// hard expansion is never skipped for a soft one.
     fn expand(&mut self, id: &str, depth: u32, context: Context) -> bool {
         if !self.step() {
             return false;
@@ -479,11 +442,9 @@ pub fn special_name<'a>(file: &'a str, exts: &[String]) -> Option<&'a str> {
     None
 }
 
-/// The metadata route URL segment for a metadata file name, if it is one.
 fn metadata_url(file: &str, exts: &[String]) -> Option<String> {
     let (base, ext) = file.rsplit_once('.')?;
     let base_core = base.strip_suffix(".alt").unwrap_or(base);
-    // Numbered variants: icon1.png, opengraph-image2.tsx.
     let trimmed = base_core.trim_end_matches(|c: char| c.is_ascii_digit());
     if !METADATA_BASES.contains(&trimmed) {
         return None;
@@ -598,8 +559,6 @@ impl RouteTable {
                         intercept.clone(),
                         depth + 1,
                     );
-                    // A slot past the depth limit is not walked, so it has no
-                    // index for the closure to look up.
                     if self.dirs.get(ci).is_some() {
                         self.dirs[idx].slots.push(ci);
                     }
@@ -793,7 +752,6 @@ impl RouteTable {
         out
     }
 
-    /// Directory indexes from the app dir down to `dir`.
     fn chain(&self, dir: &str) -> Vec<usize> {
         let mut v = Vec::new();
         let mut cur = self.dir_index(dir);
@@ -814,12 +772,9 @@ impl RouteTable {
         self.closure_within(route, WALK_BUDGET)
     }
 
-    /// The files `route` composes, for a walk that may spend `budget` units.
     fn closure_within(&self, route: &Route, budget: u32) -> SegmentClosure {
         let mut files = BTreeSet::new();
         let mut walk = ClosureWalk::new(budget);
-        // Built on the first parallel route the walk reaches, so a table without
-        // one, and every Pages Router route and handler, costs nothing to index.
         let mut slots: Option<Slots<'_>> = None;
         self.closure_into(route, &mut slots, &mut files, 0, Context::Hard, &mut walk);
         if walk.exhausted {
@@ -839,7 +794,6 @@ impl RouteTable {
         }
     }
 
-    /// Page routes by the `@slot` directory they render in.
     fn slot_routes(&self) -> Slots<'_> {
         let mut slots: Slots<'_> = HashMap::new();
         for r in &self.routes {
@@ -856,7 +810,6 @@ impl RouteTable {
         slots
     }
 
-    /// Every file a closure can hold.
     fn all_files(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
         for d in &self.dirs {
@@ -929,7 +882,6 @@ impl RouteTable {
                 if route.slot.as_deref() == Some(sd.rel.as_str()) {
                     continue;
                 }
-                // Copied out, since the recursion below borrows `slots` again.
                 let (matched, intercepts) = {
                     let listed = slots.as_ref().and_then(|s| s.get(sd.rel.as_str()));
                     let pages = listed.map_or(&[][..], |s| &s.hard[..]);
@@ -973,9 +925,6 @@ impl RouteTable {
     }
 }
 
-/// The page a slot renders for `route` on hard navigation: the slot's best
-/// match for the route's URL (its dynamic segments standing for unknown
-/// values). `cands` are the slot's non-intercepting pages, in table order.
 fn match_slot_page<'a>(
     cands: &[&'a Route],
     route: &Route,
@@ -1007,8 +956,6 @@ fn match_slot_page<'a>(
     best.map(|(r, _)| r)
 }
 
-/// Matches route segments against concrete parts (`None` = an unknown value
-/// that only a dynamic segment takes). Returns the rank vector.
 pub(crate) fn rank_against(segs: &[Seg], parts: &[Option<&str>]) -> Option<Vec<u8>> {
     let mut rank = Vec::with_capacity(segs.len());
     let mut i = 0;
@@ -1041,8 +988,6 @@ pub(crate) fn rank_against(segs: &[Seg], parts: &[Option<&str>]) -> Option<Vec<u
 
 #[cfg(test)]
 mod tests {
-    // Test code: helpers outside `#[test]` functions unwrap and expect as the tests
-    // do.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
@@ -1051,7 +996,6 @@ mod tests {
         turborepo_trace_core::Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
     }
 
-    /// An app holding `files`, each an empty source file.
     fn table<S: AsRef<str>>(files: &[S]) -> (tempfile::TempDir, RouteTable) {
         let dir = tempfile::tempdir().unwrap();
         for f in files {
@@ -1074,12 +1018,10 @@ mod tests {
 
     const PAGE: &str = "export default function Page() {}\n";
 
-    /// `app/d1/.../d<depth>`, the deepest directory at walk depth `depth`.
     fn nested(app: &Path, depth: usize) -> PathBuf {
         (1..=depth).fold(app.to_path_buf(), |p, i| p.join(format!("d{i}")))
     }
 
-    /// Scans an app whose only page sits `depth` directories below `app/`.
     fn scan_page_at(root: &Path, depth: usize) -> (RouteTable, String) {
         write(&nested(&root.join("app"), depth).join("page.tsx"), PAGE);
         let t = RouteTable::scan(&fs(), root, &[]);
@@ -1093,10 +1035,6 @@ mod tests {
         (t, id)
     }
 
-    /// Sibling slots render one another, so each one's closure reaches every
-    /// sibling's page. The walk visits each of them once. Without that, a few
-    /// dozen siblings cost billions of traversals (`@s0` → `@s1` → `@s0` → ...)
-    /// and this test never returns.
     #[test]
     fn sibling_slots_render_each_other_once() {
         let mut files = vec![
@@ -1118,9 +1056,6 @@ mod tests {
         assert!(closure.soft.is_empty(), "{:?}", closure.soft);
     }
 
-    /// A checkout can ask for more work than one walk may spend. It then stops
-    /// and answers with every file the table knows, so a caller may select too
-    /// much but never too little, and the walk stays bounded either way.
     #[test]
     fn a_walk_that_runs_out_answers_with_every_file() {
         let (_dir, table) = table(&[

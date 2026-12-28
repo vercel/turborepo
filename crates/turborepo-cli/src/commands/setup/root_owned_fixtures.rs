@@ -67,7 +67,7 @@ fn owned_policy_reaches_actual_parser_root_and_executor_without_success_or_write
         setup::run(&args, setup_args, FakeGit::shared()),
         Err(setup::Error::LockDiagnostics(
             setup::lock_diagnostics::Error::Missing
-        )) | Err(setup::Error::Unsupported(_)) // Unqualified hosts.
+        )) | Err(setup::Error::Unsupported(_))
     ));
     fs::write(f.home().join(".npmrc"), "")?;
     assert!(f.policy().is_ok());
@@ -159,8 +159,6 @@ async fn owned_loopback_download_and_adapter_preserve_official_lock_provenance()
             )
             .await?;
         assert_eq!(bytes.as_bytes(), b"abc");
-        // Known digest, deliberately malformed archive: the real adapter must
-        // reject extraction rather than install or manufacture readiness.
         assert!(matches!(
             plan.download(&node).await,
             Err(turborepo_setup::node_provision::Error::Archive(_))
@@ -254,7 +252,7 @@ async fn unsupported_unix_artifact_targets_fail_before_loopback_traffic_or_stora
         setup::run(&args, setup_args, FakeGit::shared()),
         Err(setup::Error::LockDiagnostics(
             setup::lock_diagnostics::Error::Missing
-        )) | Err(setup::Error::Unsupported(_)) // Unqualified hosts.
+        )) | Err(setup::Error::Unsupported(_))
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -284,13 +282,12 @@ fn production_run_preserves_disabled_parse_normalization_and_not_implemented() -
         dispatch(&["--frozen", "--tools-only"]),
         Err(setup::Error::LockDiagnostics(
             setup::lock_diagnostics::Error::Missing
-        )) | Err(setup::Error::Unsupported(_)) // Unqualified hosts.
+        )) | Err(setup::Error::Unsupported(_))
     ));
     assert!(matches!(
         dispatch(&["--__test-run"]),
         Err(setup::Error::NotImplemented)
     ));
-    // Plain plans and checks are read-only; this fixture has no lock.
     for flags in [&["--plan"][..], &["--check"]] {
         assert!(matches!(dispatch(flags), Err(e) if !matches!(e, setup::Error::NotImplemented)));
     }

@@ -1,16 +1,3 @@
-//! Engine builder for constructing task graphs from turbo.json configurations.
-//!
-//! This module provides `EngineBuilder` which constructs task graphs by:
-//! - Loading turbo.json configurations via the `TurboJsonLoader` trait
-//! - Resolving task dependencies through the extends chain
-//! - Validating task definitions and dependencies
-//! - Building the final execution engine
-//!
-//! The engine builder is the sole layer that validates the task graph for
-//! cycles and self-dependencies. Package graph cycles are intentionally allowed
-//! — only task graph cycles (e.g. from topological `^` dependencies through a
-//! package cycle) prevent execution.
-
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
@@ -34,12 +21,6 @@ use crate::{
 
 mod definitions;
 
-/// Internal construction outcome: the built engine, the distinct owners of
-/// inventory-only scopes whose task metadata construction consulted, and
-/// every consultation as `(task, owner)`. [`EngineBuilder::build`] treats
-/// non-empty demand records as an error;
-/// [`EngineBuilder::build_with_unloaded_demands`] returns them as
-/// orchestration state.
 struct BuiltWithDemands {
     engine: TaskGraph<crate::Built, TaskDefinition>,
     owners: HashSet<ToolchainId>,
@@ -60,11 +41,6 @@ pub struct EngineBuilder<'a, L: TurboJsonLoader> {
     tasks: Vec<Spanned<TaskName<'static>>>,
     root_enabled_tasks: HashSet<TaskName<'static>>,
     entrypoint_exclusions: HashSet<TaskId<'static>>,
-    /// When `--only` restricts execution, allowed tasks are computed from
-    /// this workspace set instead of `workspaces`. Callers that construct a
-    /// package-scoped engine (entrypoints from a subset of packages) use it
-    /// so topological `^task` dependencies in dependency packages stay
-    /// runnable, matching the repository-wide engine's allowed set.
     allowed_workspaces: Option<Vec<PackageName>>,
     unexpanded_tasks: Option<&'a HashSet<TaskId<'static>>>,
     tasks_only: bool,
@@ -73,15 +49,10 @@ pub struct EngineBuilder<'a, L: TurboJsonLoader> {
     should_validate_engine: bool,
     validator: Validator,
     future_flags: FutureFlags,
-    /// When `futureFlags.globalConfiguration` is enabled, these globs are
-    /// prepended to every task's inputs instead of being included in the
-    /// global hash.
     global_deps: Vec<String>,
     global_env: Vec<String>,
     pass_through_args: Vec<String>,
     requested_tasks: Vec<String>,
-    /// Each contract domain receives only the startup environment keys it
-    /// declared.
     environments: HashMap<TaskEnvironmentDomain, TaskIOEnvironment>,
 }
 
@@ -206,9 +177,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         self
     }
 
-    // Returns the set of allowed tasks that can be run if --only is used
-    // The set is exactly the product of the packages in filter and tasks specified
-    // by CLI
     fn allowed_tasks(&self) -> Option<HashSet<TaskId<'static>>> {
         if self.tasks_only {
             let workspaces = self.allowed_workspaces.as_ref().unwrap_or(&self.workspaces);
@@ -297,14 +265,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         Ok((engine, owners))
     }
 
-    /// Shared construction, returning the engine together with its
-    /// inventory-scope demands. [`EngineBuilder::build`] treats non-empty
-    /// demand records as an error;
-    /// [`EngineBuilder::build_with_unloaded_demands`] returns them as
-    /// orchestration state.
     fn build_inner(mut self) -> Result<BuiltWithDemands, BuilderError> {
-        // Consultations of inventory-only scopes: the task that needed the
-        // metadata, and the owner that must be loaded to provide it.
         let mut unloaded: Vec<(Spanned<TaskId<'static>>, ToolchainId)> = Vec::new();
         let package_graph = self.package_graph;
         let turbo_json_loader = self
@@ -322,7 +283,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             )
             .with_package_graph(package_graph);
 
-            // Collect tasks from root and its extends chain
             let root_tasks = if self.should_validate_engine {
                 task_resolver.task_names(&PackageName::Root, &HashSet::new())?
             } else {
@@ -330,13 +290,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             };
             tasks_set.extend(root_tasks);
 
-            // Collect tasks from each workspace and its extends chain.
-            // (Repository-wide `add_all_tasks` engines are built only after
-            // every workspace-set member is loaded: the run path loads
-            // graph-dependent selections up front and excludes inventory-only
-            // scopes from the set. Config-chain resolution for an inventory
-            // scope stays exact for config-defined tasks; anything those
-            // tasks depend on is caught by the traversal demand hooks below.)
             for workspace in self.workspaces.iter() {
                 let implicit_tasks =
                     if let Some(context) = self.package_graph.package_task_context(workspace) {
@@ -372,10 +325,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         let entrypoints_span = tracing::info_span!("engine_entrypoints").entered();
         for (workspace, task) in self.workspaces.iter().cartesian_product(tasks.iter()) {
-            // When a task uses package#task syntax (e.g. "web#build"), the task_id
-            // always resolves to that specific package regardless of which workspace
-            // we're iterating over. Skip workspaces that don't match to avoid
-            // unnecessary turbo.json lookups across every package in the monorepo.
             if let Some(task_pkg) = task.package()
                 && workspace != &PackageName::from(task_pkg)
             {
@@ -389,10 +338,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 continue;
             }
 
-            // An inventory-only scope's task catalogue is unknown; demand its
-            // owner rather than reading (or guessing) metadata for it. The
-            // workspace set is the run's query scope — a demand never arises
-            // from scanning namespaces outside it.
             if Self::note_unloaded_scope(
                 package_graph,
                 &mut unloaded,
@@ -411,12 +356,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             )? {
                 missing_tasks.remove(task.as_inner());
 
-                // Even if a task definition was found, we _only_ want to add it as an entry
-                // point to the task graph (i.e. the traversalQueue), if
-                // it's:
-                // - A task from the non-root workspace (i.e. tasks from every other workspace)
-                // - A task that we *know* is rootEnabled task (in which case, the root
-                //   workspace is acceptable)
                 if !matches!(workspace, PackageName::Root)
                     || self
                         .root_enabled_tasks
@@ -432,12 +371,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         {
             let _span = tracing::info_span!("engine_missing_tasks").entered();
-            // We can encounter IO errors trying to load turbo.jsons which prevents using
-            // `retain` in the standard way. Instead we store the possible error
-            // outside of the loop and short circuit checks if we've encountered an error.
             let mut error = None;
             missing_tasks.retain(|task_name, span| {
-                // If we've already encountered an error skip checking the rest.
                 if error.is_some() {
                     return true;
                 }
@@ -451,11 +386,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     Ok(definitions::RepoTaskProbe::Defined) => false,
                     Ok(definitions::RepoTaskProbe::NotFound) => true,
                     Ok(definitions::RepoTaskProbe::NeedsLoad) => {
-                        // Defer the verdict: the missing-task diagnostic must
-                        // not fire before the owner's authoritative catalogue
-                        // is loaded, and the probe never guesses either way.
-                        // Record the demand; the task counts as not-missing
-                        // for this pass and the pass after loading re-probes.
                         let task_id = task_name
                             .task_id()
                             .unwrap_or_else(|| TaskId::new(ROOT_PKG_NAME, task_name.task()));
@@ -494,7 +424,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .into_iter()
                 .map(|(task_name, span)| (task_name.to_string(), span))
                 .collect::<Vec<_>>();
-            // We sort the tasks mostly to keep it deterministic for our tests
             missing_tasks.sort_by(|a, b| a.0.cmp(&b.0));
             let errors = missing_tasks
                 .into_iter()
@@ -516,8 +445,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let traversal_span = tracing::info_span!("engine_traversal").entered();
         let mut visited = HashSet::new();
         let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::default();
-        // Entry points are a floor for the final task count; doubling covers
-        // dependency tasks in the common case so the maps allocate once.
         engine.reserve(traversal_queue.len() * 2);
         let config_chains = ConfigResolver::new(
             ChainLoaderAdapter(turbo_json_loader),
@@ -529,11 +456,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             HashMap::new();
 
         while let Some(task_id) = traversal_queue.pop_front() {
-            // A dependency edge reached an inventory-only scope: its native
-            // task catalogue and contracts are unknown. Demand the owner and
-            // skip this task for the pass — never create a guessed
-            // commandless task from config-only data. The pass after the
-            // owner loads re-resolves the edge authoritatively.
             if Self::note_unloaded_scope(
                 package_graph,
                 &mut unloaded,
@@ -547,22 +469,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 engine.add_task_location(task_id.into_owned(), span);
             }
 
-            // Skip before doing expensive work if we've already processed this task.
             if visited.contains(task_id.as_inner()) {
                 continue;
             }
 
-            // For root tasks, verify they are either explicitly enabled OR (when using
-            // add_all_tasks mode like devtools) have a definition in root turbo.json.
-            // Tasks defined without the //#  prefix (like "transit") in root turbo.json
-            // are valid root tasks when referenced as dependencies in add_all_tasks mode.
             if task_id.package() == ROOT_PKG_NAME
                 && !self
                     .root_enabled_tasks
                     .contains(&task_id.as_non_workspace_task_name())
             {
-                // In add_all_tasks mode (devtools), allow root tasks that have a definition
-                // in turbo.json even if not explicitly in root_enabled_tasks
                 let should_allow = if self.add_all_tasks {
                     let task_name: TaskName<'static> =
                         TaskName::from(task_id.task().to_string()).into_owned();
@@ -598,10 +513,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     .package_view(&PackageName::from(task_id.package()))
                     .is_none()
             {
-                // If we have a pkg it should be in PackageGraph.
-                // If we're hitting this error something has gone wrong earlier when building
-                // PackageGraph or the package really doesn't exist and
-                // turbo.json is misconfigured.
                 let (span, text) = task_id.span_and_text("turbo.json");
                 return Err(BuilderError::MissingPackageFromTask(Box::new(
                     MissingPackageFromTaskError {
@@ -621,8 +532,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 &mut variant_inputs,
             )?;
 
-            // Expand authored references once. Traversal, lazy loading and
-            // downstream consumers all use the same concrete graph IDs.
             resolve_task_references(package_graph, &mut task_definition.task_dependencies);
             if let Some(with) = &mut task_definition.with {
                 resolve_task_references(package_graph, with);
@@ -630,9 +539,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
             visited.insert(task_id.as_inner().clone());
 
-            // Note that the Go code has a whole if/else statement for putting stuff into
-            // deps or calling e.AddDep the bool is cannot be true so we skip to
-            // just doing deps
             let deps = task_definition
                 .task_dependencies
                 .iter()
@@ -644,8 +550,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .map(|spanned| spanned.as_ref().split())
                 .collect::<HashMap<_, _>>();
 
-            // Don't ask why, but for some reason we refer to the source as "to"
-            // and the target node as "from"
             let to_task_id = task_id.as_inner().clone().into_owned();
             let to_task_index = engine.get_index(&to_task_id);
 
@@ -673,12 +577,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     {
                         return;
                     }
-                    // The dependency workspace is an inventory-only scope: the
-                    // `^task` may exist there. Demand its owner instead of
-                    // creating a guessed commandless task for it. (The root's
-                    // hashed internal dependencies are settled separately by
-                    // the run's closure loading, before any pass finalizes;
-                    // this hook covers the `^task` edges tasks declare.)
                     if Self::note_unloaded_scope(
                         package_graph,
                         &mut unloaded,
@@ -727,9 +625,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 {
                     continue;
                 }
-                // A `pkg#task` dependency targeting an inventory-only scope:
-                // demand its owner instead of resolving the task against
-                // config-only data or reporting it missing.
                 if Self::note_unloaded_scope(
                     package_graph,
                     &mut unloaded,
@@ -764,10 +659,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let mut engine = engine.seal();
         let owners: HashSet<ToolchainId> =
             unloaded.iter().map(|(_, owner)| owner.clone()).collect();
-        // Task edges into inventory-only scopes are intentionally absent until
-        // their owners are loaded. Validate dependency-output selectors only
-        // once the graph is complete; the run builder rebuilds after satisfying
-        // these demands.
         if owners.is_empty() {
             resolve_dependency_outputs_inputs(
                 &mut engine,
@@ -782,10 +673,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         })
     }
 
-    /// Records a demand for the owner of an inventory-only scope and returns
-    /// `true` when the scope is inventory-only. Construction must not read
-    /// (or guess) task metadata for such a scope: its catalogue is unknown
-    /// until the owner is authoritatively loaded.
     fn note_unloaded_scope(
         package_graph: &PackageGraph,
         demands: &mut Vec<(Spanned<TaskId<'static>>, ToolchainId)>,
@@ -852,8 +739,6 @@ fn resolve_dependency_outputs_inputs(
             let mut selected = BTreeSet::new();
             let mut resolved = Vec::new();
             for selector in from.iter().unique() {
-                // One authored selector needs one match across all toolchains,
-                // not a dependency on every package sharing the name.
                 let mut matched = false;
                 for candidate in TaskName::from(selector.as_str())
                     .resolve_packages(&|name| graph.resolve_package_selector(name))
@@ -924,7 +809,6 @@ fn resolve_dependency_outputs_inputs(
         }
     }
 
-    // Runtime hashing reads concrete selectors from the finished definitions.
     for (task_id, resolved) in updates {
         if let Some(inputs) = engine
             .task_definition_mut(&task_id)

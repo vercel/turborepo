@@ -91,8 +91,6 @@ pub use turborepo_trace_core::names::{MAX_NAMES, MAX_UPS, Name, NameKind, Names}
 
 use crate::lexer::{Dialect, ESCAPES, Kw, Lexer, TokKind, Token, UNTERMINATED};
 
-/// Functions only file APIs have: their string arguments are pieces of a path
-/// whatever the callee is bound to (a wrapper of that name reads files too).
 fn file_fn(name: &[u8]) -> bool {
     matches!(
         name,
@@ -119,9 +117,6 @@ fn file_fn(name: &[u8]) -> bool {
     )
 }
 
-/// Functions of path and file modules whose names other APIs use too (a
-/// promise's `resolve`, a client's `join`, a store's `exists`): path functions
-/// only when the callee is bound to such a module.
 fn shared_fn(name: &[u8]) -> bool {
     matches!(
         name,
@@ -140,7 +135,6 @@ fn shared_fn(name: &[u8]) -> bool {
     )
 }
 
-/// Modules whose functions take paths.
 fn path_module(spec: &[u8]) -> bool {
     let spec = spec.strip_prefix(b"node:").unwrap_or(spec);
     matches!(
@@ -161,9 +155,6 @@ fn path_module(spec: &[u8]) -> bool {
     )
 }
 
-/// Identifiers that customarily hold a path or file module (a member call on
-/// one counts even when the scan did not see the binding: a parameter, a
-/// destructured dependency).
 fn path_module_name(name: &[u8]) -> bool {
     matches!(
         name,
@@ -180,44 +171,28 @@ fn path_module_name(name: &[u8]) -> bool {
     )
 }
 
-/// Bindings of path modules kept per file (each call looks through them).
 const MAX_BINDINGS: usize = 64;
 
-/// One name bound by an import or a `require`.
 struct Binding {
     local: Box<[u8]>,
-    /// The name in the module (the local name for a whole module).
     imported: Box<[u8]>,
-    /// Inside braces: one export of the module, not the module.
     brace: bool,
 }
 
-/// The bindings of path and file modules seen so far in a file: `import path
-/// from 'path'`, `import * as p from 'node:path'`, `import { join as j } from
-/// 'path'`, `const { resolve } = require('path')`, `const fs = require('fs')`.
-/// One pass: a binding counts for the calls after it.
 #[derive(Default)]
 struct PathBindings {
-    /// Local names of whole modules.
     modules: Vec<Box<[u8]>>,
-    /// Imported functions.
     functions: Vec<Binding>,
-    /// The declaration being read.
     pending: Vec<Binding>,
-    /// In the head of an `import` or of a `const`/`let`/`var` declaration.
     open: bool,
     brace: bool,
-    /// After the `=` of a declaration: the next tokens decide (`require(`,
-    /// `await import(`).
     assigned: bool,
 }
 
 impl PathBindings {
-    /// Feeds one token (with the one before it).
     fn token(&mut self, t: &Token, prev: &Token, src: &[u8]) {
         match t.kind {
             TokKind::Ident if matches!(t.kw, Kw::Import | Kw::Const | Kw::Let | Kw::Var) => {
-                // `import(` is a call; `await import(` after `=` is read below.
                 if t.kw == Kw::Import && self.assigned {
                     return;
                 }
@@ -228,7 +203,6 @@ impl PathBindings {
             }
             _ if !self.open => {}
             TokKind::Str => {
-                // `from 'spec'`, `require('spec')`, `import('spec')`.
                 let spec = src
                     .get(t.start as usize + 1..(t.end as usize).saturating_sub(1))
                     .unwrap_or(b"");
@@ -258,7 +232,6 @@ impl PathBindings {
             TokKind::Ident if matches!(t.kw, Kw::From | Kw::As | Kw::Type) => {}
             TokKind::Ident => {
                 let name: Box<[u8]> = t.text(src).into();
-                // `a as b`, `{ a: b }`: the second is the local name.
                 let renames = prev.kw == Kw::As || (self.brace && prev.kind == TokKind::Colon);
                 match self.pending.last_mut() {
                     Some(last) if renames => last.local = name,
@@ -274,8 +247,6 @@ impl PathBindings {
         }
     }
 
-    /// Whether the call `callee(` (with the two tokens before the callee) is a
-    /// call of a path function.
     fn is_path_call(&self, callee: &[u8], before: &Token, receiver: &Token, src: &[u8]) -> bool {
         if file_fn(callee) {
             return true;
@@ -292,14 +263,10 @@ impl PathBindings {
     }
 }
 
-/// Functions whose first argument is a module specifier (a reference already):
-/// the test-runner mock APIs that take a module, and `createRequire`.
 fn module_fn(name: &[u8]) -> bool {
     crate::mocks::takes_module(name) || name == b"createRequire"
 }
 
-/// Decodes the escapes a path can contain. Any other escape (a newline, a
-/// unicode escape) becomes a space: it separates words.
 fn unescape(raw: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -321,69 +288,36 @@ fn unescape(raw: &[u8]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// An open bracket, for telling literal paths below the file's location from
-/// other uses of the location.
 #[derive(Default)]
 struct Group {
     depth: u32,
-    /// Byte offset of the bracket.
     start: u32,
-    /// Number of anchor uses found before the bracket ([`Found::uses`]).
     uses_from: usize,
-    /// `(` after `join`, `resolve` or `URL`.
     builds_path: bool,
-    /// Only string literals, commas and the file's location so far.
     pure: bool,
-    /// `{`.
     brace: bool,
-    /// Line of a use of the file's location inside.
     anchor: Option<u32>,
-    /// The last literal inside ends with a segment that is not `.` or `..`: the
-    /// path is named by its own last segments.
     down: bool,
-    /// `..` segments of the strings inside.
     ups: u32,
-    /// `(` after `dirname`.
     dirname: bool,
-    /// For a `dirname` group: only `fileURLToPath(import.meta.url)`-like tokens
-    /// so far.
     idiom: bool,
-    /// For a `dirname` group: `__filename` or `import.meta` inside.
     file_anchor: bool,
-    /// `__dirname = dirname(...)`.
     defines_dirname: bool,
-    /// `__filename = fileURLToPath(...)`.
     defines_filename: bool,
-    /// `(` after `resolve`: an absolute piece restarts the path.
     resolve: bool,
-    /// `(` after `URL`.
     url: bool,
-    /// The location inside is the file, not its directory (`__filename`,
-    /// `import.meta.filename`, `import.meta.url`).
     file_token: bool,
-    /// The string literals inside after the location (for `URL`: all of them),
-    /// and whether one of them could not be read.
     literals: Vec<String>,
     unread_literal: bool,
-    /// Names of strings inside whose parent steps lead out of where they start
-    /// (indices into the collector's names): marked when the group is
-    /// closed, unless the group is a literal path from the file's location.
     climbing: Vec<usize>,
 }
 
-/// Where a literal path from the file's location leads, relative to the file's
-/// directory (normalized, leading `..` for directories above it): the pieces of
-/// `g` after the location. `None` when it cannot be said (an absolute piece of
-/// `resolve`, a URL with a scheme, a path below the file itself, control
-/// characters). A piece with a wildcard ends the path before it.
 fn located_rel(g: &Group) -> Option<String> {
     if g.unread_literal {
         return None;
     }
     let mut out: Vec<&str> = Vec::new();
     let mut ups = 0u32;
-    // The file's name is the first segment of the location; the first `..` removes
-    // it.
     let mut file = g.file_token && !g.url;
     'pieces: for piece in &g.literals {
         if piece.chars().any(|c| c < ' ') {
@@ -417,24 +351,6 @@ fn located_rel(g: &Group) -> Option<String> {
     Some(rel.join("/"))
 }
 
-/// Whether one rule of the scan or of [`crate::flow::anchors`] is switched off
-/// for an A/B measurement: `TURBO_TRACE_DEBUG_ANCHORS_OFF` is a comma-separated
-/// list of `merge` (consecutive literal arguments are one name), `table`
-/// (directory consumers), `env` (environment tails), `leads` (templates with a
-/// leading constant), and the uses of a location that name nothing: `relative`
-/// (the base of `path.relative`), `tests` (`.length`, the searching methods and
-/// the comparing matchers of `expect`), `local` (parameters of the file's own
-/// functions), `message` (`console` and error constructors), `child` (the
-/// working directory of a child process) and `writes` (a path that is only
-/// written). Read when a file is traced; graphs built with different values are
-/// not interchangeable.
-///
-/// None of these is the switch of an assumption: each rule says what the
-/// process does not read through the value. `child` in particular is no
-/// statement about what the child reads: a program that code starts is outside
-/// the model for every caller, with or without a working directory (README,
-/// "Limitations"), and the rule only keeps a directory that is handed to it
-/// from counting as a path this process reads.
 pub(crate) fn rule_off(rule: &str) -> bool {
     static OFF: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var("ANCHORS_OFF")
@@ -459,25 +375,18 @@ pub struct AnchorUse {
 /// beyond).
 pub const MAX_USES: usize = 64;
 
-/// Parent steps (`..` segments, `dirname` calls) found at one place.
 #[derive(Copy, Clone, Debug)]
 struct Step {
-    /// Byte offset: of the bracket of the expression they are in, or of the
-    /// string or the `dirname` itself.
     at: u32,
     ups: u32,
-    /// The expression also has the file's location.
     anchored: bool,
 }
 
-/// What the scan finds besides names.
 #[derive(Default)]
 struct Found {
-    /// Line of the first use of the file's location.
     anchor: Option<u32>,
     steps: Vec<Step>,
     uses: Vec<AnchorUse>,
-    /// The literal paths from the file's location ([`Parts::located`]).
     located: Vec<turborepo_trace_core::names::Anchored>,
 }
 
@@ -507,8 +416,6 @@ pub struct Followed {
 pub struct LeadTemplate {
     /// Byte offset of the template.
     pub at: u32,
-    /// The decoded template, holes as [`HOLE`] (the first character is the
-    /// leading hole).
     text: String,
     line: u32,
     path_arg: bool,
@@ -548,9 +455,6 @@ impl Parts {
             |at: u32| followed.is_some_and(|f| f.covered.iter().any(|&(a, b)| a <= at && at < b));
         let location = followed.is_some_and(|f| f.location);
         let cwd = followed.is_some_and(|f| f.cwd);
-        // The parent steps of one expression apply to the location once: the deepest
-        // climb of any of them counts, not their sum. Steps elsewhere can be applied to
-        // any value.
         let (mut detached, mut anchored) = (0u32, 0u32);
         for s in self.steps.iter().filter(|s| !covered(s.at)) {
             if s.anchored && !location {
@@ -567,9 +471,6 @@ impl Parts {
         names.anchored = self.located.clone();
         if let Some(f) = followed {
             names.anchored.extend(f.entries.iter().cloned());
-            // A template whose leading hole is known is judged on its values: a URL is
-            // not a path, and a known directory makes the name longer. The names that
-            // only the template gave are replaced.
             for (at, values) in &f.leads {
                 let Some(t) = self.templates.iter().find(|t| t.at == *at) else {
                     continue;
@@ -599,8 +500,6 @@ impl Parts {
     }
 }
 
-/// Whether the template at byte offset `at` of `src` starts with a hole that
-/// holds one identifier: the identifier.
 fn lead_identifier(src: &[u8], at: u32) -> Option<&[u8]> {
     let rest = src.get(at as usize..)?.strip_prefix(b"`${")?;
     let end = rest
@@ -609,13 +508,7 @@ fn lead_identifier(src: &[u8], at: u32) -> Option<&[u8]> {
     (end > 0 && !rest[0].is_ascii_digit() && rest.get(end) == Some(&b'}')).then(|| &rest[..end])
 }
 
-/// Ends the group `g` inside `parent`.
 fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector: &mut Collector) {
-    // A literal path from the file's location that ends with a name: the extractor
-    // emits it as a reference where it is read, and everywhere else an anchored
-    // entry names exactly where it leads (its last segments are a name too,
-    // like any string). (One that ends with `..` or `.` is a directory no
-    // string names: a use of the location.)
     if g.builds_path
         && g.pure
         && g.down
@@ -633,12 +526,9 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
         });
         return;
     }
-    // Anywhere else, parent steps that lead out of where a string starts say that
-    // the path leaves.
     for &i in &g.climbing {
         collector.mark_climbs(i);
     }
-    // `const __filename = fileURLToPath(import.meta.url)` only defines the anchor.
     if g.defines_filename && g.pure && g.ups == 0 {
         out.uses.truncate(g.uses_from);
         return;
@@ -647,7 +537,6 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
     let mut ups = g.ups;
     if g.dirname {
         if g.idiom && g.file_anchor {
-            // `dirname(fileURLToPath(import.meta.url))`: the file's directory.
             if g.defines_dirname {
                 anchor = None;
                 out.uses.truncate(g.uses_from);
@@ -656,8 +545,6 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
             ups += 1;
         }
     }
-    // Inside a `dirname(...)` that may still be that idiom, the outer group
-    // decides.
     if let Some(p) = parent
         && p.dirname
         && p.idiom
@@ -675,7 +562,6 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
                 anchored: true,
             });
         }
-        // Without the location: steps that can be applied to any value.
         None if ups > 0 => out.steps.push(Step {
             at: g.start,
             ups,
@@ -685,7 +571,6 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
     }
 }
 
-/// A literal that is a whole argument of a path function.
 struct Literal {
     value: String,
     line: u32,
@@ -693,8 +578,6 @@ struct Literal {
     depth: u32,
 }
 
-/// Adds the names of the string `value` (at `line`, byte offset `at`) and
-/// counts its parent steps, in the innermost open group.
 fn add_string(
     value: &str,
     (line, at): (u32, u32),
@@ -704,7 +587,6 @@ fn add_string(
     found: &mut Found,
 ) {
     collector.at = Some(at);
-    // One word: the string itself, in its position. Several: each on its own.
     let whole = !value.chars().any(separates);
     for word in words(value) {
         let ups = ups_of(word);
@@ -714,7 +596,6 @@ fn add_string(
             Some(g) => {
                 g.ups += ups;
                 g.down = ends_named(word);
-                // Decided when the group is closed.
                 g.climbing.extend(climbing);
             }
             None => {
@@ -733,17 +614,12 @@ fn add_string(
     }
 }
 
-/// Whether the path `word` ends with a named segment (not `.` or `..`): then
-/// its last segments are a name of what it leads to.
 fn ends_named(word: &str) -> bool {
     word.rsplit('/')
         .find(|s| !s.is_empty())
         .is_some_and(|s| s != "." && s != "..")
 }
 
-/// Ends a run of consecutive literal arguments of one path function: together
-/// they are one path (`join(root, 'src', 'routes')` names `src/routes`, not the
-/// words `src` and `routes`).
 fn flush_run(
     run: &mut Vec<Literal>,
     groups: &mut [Group],
@@ -792,28 +668,17 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             located: Vec::new(),
         };
     }
-    // Identifiers declared as `const X = '<string>'` or with a template, and the
-    // templates that start with a hole holding one identifier.
     let mut consts: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut leads: Vec<(LeadTemplate, &[u8])> = Vec::new();
-    // Consecutive literal arguments of a path function, and the last literal whose
-    // next token decides whether it is a whole argument.
     let mut run: Vec<Literal> = Vec::new();
     let mut pending: Option<Literal> = None;
     let merge = !rule_off("merge");
     let mut lx = Lexer::new(src, dialect);
-    // Open templates: text so far, line, decodable, byte offset.
     let mut templates: Vec<(String, u32, bool, u32)> = Vec::new();
-    // Context by depth: 2 = arguments of a path function, 1 = an array, 0 =
-    // anything else.
     let mut ctx: Vec<u8> = vec![0; 16];
     let mut groups: Vec<Group> = Vec::new();
-    // The open `dirname(` groups that can still be the idiom (indices into
-    // `groups`): the only ones a token has to update, so deep nesting stays
-    // linear.
     let mut live: Vec<usize> = Vec::new();
     let mut bindings = PathBindings::default();
-    // The last five tokens, newest first.
     let mut hist = [Token::default(); 5];
     let mut prev = Token::default();
     let mut prev2 = Token::default();
@@ -825,7 +690,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             break;
         }
         let ident = |tok: &Token, name: &[u8]| tok.kind == TokKind::Ident && tok.text(src) == name;
-        // A literal argument is whole when a `,` or the closing `)` follows it.
         if let Some(p) = pending.take() {
             let closes = t.kind == TokKind::RParen && t.depth + 1 == p.depth;
             if closes || (t.kind == TokKind::Comma && t.depth == p.depth) {
@@ -845,18 +709,13 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                 );
             }
         }
-        // A run goes on over `,` and further literals (decided where the string is
-        // handled below); any other argument ends it.
         if run.first().is_some_and(|f| {
             !(t.depth == f.depth
                 && matches!(t.kind, TokKind::Comma | TokKind::Str | TokKind::Template))
         }) {
             flush_run(&mut run, &mut groups, &mut collector, &mut found);
         }
-        // `import.meta.<x>`: `t` is `<x>`.
         let after_meta = prev.kind == TokKind::Dot && ident(&prev2, b"meta");
-        // `dirname` that is not called: passed as a value (`xs.map(path.dirname)`), not
-        // imported or destructured.
         if ident(&prev, b"dirname")
             && !(prev2.kind == TokKind::Dot && ident(&hist[2], b"meta"))
             && t.kind != TokKind::LParen
@@ -869,7 +728,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                 anchored: false,
             });
         }
-        // Closers end their groups.
         if matches!(
             t.kind,
             TokKind::RParen
@@ -908,7 +766,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             let callee = if call { prev.text(src) } else { b"" };
             let dirname =
                 callee == b"dirname" && !(prev2.kind == TokKind::Dot && ident(&hist[2], b"meta"));
-            // `__dirname = dirname(` or `__dirname = path.dirname(`.
             let defines_dirname = dirname
                 && ((prev2.kind == TokKind::Assign && ident(&hist[2], b"__dirname"))
                     || (prev2.kind == TokKind::Dot
@@ -938,7 +795,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             t.kind,
             TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::TemplateTail
         ) {
-            // An ordinary token inside the innermost group.
             let anchor_part = match t.kind {
                 TokKind::Ident => {
                     let after_dot = matches!(prev.kind, TokKind::Dot | TokKind::OptChain);
@@ -1011,7 +867,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             TokKind::Ident => {
                 let text = t.text(src);
                 let after_dot = matches!(prev.kind, TokKind::Dot | TokKind::OptChain);
-                // `const __dirname = ...` declares the name.
                 let declared = matches!(prev.kw, Kw::Const | Kw::Let | Kw::Var);
                 match text {
                     b"__dirname" | b"__filename" if !after_dot && !declared => {
@@ -1024,7 +879,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                             Some(g) => {
                                 g.anchor = g.anchor.or(Some(line));
                                 g.file_token |= text == b"__filename";
-                                // The path starts again at the location.
                                 if !g.url {
                                     g.literals.clear();
                                 }
@@ -1043,8 +897,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                         match groups.last_mut() {
                             Some(g) => {
                                 g.anchor = g.anchor.or(Some(line));
-                                // `import.meta.dirname` is the directory; `url` and
-                                // `filename` (decided by the next tokens) are the file.
                                 g.file_token = true;
                                 if !g.url {
                                     g.literals.clear();
@@ -1082,7 +934,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             || (prev.kind == TokKind::LParen
                 && (matches!(prev2.kw, Kw::Require | Kw::Import)
                     || (prev2.kind == TokKind::Ident && module_fn(prev2.text(src)))
-                    // `require.resolve('spec')`, `import.meta.resolve('spec')`.
                     || (ident(&prev2, b"resolve")
                         && hist[2].kind == TokKind::Dot
                         && (hist[3].kw == Kw::Require || ident(&hist[3], b"meta")))));
@@ -1097,7 +948,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                 std::str::from_utf8(raw).ok().map(str::to_owned)
             }
         };
-        // A complete string: its text, line and byte offset.
         let mut string: Option<(String, u32, u32)> = None;
         match t.kind {
             TokKind::Str | TokKind::Template if t.flags & UNTERMINATED == 0 && !import => {
@@ -1138,7 +988,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
             }
             _ => {}
         }
-        // The literals of a group that may be a literal path from the file's location.
         if matches!(t.kind, TokKind::Str | TokKind::Template)
             && let Some(g) = groups.last_mut()
             && g.builds_path
@@ -1160,8 +1009,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
         }
         if let Some((value, ln, at)) = string {
             let whole = !value.chars().any(separates);
-            // A string that is compared or searched for is not a piece of a path there:
-            // `seg === '..'`, `rel.startsWith('..')`.
             let tested = (prev.kind == TokKind::Op
                 && matches!(prev.text(src), b"===" | b"!==" | b"==" | b"!="))
                 || (prev.kind == TokKind::LParen
@@ -1170,8 +1017,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                         prev2.text(src),
                         b"startsWith" | b"endsWith" | b"includes" | b"indexOf" | b"lastIndexOf"
                     ));
-            // A literal that is a whole argument of a path function joins the literals
-            // around it: decided by the next token.
             let argument = at_depth(&ctx, d) == 2
                 && merge
                 && whole
@@ -1179,7 +1024,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                 && matches!(t.kind, TokKind::Str | TokKind::Template)
                 && matches!(prev.kind, TokKind::Comma | TokKind::LParen);
             if tested {
-                // Neither a name nor a parent step; a literal group stays literal.
                 flush_run(&mut run, &mut groups, &mut collector, &mut found);
             } else if argument {
                 pending = Some(Literal {
@@ -1220,7 +1064,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
         prev2 = prev;
         prev = t;
     }
-    // An unterminated file: what is pending is taken as it is.
     if let Some(p) = pending.take() {
         run.push(p);
     }
@@ -1245,7 +1088,6 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
     }
 }
 
-/// The context of bracket depth `i` (see `ctx` in [`scan_parts`]).
 fn at_depth(ctx: &[u8], i: usize) -> u8 {
     ctx.get(i).copied().unwrap_or(0)
 }
@@ -1285,8 +1127,6 @@ mod tests {
 
     #[test]
     fn files_and_words() {
-        // An extension makes a single segment a name; a bare word is one only as an
-        // argument of a path function (directly or in an array argument).
         assert_eq!(
             names(
                 "const { join } = require('path'); const s = 'schema.sql'; const w = 'fixtures'; \
@@ -1300,7 +1140,6 @@ mod tests {
                 ("Dockerfile".to_owned(), NameKind::Word),
             ]
         );
-        // Numbers and versions are not files.
         assert!(shapes("x = '1.5'; y = '10.0.1'; z = '.json'; w = '.';").is_empty());
     }
 
@@ -1308,7 +1147,6 @@ mod tests {
     fn consecutive_literal_arguments_are_one_name() {
         let pre = "import { join, resolve } from 'path'; import fs from 'fs';";
         for (src, want) in [
-            // The literals of one call are one path.
             ("join(root, 'src', 'routes');", vec!["src/routes"]),
             (
                 "join(root, 'src', 'routes', name, 'index.ts');",
@@ -1318,17 +1156,13 @@ mod tests {
                 "resolve('fixtures', 'a', 'b.json');",
                 vec!["fixtures/a/b.json"],
             ),
-            // A literal that is only part of an argument is on its own.
             ("join(root, 'a', 'b' + x);", vec!["a", "b"]),
             ("join(root, x + 'a', 'b');", vec!["a", "b"]),
-            // A single literal is as before.
             ("join(dir, 'testdata', name);", vec!["testdata"]),
-            // A nested call ends the run.
             (
                 "join(root, 'a', join('b', 'c'), 'd');",
                 vec!["a", "b/c", "d"],
             ),
-            // Parent steps restart the shape.
             ("join(root, 'a', '..', 'b');", vec!["b"]),
             (
                 "fs.readFileSync(join(base, 'conf', 'app.yaml'));",
@@ -1349,8 +1183,6 @@ mod tests {
 
     #[test]
     fn path_functions_by_binding() {
-        // Names that other APIs share count only for a callee bound to a path or file
-        // module: imported, required, or a member of `path` / `fs`.
         for src in [
             "import { join } from 'node:path'; join(dir, 'testdata');",
             "import { join as j } from 'path'; j(dir, 'testdata');",
@@ -1361,7 +1193,6 @@ mod tests {
             "const fsx = await import('fs-extra'); fsx.exists('testdata');",
             "import fs from 'fs'; fs.promises.stat('testdata');",
             "function f(path) { return path.join(a, 'testdata'); }",
-            // Functions only file APIs have count whatever they are bound to.
             "helpers.readJsonSync('testdata'); existsSync('testdata');",
         ] {
             assert_eq!(shapes(src), ["testdata"], "{src}");
@@ -1375,7 +1206,6 @@ mod tests {
         ] {
             assert!(shapes(src).is_empty(), "{src}");
         }
-        // A binding counts for the calls after it, in any scope.
         assert_eq!(
             shapes("join('early'); const { join } = require('path'); join('late');"),
             ["late"]
@@ -1391,13 +1221,10 @@ mod tests {
             )
             .is_empty()
         );
-        // The same string where it is a value is a name.
         assert_eq!(
             shapes("const prefix = 'docs/'; if (p.startsWith(prefix)) read(p);"),
             ["docs"]
         );
-        // A tested string does not make a literal path below the location something
-        // else.
         assert_eq!(
             loc("const f = join(__dirname, 'fixtures'); if (x === '..') f();"),
             (false, 0)
@@ -1435,7 +1262,6 @@ mod tests {
             ),
             ["fixtures", "snapshots", "src", "schema.sql", "data", "y"]
         );
-        // A nested template is scanned on its own.
         assert_eq!(
             shapes("a = `${cond ? `x/y.json` : 'z/w.json'}/tail`;"),
             ["x/y.json", "z/w.json", "tail"]
@@ -1467,9 +1293,6 @@ mod tests {
 
     #[test]
     fn words_inside_strings() {
-        // A path inside a command line, a flag value, a message or a list; an escape
-        // that is not part of a name separates words; a query or fragment is
-        // cut off.
         assert_eq!(
             shapes(
                 "a = 'node scripts/build.js --out=dist/app'; b = 'cannot read conf/app.json!'; c \
@@ -1488,7 +1311,6 @@ mod tests {
                 "docs/guide.md"
             ]
         );
-        // A word of several is never in a path-function position.
         assert!(shapes("join('fixtures data')").is_empty());
     }
 
@@ -1499,7 +1321,6 @@ mod tests {
 
     #[test]
     fn literal_paths_below_the_location_are_not_anchor_uses() {
-        // The extractor emits these as references to exactly that path.
         for src in [
             "const env = path.resolve(__dirname, '../../.env.test');",
             "const f = join(__dirname, 'fixtures', 'a.json');",
@@ -1518,8 +1339,6 @@ mod tests {
         }
     }
 
-    /// The anchored entries of the file's location: `(relative directory,
-    /// pattern)`.
     fn located(src: &str) -> Vec<(String, String)> {
         scan(src.as_bytes(), Dialect::TS)
             .anchored
@@ -1548,7 +1367,6 @@ mod tests {
                 "../../shared",
             ),
             ("const d = path.join(__dirname, 'a/../b/./c/');", "b/c"),
-            // A URL is resolved against the file: `./x` and `x` are beside it.
             (
                 "const u = new URL('./data/x.json', import.meta.url);",
                 "data/x.json",
@@ -1561,24 +1379,20 @@ mod tests {
                 "const f = path.join(import.meta.dirname, '../x/y');",
                 "../x/y",
             ),
-            // From the file itself, the first parent step is its directory.
             ("const f = path.join(__filename, '..', 'x.json');", "x.json"),
             (
                 "const f = path.resolve(import.meta.filename, '../../x');",
                 "../x",
             ),
-            // A wildcard ends the path: what is below the directory before it.
             (
                 "const g = path.join(__dirname, 'fixtures', '*.json');",
                 "fixtures",
             ),
-            // The path starts again at the location.
             ("const f = path.resolve('a', __dirname, 'b');", "b"),
         ] {
             assert_eq!(located(src), at(rel), "{src}");
             assert_eq!(loc(src), (false, 0), "{src}");
         }
-        // Where it cannot be said, the location is used like any other value.
         for src in [
             "const f = path.resolve(__dirname, '/etc/x');",
             "const f = path.join(__filename, 'x');",
@@ -1587,12 +1401,10 @@ mod tests {
             assert!(located(src).is_empty(), "{src}");
             assert!(loc(src).0, "{src}");
         }
-        // Not a literal path: no entry from the scan (the follower's).
         assert!(located("const f = path.join(__dirname, name, 'x');").is_empty());
         assert!(located("const f = path.join(__dirname, '..');").is_empty());
     }
 
-    /// The names whose string climbs out of where it starts.
     fn climbing(src: &str) -> Vec<String> {
         scan(src.as_bytes(), Dialect::TS)
             .names
@@ -1616,20 +1428,16 @@ mod tests {
                 vec!["other/fixtures"],
             ),
             ("const d = path.join(base, 'a', '..', 'b');", vec![]),
-            // The parent path is JavaScript input, not a fixture the Rust test reads.
             (
                 include_str!(
                     "../../turborepo-trace-testkit/fixtures/js/names/climbing-template.js"
                 ),
                 vec!["snapshots"],
             ),
-            // One climbing string marks the name, wherever else it occurs.
             (
                 "const a = 'shared/a.json'; const b = '../shared/a.json';",
                 vec!["shared/a.json"],
             ),
-            // Inside a literal path from the file's location the anchored entry says
-            // where the steps lead: the string does not climb by itself.
             (
                 "const d = path.join(__dirname, '..', '..', 'shared');",
                 vec![],
@@ -1638,8 +1446,6 @@ mod tests {
                 "const d = path.resolve(__dirname, '../shared/a.json');",
                 vec![],
             ),
-            // With a part that is not literal it is a use of the location, and the
-            // string climbs.
             (
                 "const d = path.join(__dirname, name, '../shared/x');",
                 vec!["shared/x"],
@@ -1656,10 +1462,8 @@ mod tests {
             Dialect::TS,
         );
         assert_eq!(p.templates.len(), 1);
-        // Without values the template names as before.
         let n = p.finish(None);
         assert!(n.names.iter().any(|x| &*x.shape == "apps"));
-        // With a URL in the hole it names nothing; `${other}/apps/y` still does.
         let p = scan_parts(
             b"const API = 'https://api.example.com'; const u = `${API}/apps/${id}/x`; const v = `${other}/docs/y`;",
             Dialect::TS,
@@ -1672,13 +1476,11 @@ mod tests {
         let n = p.finish(Some(&f));
         let shapes: Vec<&str> = n.names.iter().map(|x| &*x.shape).collect();
         assert_eq!(shapes, ["docs/y"]);
-        // A constant declared with a template counts too (its value is the engine's).
         let p = scan_parts(
             b"const HOST = 'example.com'; const BASE = `https://${HOST}`; const u = `${BASE}/apps/${slug}`;",
             Dialect::TS,
         );
         assert_eq!(p.templates.len(), 1);
-        // With a directory in the hole the name is the whole path.
         let p = scan_parts(
             b"const BASE = 'fixtures/data'; const f = `${BASE}/a.json`;",
             Dialect::TS,
@@ -1695,7 +1497,6 @@ mod tests {
 
     #[test]
     fn a_literal_path_that_ends_with_a_parent_step_is_an_anchor_use() {
-        // Its value is a directory that none of its strings names.
         assert_eq!(
             loc("const d = path.join(__dirname, 'fixtures', '..');"),
             (true, 1)
@@ -1713,7 +1514,6 @@ mod tests {
     #[test]
     fn other_uses_of_the_location_are_anchors() {
         for (src, ups) in [
-            // Bare: passed on, stored, exported.
             ("helper(__dirname);", 0),
             ("module.exports = { rootDir: __dirname };", 0),
             ("const here = __dirname;", 0),
@@ -1722,13 +1522,11 @@ mod tests {
                 0,
             ),
             ("const u = import.meta.url;", 0),
-            // A part that is not a literal.
             ("join(__dirname, name);", 0),
             ("join(__dirname, 'fixtures', name);", 0),
             ("join(__dirname, '..', '..', envPath);", 2),
             ("fs.readFileSync(__dirname + '/../x.json');", 1),
             ("readFile(`${__dirname}/../../x/${name}`);", 2),
-            // Only up: an ancestor directory, which is never emitted as a reference.
             ("const ROOT = path.join(__dirname, '..', '..');", 2),
             ("const up = new URL('..', import.meta.url);", 1),
             ("const dir = path.resolve(__dirname);", 0),
@@ -1742,7 +1540,6 @@ mod tests {
 
     #[test]
     fn ups_count_parent_steps() {
-        // A literal path below the location moves nothing else; the rest adds up.
         assert_eq!(
             loc(
                 "const a = join(__dirname, '..', '..', 'x'); const b = '../../y/z'; \
@@ -1750,8 +1547,6 @@ mod tests {
             ),
             (true, 3)
         );
-        // Without the location: how far above another base (the working directory, a
-        // parameter) the file can reach.
         assert_eq!(
             loc("const b = resolve(process.cwd(), '..', '..'); xs.map(path.dirname);"),
             (false, 3)
@@ -1761,8 +1556,6 @@ mod tests {
             loc("const parts = [dir, '..', name].join('/');"),
             (false, 1)
         );
-        // The parent steps of expressions with the location do not add up: the deepest
-        // one counts, plus the steps without it.
         assert_eq!(
             loc(
                 "const a = resolve(__dirname, '..', name); const b = resolve(__dirname, '../..', \
@@ -1774,7 +1567,6 @@ mod tests {
             loc("const a = resolve(__dirname, '..', name); const b = join(a, '..');"),
             (true, 2)
         );
-        // A string that is compared or searched for moves nothing.
         assert_eq!(
             loc("if (seg === '..' || rel.startsWith('..') || p.includes('../')) throw e;"),
             (false, 0)
@@ -1783,7 +1575,6 @@ mod tests {
 
     #[test]
     fn data_files() {
-        // JSON is scanned as JavaScript.
         let n = scan(
             br#"{"routes": [{"module": "svc/handlers/get", "n": 1}], "main": "dist/index.js"}"#,
             Dialect::JS,
@@ -1794,7 +1585,6 @@ mod tests {
 
     #[test]
     fn jsx_attribute_strings_are_not_seen() {
-        // Documented gap: the lexer returns one token for a JSX element.
         let n = scan(
             b"const a = <img src=\"/images/a.png\" alt={'x/y.png'} />;",
             Dialect::TSX,
@@ -1812,7 +1602,6 @@ mod tests {
             )
             .is_empty()
         );
-        // Nor are the module specifiers of mocks.
         assert!(
             shapes("jest.mock('./dep/a'); vi.mock('../x/y', f); jest.requireActual('./z/w');")
                 .is_empty()
@@ -1822,7 +1611,6 @@ mod tests {
             assert!(shapes(&src).is_empty(), "{src}");
         }
         assert!(shapes("createRequire('./setup.cjs');").is_empty());
-        // Nor are module specifiers that are only resolved.
         assert!(
             shapes(
                 "require.resolve('@scope/pkg/src/x'); require.resolve(`@scope/pkg/src/${n}`); \
@@ -1830,7 +1618,6 @@ mod tests {
             )
             .is_empty()
         );
-        // The same string elsewhere is a name.
         assert_eq!(shapes("load('./dep/a');"), ["dep/a"]);
     }
 
@@ -1854,7 +1641,6 @@ mod tests {
         );
         let got: Vec<(&str, u32)> = n.names.iter().map(|n| (&*n.shape, n.line)).collect();
         assert_eq!(got, [("x/y", 3), ("p/q", 5)]);
-        // U+2028 is a line terminator, same as the parser's line count.
         let n = scan(
             "const a = 'x/y';\u{2028}const b = 'p/q';\n".as_bytes(),
             Dialect::TS,

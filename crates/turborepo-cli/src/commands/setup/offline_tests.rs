@@ -108,9 +108,6 @@ fn healthy_offline_repeat_uses_trusted_bytes_without_writes_locks_traffic_or_pro
         fs::write(f.owned.root().join("pnpm-lock.yaml"), "dependency sentinel").unwrap();
         let empty = LoopbackServer::new([], |_| {}).unwrap();
         let before = snapshot(f.owned.root().parent().unwrap());
-        // Plain --offline also installs locked dependencies, which this
-        // fixture's pnpm cannot run; dependency offline installs have their
-        // own tests.
         for flags in [
             OFFLINE,
             &["--tools-only", "--offline", "--frozen"],
@@ -150,8 +147,6 @@ fn offline_force_reverifies_trusted_cohorts_and_preserves_sources_dependencies_a
         let declaration = fs::read(f.owned.root().join("package.json")).unwrap();
         let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
         let empty = LoopbackServer::new([], |_| {}).unwrap();
-        // Repeated forced re-verification; plain --offline --force would also
-        // install locked dependencies, which this fixture's pnpm cannot run.
         for _ in 0..2 {
             let before = f.manifest().unwrap();
             assert_eq!(f.run(&empty, OFFLINE_FORCE).unwrap(), 0);
@@ -241,7 +236,6 @@ fn missing_and_damaged_trees_are_named_and_other_damage_rebuilds_from_the_store(
         match case {
             1 | 3 => missing(&f, &empty, &["node"]),
             2 => missing(&f, &empty, &["pnpm"]),
-            // The environment is rebuilt from intact trees.
             _ => installs_offline(&f, &empty),
         }
         f.no_execution();
@@ -272,7 +266,6 @@ fn unsafe_external_evidence_fails_closed_and_stale_evidence_is_rebound_from_the_
                 fs::write(&path, value.to_string()).unwrap();
             }
         }
-        // Readiness still succeeds: the rejection must be external provenance.
         assert!(
             ActivationPlan::captured(
                 &turborepo_setup::lock::Snapshot::capture(f.owned.root()).unwrap(),
@@ -287,7 +280,6 @@ fn unsafe_external_evidence_fails_closed_and_stale_evidence_is_rebound_from_the_
                     assert!(message.contains("unsafe setup user state"), "{message}");
                 }
             }
-            // Missing, corrupt, or stale records bind again to intact trees.
             _ => installs_offline(&f, &empty),
         }
         f.no_execution();
@@ -329,8 +321,6 @@ fn declaration_drift_missing_lock_and_unsupported_offline_controls_never_resolve
         attempt(&f, &empty, &["--check", "--tools-only", "--offline"]).unwrap(),
         0
     );
-    // Main's locked plan is also read-only offline; it must retain the same
-    // zero-write/traffic/probe guarantees verified by attempt().
     assert_eq!(
         attempt(&f, &empty, &["--plan", "--tools-only", "--offline"]).unwrap(),
         0
@@ -375,7 +365,6 @@ fn offline_repeat_rechecks_original_sources_discovery_and_trust_before_success()
             })
         }).unwrap();
         if case == 2 {
-            // A record removed during the repeat binds again to intact trees.
             assert_eq!(result.unwrap(), 0);
             assert!(record(&f).is_file());
             f.no_execution();
@@ -383,10 +372,8 @@ fn offline_repeat_rechecks_original_sources_discovery_and_trust_before_success()
         }
         let message = result.unwrap_err().to_string();
         if case == 3 {
-            // An unsafe record also fails provisioning's trust check.
             assert!(message.contains("unsafe setup user state"), "{message}");
         } else {
-            // Changed sources fail the repeat's own recheck.
             assert_eq!(called.get(), 2, "case {case}: {message}");
         }
         assert_eq!(

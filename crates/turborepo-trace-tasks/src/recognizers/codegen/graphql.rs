@@ -150,7 +150,6 @@ impl Recognizer for GraphqlCodegen {
     }
 }
 
-/// The codegen config in the cwd, `package.json#codegen`, or graphql-config.
 fn find_config(
     fs: &Fsx,
     cmd: &Command,
@@ -178,7 +177,6 @@ fn find_config(
     (None, None)
 }
 
-/// graphql-config: `schema`/`documents` per project plus `extensions.codegen`.
 fn graphql_config(
     fs: &Fsx,
     cmd: &Command,
@@ -232,7 +230,6 @@ fn graphql_config(
     }
 }
 
-/// A codegen config object (`schema`, `documents`, `generates`, `require`).
 fn codegen_config(
     fs: &Fsx,
     cmd: &Command,
@@ -325,7 +322,6 @@ fn codegen_config(
                 if let Some(b) = get(&pc, "baseTypesPath").as_ref().and_then(as_str)
                     && !b.starts_with('~')
                 {
-                    // Relative to the key directory; an input of the generated files.
                     out.input(fsx::join(&fsx::join(base, &path), &b));
                 }
             }
@@ -344,7 +340,6 @@ fn codegen_config(
     }
 }
 
-/// `schema`: string, list, or object keyed by location.
 fn schema(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
     for loc in locations(v, cfg_dir, "schema", out) {
         if loc.starts_with('!') || crate::glob::is_glob(&loc) || config::is_url(&loc) {
@@ -370,10 +365,8 @@ fn schema(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSp
     }
 }
 
-/// `documents`: globs with negations.
 fn documents(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
     let locs = locations(v, cfg_dir, "documents", out);
-    // Positive globs first so negations apply to them.
     let (neg, pos): (Vec<_>, Vec<_>) = locs.into_iter().partition(|l| l.starts_with('!'));
     for l in pos.iter().chain(neg.iter()) {
         add_location(
@@ -389,8 +382,6 @@ fn documents(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut Tas
     }
 }
 
-/// The location strings of a `schema`/`documents` value (strings, lists, object
-/// keys).
 fn locations(v: &ConfigVal, cfg_dir: &Path, what: &str, out: &mut TaskSpec) -> Vec<String> {
     let mut res = Vec::new();
     let items: Vec<ConfigVal> = match v {
@@ -440,8 +431,6 @@ fn plugin_names(v: &ConfigVal) -> Vec<String> {
     res
 }
 
-/// A plugin name: a local file is an entry, a short name the
-/// `@graphql-codegen/<name>` package, anything else a package.
 fn plugin_tool(fs: &Fsx, cmd: &Command, name: &str, out: &mut TaskSpec) {
     if name.starts_with('.') || name.starts_with('/') {
         let p = crate::recognizers::util::resolve_js_file(fs, &cmd.cwd, name);

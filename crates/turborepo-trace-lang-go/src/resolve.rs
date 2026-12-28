@@ -1,33 +1,3 @@
-//! The Go resolver: imports to package files, the file's own package scope,
-//! embeds, cgo includes, manifests and runtime file references.
-//!
-//! | Reference | Targets |
-//! |---|---|
-//! | `import "p"` | one [`Target::Glob`] `<pkg dir>/*.go` whose matches are the package's non-test Go files that build for the target; an extra [`RefKind::Package`] glob for its cgo/assembly/object files; the providing module's `go.mod` and the context's `go.sum`/`go.work`/`vendor/modules.txt` as manifests. Standard library: [`Target::Builtin`]. Third-party with `--externals stop|list`: [`Target::External`] `module@version`. A package of a required module that is not in the module cache: [`Target::External`] `module@version` for every module that may provide it, the manifests, and an `unresolved_specifier` record (its files can't be traced); the graph store turns that into an edge to the module's opaque package ([`Resolver::external_identity`]) |
-//! | the file itself ([`Resolver::file_edges`]) | its package mates as a [`RefKind::Package`] glob (for a `_test.go` file, also every `_test.go` file of the directory), the package's other files, and the manifests |
-//! | `//go:embed p` | a [`Target::Glob`] with the embedded files ([`crate::embed`]) |
-//! | cgo `#include "x.h"` | the header next to the file; `<x.h>` is a builtin |
-//! | runtime file APIs | the shared asset rules ([`ASSET_RULES`]) |
-//!
-//! With [`BuildContext::all_targets`] (`--all-targets`,
-//! [`turborepo_trace_core::TraceOptions::all_targets`]), files that only build
-//! for other targets are extra edges flagged
-//! [`turborepo_trace_core::RefFlags::CONDITIONAL`]; their spec names the
-//! constraint. `go.mod`, `go.sum`, `go.work` and `vendor/modules.txt` are
-//! [`turborepo_trace_core::Phase::Build`] manifests.
-//!
-//! Observations (graph mode): every lookup goes through the dir cache, so
-//! missing `go.mod`, vendor and module cache paths are probes automatically.
-//! Package directories are recorded as `(dir, "*")` memberships, embed patterns
-//! as `(dir, pattern)` plus `(matched dir, "**")`, and the contents of files
-//! excluded by a build constraint as reads. Memoized steps replay
-//! their observations ([`turborepo_trace_core::Memo`]).
-//!
-//! The module cache and `GOROOT` are environment roots
-//! ([`Resolver::environment_roots`]), and files below the module cache or a
-//! `vendor/` directory have a module identity ([`Resolver::package_identity`],
-//! [`crate::identity`]).
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -46,12 +16,8 @@ use turborepo_trace_core::{
     },
 };
 
-/// Members one package hub lists before further files share the hub and a
-/// covered uncertainty instead of another copy of the member list.
 const MAX_PACKAGE_MEMBERS: usize = 4_096;
 
-/// Keep direct relationships for small packages. Above this size the first
-/// buildable file carries the list, bounding edges per package by O(n).
 const DIRECT_PACKAGE_MEMBERS: usize = 64;
 
 use crate::{
@@ -79,7 +45,6 @@ pub struct GoResolver {
     packages: Memo<PathBuf, Arc<PackageFiles>>,
     imports: Memo<(PathBuf, String), Arc<PkgLoc>>,
     goroot_std: Memo<String, bool>,
-    /// `go.sum` hashes of the trace base's module or workspace, for identities.
     sums: std::sync::OnceLock<(turborepo_trace_lockfile::gosum::GoSum, Vec<PathBuf>)>,
 }
 
@@ -133,7 +98,6 @@ impl GoResolver {
         p.starts_with(&self.modcache)
     }
 
-    /// The nearest directory at or above `dir` with a `go.mod`.
     fn module_root(&self, fs: &DirCache, dir: &Path) -> Option<PathBuf> {
         self.module_roots.get(fs, &dir.to_path_buf(), || {
             if fs.is_file(&dir.join("go.mod")) {
@@ -148,7 +112,6 @@ impl GoResolver {
         })
     }
 
-    /// The nearest `go.work` at or above `dir`.
     fn go_work(&self, fs: &DirCache, dir: &Path) -> Option<PathBuf> {
         if !self.workspace {
             return None;
@@ -175,7 +138,6 @@ impl GoResolver {
         })
     }
 
-    /// The context of the trace base: its `go.work`, else its module.
     fn primary(&self, fs: &DirCache) -> Option<Arc<Ctx>> {
         self.primary.get(fs, &(), || {
             if let Some(w) = self.go_work(fs, &self.base) {
@@ -186,7 +148,6 @@ impl GoResolver {
         })
     }
 
-    /// The resolution context of a file in `dir`.
     fn ctx_for(&self, fs: &DirCache, dir: &Path) -> Option<Arc<Ctx>> {
         if self.in_modcache(dir) {
             if let Some(p) = self.primary(fs) {
@@ -211,7 +172,6 @@ impl GoResolver {
         Some(self.ctx(fs, &root.join("go.mod")))
     }
 
-    /// The `go.mod` of the module containing a file in `dir`.
     fn own_go_mod(&self, fs: &DirCache, dir: &Path) -> Option<PathBuf> {
         if self.in_modcache(dir) {
             let m = modules::modcache_module(&self.modcache, dir)?
@@ -322,14 +282,6 @@ impl GoResolver {
         res
     }
 
-    /// An import whose providing module is known from the build list but is not
-    /// in the module cache: one [`Target::External`] `module@version` per
-    /// candidate module, the manifests of a resolved import, and an
-    /// [`UncertaintyKind::UnresolvedSpecifier`] record (the package's files
-    /// are not traced). The graph store links such a target to the module's
-    /// opaque package through [`Resolver::external_identity`] and drops the
-    /// record: what the import means is decided by `go.mod` and `go.sum`,
-    /// which are inputs of the file.
     fn not_downloaded(
         &self,
         r: &RawRef<'_>,
@@ -369,9 +321,6 @@ impl GoResolver {
         res
     }
 
-    /// The targets for package `dir`: its Go files (plus tests with `tests`),
-    /// other files and conditional files. `exclude` is left out (the
-    /// referencing file itself).
     fn package_resolution(
         &self,
         r: &RawRef<'_>,
@@ -390,7 +339,6 @@ impl GoResolver {
         let mut res = if !go.is_empty() {
             Resolution::target(glob(cx, format!("{}/*.go", dir.display()), &go))
         } else if exclude.is_some() {
-            // A file alone in its package: no mates.
             Resolution::default()
         } else {
             let why = if pf.any_go {
@@ -517,8 +465,6 @@ impl GoResolver {
             }
             (RefKind::Import, Specifier::Literal(s)) => self.resolve_include(r, s, cx),
             (RefKind::Embed, Specifier::Literal(s)) => self.resolve_embed(r, s, cx),
-            // A path value anchored at the source directory that reached no tracked API (the
-            // shared anchored-asset policy).
             (RefKind::Asset, Specifier::Literal(_) | Specifier::Pattern(_))
                 if r.base == Base::FileDir =>
             {
@@ -545,8 +491,6 @@ fn glob(cx: &ResolveCx<'_>, pattern: String, files: &[&PathBuf]) -> Target {
     }
 }
 
-/// The file that holds the package member list: the first file that builds,
-/// so every other file can point at it.
 fn package_hub(pf: &PackageFiles, is_test: bool) -> Option<&PathBuf> {
     if is_test {
         pf.tests
@@ -567,7 +511,6 @@ impl Resolver for GoResolver {
     fn resolve(&self, r: &RawRef<'_>, _from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         let res = self.resolve_spec(r, &r.spec, cx);
         if r.kind == RefKind::SharedLib {
-            // `plugin.Open`: keep the extractor's cwd-relative record for a missing plugin.
             return explain_missing(r, res);
         }
         res
@@ -625,7 +568,6 @@ impl Resolver for GoResolver {
                 ));
             }
         }
-        // Manifests: the module's go.mod and the context's go.sum/go.work/modules.txt.
         let mut manifests: Vec<PathBuf> = Vec::new();
         manifests.extend(self.own_go_mod(cx.fs, dir));
         if let Some(c) = self.ctx_for(cx.fs, dir) {
@@ -671,7 +613,6 @@ impl Resolver for GoResolver {
         let id = crate::identity::module_identity_in(fs, path, Some(&self.modcache), Some(sums))?;
         let mut pins = pins.clone();
         if !id.root.starts_with(&self.modcache) {
-            // vendor/<module>: vendor/modules.txt pins the version.
             let mut d = id.root.as_path();
             while let Some(p) = d.parent() {
                 if p.file_name().is_some_and(|n| n == "vendor") {
@@ -692,8 +633,6 @@ impl Resolver for GoResolver {
     }
 
     fn external_identity(&self, name: &str, fs: &DirCache) -> Option<PackageIdentity> {
-        // `module@version` of a module that is not in the module cache: the identity
-        // its files would have there.
         let (module, version) = name.rsplit_once('@')?;
         if module.is_empty() || !version.starts_with('v') {
             return None;
@@ -717,8 +656,6 @@ impl Resolver for GoResolver {
     }
 }
 
-/// A `go.mod`/`go.sum`/`go.work`/`vendor/modules.txt` manifest edge (build
-/// phase).
 fn manifest_edge(m: &Path, cx: &ResolveCx<'_>) -> ExtraEdge {
     let spec = m
         .file_name()

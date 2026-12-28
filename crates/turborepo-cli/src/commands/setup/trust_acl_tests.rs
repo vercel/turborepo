@@ -78,7 +78,6 @@ fn inherited_acl_on_new_state_component_fails_before_trust_publication() {
     let private = f.owned.home().join("repos");
     assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o700);
     assert!(f.manifest().is_none());
-    // The verified trees are published; nothing trusts them for this root.
     assert_eq!(
         fs::read_dir(f.owned.home().join("trees")).unwrap().count(),
         2

@@ -1,24 +1,3 @@
-//! Differential test for the views that decide a task's input files.
-//!
-//! `SCM::get_input_file_hashes` resolves a task's request into one `InputSpec`
-//! and asks a `SourceView` for the files it selects. Three of the five backends
-//! below read Git: the repository index, per-package Git commands, and the
-//! production choice between them. The other two use the filesystem walk, when
-//! there is no Git at all and when a Git path fails.
-//!
-//! The walk knows what ignore rules hide, not what Git tracks. A `SourceView`
-//! therefore needs a third answer beside a package's default files and a
-//! tracked file's known hash, namely whether a path is tracked. Everything the
-//! two views can both answer must produce identical maps. The one answer only
-//! the Git view has is recorded in
-//! `tracked_file_that_git_ignores_is_the_one_recorded_difference`.
-//!
-//! The repositories here carry tracked, untracked, ignored and symlinked files,
-//! a tracked file that `.gitignore` also matches, a dirty tracked file, tasks
-//! with and without `inputs`, and package counts either side of the threshold
-//! that switches the Git path from per-package commands to one repository
-//! index.
-
 #![cfg(unix)]
 
 use turbopath::{
@@ -30,25 +9,16 @@ use crate::{FileHashMode, GitHashes, RepoGitIndex, SCM, test_utils};
 
 const PACKAGE: &str = "packages/a";
 
-/// Below this many packages `SCM::build_repo_index` returns `None` and every
-/// package runs its own Git commands.
 const REPO_INDEX_THRESHOLD: usize = 16;
 
-/// The fixture's tracked file that `.gitignore` also matches. Its presence in a
-/// default file set is the one fact a filesystem walk cannot recover.
 const GIT_ONLY: &str = "tracked-ignored.txt";
 
 #[derive(Clone, Copy, Debug)]
 enum Backend {
-    /// One repository index, built eagerly so the package count plays no part.
     Index,
-    /// No index, so each package runs `git ls-tree` and `git status`.
     PerPackageGit,
-    /// The repository index production asks for at this package count.
     Production,
-    /// No Git at all.
     Manual,
-    /// Git, forced to fail so every Git path moves to the walk mid-run.
     Fallback,
 }
 
@@ -61,7 +31,6 @@ const BACKENDS: [Backend; 5] = [
 ];
 
 impl Backend {
-    /// Whether the walk answers, and so whether [`GIT_ONLY`] can be selected.
     fn reads_the_walk(self) -> bool {
         matches!(self, Backend::Manual | Backend::Fallback)
     }
@@ -69,19 +38,11 @@ impl Backend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
-    /// No `inputs`, so the package's default files.
     Default,
-    /// `inputs` without `$TURBO_DEFAULT$`.
     InputsOnly,
-    /// `inputs` with `$TURBO_DEFAULT$`.
     InputsAndDefaults,
-    /// `$TURBO_DEFAULT$` with a directory exclusion, which covers its contents.
     InputsAndDefaultsExcludedDirectory,
-    /// `$TURBO_DEFAULT$` with a literal sibling inclusion that its exclusion
-    /// matches.
     InputsAndDefaultsExcludedSiblingLiteral,
-    /// The exact selection an authored input overriding a derived exclusion
-    /// uses, through `get_explicit_input_file_hashes`.
     Exact,
     NamedTrackedIgnored,
     NamedIgnored,
@@ -125,9 +86,6 @@ impl Selection {
         )
     }
 
-    /// The package's default files are selected, so the file set covers paths
-    /// the task never names. Those are the selections whose result depends on
-    /// whether a path is tracked.
     fn selects_default_files(self) -> bool {
         matches!(
             self,
@@ -138,8 +96,6 @@ impl Selection {
         )
     }
 
-    /// The package-relative files each backend must hash, written out rather
-    /// than derived from a backend, so a wrong selection fails here.
     fn expected(self) -> &'static [&'static str] {
         match self {
             Selection::Default | Selection::InputsAndDefaults => &[
@@ -181,14 +137,9 @@ impl Selection {
 struct Entry {
     path: &'static str,
     body: &'static str,
-    /// Committed, and force-added when `ignored` also hides it.
     tracked: bool,
-    /// `body` is a link target rather than file contents.
     link: bool,
-    /// Replacement contents written after the commit so a tracked entry starts
-    /// dirty in the working tree.
     dirty_body: Option<&'static str>,
-    /// Listed in `.gitignore`.
     ignored: bool,
 }
 
@@ -348,11 +299,6 @@ impl Fixture {
             let _ = git.git_attrs();
             git.set_bin(self.root.join_component("missing-git"));
             if !selection.selects_default_files() {
-                // Explicit-only selections hash matched files in-process
-                // without spawning `git.bin`. Moving `git.root` outside the
-                // package forces `get_package_file_hashes_for_spec` to fail on
-                // `self.root.anchor(&full_pkg_path)` and fall back to manual
-                // hashing mid-run.
                 git.set_root(self.root.join_component("not-a-parent"));
             }
         }
@@ -395,9 +341,6 @@ impl Fixture {
             .join_unix_path(RelativeUnixPathBuf::new(format!("{PACKAGE}/{key}").as_str()).unwrap())
     }
 
-    /// Replaces one selected file with different contents, so a selection that
-    /// covers it has to report a new value. A symlink becomes a regular file,
-    /// which leaves the file it pointed at alone.
     fn mutate(&self, key: &str) {
         let path = self.at(key);
         if path
@@ -443,8 +386,6 @@ fn sorted(paths: impl IntoIterator<Item = &'static str>) -> Vec<String> {
     paths
 }
 
-/// The file-hash component of a task's key, computed the way
-/// `turborepo-task-hash` computes it. Sorted by path, hashed as one message.
 fn task_key(hashes: &GitHashes) -> String {
     let mut files: Vec<_> = hashes
         .iter()
@@ -495,24 +436,6 @@ fn every_backend_selects_the_same_files() {
     }
 }
 
-/// The one question the walk cannot answer, with the fixture that shows it and
-/// what the Git and walk views each answer.
-///
-/// `tracked-ignored.txt` is committed with `git add -f`, so Git tracks it while
-/// `.gitignore` matches it. A default file set has to contain it, because its
-/// contents reach the task's cache key. The Git views answer from Git and
-/// select it, while `DirectoryWalkView` answers from the walk, which sees only
-/// what the ignore rules leave visible, so the two disagree on exactly this
-/// path and only under default files.
-///
-/// `SourceView::is_tracked` answers this question for a view that has Git
-/// information. The Git index and per-package Git views answer it from the
-/// index, so default selection includes the file. `DirectoryWalkView` has no
-/// index, and the fallback builds it after a Git path has already failed for
-/// the package, so its answer is the one a repository with no Git gives:
-/// selection stays on the walk and leaves this file out. Naming the file in
-/// `inputs` selects it on every path already, so the mismatch is confined to
-/// default files.
 #[test]
 fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {
     let fixture = Fixture::new(3);
@@ -553,10 +476,6 @@ fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {
 
 #[test]
 fn mutating_a_selected_input_changes_the_task_key() {
-    // The larger repository runs the default selection only. The package count
-    // changes which Git path answers, not which files a task selects, and
-    // `package_count_picks_the_repo_index_without_changing_the_selection`
-    // holds that for every selection.
     for (packages, selections) in [(3usize, &SELECTIONS[..]), (17, &SELECTIONS[..1])] {
         let fixture = Fixture::new(packages);
         for &selection in selections {

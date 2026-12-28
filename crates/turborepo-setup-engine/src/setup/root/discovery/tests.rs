@@ -8,10 +8,6 @@ use super::*;
 
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
 
-// Pure parser/discovery fixtures work on every platform. They do not provision
-// artifacts or imply host support. The locked CLI owns supported-host success
-// gates (macOS/GNU Linux x64/arm64) and unsupported Unix/musl fail-closed
-// tests.
 struct Fixture {
     _temp: tempfile::TempDir,
     root: AbsoluteSystemPathBuf,
@@ -26,8 +22,6 @@ impl Fixture {
             .unwrap()
             .to_realpath()
             .unwrap();
-        // Root inference recognizes directory OR file Git boundaries without
-        // executing Git. Isolate all ancestor searches from the host checkout.
         root.join_component(".git").create_dir_all().unwrap();
         root.join_component("turbo.json")
             .create_with_contents(ENABLED)
@@ -89,7 +83,6 @@ fn explicit_config_is_invocation_relative_not_cwd_relative() {
         .join_component("turbo.jsonc")
         .create_with_contents(ENABLED)
         .unwrap();
-    // Without an explicit choice, two config files conflict as before.
     assert!(matches!(
         f.capture_at(Some("apps/web"), None, &f.root),
         Err(Error::Config(_))
@@ -147,7 +140,6 @@ fn same_root_flag_and_eligibility_drift_is_not_a_root_only_check() {
             .unwrap();
         assert!(!d.revalidate().unwrap(), "{flag}");
         assert_eq!(infer(&f.nested, true, None).unwrap().path, f.root);
-        // Expected state is immutable: don't adopt flags from the second read.
         assert_eq!(
             d.flags(),
             FutureFlags {
@@ -224,8 +216,6 @@ fn new_nested_js_root_markers_preserve_root_diagnostics() {
                 .create_with_contents(body)
                 .unwrap();
             if marker.starts_with("turbo.json") && explicit_config.is_none() {
-                // Exact --cwd becomes authoritative once it has its own root
-                // config. Identity changes, rather than becoming ambiguous.
                 assert!(!d.revalidate().unwrap(), "{marker}");
             } else {
                 assert!(
@@ -317,8 +307,6 @@ fn explicit_exact_root_does_not_begin_searching_ancestors_on_recheck() {
 
 #[test]
 fn modeled_download_checks_fail_before_storage_and_preserve_prior_selection() {
-    // Context precursor only: these closures model the two future call sites;
-    // this is NOT qualification of the blocked executor or Store transaction.
     for prior in [false, true] {
         let f = Fixture::new();
         let d = f.discovery();
@@ -331,9 +319,6 @@ fn modeled_download_checks_fail_before_storage_and_preserve_prior_selection() {
             inventory.create_with_contents("prior selection").unwrap();
         }
         let download = || {
-            // Simulate an owned fixture's mid-download mutation. Adding both a
-            // Git boundary and config makes normal inference select a deeper
-            // root instead of simply producing an ambiguous-root diagnostic.
             f.nested.join_component(".git").create_dir_all().unwrap();
             f.nested
                 .join_component("turbo.json")
@@ -371,8 +356,6 @@ fn git_init_and_worktree_file_boundaries_change_nested_discovery() {
     let d = f.discovery();
     turborepo_setup::git::fake_repository(f.nested.as_std_path()).unwrap();
     assert!(!d.revalidate().unwrap());
-    // Root inference is deliberately file-presence-based, not a Git probe. A
-    // worktree's .git file is as authoritative as a clone's .git directory.
     fs::remove_dir_all(f.nested.join_component(".git")).unwrap();
     let again = f.discovery();
     f.nested
@@ -430,7 +413,6 @@ fn effective_worktree_comes_from_the_injected_git() {
     assert!(asked > 0);
     assert!(d.revalidate().unwrap());
     assert!(f.git.queries() > asked);
-    // A different effective worktree is drift, not a new expectation.
     f.git
         .set_toplevel(f.root.as_std_path(), f.nested.as_std_path());
     assert!(!d.revalidate().unwrap());

@@ -1,6 +1,3 @@
-//! Graceful shutdown: forced-shutdown waits, signal subscribers, and the
-//! handle watch mode uses to stop a run.
-
 use std::{
     future::Future,
     io::IsTerminal,
@@ -420,7 +417,6 @@ impl Run {
     }
 }
 
-/// Runs a run's shutdown steps in order: proxy, task processes, then cache.
 async fn run_shutdown_plan<Proxy, Processes, Cache>(
     proxy: Proxy,
     processes: Processes,

@@ -10,7 +10,6 @@ use url::{Host, Url};
 
 use super::{Handle, RunObserver};
 
-/// OpenTelemetry-based observer implementation.
 struct OtelObserver {
     handle: turborepo_otel::Handle,
 }
@@ -25,13 +24,10 @@ impl LogSink for OtelObserver {
 
 impl RunObserver for OtelObserver {
     fn shutdown(&self) {
-        // `shutdown` consumes the handle. Clone the cheap, Arc-backed handle first.
         self.handle.clone().shutdown();
     }
 }
 
-/// Initialize an OpenTelemetry observability handle from configuration options.
-/// Returns `None` if observability is disabled or misconfigured.
 pub(crate) fn try_init_otel(
     options: &ExperimentalOtelOptions,
     token: Option<&turborepo_secret::Credential>,
@@ -82,8 +78,6 @@ fn config_from_options(
     }
     let endpoint = endpoint.to_string();
 
-    // ExperimentalOtelProtocol is a re-export of turborepo_otel::Protocol,
-    // so no conversion is needed.
     let protocol = options.protocol.unwrap_or_default();
 
     let headers = options.headers.clone().unwrap_or_default();
@@ -376,7 +370,6 @@ mod tests {
             "https://[fe80::1]:4318",
             "https://[ff02::1]:4318",
             "https://[2001:db8::1]:4318",
-            // IPv4-mapped IPv6 bypass vectors
             "https://[::ffff:169.254.169.254]/latest/meta-data/",
             "https://[::ffff:127.0.0.1]:4318",
             "https://[::ffff:10.0.0.1]:4318",
@@ -645,18 +638,12 @@ mod tests {
                 name: "case-insensitive: skips when lowercase authorization exists",
                 existing_header: Some(("authorization", "Bearer existing")),
                 token: Some("new-token"),
-                // Case-insensitive check finds "authorization", so no new header is added.
-                // We check for "Authorization" (capitalized) which won't exist since
-                // the original was lowercase and we didn't add a new one.
                 expect_auth: None,
             },
             Case {
                 name: "case-insensitive: skips when AUTHORIZATION exists",
                 existing_header: Some(("AUTHORIZATION", "Bearer existing")),
                 token: Some("new-token"),
-                // Case-insensitive check finds "AUTHORIZATION", so no new header is added.
-                // We check for "Authorization" (mixed case) which won't exist since
-                // the original was uppercase and we didn't add a new one.
                 expect_auth: None,
             },
         ];

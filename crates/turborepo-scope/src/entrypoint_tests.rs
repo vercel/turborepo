@@ -460,8 +460,6 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
             "{pattern}"
         );
     }
-    // A plain package selector does not expand package dependencies. Task
-    // execution's `--only` switch is applied downstream of this scope API.
     for package in ["web", "go-app", "cargo-app", "py-app"] {
         let (selected, mode) = resolve(
             ScopeOpts {
@@ -577,8 +575,6 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
             .all(|call| call.allow_unknown_objects)
     );
     calls.lock().unwrap().clear();
-    // Production maps a missing Git ref to all packages changed before this
-    // boundary. Supply that detector result and check the filter still applies.
     let all_changed = all.iter().map(PackageName::as_str).collect::<Vec<_>>();
     let (selected, mode) = resolve(opts.clone(), &all_changed, false).unwrap();
     assert_eq!(mode, FilterMode::ExplicitSelection);

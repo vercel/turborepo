@@ -177,7 +177,6 @@ fn bun_installs_frozen_from_either_lock_and_never_migrates_it() {
     assert_eq!(bun.lockfile(&f.root()).unwrap(), "bun.lockb");
     let args = bun.args(&Version::new(1, 2, 23));
     assert_eq!(args, ["install", "--frozen-lockfile"]);
-    // A text lock written beside the committed binary one is removed.
     let migrate = f.npm("echo text > bun.lock");
     let error = bun.run(&migrate, args, &f.root(), &BTreeMap::new(), Command::status);
     assert!(matches!(error, Err(Error::LockChanged { .. })), "{error:?}");

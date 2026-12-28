@@ -63,7 +63,6 @@ impl Prefetch<'_> {
             operation: "run",
             source,
         })?;
-        // Capture root files before running anything that could change them.
         let mut protected = BTreeMap::new();
         for name in ["go.work", "go.work.sum", "go.mod", "go.sum"] {
             snapshot(&mut protected, root.join(name)).map_err(|source| {
@@ -79,7 +78,6 @@ impl Prefetch<'_> {
             &["list", "-mod=readonly", "-m", "-f", "{{.GoMod}}"],
         )?;
         let result = modules.and_then(|output| {
-            // Main modules (workspace members) own the other checksum files.
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let module = PathBuf::from(line.trim());
                 if module.is_absolute() {
@@ -138,7 +136,6 @@ impl Prefetch<'_> {
         result.map(drop)
     }
 
-    // The outer result is I/O; the inner one is the classified command status.
     fn go(
         &self,
         root: &Path,
@@ -152,7 +149,6 @@ impl Prefetch<'_> {
             .args(args)
             .envs(self.env)
             .stdin(Stdio::null());
-        // Setup's own go never switches toolchains, whatever `env` holds.
         process.env("GOTOOLCHAIN", "local");
         if self.offline {
             process.envs(OFFLINE_ENV.iter().copied());

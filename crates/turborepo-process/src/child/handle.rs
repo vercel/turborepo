@@ -34,8 +34,6 @@ enum ChildHandleImpl {
 
 struct PtyHandle {
     killer: Box<dyn ChildKiller + Send + Sync>,
-    // Shared across wait futures so a cancelled wait can observe the exit
-    // status that the blocking wait thread reported.
     exit_rx: watch::Receiver<PtyExit>,
 }
 

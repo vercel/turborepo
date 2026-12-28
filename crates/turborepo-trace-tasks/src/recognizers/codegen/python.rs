@@ -70,7 +70,6 @@ impl Recognizer for DatamodelCodegen {
             .filter_map(|o| opt(&args, &[o]).map(|v| (o.to_string(), cmd.path(v))))
             .collect();
         if input.is_none() && url.is_none() {
-            // pyproject.toml [tool.datamodel-codegen]
             match find_up(cx.fs, &cmd.cwd, "pyproject.toml", Some(cx.repo_root)) {
                 Some(pp) => {
                     let dir = config::dir_of(&pp);
@@ -211,8 +210,6 @@ impl Recognizer for Strawberry {
     }
 }
 
-/// `pkg.mod[:symbol]` → `<dir>/pkg/mod.py` or `<dir>/pkg/mod/__init__.py` (a
-/// Python entry).
 fn module_entry(fs: &Fsx, dir: &Path, m: &str, out: &mut TaskSpec) {
     let module = m.split(':').next().unwrap_or(m);
     let rel = module.replace('.', "/");

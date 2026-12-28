@@ -1,6 +1,3 @@
-//! The runtime session: the network client, remote-cache preflight, and cache
-//! handles a command opens when it needs to reach outside the process.
-
 use std::{sync::Arc, time::Duration};
 
 use tracing::Instrument;
@@ -48,8 +45,6 @@ impl CacheStatusProbe for APIClient {
     }
 }
 
-/// `read_only_tx` fires if the server reports the token as read-only, which
-/// can happen after the run has started; dropping it signals nothing.
 pub(crate) fn start_remote_cache_preflight(
     client: impl CacheStatusProbe,
     token: Credential,
@@ -86,10 +81,6 @@ pub(crate) async fn resolve_remote_cache_status(
         return RemoteCacheStatus::Enabled;
     };
 
-    // Wait at most 250ms for the preflight check. This runs concurrently
-    // with graph building so in practice it's almost always done by now.
-    // If it's not, fall back to "enabled" — the connection warmup still
-    // benefits later cache operations.
     let result = tokio::time::timeout(Duration::from_millis(250), handle).await;
     match result {
         Ok(Ok(Ok(response))) => match response.status {
@@ -117,8 +108,6 @@ pub(crate) async fn resolve_remote_cache_status(
     }
 }
 
-/// A run whose configuration skips remote writes (`remote:r`, the deprecated
-/// read-only setting, or `--no-cache`) only reads from the remote cache.
 pub(crate) fn apply_configured_read_only(
     status: RemoteCacheStatus,
     remote_write: bool,
@@ -163,9 +152,6 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
         }
         turborepo_api_client::Error::ReqwestError(e) => {
             if let Some(status) = e.status() {
-                // A bare 401 is reported as an authentication failure here, but
-                // it is not a rejection: the cache turns a rejection into a
-                // permanent disable, which a missing header must not cause.
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     return RemoteCacheStatus::Unavailable(AuthenticationFailed);
                 }
@@ -222,9 +208,6 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// Whether a command must reject observability configuration that the future
-/// flag does not enable. This is shared by every command, including commands
-/// that stop before opening a session.
 pub(crate) fn validate_observability_config(opts: &Opts) -> Result<(), Error> {
     if let Some(obs_opts) = &opts.experimental_observability
         && obs_opts.otel.is_some()
@@ -240,18 +223,12 @@ pub(crate) fn validate_observability_config(opts: &Opts) -> Result<(), Error> {
     Ok(())
 }
 
-/// The API client policy shared by the full session and the cache-only handle:
-/// full sessions also create a client for linked analytics, while cache-only
-/// callers only need one when the remote cache is in use.
 fn needs_api_client(opts: &Opts, api_auth: &Option<APIAuth>, linked_analytics: bool) -> bool {
     let linked = api_auth.as_ref().is_some_and(APIAuth::is_linked);
     let remote = opts.cache_opts.cache.remote.should_use() && api_auth.is_some();
     remote || (linked_analytics && linked)
 }
 
-/// Starts the native-certificate client warmup before repository discovery so
-/// a later client selection does not fall back to bundled roots while system
-/// roots are still loading.
 pub(crate) fn warm_http_client(
     opts: &Opts,
     api_auth: &Option<APIAuth>,
@@ -368,8 +345,6 @@ fn open_cache_with_client(
         let _span = tracing::info_span!("async_cache_new").entered();
         AsyncCache::new(&opts.cache_opts, &workspace.repo_root, remote, run_events)?
     };
-    // Apply a read-only status whenever the preflight resolves, without
-    // delaying the run on it. Uploads that start afterwards are skipped.
     if preflight_handle.is_some() {
         let async_cache = async_cache.clone();
         tokio::spawn(async move {

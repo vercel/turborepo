@@ -24,8 +24,6 @@ pub(super) fn package_scope_inventory(
     if workspace.crates.is_empty() {
         return Ok(None);
     }
-    // Mirrors full discovery: a workspace with crates must be named so the
-    // aggregate scope has an identity.
     let aggregate = workspace.name.ok_or(Error::MissingWorkspaceName)?;
     let members = workspace
         .crates
@@ -217,8 +215,6 @@ pub(super) fn static_workspace_metadata(document: &toml_edit::DocumentMut) -> se
         .and_then(toml_edit::Item::as_table)
         .and_then(|metadata| metadata.get("name"));
     if let Some(name) = name {
-        // `workspace_name` owns the public validation/error behavior. Preserve
-        // that it was present even when it was not a string.
         metadata.insert(
             "name".to_string(),
             name.as_str()
@@ -356,8 +352,6 @@ pub(super) fn static_metadata_package(
         return Ok(None);
     };
     Ok(Some(MetadataPackage {
-        // IDs only need to be unique and agree with `workspace_members` for
-        // `workspace_from_metadata`; manifest paths are stable without Cargo.
         id: manifest_path.to_string(),
         name: name.clone(),
         source: None,
@@ -368,8 +362,6 @@ pub(super) fn static_metadata_package(
             repo_root,
             workspace_dependencies,
         ),
-        // Targets — and the deliverables they imply — are full-discovery
-        // facts; the scope inventory never reads them.
         targets: Vec::new(),
     }))
 }
@@ -455,9 +447,6 @@ pub(super) fn discover_crates_from_manifests(
     while cursor < pending.len() {
         let manifest_path = pending[cursor].clone();
         cursor += 1;
-        // Workspace globs and path dependencies can spell the same Windows
-        // path with different separators. Compare native paths so those
-        // representations resolve to one workspace member.
         if !seen.insert(manifest_path.as_std_path().to_path_buf()) {
             continue;
         }
@@ -481,9 +470,6 @@ pub(super) fn discover_crates_from_manifests(
     let metadata = Metadata {
         packages,
         workspace_members,
-        // The target directory is a full-discovery fact; the field is
-        // required by `workspace_from_metadata` but never read by the
-        // inventory.
         target_directory: repo_root.join_component(TARGET_DIR).to_string(),
         metadata: static_workspace_metadata(&root_document),
         resolve: None,

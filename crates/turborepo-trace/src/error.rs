@@ -1,5 +1,3 @@
-//! The error of the commands.
-
 /// What can go wrong in `turbo trace`.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {

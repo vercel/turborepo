@@ -1,114 +1,3 @@
-//! Per-test working directories: [`Graph::cwd_patch`].
-//!
-//! A reference relative to the process working directory
-//! (`require(process.cwd() + '/src/routes')`,
-//! `readFileSync(path.resolve('fixtures/a.json'))`) is stored on its file
-//! with [`turborepo_trace_core::Base::Cwd`], resolved against the repository
-//! root, and carries a `cwd_dependent` uncertainty: what it names depends on
-//! who runs the file. Under jest and vitest that is known: a test runs in one
-//! of a few directories ([`crate::shard::TestRec::cwds`]). The reference
-//! usually sits in a shared helper outside the test's package, so the
-//! resolution belongs to the pair (test, reference), not to the helper's file.
-//! No shard can hold it: which tests reach the helper depends on every shard
-//! between them. It is derived here, from the composed graph.
-//!
-//! For every test `T` with known working directories, every file `F` that `T`
-//! runs (its closure over the edges uncertainty follows,
-//! [`turborepo_trace_graph::EdgeFilter::for_uncertainty`]: a file that `T` or a
-//! task only reads as data does not run in `T`'s working directory) and
-//! every `cwd_dependent` reference `R` of `F` with a literal specifier, for
-//! each working directory `C` of `T`:
-//!
-//! | `R` | Added to `T` |
-//! |---|---|
-//! | a module load (`require`, `import()`, worker, child process) of a JS file | an edge to every existing candidate of `C/<spec>` (the path itself, with each module extension, and `index` files below it), a config input for existing candidates that are not nodes, a probe for every missing candidate and for `C/<spec>/package.json` |
-//! | a file read or asset path | an edge to `C/<spec>` when it is a node, a config input when it exists without being one, a probe when it is missing; for a directory, edges and inputs for the files below it plus a `**` membership |
-//! | a directory listing | a `*` membership of `C/<spec>` (and a probe when the directory is missing) |
-//!
-//! "Exists" is decided against the snapshot's walked-file list and the graph's
-//! nodes, with no file system access: the patch is a function of the manifest.
-//! Edges added to `T` can bring new files into its closure (the routes module a
-//! helper loads has its own imports), so the pairs are computed to a fixed
-//! point.
-//!
-//! The `cwd_dependent` record stays on `F`, marked *entry-resolved*
-//! ([`turborepo_trace_graph::GraphView::is_entry_resolved`]): it no longer
-//! counts for tests with known working directories, and counts as before for
-//! every other entry (a build task, a file given as an entry, a test of another
-//! framework). A record is only marked when every reference that raised it
-//! could be resolved for every test and directory that needed it. A module load
-//! whose specifier is a pattern below a directory of the working directory
-//! (`require(path.join(process.cwd(), 'src', name))`: `./src/*`) is resolved
-//! too: an edge to every walked file below `C/src` that the pattern matches (as
-//! written, with a module extension, or as an `index` file), a config input for
-//! a match that is not a node, and a `**` membership of `C/src`, so that files
-//! added there count. The directory may hold at most [`MAX_DIR_FILES`] files,
-//! and the pattern has to name a directory below `C`: a pattern over the
-//! working directory itself is not resolved.
-//!
-//! Not resolved (the record stays open for everyone): any other specifier that
-//! is not literal (a read through a pattern is bounded by names instead), a
-//! value read from a mutable binding (a guess), a path outside the repository,
-//! a module path that is a directory with a `package.json` (its `main` is not
-//! known here), a directory with more than [`MAX_DIR_FILES`] files, and module
-//! loads in files of other languages.
-//!
-//! Soundness rests on [`crate::shard::TestRec::cwds`] naming every directory
-//! the runner is started in (see `fw::test_cwds`); the repository root is
-//! covered by the edges and probes the tracer recorded on `F` itself.
-//!
-//! # A file that only a task runs
-//!
-//! The working directory of a reference is the one of the process that runs the
-//! file, and that process is the entry's only when the entry reaches the file
-//! without a build task on the way. A script behind `task:math#build` runs when
-//! the task runs, in the directory the task's commands run in
-//! ([`Graph::task_dirs`]: the package of a package script), whoever imports
-//! what the build writes and from wherever. A file that no test reaches without
-//! a task is therefore resolved once, on the file itself, from the directories
-//! of the nearest tasks above it: the edges, probes, inputs and memberships go
-//! on it, and its record is marked entry-resolved as before, saying so in
-//! `--explain` ([`RESOLVED_TASK_NOTE`]). `TURBO_TRACE_DEBUG_CWD_TASK_RUNNER=0`
-//! resolves such a file with the test that reaches it instead (for A/B
-//! measurements).
-//!
-//! What it reads cannot be bounded when the file is behind a task whose
-//! directory is not known (a command line that changes directory, a task of
-//! another source) or behind a shell script, which can change directory before
-//! it starts the program that reads:
-//!
-//! - outside `--strict`, such a reference is resolved per test, as before: the
-//!   entry is assumed to run the file itself;
-//! - under `--strict` ([`Graph::set_cwd_strict`]) its record stays open, so
-//!   that every entry the file reaches is selected.
-//!
-//! # The repository root, and a path that climbs above it
-//!
-//! The root is a working directory of every test whose runner does not change
-//! into a directory of its own ([`ROOT_RUNNERS`]: jest, vitest, pytest and
-//! Playwright can be started there with a path filter; `go test` and `cargo
-//! test` run a test in its package's directory). The tracer's edges on `F`
-//! cover it for a path that stays inside the repository. One that climbs above
-//! the root from there (`../repo/data/x.json`) is no path of the repository for
-//! the tracer: it has one reading, the repository seen from another
-//! place ([`turborepo_trace_core::fs::seen_from_elsewhere`]: `data/x.json`, in
-//! a checkout whose directory is called `repo`), and that reading is added
-//! here, per test, like the resolutions from the other directories.
-//!
-//! Except when the reference is *explained* ([`explained`]): from another
-//! working directory of the test, or from the directory of the package that
-//! holds the reference (a script is written for the directory of its package),
-//! the same path stays inside the repository and goes through an existing
-//! directory where the reading from the root takes the names of the directories
-//! above the checkout (`../../packages/ui/dist/a.svg`, written for a runner
-//! started in `apps/web`: `packages/ui` exists; from the root it would name
-//! `dist/a.svg` in a checkout kept below `…/packages/ui/`). The reading from
-//! the root is then not taken. This is an assumption: a repository is not
-//! checked out below directories whose names repeat a path inside itself.
-//! [`Graph::set_cwd_root_always`] turns it off (`--strict`,
-//! `TURBO_TRACE_DEBUG_CWD_EXPLAINED=0`), and [`Graph::cwd_assumed`] says where
-//! it decided.
-
 use std::collections::{HashMap, HashSet};
 
 use turborepo_trace_core::{LangTraits, Phase, RefFlags, RefKind, UncertaintyKind};
@@ -120,95 +9,56 @@ use crate::{
     shard::{ArchivedBaseRec, ArchivedSpecTok, kind},
 };
 
-/// A directory read through a working-directory-relative path is only resolved
-/// per test when it holds at most this many files.
 pub(crate) const MAX_DIR_FILES: usize = 512;
 
-/// Extensions a JS module path is tried with (the resolver's JS and TS lists).
 pub(super) const MODULE_EXTS: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node",
 ];
 
-/// Appended to the detail of a record resolved per test.
 pub(crate) const RESOLVED_NOTE: &str = "resolved per test from the test runner's working directory";
 
-/// Appended to the detail of a record resolved from the directory of the task
-/// that runs the file.
 pub(crate) const RESOLVED_TASK_NOTE: &str = "resolved from the directory of the task that runs it";
 
-/// One `cwd_dependent` reference.
 pub(super) struct SiteRef {
     pub(super) kind: RefKind,
     pub(super) attr: u16,
-    /// Literal specifiers (alternatives); `None`: not resolvable.
     pub(super) specs: Option<Vec<String>>,
     pub(super) line: u32,
-    /// Span of the uncertainty record the reference raised.
     pub(super) unc_span: [u32; 2],
-    /// The file is JS/TS (module paths are resolved with the JS candidates).
     pub(super) js: bool,
 }
 
-/// A module load declared for a file (a hint): `specs` are loaded relative to
-/// the working directory wherever the file runs.
 pub(super) struct ExtraSite {
-    /// The file's node.
     pub node: u32,
-    /// Specifiers relative to the working directory (`./src/routes`).
     pub specs: Vec<String>,
-    /// Line shown in edge labels (0: none).
     pub line: u32,
-    /// Identifies the declaration in the failed set (not a real span).
     pub key: [u32; 2],
 }
 
-/// A part of a specifier pattern: literal text, or anything (also across `/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PatTok {
     Lit(String),
     Wild,
 }
 
-/// Most parts of a pattern that is resolved per test.
 const MAX_PATTERN_PARTS: usize = 8;
 
-/// Who runs the process that holds a site's `cwd_dependent` references (see
-/// the module documentation).
 enum Runner {
-    /// The entries themselves: each test that reaches the file runs it in one
-    /// of its working directories.
     Entry,
-    /// Build tasks: every way from a test to the file crosses executing tasks
-    /// that run in `dirs`, so the file runs there, whoever consumes what it
-    /// writes.
     Task(Vec<String>),
-    /// Both executing tasks (`dirs`) and direct test entries (or compiling
-    /// tasks whose output tests run) reach the file: resolve in `dirs` on the
-    /// site and per-test for the entries that run it.
     Mixed(Vec<String>),
-    /// A task or a script whose directory is not known (a command line that
-    /// changes directory, a shell script): what the references name cannot be
-    /// bounded from here.
     Unknown,
 }
 
-/// A file with `cwd_dependent` references.
 struct Site {
     node: u32,
-    /// The directory of the package that holds the file, from the root (empty:
-    /// the root package).
     pkg: String,
     refs: Vec<SiteRef>,
-    /// Parallel to `refs`: the pattern of a module load that has one instead of
-    /// literal specifiers.
     patterns: Vec<Option<Vec<PatTok>>>,
-    /// Nodes that reach the file.
     reach: NodeSet,
-    /// Who runs the file.
     runner: Runner,
 }
 
-/// What one reference resolves to in one working directory.
 #[derive(Default)]
 pub(super) struct Resolution {
     pub(super) edges: Vec<u32>,
@@ -231,7 +81,6 @@ fn literals(toks: &[ArchivedSpecTok]) -> Option<Vec<String>> {
     }
 }
 
-/// The parts of a pattern specifier that starts with literal text.
 fn pattern(toks: &[ArchivedSpecTok]) -> Option<Vec<PatTok>> {
     let [ArchivedSpecTok::Pattern(n), parts @ ..] = toks else {
         return None;
@@ -250,14 +99,8 @@ fn pattern(toks: &[ArchivedSpecTok]) -> Option<Vec<PatTok>> {
     matches!(out.first(), Some(PatTok::Lit(_))).then_some(out)
 }
 
-/// Whether `s` is `parts` with each wildcard standing for any text.
-///
-/// The offsets of `s` the parts so far can end at are carried forward as a set,
-/// so each part walks the path once instead of every split of a wildcard being
-/// searched over the parts before it.
 fn wild_match(parts: &[PatTok], s: &str) -> bool {
     let n = s.len();
-    // `reached[i]`: the parts so far match `s[..i]`.
     let mut reached = vec![false; n + 1];
     let mut next = vec![false; n + 1];
     reached[0] = true;
@@ -266,15 +109,11 @@ fn wild_match(parts: &[PatTok], s: &str) -> bool {
             PatTok::Lit(l) => {
                 next.fill(false);
                 for i in 0..=n {
-                    // `i` is a boundary of `s`: an offset is only ever reached by
-                    // matching a literal there, which ends on one.
                     if reached[i] && s[i..].starts_with(l.as_str()) {
                         next[i + l.len()] = true;
                     }
                 }
             }
-            // A wildcard stands for any text: every boundary at or after one the
-            // parts before it reach.
             PatTok::Wild => {
                 next.fill(false);
                 let mut seen = false;
@@ -292,7 +131,6 @@ fn wild_match(parts: &[PatTok], s: &str) -> bool {
     reached[n]
 }
 
-/// A pattern as text: `./src/*`.
 fn show_pattern(parts: &[PatTok]) -> String {
     parts
         .iter()
@@ -314,16 +152,10 @@ pub(super) fn is_module_kind(k: RefKind) -> bool {
     )
 }
 
-/// Whether the record's detail says the value was a guess (a mutable binding's
-/// initial value, an unknown object's `.join` taken as `path.join`).
 fn is_guess(detail: &str) -> bool {
     detail.contains("initial value is used") || detail.contains("assumed to be `path.")
 }
 
-/// The label of an edge of the working-directory layer: the directory the
-/// reference is resolved in (the test's, or the directory of the task that runs
-/// the file), what the site names, and the site (the file and line whose
-/// reference is resolved there).
 fn cwd_edge_label(cwd: &str, specs: &str, site: &str, line: u32) -> String {
     format!(
         "cwd {}: {specs} ({site}:{line})",
@@ -342,16 +174,6 @@ pub fn cwd_edge_site(label: &str) -> Option<&str> {
     (!path.is_empty() && line.bytes().all(|b| b.is_ascii_digit())).then_some(path)
 }
 
-/// `spec`, a path that a file writes relative to the working directory, as a
-/// path from the repository root when the file runs in `cwd` (a directory of
-/// the repository, from the root): [`join_repo`]. A path that climbs above the
-/// root from there and comes back down names what follows the directories above
-/// the root, the repository seen from another
-/// place ([`turborepo_trace_core::fs::seen_from_elsewhere`]:
-/// `../repo/data/x.json` in the root is `data/x.json` when the checkout's
-/// directory is called `repo`): here the working directory is known, so the
-/// number of levels is. `None` for an absolute path (the resolver has read it)
-/// and for a path that stays above the root.
 fn join_cwd(cwd: &str, spec: &str) -> Option<String> {
     if let Some(p) = join_repo(cwd, spec) {
         return Some(p);
@@ -367,15 +189,8 @@ fn join_cwd(cwd: &str, spec: &str) -> Option<String> {
     }
 }
 
-/// The frameworks whose runner can be started in the repository root for a test
-/// of any package (with a path filter, `--projects`, a root config):
-/// `process.cwd()` in such a test may be the root. Not `go test` and `cargo
-/// test`, which run every test in the directory of its package.
 pub(crate) const ROOT_RUNNERS: &[&str] = &["jest", "vitest", "pytest"];
 
-/// A relative path as the levels it climbs and the names that follow them
-/// (`../../packages/ui/dist/a.svg`: 2 and `packages`, `ui`, `dist`, `a.svg`).
-/// `None` for an absolute path.
 fn climb(spec: &str) -> Option<(usize, Vec<&str>)> {
     if spec.starts_with('/') {
         return None;
@@ -395,19 +210,10 @@ fn climb(spec: &str) -> Option<(usize, Vec<&str>)> {
     Some((up, parts))
 }
 
-/// Whether `spec`, read from the repository root, climbs above it and comes
-/// back down: it has a reading there ([`join_cwd`] with the root), and no path
-/// of the repository.
 fn climbs_back(spec: &str) -> bool {
     climb(spec).is_some_and(|(up, parts)| up > 0 && parts.len() > up && !parts.contains(&".git"))
 }
 
-/// Whether the working directory `cwd` (not the root) explains `spec`, a path
-/// that climbs back from the root ([`climbs_back`]): from `cwd` the path stays
-/// inside the repository, and the names that the reading from the root takes
-/// for the directories above the checkout are an existing directory (or file)
-/// there. `exists`: whether a path from the root is a walked file or has walked
-/// files below it. Returns that path.
 fn explained(cwd: &str, spec: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
     let (up, parts) = climb(spec)?;
     let dirs: Vec<&str> = cwd.split('/').filter(|s| !s.is_empty()).collect();
@@ -420,9 +226,6 @@ fn explained(cwd: &str, spec: &str, exists: impl Fn(&str) -> bool) -> Option<Str
     exists(&at).then_some(at)
 }
 
-/// `TURBO_TRACE_DEBUG_CWD_EXPLAINED=0`: the reading from the repository root is
-/// taken whatever another working directory explains (for A/B measurements;
-/// `--strict` does the same).
 pub(super) fn root_always_by_switch() -> bool {
     turborepo_trace_core::debug::var_os("CWD_EXPLAINED").is_some_and(|v| v == "0")
 }
@@ -469,7 +272,6 @@ impl CwdDropped {
     }
 }
 
-/// One reading from the root that was not taken, as a sentence for `--explain`.
 fn assumed_sentence(site: &str, line: u32, spec: &str, dir: &str, at: &str) -> String {
     let seen = turborepo_trace_core::fs::seen_from_elsewhere(Some(0), spec);
     let (rel, when) = seen
@@ -484,8 +286,6 @@ fn assumed_sentence(site: &str, line: u32, spec: &str, dir: &str, at: &str) -> S
     )
 }
 
-/// First non-flag token after `prog` in a command's text (`deno bundle ...` →
-/// `Some("bundle")`, `go build ...` → `Some("build")`).
 fn command_subcommand<'a>(text: &'a str, prog: &str) -> Option<&'a str> {
     let mut words = text.split_whitespace();
     for w in &mut words {
@@ -497,19 +297,11 @@ fn command_subcommand<'a>(text: &'a str, prog: &str) -> Option<&'a str> {
     None
 }
 
-/// `TURBO_TRACE_DEBUG_CWD_TASK_RUNNER=0`: a file that a task runs reads
-/// relative to the test that reaches it, as before (for A/B measurements; see
-/// the module documentation).
 fn task_runner_by_switch() -> bool {
     turborepo_trace_core::debug::var_os("CWD_TASK_RUNNER").is_none_or(|v| v != "0")
 }
 
 impl Graph {
-    /// Who runs the process of the file at `node` (see the module
-    /// documentation): walking up from the file over the edges uncertainty
-    /// follows, tests run the file in their own process (directly, or via
-    /// outputs compiled or bundled by a build task), while script-executing
-    /// tasks run it in the task's directory.
     fn runner_of(
         &self,
         node: u32,
@@ -517,8 +309,6 @@ impl Graph {
         rev: &q::Adjacency,
         runs: q::EdgeFilter,
     ) -> Runner {
-        // Track direct (bit 1) and via-hub/part (bit 2) visits separately so a
-        // direct entry path is never masked by an earlier membership-hub path.
         let mut seen = vec![0u8; self.nodes.len()];
         seen[node as usize] = 1;
         let mut stack = vec![(node, false)];
@@ -545,8 +335,6 @@ impl Graph {
                                 }
                             }
                         }
-                        // A task whose directory is not known, or a script that can
-                        // change directory before it starts what reads.
                         None => unknown = true,
                     }
                     if !has_compiler {
@@ -580,9 +368,6 @@ impl Graph {
         Runner::Task(dirs)
     }
 
-    /// Classifies a task's commands into whether any executes a script in the
-    /// task's process (`has_executor`) and whether any compiles or bundles
-    /// source files that consumers execute later (`has_compiler`).
     fn task_command_kinds(&self, n: NodeId) -> (bool, bool) {
         let Some(t) = self.task(n) else {
             return (false, false);
@@ -628,8 +413,6 @@ impl Graph {
         (has_executor, has_compiler)
     }
 
-    /// The snapshot's walked-file list as stored (see
-    /// [`crate::manifest::files_in`]).
     pub(super) fn walked_files(&self) -> Option<Vec<u8>> {
         let out = self.graph_dir.as_deref()?;
         crate::manifest::read_files_raw(&out.join("store"), self.manifest.files.as_deref()?)
@@ -656,7 +439,6 @@ impl Graph {
             if node.shard == NONE {
                 continue;
             }
-            // Test records are sorted by file.
             let tests = &self.shards[node.shard as usize].get().tests;
             let lo = tests.partition_point(|t| t.file.to_native() < node.file);
             for t in tests[lo..]
@@ -672,7 +454,6 @@ impl Graph {
                 }
             }
         }
-        // Entries whose runner is not a graph framework (Playwright specs).
         for (n, c) in &self.entry_cwds {
             let v = out.entry(*n).or_default();
             if !v.contains(&c.as_str()) {
@@ -683,9 +464,6 @@ impl Graph {
         out
     }
 
-    /// Of [`Graph::tests_with_cwds`], the tests whose runner may also be
-    /// started in the repository root ([`ROOT_RUNNERS`], and the entries of
-    /// [`Graph::set_entry_cwds`]).
     fn tests_run_from_root(&self) -> HashSet<u32> {
         let mut out = HashSet::new();
         for (ni, node) in self.nodes.iter().enumerate() {
@@ -761,9 +539,6 @@ impl Graph {
         self.entry_cwds = entries.into_iter().map(|(n, c)| (n.0, c)).collect();
     }
 
-    /// The first-party files with `cwd_dependent` references (without reach
-    /// sets), and the records that cannot be resolved: `(node, span)`.
-    // Invariant: the table lists every kind (unit-tested).
     #[allow(clippy::expect_used)]
     fn cwd_sites(&self) -> (Vec<Site>, HashSet<(u32, [u32; 2])>) {
         let cwd_kind = crate::convert::UNCERTAINTY_KINDS
@@ -803,7 +578,6 @@ impl Graph {
                 let unc_span = [u.span[0].to_native(), u.span[1].to_native()];
                 let guess = is_guess(u.detail.as_str());
                 let specs = literals(&r.spec).filter(|_| !guess);
-                // A module load of a JS file through a pattern below the working directory.
                 let pat = if specs.is_none() && !guess && js && is_module_kind(k) {
                     pattern(&r.spec)
                 } else {
@@ -845,8 +619,6 @@ impl Graph {
         (sites, failed)
     }
 
-    /// `r` resolved in working directory `cwd`; `None` when it cannot be (see
-    /// the module documentation).
     pub(super) fn resolve_in_cwd(
         &self,
         walked: &[&str],
@@ -854,7 +626,6 @@ impl Graph {
         r: &SiteRef,
     ) -> Option<Resolution> {
         let is_file = |p: &str| walked.binary_search(&p).is_ok();
-        // The walked files below directory `p`.
         let below = |p: &str| -> &[&str] {
             if p.is_empty() {
                 return walked;
@@ -865,7 +636,6 @@ impl Graph {
             &walked[lo..lo + n]
         };
         let mut out = Resolution::default();
-        // An existing path: an edge when it is a node, else a config input.
         let hit = |out: &mut Resolution, p: &str| match self.lookup(p) {
             Some(n) => out.edges.push(n),
             None => out.inputs.push(p.to_owned()),
@@ -881,7 +651,6 @@ impl Graph {
                 let direct = cands.iter().any(|c| is_file(c));
                 let manifest = join_simple(&p, "package.json");
                 if !direct && is_file(&manifest) {
-                    // A package directory: its `main` decides, and is not known here.
                     return None;
                 }
                 let dir = !below(&p).is_empty();
@@ -890,8 +659,6 @@ impl Graph {
                     if is_file(c) {
                         hit(&mut out, c);
                     } else if !(dir && *c == p) {
-                        // A probe on an existing directory would match every file added
-                        // below it.
                         out.probes.push(c.clone());
                     }
                 }
@@ -908,7 +675,6 @@ impl Graph {
                     }
                     let files = below(&p);
                     if files.is_empty() {
-                        // Missing: a file created there, or below it, changes the read.
                         if p.is_empty() {
                             return None;
                         }
@@ -941,10 +707,6 @@ impl Graph {
         Some(out)
     }
 
-    /// A module pattern resolved in working directory `cwd` (see the module
-    /// documentation); `None` when it cannot be: it names no directory
-    /// below `cwd`, or the directory holds more than [`MAX_DIR_FILES`]
-    /// files.
     fn resolve_pattern_in_cwd(
         &self,
         walked: &[&str],
@@ -954,12 +716,9 @@ impl Graph {
         let (PatTok::Lit(first), rest) = parts.split_first()? else {
             return None;
         };
-        // The directory the pattern starts in: the literal start up to its last `/`.
         let cut = first.rfind('/')?;
         let dir = join_cwd(cwd, &first[..cut])?;
         if dir.is_empty() || dir == cwd.trim_matches('/') {
-            // A pattern over the whole working directory (or the repository) bounds
-            // nothing.
             return None;
         }
         let prefix = format!("{dir}/");
@@ -969,8 +728,6 @@ impl Graph {
         if files.len() > MAX_DIR_FILES {
             return None;
         }
-        // The pattern relative to the directory, as written and as a module path that
-        // is completed by an extension or an `index` file.
         let mut toks: Vec<PatTok> = Vec::with_capacity(rest.len() + 1);
         if cut + 1 < first.len() {
             toks.push(PatTok::Lit(first[cut + 1..].to_owned()));
@@ -998,7 +755,6 @@ impl Graph {
                 }
             }
         }
-        // Files added below the directory can match.
         out.members.push((dir, "**".to_owned()));
         Some(out)
     }
@@ -1010,10 +766,6 @@ impl Graph {
         self.cwd_patch_with(&[]).0
     }
 
-    /// [`Graph::cwd_patch`] with declared working-directory-relative module
-    /// loads (hints) in addition to the extracted references. Also returns
-    /// the keys of the references that could not be resolved for some test:
-    /// `(node, key)`.
     pub(super) fn cwd_patch_with(&self, extra: &[ExtraSite]) -> (Patch, HashSet<(u32, [u32; 2])>) {
         let mut patch = Patch::new();
         let tests = self.tests_with_cwds();
@@ -1051,7 +803,6 @@ impl Graph {
             return (patch, failed);
         }
         let Some(walked_buf) = self.walked_files() else {
-            // Nothing can be resolved: every declared load fails.
             failed.extend(extra.iter().map(|x| (x.node, x.key)));
             return (patch, failed);
         };
@@ -1071,9 +822,6 @@ impl Graph {
             while let Some(x) = stack.pop() {
                 let (srcs, attrs) = rev.neighbors(NodeId(x));
                 for (&p, &a) in srcs.iter().zip(attrs) {
-                    // Only what runs the file runs it in its own working directory: a task
-                    // that reads the file as an input, or a file that reads its text, does
-                    // not (the edges uncertainty does not follow either).
                     if runs.accepts(a) && reach.insert(NodeId(p)) {
                         stack.push(p);
                     }
@@ -1086,19 +834,10 @@ impl Graph {
         }
         turborepo_trace_core::timing::mark("derive: reach");
         let strict = self.cwd_strict;
-        // A file that only build tasks run reads where they do, whatever
-        // consumes what it writes (see the module documentation): its
-        // references are resolved once, on the file itself. A read behind a task
-        // or a script whose directory is not known can't be bounded: `--strict`
-        // keeps its record open, so that every entry it reaches is selected.
         let on_site = |runner: &Runner| matches!(runner, Runner::Task(_));
         let unbounded = |runner: &Runner| strict && matches!(runner, Runner::Unknown);
-        // Tests of one project share their working directories: what a site adds to a
-        // test is computed once per (set of working directories, site).
         let mut test_nodes: Vec<u32> = tests.keys().copied().collect();
         test_nodes.sort_unstable();
-        // The root is one more working directory of a test whose runner can be started
-        // there (see the module documentation).
         let rooted = self.tests_run_from_root();
         let assume = !self.cwd_root_always;
         let mut set_ids: HashMap<(&[&str], bool), u32> = HashMap::new();
@@ -1124,27 +863,19 @@ impl Graph {
                 .is_some_and(|f| f.starts_with(prefix.as_str()))
         };
         let mut notes: Vec<(u32, String)> = Vec::new();
-        /// What one site adds to every test of one set of working directories.
         #[derive(Default)]
         struct Bundle {
-            /// `(target, attr, label)`.
             edges: Vec<(u32, u16, u32)>,
             probes: Vec<u32>,
             inputs: Vec<u32>,
             members: Vec<(u32, u32)>,
-            /// Sites the edges' targets reach.
             through: Vec<u32>,
-            /// Readings from the root that were not taken ([`explained`]): a
-            /// sentence each.
             assumed: Vec<String>,
-            /// The same, as records ([`Graph::cwd_dropped`]).
             dropped: Vec<CwdDropped>,
         }
         let mut dropped: Vec<CwdDropped> = Vec::new();
         let mut bundles: rustc_hash::FxHashMap<(u32, u32), Bundle> = Default::default();
         let mut resolutions = 0usize;
-        // (test, site) pairs, to a fixed point: an edge added to a test can reach more
-        // sites.
         let mut work: Vec<(u32, u32)> = Vec::new();
         for (si, s) in sites.iter().enumerate() {
             if on_site(&s.runner) || unbounded(&s.runner) {
@@ -1172,15 +903,9 @@ impl Graph {
                     let site = &sites[si as usize];
                     let mut b = Bundle::default();
                     let (dirs, rooted) = sets[key.0 as usize];
-                    // The root as a working directory that the set does not name.
                     let implicit = rooted && !dirs.contains(&"");
                     for (r, pat) in site.refs.iter().zip(&site.patterns) {
                         for cwd in dirs.iter().copied().chain(implicit.then_some("")) {
-                            // From the root, what a path that climbs above it and comes
-                            // back names is a reading, not a path of the repository: not
-                            // taken where another working directory explains the path. The
-                            // root that the set does not name is read for such paths only
-                            // (the tracer's edges on the file cover every other path).
                             let mut at_root: Option<SiteRef> = None;
                             if cwd.is_empty() {
                                 let all: Vec<String> = match pat {
@@ -1200,16 +925,9 @@ impl Graph {
                                     if !back && implicit {
                                         continue;
                                     }
-                                    // A test whose only working directory is the
-                                    // root runs the reference there and nowhere else:
-                                    // no other directory can be the one the path was
-                                    // written for, and the reading is the only one.
                                     let elsewhere = dirs.iter().any(|d| !d.is_empty());
                                     let by = (back && assume && elsewhere)
                                         .then(|| {
-                                            // The test's own directories, and the
-                                            // directory of the package that holds the
-                                            // reference (a script is written for it).
                                             dirs.iter()
                                                 .copied()
                                                 .chain(std::iter::once(site.pkg.as_str()))
@@ -1297,7 +1015,6 @@ impl Graph {
                     b.members.sort_unstable();
                     b.members.dedup();
                     for (sj, other) in sites.iter().enumerate() {
-                        // A file the test only reads does not run in the test either.
                         if b.edges.iter().any(|e| {
                             runs.accepts(EdgeAttr(e.1)) && other.reach.contains(NodeId(e.0))
                         }) {
@@ -1328,12 +1045,6 @@ impl Graph {
                 }
             }
         }
-        // The references of a file that build tasks run, resolved in the
-        // directory of its task to a fixed point: a cwd-relative import in a
-        // build script can load a helper whose own cwd-relative reads run in
-        // that same task directory. A read whose directory can't be bounded
-        // keeps its record open under `--strict` (`unbounded`): what it names
-        // is not known.
         let mut task_work: Vec<(usize, String)> = Vec::new();
         let mut task_done: Vec<HashSet<String>> = vec![HashSet::new(); sites.len()];
         let mut task_resolved: Vec<bool> = vec![false; sites.len()];
@@ -1423,7 +1134,6 @@ impl Graph {
                 sites.len()
             ));
         }
-        // Records every one of whose references resolved, for every pair.
         let cwd_kind = q::UncertaintyKind::CwdDependent;
         for (si, site) in sites.iter().enumerate() {
             let node = self.nodes[site.node as usize];
@@ -1439,9 +1149,6 @@ impl Graph {
                     continue;
                 }
                 let detail = a.details[u.detail.to_native() as usize].as_str();
-                // Where the file reads, and so how its references were resolved.
-                // Files a test also runs directly keep the per-test note so
-                // `--explain` and hints do not report them as task-only.
                 let note = if task_resolved[si] && !entry_resolved[si] {
                     RESOLVED_TASK_NOTE
                 } else {
@@ -1485,8 +1192,6 @@ mod pattern_tests {
         PatTok::Lit(text.to_owned())
     }
 
-    /// Whether one pattern matches one path, for the shapes a specifier can
-    /// take: a wildcard stands for any text, also across `/`.
     #[test]
     fn a_pattern_matches_literals_and_wildcards() {
         let routes = [
@@ -1496,7 +1201,6 @@ mod pattern_tests {
             PatTok::Wild,
             lit(".tsx"),
         ];
-        // Pattern, path, and whether the pattern matches the path.
         let cases: &[(&[PatTok], &str, bool)] = &[
             (&[lit("a.ts")], "a.ts", true),
             (&[lit("a.ts")], "a.tsx", false),
@@ -1523,7 +1227,6 @@ mod pattern_tests {
             (&[lit("a"), PatTok::Wild, lit("a")], "aa", true),
             (&[lit("a"), PatTok::Wild, lit("a")], "aba", true),
             (&[lit("a"), PatTok::Wild, lit("a")], "ab", false),
-            // A wildcard splits `s` between characters, never inside one.
             (&[lit("é"), PatTok::Wild, lit("é")], "é-é", true),
             (&[lit("é"), PatTok::Wild, lit("é")], "é", false),
             (&[lit("é"), PatTok::Wild, lit("x")], "éx", true),
@@ -1535,18 +1238,10 @@ mod pattern_tests {
         }
     }
 
-    /// Paths of files below the directory a pattern starts in, shaped so that a
-    /// form of the pattern fails only at its last literal: repeated `a/`, no
-    /// extension.
     fn files(files: usize) -> Vec<String> {
         (0..files).map(|i| "a/".repeat(300 + i) + "a").collect()
     }
 
-    /// A module pattern with three wildcards and literal text between them
-    /// (`'src/a' + x + 'a' + y + 'a' + z`) is matched against every file below
-    /// its directory, once as written and once for each extension and `index`
-    /// form. Trying every split of every wildcard, and starting over for each
-    /// file, made that cubic in the length of a path.
     #[test]
     fn a_pattern_with_wildcards_matches_a_directory_in_bounded_time() {
         let toks = vec![
@@ -1557,8 +1252,6 @@ mod pattern_tests {
             lit("a"),
             PatTok::Wild,
         ];
-        // Every form but the one as written ends in a literal that these paths do
-        // not have.
         let forms: Vec<Vec<PatTok>> = MODULE_EXTS
             .iter()
             .map(|e| (*e).to_owned())
@@ -1589,10 +1282,6 @@ mod pattern_tests {
 mod root_tests {
     use super::{assumed_sentence, climb, climbs_back, explained};
 
-    /// A path that climbs above the root from the root and comes back in is
-    /// explained by a working directory from which it stays inside and goes
-    /// through an existing directory where the reading from the root takes
-    /// the names above the checkout.
     #[test]
     fn a_working_directory_explains_a_climb_through_an_existing_directory() {
         assert_eq!(
@@ -1608,21 +1297,16 @@ mod root_tests {
         }
         let dirs = ["packages/ui", "apps/web", "data"];
         let exists = |p: &str| dirs.contains(&p);
-        // From apps/web the path goes through packages/ui, which exists.
         assert_eq!(
             explained("apps/web", "../../packages/ui/dist/a.svg", exists),
             Some("packages/ui".to_owned())
         );
-        // From packages/a, `../w1/…` goes through packages/w1, which does not.
         assert_eq!(explained("packages/a", "../w1/data/x.json", exists), None);
-        // From a directory the path leaves the repository from, nothing is explained,
-        // and the root explains nothing.
         assert_eq!(
             explained("apps", "../../packages/ui/dist/a.svg", exists),
             None
         );
         assert_eq!(explained("", "../data/x.json", exists), None);
-        // A deeper directory: the climb lands below the root.
         assert_eq!(
             explained("apps/web/e2e", "../../packages/ui/x", |p| p
                 == "apps/packages/ui"),

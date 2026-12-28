@@ -1,26 +1,3 @@
-//! Symbolic values: the engine's mode for cross-file facts ([`crate::xfile`]).
-//!
-//! In the normal mode a parameter that callers outside the file can bind is an
-//! unknown with origin `Param`, and everything computed from it degrades to a
-//! pattern or an unknown. For cross-file binding the computation itself is
-//! needed: `path.join(__dirname, 'fixtures', name)` must be applied again to
-//! each caller's `name`. In symbolic mode ([`Engine::symbolic`]) such a
-//! parameter is a *hole*, and every operation with a hole among its operands is
-//! recorded as a node of an expression DAG instead of being evaluated:
-//!
-//! - a property, an element or an array read of a hole ([`Sym::Field`],
-//!   [`Sym::Elem`], [`Sym::AsArray`], [`Sym::AnyField`]);
-//! - `+` / template literals ([`Sym::Concat`]) and the path builtins
-//!   ([`Sym::Apply`]);
-//! - a call of a hole or of an imported binding ([`Sym::Call`]);
-//! - any other derivation ([`Sym::Opaque`]: some function of its operands).
-//!
-//! A node is carried through the engine as an ordinary unknown leaf whose
-//! reason is the mark `@param[$<id>]` (see [`crate::extract::origin`]), so
-//! containers, joins, inlining and bindings work unchanged. The normal mode
-//! never creates such a payload, and the values of this mode are never lowered
-//! to references.
-
 use std::rc::Rc;
 
 use oxc_ast::{
@@ -42,11 +19,8 @@ use crate::{
     xfile::facts::REQUIRE,
 };
 
-/// Maximum nodes per file. Beyond it holes degrade to plain unknowns (which
-/// keeps every record that depends on them open).
 const MAX_NODES: usize = 20_000;
 
-/// How far back a new node is looked for among the existing ones.
 const RECENT: usize = 64;
 
 impl PartialEq for Sym<'_> {
@@ -132,8 +106,6 @@ fn eq_op(a: &Op, b: &Op, left: &mut u32) -> bool {
     }
 }
 
-/// Container identity, not structure. Distinct objects that happen to look
-/// the same stay distinct; that only adds a node, which [`MAX_NODES`] caps.
 fn eq_v(a: &V<'_>, b: &V<'_>, left: &mut u32) -> bool {
     if !charge(left, 1) {
         return false;
@@ -165,11 +137,6 @@ fn eq_js(a: &JsVal, b: &JsVal, left: &mut u32) -> bool {
     }
 }
 
-/// Where `node` is among the last [`RECENT`] of `nodes` (the last place, if
-/// several): the node a new one is taken to be. Only those are compared.
-/// Comparing a new node with every node of the file (to use a match among the
-/// last ones only, as this did) is quadratic in a file with thousands of nodes:
-/// 0.3 s for one 26 KB test file with a table of routes.
 fn recent<T: PartialEq>(nodes: &[T], node: &T) -> Option<usize> {
     let from = nodes.len().saturating_sub(RECENT);
     nodes[from..]
@@ -178,100 +145,68 @@ fn recent<T: PartialEq>(nodes: &[T], node: &T) -> Option<usize> {
         .map(|i| from + i)
 }
 
-/// An operand of a symbolic operation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
-    /// Another node.
     Sym(u32),
-    /// A value without holes.
     Const(JsVal),
 }
 
-/// What is called.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Callee {
-    /// A node (a hole, a property of one, the result of another call).
     Sym(u32),
-    /// An imported binding.
     Import(Rc<ImportRef>),
 }
 
-/// Comparisons of one new node against the recent window. Exhaustion keeps
-/// the node distinct rather than walking a shared object DAG.
 const CMP_BUDGET: u32 = 1_024;
 
-/// A node of the expression DAG.
-///
-/// Equality is not structural for containers. A shared object DAG compared
-/// field-by-field is exponential; dedup uses container identity and a strict
-/// budget, and a spent budget means "not the same node".
 #[derive(Clone, Debug)]
 pub(crate) enum Sym<'a> {
-    /// Parameter `index` of the function starting at byte `func`, as bound by
-    /// callers the file cannot see.
-    Param { func: u32, index: u32 },
-    /// `base.name`.
+    Param {
+        func: u32,
+        index: u32,
+    },
     Field(u32, Box<str>),
-    /// `base` as the receiver of an array method (`xs.map(f)`: only an array
-    /// has such a method, and what it hands out are its elements).
     AsArray(u32),
-    /// Any element of `base`.
     Elem(u32),
-    /// Any property of `base`.
     AnyField(u32),
-    /// `a + b`.
     Concat(Op, Op),
-    /// A path builtin applied to operands.
     Apply(Func, Vec<Op>),
-    /// Some function of the nodes (a string method, an operation the engine
-    /// does not model): not computable, but it has no other inputs.
     Opaque(Vec<u32>),
-    /// `obj[key]` for an object of the file and a key that is a node: the
-    /// properties the key selects.
-    Index { obj: V<'a>, key: u32 },
-    /// The result of calling `callee` with `args` (`rest`: further arguments, a
-    /// spread).
+    Index {
+        obj: V<'a>,
+        key: u32,
+    },
     Call {
         callee: Callee,
         args: Vec<V<'a>>,
         rest: Option<V<'a>>,
     },
-    /// `base` and everything reached from it by any sequence of the reads
-    /// `steps`: the value of a binding that a function fills by calling
-    /// itself with parts of its own argument.
-    Reach { base: u32, steps: Vec<ReachStep> },
+    Reach {
+        base: u32,
+        steps: Vec<ReachStep>,
+    },
 }
 
-/// A read that [`Sym::Reach`] repeats.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReachStep {
-    /// `.name`.
     Field(Box<str>),
-    /// The receiver of an array method: an array is itself, a string or a plain
-    /// object nothing.
     AsArray,
-    /// An element as an array method hands it out: only an array has any.
     ArrayElem,
-    /// Any element.
     Elem,
-    /// Any property.
     Any,
 }
 
-/// The nodes of one file.
 #[derive(Default)]
 pub(crate) struct SymState<'a> {
     pub nodes: Vec<Sym<'a>>,
 }
 
-/// The node a reason stands for.
 pub(crate) fn sym_of_reason(reason: &str) -> Option<u32> {
     let rest = reason.strip_prefix("@param[$")?;
     let end = rest.find(']')?;
     rest[..end].parse().ok()
 }
 
-/// The node an unknown leaf stands for.
 pub(crate) fn sym_of(j: &JsVal) -> Option<u32> {
     match j {
         JsVal::Unknown(r) => sym_of_reason(r),
@@ -279,8 +214,6 @@ pub(crate) fn sym_of(j: &JsVal) -> Option<u32> {
     }
 }
 
-/// Every node mentioned in the unknown parts of `j` (a node embedded in a
-/// pattern by an operation without a hook).
 pub(crate) fn syms_in(j: &JsVal, out: &mut Vec<u32>) {
     fn reason(r: &str, out: &mut Vec<u32>) {
         let mut rest = r;
@@ -310,7 +243,6 @@ pub(crate) fn syms_in(j: &JsVal, out: &mut Vec<u32>) {
 }
 
 impl<'a> Engine<'a, '_> {
-    /// Switches the engine to symbolic mode (see the module documentation).
     pub(crate) fn symbolic(&mut self) {
         self.sym = Some(SymState::default());
     }
@@ -319,7 +251,6 @@ impl<'a> Engine<'a, '_> {
         self.sym.as_ref()?.nodes.get(id as usize)
     }
 
-    /// A new node as a leaf, or a plain unknown when the file has too many.
     fn sym_new(&mut self, node: Sym<'a>, text: &str) -> JsVal {
         let Some(st) = self.sym.as_mut() else {
             return JsVal::Unknown(origin::mark(Tag::Unknown, "", text));
@@ -327,7 +258,6 @@ impl<'a> Engine<'a, '_> {
         if st.nodes.len() >= MAX_NODES {
             return JsVal::Unknown(origin::mark(Tag::Unknown, "", text));
         }
-        // Small files repeat the same node a lot (`dir` read at ten sites).
         let id = match recent(&st.nodes, &node) {
             Some(i) => i,
             None => {
@@ -351,8 +281,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// The value of a parameter bound by unseen callers: a hole in symbolic
-    /// mode, else an unknown with origin `Param` and `payload`.
     pub(super) fn hole(&mut self, f: FnRef<'a>, index: usize, payload: &str, name: &str) -> V<'a> {
         if self.sym.is_none() {
             return V::unknown(Tag::Param, payload, name);
@@ -366,8 +294,6 @@ impl<'a> Engine<'a, '_> {
         ))
     }
 
-    /// In symbolic mode, the plain `Param` unknowns of `v` (an unseen
-    /// callback's parameter) as holes of `f`.
     pub(super) fn holes_in(&mut self, v: V<'a>, f: FnRef<'a>, index: usize) -> V<'a> {
         if self.sym.is_none() {
             return v;
@@ -388,7 +314,6 @@ impl<'a> Engine<'a, '_> {
         join(out)
     }
 
-    /// A derivation of the unknown leaf `j` by `how`: a node when `j` is one.
     fn sym_step(
         &mut self,
         j: &JsVal,
@@ -404,7 +329,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// `j.name` for an unknown leaf `j`.
     pub(super) fn derived_member(&mut self, j: &JsVal, name: &str, span: Span) -> V<'a> {
         match self.sym_step(j, |id| Sym::Field(id, name.into()), span) {
             Some(v) => v,
@@ -412,8 +336,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// The unknown leaf `j` as the receiver of an array method
-    /// ([`Sym::AsArray`]).
     fn derived_as_array(&mut self, j: &JsVal, span: Span) -> V<'a> {
         match self.sym_step(j, Sym::AsArray, span) {
             Some(v) => v,
@@ -421,7 +343,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// Any element of the unknown leaf `j`.
     pub(super) fn derived_elem(&mut self, j: &JsVal, span: Span) -> V<'a> {
         match self.sym_step(j, Sym::Elem, span) {
             Some(v) => v,
@@ -429,7 +350,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// Any property of the unknown leaf `j`.
     pub(super) fn derived_any(&mut self, j: &JsVal, span: Span) -> V<'a> {
         match self.sym_step(j, Sym::AnyField, span) {
             Some(v) => v,
@@ -437,7 +357,6 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
-    /// In symbolic mode, the value derived from `j` when `j` contains nodes.
     pub(super) fn sym_derived(&mut self, j: &JsVal, span: Span) -> Option<V<'a>> {
         self.sym.as_ref()?;
         let mut ids = Vec::new();
@@ -449,7 +368,6 @@ impl<'a> Engine<'a, '_> {
         Some(V::Js(self.sym_new(Sym::Opaque(ids), &text)))
     }
 
-    /// In symbolic mode, `x + y` when an operand is or contains a node.
     pub(super) fn sym_concat(&mut self, x: &JsVal, y: &JsVal, span: Span) -> Option<JsVal> {
         self.sym.as_ref()?;
         let (a, b) = (Self::op(x), Self::op(y));
@@ -473,7 +391,6 @@ impl<'a> Engine<'a, '_> {
         })
     }
 
-    /// In symbolic mode, `f(combo)` when an argument is or contains a node.
     pub(super) fn sym_apply(&mut self, f: Func, combo: &[JsVal], span: Span) -> Option<JsVal> {
         self.sym.as_ref()?;
         let ops: Vec<Result<Op, Vec<u32>>> = combo.iter().map(Self::op).collect();
@@ -504,8 +421,6 @@ impl<'a> Engine<'a, '_> {
         Some(self.sym_new(Sym::Opaque(ids), &text))
     }
 
-    /// In symbolic mode, `o[key]` when `o` is one or more objects of the file
-    /// and `key` is a node.
     pub(super) fn sym_index(&mut self, o: &V<'a>, key: &V<'a>, span: Span) -> Option<V<'a>> {
         self.sym.as_ref()?;
         let V::Js(j) = key else { return None };
@@ -523,8 +438,6 @@ impl<'a> Engine<'a, '_> {
         )))
     }
 
-    /// In symbolic mode, the nodes of `recv` as receivers of an array method
-    /// ([`Sym::AsArray`]).
     pub(super) fn sym_as_array(&mut self, recv: V<'a>, span: Span) -> V<'a> {
         if self.sym.is_none() {
             return recv;
@@ -540,9 +453,6 @@ impl<'a> Engine<'a, '_> {
         join(out)
     }
 
-    /// The node `id` as reads of a root: the node the reads start from, and the
-    /// reads. The reads of a [`Sym::Reach`] on the way count as reads of
-    /// its base.
     pub(crate) fn sym_chain(&self, mut id: u32) -> (u32, Vec<ReachStep>) {
         let mut steps: Vec<ReachStep> = Vec::new();
         let mut add = |s: ReachStep| {
@@ -560,20 +470,16 @@ impl<'a> Engine<'a, '_> {
                     add(ReachStep::AsArray);
                     id = *b;
                 }
-                Some(Sym::Elem(b)) => {
-                    // An element handed out by an array method is one step: only an
-                    // array has it.
-                    match self.sym_node(*b) {
-                        Some(Sym::AsArray(bb)) => {
-                            add(ReachStep::ArrayElem);
-                            id = *bb;
-                        }
-                        _ => {
-                            add(ReachStep::Elem);
-                            id = *b;
-                        }
+                Some(Sym::Elem(b)) => match self.sym_node(*b) {
+                    Some(Sym::AsArray(bb)) => {
+                        add(ReachStep::ArrayElem);
+                        id = *bb;
                     }
-                }
+                    _ => {
+                        add(ReachStep::Elem);
+                        id = *b;
+                    }
+                },
                 Some(Sym::AnyField(b)) => {
                     add(ReachStep::Any);
                     id = *b;
@@ -589,16 +495,8 @@ impl<'a> Engine<'a, '_> {
         (id, steps)
     }
 
-    /// In symbolic mode, the widening of the binding `sym` (at position `k` of
-    /// the bindings being evaluated) whose value `v` did not settle: when
-    /// every alternative is a chain of reads from a few roots, the roots
-    /// with everything those reads can reach ([`Sym::Reach`]). The result
-    /// is checked: evaluating the binding's definitions once more with it
-    /// must give nothing outside it. `None`: no such description (the
-    /// caller falls back to an unknown).
     pub(super) fn sym_widen(&mut self, sym: SymbolId, k: usize, v: &V<'a>) -> Option<V<'a>> {
         self.sym.as_ref()?;
-        // Roots with the reads applied to them, and the alternatives without nodes.
         let mut roots: Vec<(u32, Vec<ReachStep>)> = Vec::new();
         let mut plain: Vec<V<'a>> = Vec::new();
         for l in v.leaves() {
@@ -628,7 +526,6 @@ impl<'a> Engine<'a, '_> {
                     }
                 },
                 V::Void => plain.push(V::Void),
-                // A container or a function built on the way: not a chain of reads.
                 _ => return None,
             }
         }
@@ -658,7 +555,6 @@ impl<'a> Engine<'a, '_> {
             reach.push((*root, steps.clone()));
         }
         let w = join(out);
-        // The check: one more evaluation with the widened value must stay inside it.
         self.busy_partial(k, w.clone());
         let next = self.definitions_of(sym);
         for l in next.leaves() {
@@ -682,11 +578,6 @@ impl<'a> Engine<'a, '_> {
         Some(w)
     }
 
-    /// In symbolic mode, the value of the rest parameter declared at `decl`
-    /// (`...args`): a hole with the index of the first argument it takes,
-    /// which stands for the array of the remaining arguments. Calls in the
-    /// file are not followed for rest parameters, so a function with
-    /// visible calls also gets an unknown.
     pub(super) fn rest_hole(&mut self, decl: oxc_semantic::NodeId, name: &str) -> Option<V<'a>> {
         self.sym.as_ref()?;
         let mut id = decl;
@@ -724,8 +615,6 @@ impl<'a> Engine<'a, '_> {
         })
     }
 
-    /// In symbolic mode, the module loaded by `require(arg)` / `import(arg)`
-    /// with a specifier that is not a literal.
     pub(super) fn sym_require(&mut self, arg: &V<'a>, span: Span) -> Option<V<'a>> {
         self.sym.as_ref()?;
         let text = self.text(span);
@@ -742,8 +631,6 @@ impl<'a> Engine<'a, '_> {
         )))
     }
 
-    /// In symbolic mode, the result of calling `callee` (a node or an imported
-    /// binding) with `args`.
     pub(super) fn sym_call(
         &mut self,
         callee: &V<'a>,
@@ -771,7 +658,6 @@ impl<'a> Engine<'a, '_> {
 }
 
 impl<'a> Engine<'a, '_> {
-    /// The value of the binding `sym`, as a site of its own.
     pub(crate) fn site_symbol(&mut self, sym: SymbolId) -> V<'a> {
         self.begin();
         let budget = self.budget();
@@ -780,7 +666,6 @@ impl<'a> Engine<'a, '_> {
         v
     }
 
-    /// The values of call arguments, as a site of their own.
     pub(crate) fn site_args(&mut self, args: &'a [Argument<'a>]) -> (Vec<V<'a>>, Option<V<'a>>) {
         self.begin();
         let budget = self.budget();
@@ -789,9 +674,6 @@ impl<'a> Engine<'a, '_> {
         a.into_parts()
     }
 
-    /// Whether the reference `node` to a binding only reads it: nothing the
-    /// file does through it there can change a container the binding holds
-    /// ([`Engine::use_only_reads`]), as a site of its own.
     pub(crate) fn site_use_only_reads(&mut self, node: NodeId) -> bool {
         self.begin();
         let budget = self.budget();
@@ -800,7 +682,6 @@ impl<'a> Engine<'a, '_> {
         r
     }
 
-    /// How the function `f` can be called, as a site of its own.
     pub(crate) fn site_reach(&mut self, f: FnRef<'a>, fn_id: NodeId) -> Rc<Reach<'a>> {
         self.begin();
         let budget = self.budget();
@@ -814,9 +695,6 @@ impl<'a> Engine<'a, '_> {
 mod tests {
     use super::{super::value::V, RECENT, Sym, recent};
 
-    /// The node found is the one a search of every node finds, when that one is
-    /// among the last `RECENT`; a match further back is none (a new node is
-    /// made).
     #[test]
     fn a_node_is_looked_for_among_the_last_ones() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -838,7 +716,6 @@ mod tests {
                 }
             }
         }
-        // The last of several, and nothing beyond the window.
         let mut nodes = vec![7u64; 3];
         assert_eq!(recent(&nodes, &7), Some(2));
         nodes.extend(std::iter::repeat_n(1, RECENT));
@@ -846,9 +723,6 @@ mod tests {
         assert_eq!(recent(&nodes, &1), Some(nodes.len() - 1));
     }
 
-    /// Repeated `obj[key]` on one shared object DAG dedups by container
-    /// identity. A second DAG of the same shape is a different node: structural
-    /// equality would walk the diamond exponentially.
     #[test]
     fn repeated_symbolic_indexing_uses_container_identity() {
         fn diamond(depth: u32) -> V<'static> {

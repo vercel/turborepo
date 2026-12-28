@@ -36,7 +36,6 @@
 //! [`fixture_snapshot!`] traces a fixture directory and compares the JSON
 //! output with an [`insta`] snapshot stored next to the calling test.
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
 
 mod checks;

@@ -116,8 +116,6 @@ pub enum Error {
     UnsupportedGlob,
 }
 
-// Communication errors that all funnel to Unavailable
-
 impl From<watch::error::RecvError> for Error {
     fn from(e: watch::error::RecvError) -> Self {
         Self::Unavailable(e.to_string())
@@ -146,9 +144,6 @@ impl HashWatcher {
         let file_events = file_events.into();
         let (exit_tx, exit_rx) = oneshot::channel();
         let (query_tx, query_rx) = mpsc::channel(16);
-        // Track the slowest-to-hash files so a stalled startup (e.g. a large
-        // file dominating the initial hash) can be diagnosed via
-        // `slowest_files()`.
         let slowest_files = Arc::new(turborepo_scm::SlowestFiles::new());
         let scm = scm.with_slowest_files_recorder(slowest_files.clone());
         let ignore_prefixes = Arc::new(RwLock::new(Vec::new()));
@@ -188,12 +183,6 @@ impl HashWatcher {
         self.slowest_files.snapshot()
     }
 
-    // Note that this does not wait for any sort of ready signal. The watching
-    // process won't respond until filewatching is ready, but there is no
-    // guarantee that package data or file hashing will be done before
-    // responding. Both package discovery and file hashing can fail depending on the
-    // state of the filesystem, so clients will need to be robust to receiving
-    // errors.
     #[expect(clippy::result_large_err, reason = "retain hash-watcher error details")]
     pub async fn get_file_hashes(&self, hash_spec: HashSpec) -> Result<Arc<GitHashes>, Error> {
         let (tx, rx) = oneshot::channel();
@@ -227,7 +216,6 @@ struct Subscriber {
     query_rx: mpsc::Receiver<Query>,
     scm: SCMResource,
     next_version: AtomicUsize,
-    /// Flush count. Hash tasks queued before the latest flush stop early.
     flushes: Arc<AtomicUsize>,
     ignore_prefixes: Arc<RwLock<Vec<String>>>,
 }
@@ -238,9 +226,6 @@ enum Query {
     SetPackagePaths(HashSet<AnchoredSystemPathBuf>, oneshot::Sender<()>),
 }
 
-// Version is a type that exists to stamp an asynchronous hash computation
-// with a version so that we can ignore completion of outdated hash
-// computations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Version(usize);
 
@@ -254,12 +239,6 @@ enum HashState {
     },
     Unavailable(String),
 }
-// We use a radix_trie to store hashes so that we can quickly match a file path
-// to a package without having to iterate over the set of all packages. We
-// expect file changes to be the highest volume of events that this service
-// handles, so we want to ensure we're efficient in deciding if a given change
-// is relevant or not.
-//
 // Our Trie keys off of a String because of the orphan rule. Keys are required
 // to be TrieKey, but this crate doesn't own TrieKey or AnchoredSystemPathBuf.
 // We *could* implement TrieKey in AnchoredSystemPathBuf and avoid the String
@@ -323,8 +302,6 @@ impl DynamicWatchScope {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !state.initialized {
-                // Subscribe conservatively until package discovery has been applied, avoiding
-                // a gap between subscription creation and the first dynamic scope update.
                 return repository_ignore.is_relevant(absolute_path.as_std_path(), false);
             }
             let Some(package_trie) = state.packages.get_ancestor(path.as_str()) else {
@@ -358,9 +335,6 @@ impl DynamicWatchScope {
         (dynamic, scope)
     }
 
-    /// Replace the complete scope after package discovery changes the
-    /// repository layout. Queries should use `insert` so adding N input
-    /// specs remains O(N).
     fn replace(&self, hashes: &FileHashes) {
         let mut packages = Trie::new();
         for package_path in hashes.0.keys() {
@@ -459,7 +433,6 @@ impl FileHashes {
                 continue;
             };
             if !f(path_key) {
-                // keep it, we didn't match the key.
                 self.0.insert(key, previous_value);
             } else {
                 for state in previous_value.into_values() {
@@ -476,21 +449,12 @@ impl FileHashes {
     fn get_changed_specs(&self, file_path: &AnchoredSystemPath) -> HashSet<HashSpec> {
         self.0
             .get_ancestor(file_path.as_str())
-            // verify we have a key
             .and_then(|subtrie| subtrie.key().map(|key| (key, subtrie)))
-            // convert key to AnchoredSystemPath, and verify we have a value
             .and_then(|(package_path, subtrie)| {
                 let Ok(package_path) = AnchoredSystemPath::new(package_path) else {
                     return None;
                 };
-                // handle scenarios where even though we've found an ancestor, it might be a
-                // sibling file or directory that starts with the same prefix,
-                // e,g an update to apps/foo_decoy when the package path is
-                // apps/foo.
                 if let Some(package_path_to_file) = file_path.strip_prefix(package_path) {
-                    // Pass along the path to the package, the path _within_ the package to this
-                    // change, in unix format, and the set of input specs that
-                    // we're tracking.
                     subtrie
                         .value()
                         .map(|specs| (package_path, package_path_to_file.to_unix(), specs))
@@ -498,7 +462,6 @@ impl FileHashes {
                     None
                 }
             })
-            // now that we have a path and a set of specs, filter the specs to the relevant ones
             .map(|(package_path, change_in_package, input_globs)| {
                 input_globs
                     .keys()
@@ -527,8 +490,6 @@ impl FileHashes {
     }
 
     fn drain(&mut self, reason: &str) {
-        // funnel through drop_matching even though we could just swap with a new trie.
-        // We want to ensure we respond to any pending queries.
         self.drop_matching(|_| true, reason);
     }
 
@@ -619,19 +580,6 @@ impl Subscriber {
         );
         dynamic_scope.replace(&hashes);
         let mut package_discovery_open = true;
-        // We've gotten the ready signal from filewatching, and *some* state from
-        // package discovery, but there is no guarantee that package discovery
-        // is ready. This means that initial queries may be returned with errors
-        // until we've completed package discovery and then hashing.
-        //
-        // This is the main event loop for the hash watcher. It receives file events,
-        // updates to the package discovery state, and queries for hashes. It does
-        // not use filesystem cookies, as it is expected that the client will
-        // synchronize itself first before issuing a series of queries, one per
-        // task that in the task graph for a run, and we don't want to block on
-        // the filesystem for each query. This is analogous to running without
-        // the daemon, where we assume a static filesystem for the duration of
-        // generating task hashes.
         loop {
             select! {
                 biased;
@@ -694,7 +642,6 @@ impl Subscriber {
                     if let Some(hash_update) = hash_update {
                         self.handle_hash_update(hash_update, &mut hashes, &hash_update_tx);
                     } else {
-                        // note that we only ever lend out hash_update_tx, so this should be impossible
                         unreachable!("hash update channel closed, but we have a live reference to it");
                     }
                 },
@@ -720,15 +667,11 @@ impl Subscriber {
         graph_package_paths: &HashSet<AnchoredSystemPathBuf>,
         reason: &str,
     ) {
-        // We need to send errors to any RPCs that are pending, and having an empty set
-        // of hashes will cause handle_package_data_update to consider all
-        // packages as new and rehash them.
         self.flushes.fetch_add(1, Ordering::SeqCst);
         hashes.drain(reason);
         self.handle_package_data_update(package_data, graph_package_paths, hashes, hash_update_tx);
     }
 
-    // Queries retrieve hashes and synchronize the repository graph's package paths.
     async fn handle_query(
         &self,
         query: Query,
@@ -738,13 +681,8 @@ impl Subscriber {
         hash_update_tx: &mpsc::Sender<HashUpdate>,
         dynamic_scope: &DynamicWatchScope,
     ) {
-        //trace!("handling query {query:?}");
         match query {
             Query::GetHash(spec, tx) => {
-                // We don't currently support inputs that are not package-local. Adding this
-                // support would require tracking arbitrary file paths and
-                // mapping them back to packages. It is doable if we want to
-                // attempt it in the future.
                 if !spec.is_package_local() {
                     let _ = tx.send(Err(Error::UnsupportedGlob));
                     trace!("unsupported glob in query {:?}", spec);
@@ -768,18 +706,10 @@ impl Subscriber {
                         inputs: InputGlobs::Default,
                     })
                 {
-                    // in this scenario, we know the package exists, but we aren't tracking these
-                    // particular inputs. Queue a hash request for them.
-                    //
-                    // Ensure ignored literal roots are physically watched and the logical scope
-                    // includes the spec before taking its baseline hash. This closes the window
-                    // in which a change after the baseline could otherwise be filtered out.
                     dynamic_scope.prepare_spec(&spec);
                     dynamic_scope.flush().await;
                     dynamic_scope.insert(&spec);
                     let (version, debouncer) = self.queue_package_hash(&spec, hash_update_tx, true);
-                    // this request will likely time out. However, if the client has asked for
-                    // this spec once, they might ask again, and we can start tracking it.
                     hashes.insert(
                         spec,
                         HashState::Pending {
@@ -790,7 +720,6 @@ impl Subscriber {
                         },
                     );
                 } else {
-                    // We don't know anything about this package.
                     let _ = tx.send(Err(Error::UnknownPackage(spec)));
                 }
             }
@@ -819,50 +748,42 @@ impl Subscriber {
             version,
             result,
         } = update;
-        // If we have a pending hash computation, update the state. If we don't, ignore
-        // this update
-        if let Some(state) = hashes.get_mut(&spec) {
-            // We need mutable access to 'state' to update it, as well as being able to
-            // extract the pending state, so we need two separate if statements
-            // to pull the value apart.
-            if let HashState::Pending {
+        if let Some(state) = hashes.get_mut(&spec)
+            && let HashState::Pending {
                 version: existing_version,
                 txs: pending_queries,
                 rerun_after_current,
                 ..
             } = state
-                && *existing_version == version
-            {
-                if *rerun_after_current {
-                    let (new_version, new_debouncer) =
-                        self.queue_package_hash(&spec, hash_update_tx, false);
-                    let mut txs = Vec::new();
-                    std::mem::swap(pending_queries, &mut txs);
-                    *state = HashState::Pending {
-                        version: new_version,
-                        debouncer: new_debouncer,
-                        txs,
-                        rerun_after_current: false,
-                    };
-                    return;
+            && *existing_version == version
+        {
+            if *rerun_after_current {
+                let (new_version, new_debouncer) =
+                    self.queue_package_hash(&spec, hash_update_tx, false);
+                let mut txs = Vec::new();
+                std::mem::swap(pending_queries, &mut txs);
+                *state = HashState::Pending {
+                    version: new_version,
+                    debouncer: new_debouncer,
+                    txs,
+                    rerun_after_current: false,
+                };
+                return;
+            }
+            match result {
+                Ok(hashes) => {
+                    let hashes = Arc::new(hashes);
+                    for pending_query in pending_queries.drain(..) {
+                        let _ = pending_query.send(Ok(Arc::clone(&hashes)));
+                    }
+                    *state = HashState::Hashes(hashes);
                 }
-                match result {
-                    Ok(hashes) => {
-                        let hashes = Arc::new(hashes);
-                        for pending_query in pending_queries.drain(..) {
-                            // We don't care if the client has gone away
-                            let _ = pending_query.send(Ok(Arc::clone(&hashes)));
-                        }
-                        *state = HashState::Hashes(hashes);
+                Err(e) => {
+                    let error = e.to_string();
+                    for pending_query in pending_queries.drain(..) {
+                        let _ = pending_query.send(Err(Error::HashingError(error.clone())));
                     }
-                    Err(e) => {
-                        let error = e.to_string();
-                        for pending_query in pending_queries.drain(..) {
-                            // We don't care if the client has gone away
-                            let _ = pending_query.send(Err(Error::HashingError(error.clone())));
-                        }
-                        *state = HashState::Unavailable(error);
-                    }
+                    *state = HashState::Unavailable(error);
                 }
             }
         }
@@ -876,16 +797,12 @@ impl Subscriber {
     ) -> (Version, Arc<Debouncer>) {
         let (versions, debouncer) =
             self.queue_package_hashes_batch(vec![spec.clone()], hash_update_tx, immediate);
-        // The batch always returns one version per queued spec.
         let Some(version) = versions.into_iter().next() else {
             unreachable!("one version per queued spec");
         };
         (version, debouncer)
     }
 
-    /// Queues one debounced hashing task for several specs.
-    /// They share one repo index, so git state is read once.
-    /// If the index build fails, each spec falls back to per-package hashing.
     fn queue_package_hashes_batch(
         &self,
         specs: Vec<HashSpec>,
@@ -916,15 +833,10 @@ impl Subscriber {
             if is_flushed() {
                 return;
             }
-            // We awkwardly copy the actual SCM instance since we're sending it to a
-            // different thread which requires it be 'static.
             let scm_instance = scm_permit.clone();
-            // Package hashing involves blocking IO calls, so run on a blocking thread.
             let blocking_handle = tokio::task::spawn_blocking(move || {
                 let batch_packages: Vec<_> = specs.iter().map(|s| s.package_path.clone()).collect();
                 let index = scm_instance.build_repo_index_for_packages(&repo_root, &batch_packages);
-                // The batch's index is the view for every hash it produces; a
-                // failed index build keeps the per-package fallback view.
                 let scm_instance = match index {
                     Some(index) => scm_instance.with_repo_index(Arc::new(index)),
                     None => scm_instance,
@@ -954,9 +866,6 @@ impl Subscriber {
                     }
                 }
             });
-            // We wait for the git task to finish so `scm_permit` only gets dropped once the
-            // resource is no longer being used.
-            // We should not shut down if a SCM task panics
             blocking_handle.await.ok();
         });
         (versions, debouncer)
@@ -979,35 +888,20 @@ impl Subscriber {
             if self.is_ignored_prefix(&repo_relative_change_path) {
                 continue;
             }
-            // If this change is not relevant to a package, ignore it
             trace!("file change at {:?}", repo_relative_change_path);
             let changed_specs_for_path = hashes.get_changed_specs(&repo_relative_change_path);
             if !changed_specs_for_path.is_empty() {
-                // We have a file change in a package, and we haven't seen this package yet.
-                // Queue it for rehashing.
-                // TODO: further qualification. Which sets of inputs? Is this file .gitignored?
-                // We are somewhat saved here by deferring to the SCM to do the hashing. A
-                // change to a gitignored file will trigger a re-hash, but won't
-                // actually affect what the hash is.
                 trace!("specs changed: {:?}", changed_specs_for_path);
-                //changed_specs.insert(package_path.to_owned());
                 changed_specs.extend(changed_specs_for_path);
             } else {
                 trace!("Ignoring change to {repo_relative_change_path}");
             }
         }
-        // Keep distinct HashSpecs so each input set receives its own hash.
 
-        // Any rehashing we do was triggered by a file event, so don't do it
-        // immediately. Wait for the debouncer to time out instead.
         let immediate = false;
-        // New specs are batched per package so that one file event matching
-        // several overlapping input specs shares one git-state read.
         let mut new_specs_by_package: HashMap<_, Vec<HashSpec>> = HashMap::new();
         for spec in changed_specs {
             match hashes.get_mut(&spec) {
-                // Technically this shouldn't happen, the package_paths are sourced from keys in
-                // hashes.
                 None => {
                     new_specs_by_package
                         .entry(spec.package_path.clone())
@@ -1022,13 +916,9 @@ impl Subscriber {
                     } = entry
                     {
                         if !debouncer.bump() {
-                            // The hash is already in progress. Let it finish and run one
-                            // follow-up hash instead of starting parallel hashes for the same spec.
                             *rerun_after_current = true;
                         }
                     } else {
-                        // it's not a pending hash calculation, overwrite the entry with a new
-                        // pending calculation
                         let (version, debouncer) =
                             self.queue_package_hash(&spec, hash_update_tx, immediate);
                         *entry = HashState::Pending {
@@ -1079,16 +969,11 @@ impl Subscriber {
             return;
         }
 
-        // Reconcile JavaScript discovery with all execution scopes observed by the
-        // repository graph (including Cargo and Python packages).
         hashes.drop_matching(
             |package_path| !package_paths.contains(package_path),
             "package was removed",
         );
-        // Package data updates are triggered by file events, so don't immediately
-        // start rehashing, use the debouncer to wait for a quiet period.
         let immediate = false;
-        // Read git state once for all new packages.
         let specs: Vec<_> = package_paths
             .into_iter()
             .map(|package_path| HashSpec {
@@ -1200,24 +1085,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git config user.email failed");
-        // Setup npm workspaces, .gitignore for dist/ and two packages, one with a
-        // nested .gitignore
-        //
-        // <repo_root>
-        // ├── .gitignore (ignore dist/)
-        // ├── package.json
-        // ├── package-lock.json
-        // ├── packages
-        // │   ├── foo
-        // │   │   ├── .gitignore (ignore out/)
-        // │   │   ├── package.json
-        // │   │   ├── foo-file
-        // │   │   ├── dist
-        // │   │   └── out
-        // |   |── bar
-        // |   |   ├── package.json
-        // │   │   ├── dist
-        // │   │   └── bar-file
         repo_root
             .join_component(".gitignore")
             .create_with_contents("dist/\n")
@@ -1266,7 +1133,6 @@ mod tests {
     }
 
     fn create_fixture_branch(repo_root: &AbsoluteSystemPath) {
-        // create a branch that deletes bar-file and adds baz-file to the bar package
         let bar_dir = repo_root.join_components(&["packages", "bar"]);
         bar_dir.join_component("bar-file").remove().unwrap();
         bar_dir
@@ -1419,8 +1285,6 @@ mod tests {
             HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
-        // We need to give filewatching time to do the initial scan,
-        // but this should resolve in short order to the expected value.
         retry_get_hash(
             &hash_watcher,
             HashSpec {
@@ -1436,7 +1300,6 @@ mod tests {
         )
         .await;
 
-        // update foo-file
         let foo_file_path = repo_root.join_components(&["packages", "foo", "foo-file"]);
         foo_file_path
             .create_with_contents("new foo-file contents")
@@ -1456,8 +1319,6 @@ mod tests {
         )
         .await;
 
-        // update files in dist/ and out/ and foo-file
-        // verify we don't get hashes for the gitignored files
         repo_root
             .join_components(&["packages", "foo", "out", "some-file"])
             .create_with_contents("an ignored file")
@@ -1490,11 +1351,6 @@ mod tests {
     async fn test_large_file_recorded_as_slowest() {
         let (_tmp, repo_root) = setup_fixture();
 
-        // Add a large (8 MiB) *untracked* file to the foo package. Tracked
-        // files are read from the git tree, but untracked files are hashed by
-        // reading their contents (`hash_objects`) — exactly the path that
-        // dominates startup time for a large temp file, and the one the
-        // slowest-files recorder instruments. Do NOT commit it.
         let big_path = repo_root.join_components(&["packages", "foo", "big.bin"]);
         big_path
             .create_with_contents(vec![0u8; 8 * 1024 * 1024])
@@ -1515,7 +1371,6 @@ mod tests {
         let hash_watcher =
             HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
 
-        // Drive a hash of the foo package so the big file gets hashed.
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let spec = HashSpec {
             package_path: repo_root.anchor(&foo_path).unwrap(),
@@ -1565,8 +1420,6 @@ mod tests {
             inputs: InputGlobs::Default,
         };
 
-        // We need to give filewatching time to do the initial scan,
-        // but this should resolve in short order to the expected value.
         retry_get_hash(
             &hash_watcher,
             bar_spec.clone(),
@@ -1614,11 +1467,7 @@ mod tests {
         let hash_watcher =
             HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
 
-        // Ensure everything is up and running so we can verify the correct error for a
-        // non-existing package
         let foo_path = repo_root.join_components(&["packages", "foo"]);
-        // We need to give filewatching time to do the initial scan,
-        // but this should resolve in short order to the expected value.
         retry_get_hash(
             &hash_watcher,
             HashSpec {
@@ -1645,9 +1494,6 @@ mod tests {
         assert_matches!(result, Err(crate::hash_watcher::Error::UnknownPackage(unknown_spec)) if unknown_spec.package_path == relative_non_existent_path);
     }
 
-    // we don't have a signal for when hashing is complete after having made a file
-    // change set a long timeout, but retry several times to try to hit the
-    // success case quickly
     async fn retry_get_hash(
         hash_watcher: &HashWatcher,
         spec: HashSpec,
@@ -1716,13 +1562,10 @@ mod tests {
             foo_bar_path
         );
 
-        // try a path that is a *sibling* of a package, but not itself a package
         let sibling = root.join_components(&["apps", "sibling"]);
         let result = hashes.get_changed_specs(&sibling);
         assert!(result.is_empty());
 
-        // try a path that is a *sibling* of a package, but not itself a package, but
-        // starts with the prefix of a package
         let decoy = root.join_components(&["apps", "foodecoy"]);
         let result = hashes.get_changed_specs(&decoy);
         assert!(result.is_empty());
@@ -1873,7 +1716,6 @@ mod tests {
             );
         }
 
-        // The channel closes once every queued task is done.
         drop(hash_update_tx);
         let mut updated = Vec::new();
         while let Some(update) = hash_update_rx.recv().await {
@@ -1916,20 +1758,17 @@ mod tests {
             package_path: repo_root.anchor(&foo_path).unwrap(),
             inputs: InputGlobs::Specific(foo_inputs),
         };
-        // package.json is always included, whether it matches your inputs or not.
         retry_get_hash(
             &hash_watcher,
             foo_spec.clone(),
             Duration::from_secs(2),
             make_expected(vec![
-                // Note that without inputs, we'd also get the .gitignore file
                 ("foo-file", "9317666a2e7b729b740c706ab79724952c97bde4"),
                 ("package.json", "395351bdd7167f351af3396d3225ebe97a7a4d13"),
             ]),
         )
         .await;
 
-        // update foo-file
         let foo_file_path = repo_root.join_components(&["packages", "foo", "foo-file"]);
         foo_file_path
             .create_with_contents("new foo-file contents")
@@ -1976,7 +1815,6 @@ mod tests {
             inputs: InputGlobs::Specific(bar_inputs),
         };
 
-        // package.json is always included, whether it matches your inputs or not.
         retry_get_hash(
             &hash_watcher,
             bar_spec.clone(),
@@ -2006,7 +1844,6 @@ mod tests {
     #[tracing_test::traced_test]
     async fn test_inputs_with_turbo_defaults() {
         let (_tmp, repo_root) = setup_fixture();
-        // Add an ignored file
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let ignored_file_path = foo_path.join_components(&["out", "ignored-file"]);
         ignored_file_path.ensure_dir().unwrap();
@@ -2053,7 +1890,6 @@ mod tests {
         )
         .await;
 
-        // update ignored file
         ignored_file_path
             .create_with_contents("included in inputs again")
             .unwrap();
@@ -2074,7 +1910,6 @@ mod tests {
         )
         .await;
 
-        // update foo-file
         let foo_file_path = repo_root.join_components(&["packages", "foo", "foo-file"]);
         foo_file_path
             .create_with_contents("new foo-file contents")

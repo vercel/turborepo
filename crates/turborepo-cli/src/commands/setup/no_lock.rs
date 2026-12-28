@@ -28,8 +28,6 @@ pub(super) fn run(
     setup: &SetupSession,
 ) -> Result<ToolReport, Error> {
     let platform = provision::platform()?;
-    // Name what is missing or unsupported instead of the record's generic
-    // rejection; both fail before transports, writers, or the store.
     let declared = snapshot.declarations();
     if !declared.contains_key("node") {
         return Err(Error::NoLockNode);
@@ -41,8 +39,6 @@ pub(super) fn run(
         return Err(Error::NoLockTool(id.clone()));
     }
     NativeRecord::preflight(&snapshot)?;
-    // An existing real lock is authoritative: reject drift/unsupported semantics
-    // before transports, WRITER, the store, or any ignored-state mutation.
     let existing = snapshot
         .previous_lock()
         .map(|lock| {
@@ -51,8 +47,6 @@ pub(super) fn run(
         })
         .transpose()?;
     let root = discovery.snapshot_root()?.as_std_path();
-    // User state is checked after the read-only diagnostics above, before any
-    // writer or traffic.
     let fixture = transports
         .as_ref()
         .and_then(provision::Transports::tool_store);
@@ -75,7 +69,6 @@ pub(super) fn run(
     let sources = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
     })?;
-    // Fixed order, retained through discovery/policy checks and atomic selection.
     let guard = snapshot.guard()?;
     check()?;
     snapshot.check_guard(&guard)?;
@@ -86,12 +79,10 @@ pub(super) fn run(
     };
     checked().map_err(|source| {
         crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-    })?; // Both acquisitions may have waited; no traffic before this.
+    })?;
     let previous = trust.clone_local_selection().map_err(|source| {
         crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
     })?;
-    // An installation from a since-deleted turbo.lock has no clone-local
-    // pins to keep; re-resolving would silently move its tools.
     if existing.is_none()
         && previous.is_none()
         && trust
@@ -132,8 +123,6 @@ pub(super) fn run(
         (_, Some(native)) => native.selection(),
         _ => return Err(Error::Unsupported(Unsupported::MissingNativeSelection)),
     };
-    // NativeRecord::preflight admits only Node with npm or pnpm; Node-bundled
-    // npm adds no tool and stays bound to Node's bytes.
     let exclude_dirs = vec![root.join(".turbo/bin"), trust.store().root().to_owned()];
     let host_tools = turborepo_setup::host_tools::probe_active_for_lock(
         &snapshot,
@@ -153,7 +142,6 @@ pub(super) fn run(
         .get("npm")
         .filter(|npm| matches!(npm.installation, Installation::Bundled { .. }))
         .map(|npm| npm.version.clone());
-    // At most one manager tool: pnpm, or npm unless Node bundles it.
     let mut desired: Vec<_> = node
         .as_ref()
         .map(|plan| plan.inventory_tool().clone())
@@ -182,7 +170,6 @@ pub(super) fn run(
             if let Some(staged) = &staged {
                 staged.check(&snapshot)?;
             }
-            // npm and pnpm share the exact, integrity-verified registry transport.
             let manager = match (&pnpm, &npm) {
                 (Some(plan), _) => {
                     plan.prepare(&session, &desired, &sources.pnpm, Preparation::IfNeeded)
@@ -229,10 +216,7 @@ pub(super) fn run(
     if let Some(staged) = &staged {
         staged.check(&snapshot)?;
     }
-    // Read before `ensure` publishes this run's record over it.
     let previous_versions = trust.recorded_versions().unwrap_or_default();
-    // Still under the writer guard: the record names the environment, and
-    // without turbo.lock, holds the clone-local selection.
     let ensured = session.ensure(&Selection::new(desired.clone())?, stage_tool, |env| {
         checked().map_err(|source| turborepo_tool_install::Error::Io {
             operation: "run",

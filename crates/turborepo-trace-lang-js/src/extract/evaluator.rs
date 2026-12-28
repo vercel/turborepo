@@ -47,22 +47,12 @@ use crate::lexer::{Kw, TokKind, Token, UNTERMINATED};
 
 /// Maximum length of a known string; longer values become unknown.
 pub const MAX_STR: usize = 4096;
-/// Maximum expression nesting.
 const MAX_NEST: u32 = 64;
-/// Maximum length of a wildcard reason.
 const MAX_REASON: usize = turborepo_trace_core::eval::MAX_REASON_BYTES;
-/// Bytes of reasons and nested array contents one evaluation may allocate.
-/// Past this, expansion stops as an unknown (the site stays uncertain).
 const ALLOC_BUDGET: usize = 64 * 1024;
-/// Maximum number of call arguments or array elements considered.
 const MAX_LIST: usize = 16;
-/// Nodes retained by cloning or building [`JsVal`] arrays in one evaluation.
-/// A chain `const aN = [aN-1, aN-1]` would otherwise copy the whole prefix at
-/// every declaration.
 const MAX_VALUE_NODES: u32 = 2048;
-/// Bytes of known text retained with those arrays.
 const MAX_VALUE_BYTES: u32 = 64 * 1024;
-/// Nesting of an array value. Deeper than this is unknown.
 const MAX_VALUE_DEPTH: u32 = 24;
 
 /// The [`Base::Language`] anchor of a lowered [`JsVal::Resolved`]: the
@@ -71,7 +61,6 @@ const MAX_VALUE_DEPTH: u32 = 24;
 /// ([`Located::parse`]).
 pub const RESOLVED_BASE: &str = "require.resolve";
 
-/// Maximum nesting of [`Start::Next`] in a [`Located`] module.
 const MAX_LOCATED_DEPTH: usize = 3;
 
 /// A module found by a resolver call: `require.resolve(m)` or
@@ -91,13 +80,8 @@ const MAX_LOCATED_DEPTH: usize = 3;
 /// [`Located::from_start`] refuse anything else).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Located {
-    /// The request: a package specifier (`pkg`, `@scope/pkg/sub`) or a `#`
-    /// import.
     module: Box<str>,
-    /// Found by `import.meta.resolve` (the ESM resolver and its conditions),
-    /// not by `require.resolve`.
     esm: bool,
-    /// Where the search starts when that is not the file's own directory.
     from: Option<Box<Start>>,
 }
 
@@ -113,7 +97,6 @@ pub enum Start {
     Next(Located, Box<str>),
 }
 
-/// Whether `s` can be a part of a [`Located`] text.
 fn plain_part(s: &str) -> bool {
     !s.contains('\'') && !s.contains('\n') && s.len() <= MAX_STR
 }
@@ -274,7 +257,6 @@ pub enum Obj {
     UrlCtor,
 }
 
-/// Functions the evaluator can apply.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum Func {
@@ -288,20 +270,14 @@ pub enum Func {
     FileUrlToPath,
     PathToFileUrl,
     ProcessCwd,
-    /// `require.resolve`.
     Resolve,
-    /// `import.meta.resolve`: the ESM resolver; the result is a `file:` URL
-    /// string.
     MetaResolve,
-    /// `String.raw`.
     StringRaw,
-    /// The `resolve-from` package: `resolveFrom(dir, './x')`.
     ResolveFrom,
     /// `<unknown>.join` called with an anchored path first: assumed to be
     /// `path.join` (bundler namespace objects such as webpack's
     /// `path__WEBPACK_IMPORTED_MODULE_0___default()`).
     GuessJoin,
-    /// `<unknown>.resolve`, likewise assumed to be `path.resolve`.
     GuessResolve,
 }
 
@@ -386,14 +362,11 @@ impl Scope<'_, '_> {
         }
     }
 
-    /// The value of identifier `name`, and whether it depends on the
-    /// environment.
     fn lookup(&self, name: &str) -> (JsVal, bool) {
         if let Some(b) = self.apis.iter().rev().find(|b| b.local == name) {
             return (binding_value(b, self), false);
         }
         if let Some(l) = self.loaders.iter().rev().find(|l| l.local == name) {
-            // A `require` that may search from another place is not the file's.
             return match l.elsewhere {
                 true => (JsVal::unknown(name), false),
                 false => (JsVal::Obj(Obj::Require), false),
@@ -562,26 +535,21 @@ struct Ev<'a, 's> {
     toks: &'a [Token],
     pos: usize,
     nest: u32,
-    /// Reason bytes and nested array contents allocated so far.
     alloc: usize,
     env: bool,
     guess: Option<Box<str>>,
     named: bool,
-    /// Nodes and bytes of array values cloned or built so far.
     retained_nodes: u32,
     retained_bytes: u32,
 }
 
 impl<'s> Ev<'_, 's> {
-    /// Records an assumption (the first one wins).
     fn assume(&mut self, why: impl FnOnce() -> String) {
         if self.guess.is_none() {
             self.guess = Some(why().into());
         }
     }
 
-    /// The left operand of a concatenation: `import.meta.url` with a known file
-    /// name is the file's URL (`${import.meta.url}/../x`).
     fn concat_left(&self, v: JsVal) -> JsVal {
         match (v, self.sc.file_name) {
             (JsVal::FileUrl, Some(n)) => JsVal::Url(Anchor::FileDir, Value::str(n)),
@@ -605,7 +573,6 @@ impl<'s> Ev<'_, 's> {
         t.text(self.sc.src)
     }
 
-    /// Charges `n` bytes. `false` once the evaluation budget is spent.
     fn charge(&mut self, n: usize) -> bool {
         self.alloc = self.alloc.saturating_add(n);
         self.alloc <= ALLOC_BUDGET
@@ -623,8 +590,6 @@ impl<'s> Ev<'_, 's> {
         JsVal::Unknown(self.reason(a))
     }
 
-    /// A copy of `v` if retaining its arrays stays inside the evaluation
-    /// budget. Otherwise a bounded unknown: the value is not cloned.
     fn retain(&mut self, v: &JsVal) -> JsVal {
         if !contains_array(v) {
             return v.clone();
@@ -645,9 +610,6 @@ impl<'s> Ev<'_, 's> {
         }
     }
 
-    /// Charges a newly built array. Elements already charged by
-    /// [`Self::retain`] are counted again: the cap is a ceiling, not an
-    /// exact total.
     fn finish_array(&mut self, els: Vec<JsVal>) -> JsVal {
         let v = JsVal::Arr(els);
         if !contains_array(&v) {
@@ -669,9 +631,6 @@ impl<'s> Ev<'_, 's> {
         }
     }
 
-    /// The value of `name`: an import binding, a remembered `const` or
-    /// `let`/`var`, or a builtin. Array values are copied only inside the
-    /// retain budget.
     fn read_name(&mut self, name: &str) -> JsVal {
         let bound = self.sc.apis.iter().any(|b| b.local == name)
             || self.sc.loaders.iter().any(|l| l.local == name);
@@ -737,7 +696,6 @@ impl<'s> Ev<'_, 's> {
             TokKind::Star => (11, Bin::Other, 1),
             TokKind::Lt => (8, Bin::Other, 1),
             TokKind::Gt => {
-                // `>>`, `>=`, `>>>` are lexed as glued single-character tokens.
                 let mut n = 1;
                 let mut end = t.end;
                 while n < 4
@@ -781,9 +739,6 @@ impl<'s> Ev<'_, 's> {
             let rstart = self.pos;
             let right = self.binary(prec)?;
             left = match op {
-                // Two operands that can both be numbers are added, not concatenated (a
-                // numeric literal is kept as its digits: `n + 1` is not `n` followed by
-                // `1`).
                 Bin::Add if maybe_number(&left) && maybe_number(&right) => self.unk(start),
                 Bin::Add => {
                     let left = self.concat_left(left);
@@ -792,9 +747,6 @@ impl<'s> Ev<'_, 's> {
                     concat(l, r, &self.reason(start))
                 }
                 Bin::Or => alts([left, right]),
-                // `a && b` is `b`, or `a` when that is falsy: the empty string for an empty
-                // `a` (`` `x${s && '-' + s}` `` is `x`), and nothing that is a path
-                // otherwise.
                 Bin::And => match left {
                     JsVal::Str(Value::Str(s)) if !s.is_empty() && s != "0" => right,
                     JsVal::Path(..) | JsVal::Url(..) | JsVal::FileUrl | JsVal::File => right,
@@ -913,7 +865,6 @@ impl<'s> Ev<'_, 's> {
                     let tv = self.template(raw)?;
                     v = if raw { tv } else { self.unk(start) };
                 }
-                // TypeScript non-null assertion (`x!`): `!` cannot follow a value otherwise.
                 TokKind::Bang => self.pos += 1,
                 _ => break,
             }
@@ -922,7 +873,7 @@ impl<'s> Ev<'_, 's> {
     }
 
     fn args(&mut self) -> Option<Vec<JsVal>> {
-        self.pos += 1; // `(`
+        self.pos += 1;
         let mut out = Vec::new();
         loop {
             match self.kind() {
@@ -931,8 +882,6 @@ impl<'s> Ev<'_, 's> {
                     return Some(out);
                 }
                 TokKind::Ellipsis => {
-                    // `f(...xs)`: an unknown number of unknown arguments, kept as one
-                    // wildcard (nft does the same).
                     let a = self.pos;
                     self.pos += 1;
                     self.expr()?;
@@ -1015,8 +964,6 @@ impl<'s> Ev<'_, 's> {
                         return None;
                     }
                     let el = self.expr()?;
-                    // Nested array contents and their reasons count toward the
-                    // allocation budget. Stop rather than keep expanding.
                     if !self.charge(retained_bytes(&el)) {
                         return Some(JsVal::unknown("evaluation budget"));
                     }
@@ -1029,7 +976,6 @@ impl<'s> Ev<'_, 's> {
                 }
             }
             TokKind::LBrace => {
-                // An object literal: skipped, unknown.
                 let close = self.toks[self.pos + 1..]
                     .iter()
                     .position(|u| u.kind == TokKind::RBrace && u.depth == t.depth)?;
@@ -1073,8 +1019,6 @@ impl<'s> Ev<'_, 's> {
         }
     }
 
-    /// A template literal (at a `Template` or `TemplateHead` token). `raw`:
-    /// `String.raw`.
     fn template(&mut self, raw: bool) -> Option<JsVal> {
         let src = self.sc.src;
         let part = |tok: &Token, trim: usize| -> Option<String> {
@@ -1098,8 +1042,6 @@ impl<'s> Ev<'_, 's> {
                 let start = self.pos;
                 self.pos += 1;
                 let head = part(&t, 2)?;
-                // `${__dirname}/x`: with an empty head the first substitution starts the
-                // value, like the left operand of `+`.
                 let mut acc = (!head.is_empty()).then_some(JsVal::Str(Value::Str(head)));
                 loop {
                     let a = self.pos;
@@ -1204,7 +1146,6 @@ impl<'s> Ev<'_, 's> {
     }
 
     fn call(&mut self, f: JsVal, args: Vec<JsVal>, start: usize) -> JsVal {
-        // `require('path')`, `require('node:url')`, ... inline.
         if f == JsVal::Obj(Obj::Require)
             && let [JsVal::Str(Value::Str(m))] = args.as_slice()
         {
@@ -1234,8 +1175,6 @@ impl<'s> Ev<'_, 's> {
     }
 }
 
-/// Whether a value can be a number at runtime: unknown, or digits (a numeric
-/// literal is kept as its text).
 fn maybe_number(v: &JsVal) -> bool {
     match v {
         JsVal::Unknown(_) => true,
@@ -1245,7 +1184,6 @@ fn maybe_number(v: &JsVal) -> bool {
     }
 }
 
-/// Whether `v` holds an array. Cloning one copies every nested element.
 fn contains_array(v: &JsVal) -> bool {
     match v {
         JsVal::Arr(_) => true,
@@ -1254,9 +1192,6 @@ fn contains_array(v: &JsVal) -> bool {
     }
 }
 
-/// Nodes, bytes and depth of the arrays in `v`. `None` when the walk itself
-/// passes the node or depth cap, so a value already over the budget is not
-/// measured in full.
 fn array_cost(v: &JsVal, depth: u32, walk: &mut u32) -> Option<(u32, u32, u32)> {
     *walk = walk.saturating_add(1);
     if *walk > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
@@ -1287,8 +1222,6 @@ fn array_cost(v: &JsVal, depth: u32, walk: &mut u32) -> Option<(u32, u32, u32)> 
     }
 }
 
-/// An array element as `join` writes it: `undefined` and `null` are the empty
-/// string.
 fn join_element(v: JsVal) -> JsVal {
     fn missing(r: &str) -> bool {
         matches!(r, "undefined" | "null")
@@ -1306,7 +1239,6 @@ fn join_element(v: JsVal) -> JsVal {
     }
 }
 
-/// Left operand of `+`: values that cannot be strings become unknown.
 pub(crate) fn stringy(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     match v {
         JsVal::Str(_)
@@ -1319,8 +1251,6 @@ pub(crate) fn stringy(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     }
 }
 
-/// Right operand of `+` (and template substitutions): only strings and unknowns
-/// keep their value; a path on the right of a string is unknown.
 pub(crate) fn stringy_right(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     match v {
         JsVal::Str(_) | JsVal::Unknown(_) => v,
@@ -1329,8 +1259,6 @@ pub(crate) fn stringy_right(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     }
 }
 
-/// The length of the known text of a value: a wildcard stands for at least one
-/// byte.
 fn text_len(v: &Value) -> usize {
     match v {
         Value::Str(s) => s.len(),
@@ -1354,14 +1282,7 @@ fn too_long(v: &Value) -> bool {
     }
 }
 
-/// Whether [`path::join`] over `args` stays within [`MAX_STR`] once a `/`
-/// between the operands is counted. A chain of helpers that passes repeated
-/// copies of its parameter to `path.join` doubles the text at every hop, and
-/// the budgets that bound an evaluation count operations, not bytes: past this
-/// the join is not built.
 fn join_fits(args: &[JsVal]) -> bool {
-    /// The text one operand contributes: the join throws on a value it does not
-    /// take, so that value contributes nothing.
     fn len(j: &JsVal) -> usize {
         match j {
             JsVal::Str(v) | JsVal::Path(_, v) | JsVal::Url(_, v) | JsVal::Resolved(_, v) => {
@@ -1374,7 +1295,6 @@ fn join_fits(args: &[JsVal]) -> bool {
     }
     let mut total = 0usize;
     for a in args {
-        // One for the separator in front of the operand.
         total = total.saturating_add(1).saturating_add(len(a));
         if total > MAX_STR {
             return false;
@@ -1418,15 +1338,11 @@ pub fn concat(a: JsVal, b: JsVal, reason: &str) -> JsVal {
         }
         (JsVal::Path(an, v), JsVal::Str(y)) => {
             if v.as_str() == Some("") && !starts_with_slash_or_wild(&y) {
-                // `__dirname + 'x'`: a sibling of the directory, not inside it.
                 return JsVal::unknown(reason);
             }
             JsVal::Path(an, v.concat(y))
         }
         (JsVal::Path(an, v), JsVal::Unknown(r)) => JsVal::Path(an, v.concat(Value::unknown(r))),
-        // A path next to a resolved module is steps from that file, not text: only what
-        // starts a new segment (`root + '/dist/x.js'`), or follows a directory URL, can be
-        // appended.
         (JsVal::Resolved(m, v), JsVal::Str(y)) if y.as_str() == Some("") => JsVal::Resolved(m, v),
         (JsVal::Resolved(m, v), JsVal::Str(y)) => {
             let segment = match &y {
@@ -1449,7 +1365,6 @@ pub fn concat(a: JsVal, b: JsVal, reason: &str) -> JsVal {
                 },
             )
         }
-        // `${import.meta.url}/../x`
         (JsVal::Url(an, v), JsVal::Str(y)) => JsVal::Url(an, v.concat(y)),
         (JsVal::Url(an, v), JsVal::Unknown(r)) => JsVal::Url(an, v.concat(Value::unknown(r))),
         _ => return JsVal::unknown(reason),
@@ -1549,7 +1464,6 @@ fn split_into(v: JsVal, out: &mut Vec<JsVal>) {
     }
 }
 
-/// Applies `f` to every combination of alternative arguments (capped).
 fn distribute(args: Vec<JsVal>, f: impl Fn(&[JsVal]) -> Option<JsVal>) -> Option<JsVal> {
     let split: Vec<Vec<JsVal>> = args.into_iter().map(split_alts).collect();
     let total = split
@@ -1571,7 +1485,6 @@ fn distribute(args: Vec<JsVal>, f: impl Fn(&[JsVal]) -> Option<JsVal>) -> Option
             .filter_map(|(s, &i)| s.get(i).cloned())
             .collect();
         results.push(f(&combo)?);
-        // Next combination.
         let mut k = 0;
         loop {
             if k == idx.len() {
@@ -1588,9 +1501,6 @@ fn distribute(args: Vec<JsVal>, f: impl Fn(&[JsVal]) -> Option<JsVal>) -> Option
 }
 
 pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<JsVal> {
-    // The operations that build a path by joining their operands are bounded
-    // like a concatenation: the budgets that bound an evaluation count
-    // operations, not the bytes of the path they build.
     if matches!(
         func,
         Func::PathJoin
@@ -1610,7 +1520,6 @@ pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<Js
         Func::PathExtname => path_extname(args.first()?),
         Func::PathRelative => path_relative(args.first()?, args.get(1)?),
         Func::PathNormalize => match args.first()? {
-            // `path.normalize` keeps a trailing `/`.
             JsVal::Path(a, Value::Str(s)) if s.ends_with('/') => Some(JsVal::Path(
                 *a,
                 match normalize_value(Value::Str(s.clone()), true) {
@@ -1625,7 +1534,6 @@ pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<Js
         Func::FileUrlToPath => match args.first()? {
             JsVal::FileUrl => Some(sc.this_file()),
             JsVal::Url(a, v) => Some(JsVal::Path(*a, v.clone())),
-            // The same file, as a path.
             JsVal::Resolved(m, v) => Some(JsVal::Resolved(m.clone(), v.clone())),
             JsVal::Str(Value::Str(s)) => Some(JsVal::Str(Value::Str(strip_file_url(s)?))),
             _ => None,
@@ -1633,18 +1541,13 @@ pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<Js
         Func::PathToFileUrl => match args.first()? {
             JsVal::Path(a, v) => Some(JsVal::Url(*a, v.clone())),
             JsVal::File => Some(JsVal::FileUrl),
-            // The same file, as a URL.
             JsVal::Resolved(m, v) => Some(JsVal::Resolved(m.clone(), v.clone())),
-            // A relative path is resolved against the working directory.
             JsVal::Str(v @ Value::Str(_)) if !path::starts_absolute(v) => {
                 Some(JsVal::Url(Anchor::Cwd, normalize_value(v.clone(), true)))
             }
             _ => None,
         },
         Func::ProcessCwd => Some(JsVal::Path(Anchor::Cwd, Value::str(""))),
-        // A second argument (`require.resolve(x, { paths })`, the parent of
-        // `import.meta.resolve(x, parent)`) says where the search starts: the value-flow
-        // engine reads it ([`resolve_from`]); here the result is not known.
         Func::Resolve | Func::MetaResolve if args.len() > 1 => None,
         Func::Resolve | Func::MetaResolve => match args.first()? {
             JsVal::Str(Value::Str(s)) if s.starts_with("./") || s.starts_with("../") => {
@@ -1654,8 +1557,6 @@ pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<Js
                     JsVal::Path(Anchor::FileDir, Value::Str(s.clone()))
                 })
             }
-            // A package (not a builtin or URL): the resolved file is only known to the
-            // resolver.
             JsVal::Str(Value::Str(s)) => Some(JsVal::Resolved(
                 Located::new(s, func == Func::MetaResolve)?,
                 Value::str(""),
@@ -1770,9 +1671,6 @@ fn path_join(args: &[JsVal]) -> Option<JsVal> {
         return Some(JsVal::Str(Value::str(".")));
     };
     let rest: Vec<Value> = rest.iter().map(as_val).collect::<Option<_>>()?;
-    // `path.join` keeps the `/` its last segment ends with (`path.join(dir,
-    // 'sub/')` is `dir/sub/`): what is appended to the result, or resolved
-    // against it as a URL or by `createRequire`, lands inside that directory.
     let slash = match rest.iter().rev().find(|v| v.as_str() != Some("")) {
         Some(Value::Str(s)) => s.ends_with('/'),
         Some(_) => false,
@@ -1794,7 +1692,6 @@ fn path_join(args: &[JsVal]) -> Option<JsVal> {
         JsVal::Path(a, v) => Some(JsVal::Path(*a, joined(v))),
         JsVal::Resolved(m, v) => Some(JsVal::Resolved(m.clone(), joined(v))),
         JsVal::File => {
-            // `path.join(__filename, '..', x)` with an unknown file name.
             let mut it = rest.into_iter();
             let r0 = it.next()?;
             let s = r0.as_str()?.strip_prefix("..")?;
@@ -1834,7 +1731,6 @@ fn path_resolve(args: &[JsVal]) -> Option<JsVal> {
     }
     match base {
         Some(i) => match &args[i] {
-            // `path.resolve` never ends with a `/`.
             JsVal::Path(..) | JsVal::Resolved(..) => match path_join(&args[i..])? {
                 JsVal::Path(a, v) => Some(JsVal::Path(a, normalize_value(v, true))),
                 JsVal::Resolved(m, v) => Some(JsVal::Resolved(m, normalize_value(v, true))),
@@ -1933,8 +1829,6 @@ pub fn url_ctor(args: &[JsVal], sc: &Scope<'_, '_>) -> Option<JsVal> {
     url_ctor_raw(args, sc)
 }
 
-/// `s` with its percent-escapes decoded, when that changes it and gives valid
-/// UTF-8.
 fn percent_decoded(s: &str) -> Option<String> {
     if !s.contains('%') {
         return None;
@@ -1971,16 +1865,12 @@ fn url_ctor_raw(args: &[JsVal], _sc: &Scope<'_, '_>) -> Option<JsVal> {
             _ => None,
         };
     };
-    /// The directory a relative input resolves in.
     enum Dir {
         Anchored(Anchor, Value),
-        /// Next to a resolved module: the relative part is joined onto the
-        /// resolved file, so the directory of a file is `..` from it.
         Next(Located, Value),
     }
     let dir = match base {
         JsVal::FileUrl => Dir::Anchored(Anchor::FileDir, Value::str("")),
-        // A base URL that ends with `/` is a directory: relative inputs resolve inside it.
         JsVal::Url(a, v) if ends_with_slash(v) => {
             Dir::Anchored(*a, normalize_value(v.clone(), true))
         }
@@ -2011,16 +1901,12 @@ fn url_ctor_raw(args: &[JsVal], _sc: &Scope<'_, '_>) -> Option<JsVal> {
             _ => None,
         };
     }
-    // A scheme ends the first segment (`https:`, `data:`); a `:` later is part of a
-    // name (`./logs/10:30.txt`).
     if first_lit.starts_with("//") || first_lit.split('/').next().is_some_and(|s| s.contains(':')) {
-        return None; // another scheme or host
+        return None;
     }
     if first_lit.starts_with('/') {
         return Some(JsVal::Str(rel));
     }
-    // Keep a trailing `/` (a directory URL): it decides how the result works as a
-    // base.
     let directory = ends_with_slash(&rel)
         || matches!(rel.as_str(), Some("." | ".."))
         || rel
@@ -2044,15 +1930,10 @@ fn url_ctor_raw(args: &[JsVal], _sc: &Scope<'_, '_>) -> Option<JsVal> {
     })
 }
 
-/// The path of a URL reference: without its query and fragment
-/// (`./a.json?raw`).
 fn url_path(v: Value) -> Value {
     cut_query(v, true)
 }
 
-/// A module specifier without its query (`./x.js?v=1`). A `#` stays: in a path
-/// given to `require` it is part of a name (`channels/#db`), at the start it is
-/// a subpath import; only a `file:` URL has a fragment.
 fn module_path(v: Value) -> Value {
     let url = match &v {
         Value::Str(s) => s.starts_with("file:"),
@@ -2064,7 +1945,6 @@ fn module_path(v: Value) -> Value {
     cut_query(v, url)
 }
 
-/// `v` up to its first `?` (and `#`, with `fragment`); a pattern ends there.
 fn cut_query(v: Value, fragment: bool) -> Value {
     let cut = |s: &str| -> usize {
         s.find(|c| c == '?' || (fragment && c == '#'))
@@ -2123,8 +2003,6 @@ pub fn in_tmp(v: &JsVal) -> bool {
 pub fn ends_with_json(v: &JsVal) -> bool {
     fn text(s: &str, whole: bool) -> bool {
         match s.strip_suffix(".json") {
-            // The file name before the extension: literal, or what the hole before this
-            // literal stands for.
             Some(stem) => match stem.as_bytes().last() {
                 Some(b) => !matches!(b, b'/' | b'\\'),
                 None => !whole,
@@ -2149,7 +2027,6 @@ pub fn ends_with_json(v: &JsVal) -> bool {
     }
 }
 
-/// Whether a URL path value ends with `/`.
 fn ends_with_slash(v: &Value) -> bool {
     match v {
         Value::Str(s) => s.ends_with('/'),
@@ -2226,7 +2103,6 @@ fn prefix(p: &str, v: Value) -> Value {
     }
 }
 
-/// A file-relative path as a module specifier: `./x`, `../x`, `./`.
 fn dotted(v: Value) -> Value {
     let first = match &v {
         Value::Str(s) => Some(s.as_str()),
@@ -2253,16 +2129,12 @@ pub fn lower(v: JsVal, rule: BaseRule) -> Lowered {
                 out.dropped.push(origin::strip(&r).into());
                 out.origins.push(o);
             }
-            // Never a file (the empty string) or outside the repository (a temporary
-            // directory): no reference and no record.
             Err(None) => {}
         }
     }
     out
 }
 
-/// A dropped alternative: its reason and origin. `None`: dropped without a
-/// record.
 type Dropped = Option<(Box<str>, (Origin, String))>;
 
 fn reasons_of(v: &Value) -> Dropped {
@@ -2275,8 +2147,6 @@ fn reasons_of(v: &Value) -> Dropped {
     Some((bounded_join(&rs).into(), o))
 }
 
-/// Collects wildcard reasons, counting reason bytes and nested alternatives.
-/// `false` when the budget is exceeded (the caller must stop expanding).
 fn collect_reasons(v: &Value, out: &mut Vec<Box<str>>, bytes: &mut usize) -> bool {
     const LIMIT: usize = 4_096;
     if *bytes > LIMIT {
@@ -2314,7 +2184,6 @@ fn collect_reasons(v: &Value, out: &mut Vec<Box<str>>, bytes: &mut usize) -> boo
     true
 }
 
-/// Joins reasons without allocating past a fixed bound.
 fn bounded_join(reasons: &[Box<str>]) -> String {
     const LIMIT: usize = 512;
     let mut out = String::new();
@@ -2335,7 +2204,6 @@ fn bounded_join(reasons: &[Box<str>]) -> String {
     out
 }
 
-/// Reason bytes plus nested array and alternative contents.
 fn retained_bytes(v: &JsVal) -> usize {
     fn value_bytes(v: &Value, steps: &mut u32) -> usize {
         if *steps == 0 {
@@ -2378,22 +2246,16 @@ fn dropped(r: Box<str>) -> Dropped {
     Some((r, o))
 }
 
-/// A dropped alternative that is not a path string at all (no origin).
 fn not_a_path(r: &str) -> Dropped {
     Some((r.into(), (Origin::Unknown, String::new())))
 }
 
 fn lower_leaf(v: JsVal, rule: BaseRule) -> Result<Leaf, Dropped> {
-    // The query and fragment of a URL or a module specifier select no other file
-    // (`import(url + '?t=' + Date.now())`): with them a pattern matches nothing.
     let v = match v {
         JsVal::Url(a, val) => JsVal::Url(a, url_path(val)),
         JsVal::Resolved(m, val) if rule == BaseRule::Module => JsVal::Resolved(m, url_path(val)),
 
         JsVal::Path(a, val) if rule == BaseRule::Module => JsVal::Path(a, cut_query(val, false)),
-        // A literal keeps its query (`import src from './file.ts?raw'`). The
-        // resolver looks the file up without it. A pattern still drops the
-        // query: with it the pattern matches no file.
         JsVal::Str(val) if rule == BaseRule::Module => {
             let file_url = matches!(&val, Value::Str(s) if s.starts_with("file:"));
             JsVal::Str(if file_url { module_path(val) } else { val })
@@ -2431,7 +2293,6 @@ fn lower_leaf(v: JsVal, rule: BaseRule) -> Result<Leaf, Dropped> {
                     base: Base::Cwd,
                     cwd: true,
                 }),
-                // Not used by the JS table; anchored at the file's directory.
                 BaseRule::FileDir | BaseRule::PackageRoot => Ok(Leaf {
                     spec: val,
                     base: Base::FileDir,
@@ -2462,8 +2323,6 @@ fn lower_leaf(v: JsVal, rule: BaseRule) -> Result<Leaf, Dropped> {
                 cwd: an == Anchor::Cwd,
             })
         }
-        // A module load of it is the file itself (`import(pathToFileURL(root + '/x.js'))`),
-        // a read is the same path: the resolver finds the module, then joins the rest.
         JsVal::Resolved(m, v) => Ok(Leaf {
             spec: match normalize_value(v, true) {
                 Value::Str(s) if s.is_empty() => Value::Str(m.to_string()),
@@ -2544,8 +2403,6 @@ mod tests {
         ]
     }
 
-    /// Renders the lowered value: `base:spec` per leaf, `!reason` per dropped
-    /// leaf.
     fn show(src: &str, rule: BaseRule) -> String {
         let consts = HashMap::new();
         let apis = path_apis();
@@ -2593,7 +2450,6 @@ mod tests {
         );
         assert_eq!(m(r"String.raw`a\b`"), r"dir:a\b");
         assert_eq!(m("'./a'.concat('b')"), "dir:./ab");
-        // Leading wildcards are never patterns.
         assert_eq!(m("name + '.js'"), "!name");
         assert_eq!(m("name"), "!name");
         assert_eq!(m("a.b.c"), "!a.b.c");
@@ -2679,19 +2535,16 @@ mod tests {
             "dir:x.wasm"
         );
         assert_eq!(p("require('node:path').join(__dirname, 'y')"), "dir:y");
-        // A package: anchored at the file the resolver finds.
         assert_eq!(p("require.resolve('pkg')"), "?:require.resolve('pkg')");
         assert_eq!(
             p("path.join(require.resolve('pkg'), '../x.wasm')"),
             "?:require.resolve('pkg')/../x.wasm"
         );
-        // A module load of it is that file.
         assert_eq!(
             m("path.join(require.resolve('pkg'), '../x')"),
             "?:require.resolve('pkg')/../x"
         );
         assert_eq!(m("require.resolve('pkg')"), "?:require.resolve('pkg')");
-        // Options say where the search starts: not known here.
         assert_eq!(
             m("require.resolve('pkg', { paths: [__dirname] })"),
             "!require.resolve('pkg', { paths: [__dirname] })"
@@ -2700,8 +2553,6 @@ mod tests {
 
     #[test]
     fn next_to_a_resolved_module() {
-        // The URL functions keep the file; `new URL(rel, base)` resolves in the
-        // directory of a file and inside a directory URL.
         assert_eq!(
             m("new URL('inner.js', new URL('.', import.meta.resolve('eve'))).href"),
             "?:import.meta.resolve('eve')/../inner.js"
@@ -2733,7 +2584,6 @@ mod tests {
             m("pathToFileURL(require.resolve('eve')).pathname"),
             "?:require.resolve('eve')"
         );
-        // Another scheme, a host or an absolute path is not next to the module.
         assert_eq!(
             m("new URL('https://x.test/a.js', import.meta.resolve('eve'))"),
             "!new URL('https://x.test/a.js', import.meta.resolve('eve'))"
@@ -2742,7 +2592,6 @@ mod tests {
             m("new URL('/abs/a.js', import.meta.resolve('eve'))"),
             "dir:/abs/a.js"
         );
-        // The relative part is steps, not text: only a new segment can be appended.
         assert_eq!(
             m("path.dirname(require.resolve('eve')) + '/x.js'"),
             "?:require.resolve('eve')/../x.js"
@@ -2759,7 +2608,6 @@ mod tests {
             m("new URL('.', import.meta.resolve('eve')) + 'x.js'"),
             "?:import.meta.resolve('eve')/../x.js"
         );
-        // `path.join` keeps a trailing `/`, `path.resolve` and `path.dirname` drop it.
         assert_eq!(
             m("new URL('a.js', pathToFileURL(path.join(__dirname, 'fx/')))"),
             "dir:./fx/a.js"
@@ -2803,12 +2651,10 @@ mod tests {
             Located::parse("import.meta.resolve('eve')/x"),
             Some((esm, "/x"))
         );
-        // The file's own directory is no start.
         assert_eq!(
             Located::from_start("dep", Start::Dir("".into())),
             Located::new("dep", false)
         );
-        // Not a package, or text that would have two readings.
         for bad in ["./x", "/abs", "node:fs", "file:///x", "a'b", ""] {
             assert_eq!(Located::new(bad, false), None, "{bad}");
         }
@@ -2818,7 +2664,6 @@ mod tests {
             Located::from_start("dep", Start::Next(eve.clone(), "a'b".into())),
             None
         );
-        // Nesting is bounded.
         assert_eq!(
             Located::from_start("y", Start::Next(far.clone(), "".into())),
             None
@@ -2863,8 +2708,6 @@ mod tests {
             );
         }
         assert_eq!(resolve_from(&JsVal::unknown("x"), &dir), None);
-        // `createRequire(file)` searches from the file's directory,
-        // `createRequire(dir/)` from the directory.
         let at = |v: JsVal| start_of_file(&v);
         assert_eq!(
             at(JsVal::Path(
@@ -2909,13 +2752,10 @@ mod tests {
 
     #[test]
     fn a_join_longer_than_a_path_is_unknown() {
-        // `path.join(x, x)` doubles the text of `x`, and a chain of helpers does it
-        // again at every hop: the budgets count operations, not bytes.
         let half = "a".repeat(MAX_STR / 2);
         let long = format!("path.join('{half}', '{half}')");
         assert!(m(&long).starts_with('!'), "{}", m(&long));
         assert!(m(&long.replace("join", "resolve")).starts_with('!'));
-        // One byte less and the join is a path as usual.
         let fits = "a".repeat(MAX_STR / 2 - 1);
         assert_eq!(
             m(&format!("path.join('{fits}', '{fits}')")),
@@ -2938,8 +2778,6 @@ mod tests {
         assert_eq!(l.leaves[0].spec.to_specifier().to_string(), "assets/*.json");
         let o = ev_with("ENV + '/x'", &consts, &apis);
         assert!(o.env);
-        // An unbound receiver is assumed to be `path` only with an anchored first
-        // argument, and the assumption is reported.
         let o = ev_with("p.join(__dirname, 'x')", &consts, &[]);
         assert_eq!(o.val, JsVal::Path(Anchor::FileDir, Value::str("x")));
         assert!(o.guess.unwrap().contains("assumed to be `path.join`"));
@@ -2965,11 +2803,8 @@ mod tests {
         assert!(matches!(o.val, JsVal::Unknown(_)));
     }
 
-    /// Found by the flow oracle with the value-flow engine off: what the token
-    /// evaluator claims alone.
     #[test]
     fn numbers_and_falsy_operands() {
-        // `n + 1` is a sum, not `n` followed by `1`.
         assert_eq!(
             p("path.join(__dirname, 'f' + (n + 1) + '.json')"),
             "dir:f*.json"
@@ -2979,15 +2814,12 @@ mod tests {
             p("path.join(__dirname, `page-${page + 1}.json`)"),
             "dir:page-*.json"
         );
-        // Digits next to text are text.
         assert_eq!(p("path.join(__dirname, 'f' + 1 + 2)"), "dir:f12");
-        // `a && b` is `b`, or the empty string for an empty `a`.
         assert_eq!(
             p("path.join(__dirname, 'x' + (s && '-on') + '.json')"),
             "dir:x-on.json dir:x.json"
         );
         assert_eq!(m("dev && './dev'"), "dir:./dev");
-        // `join` writes `undefined` as the empty string.
         assert_eq!(
             p("[__dirname, 'fx', deep ? 'sub' : undefined, 'c.json'].join('/')"),
             "dir:fx/sub/c.json dir:fx/c.json"

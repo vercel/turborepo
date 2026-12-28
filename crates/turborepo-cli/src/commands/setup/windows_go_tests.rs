@@ -91,7 +91,6 @@ fn go_zip_installs_exe_exports_locks_every_target_and_repeats_offline() {
     }
     assert!(tree.join("src/go.mod").is_file() && !tree.join("test").exists());
 
-    // Frozen, local and offline check repeats neither download nor republish.
     let manifest = f.manifest();
     let offline = LoopbackServer::new([], |_| {}).unwrap();
     for flags in [FROZEN, LOCAL, CHECK] {
@@ -154,7 +153,6 @@ fn managed_run_and_exec_pin_a_plain_goroot_and_the_local_toolchain() {
         .unwrap();
     assert_eq!(status.code(), Some(7));
 
-    // Without the workspace flag, go.work is unread and the selection drifts.
     fs::write(f.owned.root().join("turbo.json"), ENABLED).unwrap();
     let error = run_overrides(&f).unwrap_err();
     assert!(error.contains("no longer match turbo.lock"), "{error}");
@@ -173,7 +171,6 @@ fn powershell_hook_activates_go_like_managed_run_and_restores_on_leaving() {
     let bin = std::env::split_paths(&env["PATH"]).next().unwrap();
     let inside = format!("{};C:\\Windows", bin.display());
     let (web, home) = (f.owned.root().join("apps/web/src"), f.owned.home());
-    // This shell points GOROOT at another Go and has no GOTOOLCHAIN.
     let shell = |name: &str| (name == "GOROOT").then(|| r"C:\Go".to_owned());
     let (entered, state) = hook(None, r"C:\Windows", &web, home, shell);
     let state = state.unwrap();
@@ -185,7 +182,6 @@ fn powershell_hook_activates_go_like_managed_run_and_restores_on_leaving() {
             env["GOROOT"]
         )
     );
-    // The next prompt changes nothing; leaving restores both exactly.
     let active = |name: &str| env.get(name).cloned();
     assert_eq!(
         hook(Some(state.as_str()), &inside, &web, home, active),
@@ -212,7 +208,6 @@ fn damaged_go_exports_fail_check_and_frozen_setup_repairs_them() {
     let manifest = f.manifest();
     fs::remove_file(f.installed().bin.join("gofmt.exe")).unwrap();
     assert!(f.run(&u, CHECK).is_err());
-    // Setup renders the export again from the sealed tree, without a download.
     assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
     assert_eq!(u.requests(), [INDEX_PATH, ZIP]);
     assert_eq!(f.manifest(), manifest);

@@ -34,7 +34,6 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     vec![&CargoAlias]
 }
 
-/// Built-in subcommands without file inputs worth recording.
 const BUILTIN_NOOP: &[&str] = &[
     "new",
     "init",
@@ -87,7 +86,6 @@ pub fn aliases(fs: &Fsx, dir: &Path) -> Option<(PathBuf, Aliases)> {
     Some((file, out))
 }
 
-/// Quotes a word for a command line.
 fn quote(a: &str) -> String {
     if !a.is_empty()
         && a.bytes()
@@ -111,12 +109,6 @@ impl TaskSource for CargoAliases {
         &["config.toml", "config"]
     }
 
-    /// The entries of an alias are the targets of the crate it runs, which
-    /// discovery finds by listing (`src/bin`, the workspace members a glob
-    /// names) in that crate, maybe another package: what it asked of the
-    /// tree is each task's [`DiscoveredTask::decided_by`]
-    /// ([`crate::sources::with_decided_by`]), so that a binary that comes
-    /// or goes makes a store analyze the package with the alias again.
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         crate::sources::with_decided_by(cx.fs, || self.discover_aliases(cx))
     }
@@ -169,8 +161,6 @@ pub fn workspace_root(fs: &Fsx, dir: &Path, repo_root: &Path) -> Option<PathBuf>
                 .and_then(|w| w.as_str())
         {
             let explicit = fsx::join(package, path);
-            // One membership covers both the workspace and the crate. For a
-            // sibling workspace, keep the wider repository bound.
             return Some(
                 if explicit.starts_with(repo_root) && package.starts_with(&explicit) {
                     explicit
@@ -238,8 +228,6 @@ pub fn find_crate(fs: &Fsx, ws_root: &Path, name: &str) -> Option<PathBuf> {
         .cloned()
 }
 
-/// For `run`/`build` expansions naming a package: the crate's roots as Rust
-/// entries, its manifest as a config, the toolchain file as an input.
 fn crate_entries(fs: &Fsx, words: &[String], cwd: &Path, repo_root: &Path, spec: &mut TaskSpec) {
     let sub = words
         .iter()
@@ -339,7 +327,6 @@ impl Recognizer for CargoAlias {
         if BUILTIN_NOOP.contains(&sub.as_str()) {
             return Recognition::Ignored;
         }
-        // The nearest `.cargo/config.toml` defining the alias, up to the repo root.
         let mut found = None;
         for d in cmd.cwd.ancestors() {
             if let Some((file, list)) = aliases(cx.fs, d)
@@ -368,7 +355,6 @@ impl Recognizer for CargoAlias {
         if EXPANDING.with(|e| e.get()) >= 4 {
             return Recognition::Full;
         }
-        // Expand: `cargo <opts> <expansion…> <rest…>`.
         let mut c = cmd.clone();
         let rest: Vec<Word> = cmd.arg_words()[pos + 1..].to_vec();
         let mut argv: Vec<Word> = vec![cmd.argv[0].clone()];

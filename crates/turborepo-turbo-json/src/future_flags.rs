@@ -217,6 +217,16 @@ future_flags! {
     experimental_setup,
 }
 
+impl FutureFlags {
+    /// Whether the camelCase `futureFlags` key `flag` is enabled.
+    pub fn is_enabled(&self, flag: &str) -> bool {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value.get(flag).and_then(serde_json::Value::as_bool))
+            == Some(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,9 +297,12 @@ mod tests {
             )
             .unwrap();
             let flags = raw.future_flags.as_ref().unwrap().as_inner();
+            assert!(flags.is_enabled(&key), "{key}");
+            assert!(!flags.is_enabled("nonExistentFutureFlag"));
             let serialized = serde_json::to_value(flags).unwrap();
             for (other, value) in serialized.as_object().unwrap() {
                 assert_eq!(value, &serde_json::Value::Bool(other == &key), "{other}");
+                assert_eq!(flags.is_enabled(other), other == &key, "{other}");
             }
 
             let err = crate::RawRootTurboJson::parse(

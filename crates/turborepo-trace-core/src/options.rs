@@ -1,5 +1,3 @@
-//! Trace options shared by the tracer, languages and resolvers.
-
 use std::{
     fmt,
     path::{Path, PathBuf},

@@ -1,13 +1,3 @@
-//! Compiled-in language registration.
-//!
-//! Languages are an explicit list. No `inventory` or linker tricks: to add a
-//! language, add its crate as a dependency and one line here.
-//!
-//! Language-specific flags live in [`LangArgs`] (Go `--tags`, Rust
-//! `--features`, `--all-features`, `--no-default-features`, Python
-//! `--python-path`, `--venv`). Concepts several languages share are core
-//! [`turborepo_trace_core::TraceOptions`] (`--target`, `--all-targets`).
-
 use std::{path::PathBuf, sync::Arc};
 
 use turborepo_trace_core::Language;
@@ -37,11 +27,8 @@ pub struct LangArgs {
     pub venv: Option<PathBuf>,
 }
 
-/// Constructs one language from the options.
 pub(crate) type LangCtor = fn(&LangArgs) -> Arc<dyn Language>;
 
-/// Every compiled-in language, in priority order (earlier wins extension
-/// conflicts). Python and shell scripts are not compiled in yet.
 pub(crate) const LANGUAGES: &[LangCtor] = &[
     js,
     wgsl,
@@ -55,8 +42,6 @@ fn js(_: &LangArgs) -> Arc<dyn Language> {
     Arc::new(turborepo_trace_lang_js::JsLanguage)
 }
 
-/// Shader modules that JS/TS modules import (`.wgsl` with ES import lines).
-/// They resolve with the JS resolver.
 fn wgsl(_: &LangArgs) -> Arc<dyn Language> {
     Arc::new(turborepo_trace_lang_js::wgsl::WgslLanguage)
 }
@@ -103,8 +88,6 @@ impl LangArgs {
     pub fn save(&self, dir: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<()> {
         let json =
             serde_json::to_vec_pretty(&self.absolutized(cwd)).map_err(std::io::Error::other)?;
-        // Left alone when it already says the same: a refresh that changes nothing
-        // writes nothing below the graph directory.
         turborepo_trace_store::write_if_changed(&dir.join(Self::FILE), &json).map(|_| ())
     }
 
@@ -117,7 +100,6 @@ impl LangArgs {
     }
 }
 
-/// Instantiates all compiled-in languages with `args`.
 pub(crate) fn all(args: &LangArgs) -> Vec<Arc<dyn Language>> {
     LANGUAGES.iter().map(|ctor| ctor(args)).collect()
 }

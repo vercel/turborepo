@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::{ffi::OsStr, sync::Arc};
 
+use turborepo_repository::toolchain::ToolchainId;
 use turborepo_run::ManagedRun;
 use turborepo_setup_engine::managed::HostEnvironment;
 pub(crate) use turborepo_setup_engine::managed::{
@@ -79,25 +80,26 @@ pub(crate) fn select_tools(
     if !base.future_flags().experimental_setup {
         return Ok(None);
     }
-    // A `--no-lock` clone selects Node/npm/pnpm only, like `--no-lock` setup,
-    // so it must not probe unprovisioned native tools. turbo.lock mode
-    // activates the ecosystems setup captured instead.
     let flags = base.future_flags();
     let clone_local = || {
         std::fs::symlink_metadata(base.repo_root.join_component("turbo.lock")).is_err()
             && trust::records_clone_local(base.repo_root.as_std_path(), None).unwrap_or(true)
     };
-    for (enabled, marker) in [
-        (flags.experimental_cargo_workspaces, "Cargo.toml"),
-        (flags.experimental_python_workspaces, "pyproject.toml"),
-        (flags.experimental_go_workspaces, "go.work"),
-        (flags.experimental_go_workspaces, "go.mod"),
-    ] {
-        if enabled && base.repo_root.join_component(marker).exists() && clone_local() {
-            return Err(turborepo_run::Error::ManagedTools(
-                ManagedError::UnsupportedRepository,
-            ));
-        }
+    let enabled = turborepo_ecosystems::registry_from_flags(&flags);
+    let has_enabled_native_manifest = turborepo_ecosystems::ecosystem_descriptors()
+        .iter()
+        .filter(|descriptor| enabled.is_enabled(&descriptor.id()))
+        .any(|descriptor| {
+            descriptor.defines_root(&base.repo_root)
+                || (descriptor.id() == ToolchainId::GO
+                    && descriptor.package_manifests().iter().any(|manifest| {
+                        base.repo_root.join_component(manifest.file_name()).exists()
+                    }))
+        });
+    if has_enabled_native_manifest && clone_local() {
+        return Err(turborepo_run::Error::ManagedTools(
+            ManagedError::UnsupportedRepository,
+        ));
     }
     ManagedTools::inspect_tools(
         base.repo_root.as_std_path(),
@@ -171,8 +173,6 @@ mod requirement_tests {
         };
         let requirement = peer_requirement(&snapshot);
         assert_eq!(requirement.schema(), SCHEMA_VERSION);
-        // This build advertises everything it selects: a same-build
-        // repository-local turbo is always compatible.
         if super::context().is_ok() {
             assert_eq!(Capabilities::current("v").shortfall(&requirement), None);
         }

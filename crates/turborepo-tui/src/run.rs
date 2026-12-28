@@ -54,7 +54,6 @@ pub(crate) async fn run_app(
     interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
     mut screen: ScreenGuard,
 ) -> Result<(), Error> {
-    // Get terminal size before potentially entering alternate screen
     let size = crossterm::terminal::size()
         .map_err(|source| crate::Error::Io(turbopath::IoError::new("run_app", source)))?;
     let preferences = PreferenceLoader::new(repo_root);
@@ -64,11 +63,8 @@ pub(crate) async fn run_app(
     let (crossterm_tx, crossterm_rx) = mpsc::channel(1024);
     input::start_crossterm_stream(crossterm_tx);
 
-    // Terminal is lazily initialized - only started when a non-cached task runs.
-    // Once allocated it is kept alive across TUI<->stream toggles.
     let mut terminal: Option<Terminal<CrosstermBackend<Stdout>>> = None;
     let mut display = DisplayState::Inactive;
-    // Raw mode is enabled once on first activation and disabled once at the end.
     let mut raw_mode_enabled = false;
 
     let (result, callback) = match run_app_inner(
@@ -100,10 +96,6 @@ pub(crate) async fn run_app(
         &mut screen,
     );
 
-    // Safety net for racy shutdowns: if any restore step failed (or startup
-    // failed partway), fall back to raw escape sequences so we never exit
-    // leaving the user's terminal in the alternate screen or raw mode. This is
-    // a flag-gated no-op when cleanup fully succeeded.
     super::panic_handler::restore_terminal_best_effort();
 
     cleanup_result
@@ -169,8 +161,6 @@ fn should_start_terminal(event: &Event) -> bool {
     )
 }
 
-// Break out inner loop so we can use `?` without worrying about cleaning up the
-// terminal.
 #[expect(clippy::too_many_arguments)]
 async fn run_app_inner(
     terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>,
@@ -215,8 +205,6 @@ async fn run_app_inner(
         }
 
         if let PollResult::Event(event) = polled {
-            // Check if we need to start the terminal (on first cache miss). The
-            // first activation always enters the TUI (the default mode).
             if *display == DisplayState::Inactive && should_start_terminal(&event) {
                 if !*raw_mode_enabled {
                     enable_input(color_config, screen).map_err(|source| {
@@ -228,7 +216,6 @@ async fn run_app_inner(
                     crate::Error::Io(turbopath::IoError::new("run_app_inner", source))
                 })?;
                 *display = DisplayState::Tui;
-                // Render initial state to paint the screen
                 if let Some(terminal) = terminal.as_mut() {
                     terminal.draw(|f| view(app, f)).map_err(|source| {
                         crate::Error::Io(turbopath::IoError::new("run_app_inner", source))
@@ -237,8 +224,6 @@ async fn run_app_inner(
                 last_render = Instant::now();
             }
 
-            // Toggling between TUI and streamed logs has terminal/sink side effects
-            // that must happen here (not in `update`, which only mutates `App`).
             if let Event::ToggleStream { scope } = &event {
                 handle_toggle_stream(terminal, display, app, screen, scope, color_config)?;
                 last_render = Instant::now();
@@ -254,8 +239,6 @@ async fn run_app_inner(
                 resize_event = resize_debouncer.update(event);
             }
             if let Some(resize) = resize_event.take().or_else(|| resize_debouncer.query()) {
-                // If we got a resize event, make sure to update ratatui backend even
-                // while streaming, so the view is correct when we return to the TUI.
                 if let Some(term) = terminal.as_mut() {
                     term.autoresize().map_err(|source| {
                         crate::Error::Io(turbopath::IoError::new("run_app_inner", source))
@@ -289,8 +272,6 @@ async fn run_app_inner(
             needs_rerender = true;
         }
 
-        // Only render the TUI when it owns the screen. While streaming, the
-        // `TerminalSink` produces output directly and we must not draw.
         if *display == DisplayState::Tui
             && let Some(term) = terminal.as_mut()
             && FRAMERATE <= last_render.elapsed()
@@ -323,7 +304,6 @@ fn handle_toggle_stream(
             let Some(term) = terminal.as_mut() else {
                 return Ok(());
             };
-            // Capture the selected task before leaving the TUI.
             let filter = match scope {
                 StreamScope::All => None,
                 StreamScope::SelectedTask => app.active_task().ok().map(|task| task.to_owned()),
@@ -333,14 +313,10 @@ fn handle_toggle_stream(
             })?;
             screen.stream(filter.clone());
             print_stream_banner(color_config, filter.as_deref());
-            // Backfill the history printed while the TUI owned the screen so
-            // the user sees the full log, not just output from this moment on.
             app.replay_to_sink(screen.sink(), filter.as_deref());
             *display = DisplayState::Streaming;
         }
         DisplayState::Streaming => {
-            // Stop streaming before re-entering the alternate screen so the two
-            // writers never contend for stdout.
             screen.take_screen();
             enter_alt_screen(terminal).map_err(|source| {
                 crate::Error::Io(turbopath::IoError::new("handle_toggle_stream", source))
@@ -352,7 +328,6 @@ fn handle_toggle_stream(
             }
             *display = DisplayState::Tui;
         }
-        // Nothing is rendering yet; ignore until the first task runs.
         DisplayState::Inactive => {}
     }
     Ok(())
@@ -380,8 +355,6 @@ async fn drain_after_stop(
 ) -> Result<(), Error> {
     receiver.close();
     let mut needs_rerender = false;
-    // Only draw if the TUI currently owns the screen; while streaming the
-    // `TerminalSink` has already emitted everything.
     let drawing = display == DisplayState::Tui;
 
     while let Some(event) = receiver.recv().await {
@@ -497,13 +470,8 @@ fn enable_input(color_config: ColorConfig, screen: &mut ScreenGuard) -> io::Resu
 /// raw mode.
 fn enter_alt_screen(terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>) -> io::Result<()> {
     let mut stdout = turborepo_stdio::stdout();
-    // Ensure all pending writes are flushed before we switch to alternative screen
     stdout.flush()?;
 
-    // Track terminal-state modification before issuing the commands: if the
-    // execute partially applies (e.g. mouse capture enabled but the flush
-    // fails), cleanup must still attempt restoration. Best-effort cleanup
-    // tolerates disabling state that was never enabled.
     super::panic_handler::set_mouse_capture_enabled();
     super::panic_handler::set_tui_active();
     crossterm::execute!(
@@ -513,7 +481,6 @@ fn enter_alt_screen(terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>) -
     )?;
 
     match terminal.as_mut() {
-        // Re-entering after a stream excursion: force a full repaint.
         Some(term) => {
             clear_without_cursor_query(term)?;
             term.hide_cursor()?;
@@ -580,9 +547,6 @@ fn leave_alt_screen(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
     //
     // On Unix, we can safely always disable mouse capture as it uses escape
     // sequences that are idempotent.
-    //
-    // Mouse capture and the alternate screen are restored in separate steps so
-    // a failure in one cannot prevent the other.
     #[cfg(windows)]
     let disable_mouse_capture = super::panic_handler::is_mouse_capture_enabled();
     #[cfg(not(windows))]
@@ -604,8 +568,6 @@ fn leave_alt_screen(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
         crossterm::terminal::LeaveAlternateScreen
     );
     if leave_result.is_ok() {
-        // TUI no longer owns the screen; a panic now should not try to leave
-        // the alternate screen.
         super::panic_handler::set_tui_inactive();
     }
     record_restore_error(&mut first_error, leave_result);
@@ -641,13 +603,9 @@ fn final_cleanup(
     if let Some(mut terminal) = terminal
         && display == DisplayState::Tui
     {
-        // Only leave the alternate screen if we're currently in it. When
-        // streaming we're already on the main screen with the cursor shown.
         record_restore_error(&mut first_error, leave_alt_screen(&mut terminal));
     }
 
-    // Keep the stream sink silent and clear any task filter while persisted
-    // output and summary are written directly to stdout.
     screen.take_screen();
 
     record_restore_error(&mut first_error, app.persist_tasks());
@@ -663,9 +621,6 @@ fn final_cleanup(
         record_restore_error(&mut first_error, raw_result);
     }
 
-    // We can close the channel now that terminal restoration has been
-    // attempted. Note that on failure the panic-handler flags stay set so the
-    // caller can fall back to restoring with raw escape sequences.
     drop(callback);
 
     match first_error {
@@ -720,12 +675,10 @@ mod test {
 
     #[test]
     fn test_should_start_terminal_on_cache_miss() {
-        // Cache miss should trigger terminal start
         let miss_event = Event::Status {
             output_logs: OutputLogs::Full,
             task: "task-a".to_string(),
             status: "building".to_string(),
-            // This includes cache bypasses via `--force`
             result: CacheOutcome::Miss,
         };
         assert!(
@@ -736,7 +689,6 @@ mod test {
 
     #[test]
     fn test_should_not_start_terminal_on_cache_hit() {
-        // Cache hit should NOT trigger terminal start
         let hit_event = Event::Status {
             output_logs: OutputLogs::Full,
             task: "task-a".to_string(),
@@ -751,8 +703,6 @@ mod test {
 
     #[test]
     fn test_should_start_terminal_on_update_tasks() {
-        // UpdateTasks should trigger terminal start (this event is only sent
-        // in watch mode, where the TUI must always render)
         let update_event = Event::UpdateTasks {
             tasks: vec!["task-a".to_string()],
         };
@@ -764,7 +714,6 @@ mod test {
 
     #[test]
     fn test_should_not_start_terminal_on_other_events() {
-        // Other events should NOT trigger terminal start
         let start_event = Event::StartTask {
             task: "task-a".to_string(),
             output_logs: OutputLogs::Full,
@@ -948,8 +897,6 @@ mod test {
             2048,
         );
 
-        // Simulate the watch mode event sequence for an all-cache-hit run.
-        // In watch mode, execute_run sends UpdateTasks before spawning the run.
         let update_event = Event::UpdateTasks {
             tasks: tasks.clone(),
         };
@@ -958,7 +905,6 @@ mod test {
             "UpdateTasks must trigger terminal initialization in watch mode"
         );
 
-        // The run proceeds: each task gets StartTask, Status(Hit), EndTask(CacheHit).
         for task in &tasks {
             app.start_task(task, OutputLogs::Full)?;
             app.set_status(
@@ -970,12 +916,9 @@ mod test {
             app.finish_task(task, TaskResult::CacheHit)?;
         }
 
-        // All tasks finished with cache hits
         assert_eq!(finished(&app), 2);
         assert_eq!(running(&app), 0);
 
-        // In watch mode, the TUI must NOT be marked done after a run completes
-        // (the visitor skips sending Event::Stop when is_watch=true).
         assert!(
             !app.done,
             "app must not be done after a watch run completes — it waits for file changes"
@@ -1042,7 +985,6 @@ mod test {
                 let mut screen = sink.try_acquire_screen().expect("screen is free");
                 let (crossterm_tx, crossterm_rx) = mpsc::channel(16);
 
-                // `App` owns `!Send` terminal parser state, so drive it on `LocalSet`.
                 let handle = tokio::task::spawn_local(async move {
                     let mut terminal = None;
                     let mut display = DisplayState::Inactive;
@@ -1059,8 +1001,6 @@ mod test {
                         &mut screen,
                     )
                     .await?;
-                    // Drop the stop callback here so `sender.stop().await` unblocks
-                    // without waiting for `handle.await`.
                     drop(callback);
                     Ok::<(), Error>(())
                 });

@@ -54,7 +54,6 @@ impl StructuredLogEntry {
             .unwrap_or_default()
             .as_millis();
         let timestamp = u64::try_from(millis).unwrap_or(u64::MAX);
-        // Strip ANSI escape sequences — structured output must be plain text.
         let raw = event.message();
         let text = match strip_control_chars(raw, true) {
             Cow::Borrowed(s) => s.to_owned(),
@@ -147,7 +146,6 @@ impl JsonArrayFile {
             return Ok(());
         }
 
-        // Build the entire batch payload in memory.
         let mut buf = Vec::with_capacity(entries.iter().map(|e| e.len() + 2).sum());
         for json in entries {
             if self.has_entries {
@@ -158,8 +156,6 @@ impl JsonArrayFile {
         }
         buf.extend_from_slice(b"\n]\n");
 
-        // The file always ends with `]\n` (2 bytes). Seek there and
-        // overwrite with the new entries + fresh closing bracket.
         self.file.seek(SeekFrom::End(-2))?;
         self.file.write_all(&buf)?;
 
@@ -190,7 +186,6 @@ fn map_open_error(path: &Path, error: std::io::Error) -> std::io::Error {
     error
 }
 
-// Messages sent from emit/task_output threads to the writer thread.
 enum WriterMsg {
     Entry(String),
     Flush(SyncSender<()>),
@@ -212,7 +207,6 @@ impl WriterThread {
             match self.receiver.recv() {
                 Ok(WriterMsg::Entry(json)) => {
                     let mut batch = vec![json];
-                    // Drain queued entries without blocking to form a batch.
                     loop {
                         match self.receiver.try_recv() {
                             Ok(WriterMsg::Entry(j)) => batch.push(j),
@@ -347,7 +341,6 @@ impl LogSink for StructuredLogSink {
     fn flush(&self) {
         let (tx, rx) = mpsc::sync_channel(1);
         if self.sender.send(WriterMsg::Flush(tx)).is_ok() {
-            // Wait up to 5 seconds for the writer to drain.
             let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         }
     }
@@ -406,8 +399,6 @@ impl StructuredLogSinkBuilder {
 
         let terminal_writer = if self.terminal { Some(stdout) } else { None };
 
-        // Bounded channel provides natural backpressure: if the writer
-        // thread falls behind by this many entries, senders block.
         let (sender, receiver) = mpsc::sync_channel(4096);
 
         let writer = WriterThread {
@@ -469,9 +460,6 @@ impl<A, B> TeeWriter<A, B> {
 impl<A: Write, B: Write> Write for TeeWriter<A, B> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.primary.write(buf)?;
-        // Write all bytes that the primary accepted to the secondary.
-        // Errors on the secondary are ignored — structured logging is
-        // best-effort and must not kill the run.
         let _ = self.secondary.write_all(&buf[..n]);
         Ok(n)
     }
@@ -536,7 +524,6 @@ mod tests {
         assert_eq!(json["level"], "info");
         assert_eq!(json["timestamp"], 1710345600000u64);
         assert_eq!(json["text"], "hello");
-        // Exactly four fields, no extras
         assert_eq!(json.as_object().unwrap().len(), 4);
     }
 
@@ -547,13 +534,11 @@ mod tests {
 
         let mut file = JsonArrayFile::create(&path).unwrap();
 
-        // Empty — valid JSON
         let content = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert!(parsed.is_array());
         assert_eq!(parsed.as_array().unwrap().len(), 0);
 
-        // One entry via batch
         file.write_batch(&[
             r#"{"source":"turbo","level":"info","timestamp":1,"text":"first"}"#.to_string(),
         ])
@@ -562,7 +547,6 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 1);
 
-        // Two more entries in one batch — valid JSON
         file.write_batch(&[
             r#"{"source":"web#build","level":"stdout","timestamp":2,"text":"second"}"#.to_string(),
             r#"{"source":"web#build","level":"stdout","timestamp":3,"text":"third"}"#.to_string(),
@@ -773,12 +757,10 @@ mod tests {
         sink.task_output("web#build", OutputChannel::Stdout, b"output\n");
         sink.flush();
 
-        // File has valid JSON array
         let file_content = std::fs::read_to_string(&path).unwrap();
         let file_parsed: serde_json::Value = serde_json::from_str(&file_content).unwrap();
         assert_eq!(file_parsed.as_array().unwrap().len(), 2);
 
-        // Terminal has NDJSON
         let term_bytes = term_output.lock().unwrap().clone();
         let term_text = String::from_utf8(term_bytes).unwrap();
         assert_eq!(term_text.trim().lines().count(), 2);

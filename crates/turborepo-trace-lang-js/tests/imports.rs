@@ -1,5 +1,3 @@
-//! The shared import model returned by `turborepo_trace_lang_js::imports`.
-
 use std::path::Path;
 
 use turborepo_trace_core::RefKind;

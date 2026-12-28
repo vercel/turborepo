@@ -561,30 +561,22 @@ impl AffectedOptions {
             {
                 Disposition::Probed
             }
-            // A shell reference to a literal path that is not there: its resolution
-            // recorded the probe. A diagnostic of a command (no reference, no probe) stays
-            // open.
             UncertaintyKind::UnresolvedSpecifier
                 if traits.script_probes && u.effect != Effect::None && u.origin != Origin::Cwd =>
             {
                 Disposition::Probed
             }
-            // A read below a temporary directory, with the assumption about it off.
             UncertaintyKind::GeneratedFile
                 if !self.temp_reads && u.assumption == Some(ReadAssumption::Temp) =>
             {
                 Disposition::Open
             }
-            // A read with a computed directory directly below a mount point, with the
-            // assumption about it off.
             UncertaintyKind::GeneratedFile
                 if !self.mount_reads && u.assumption == Some(ReadAssumption::Mount) =>
             {
                 Disposition::Open
             }
             UncertaintyKind::GeneratedFile => Disposition::Ignored,
-            // The JS environment registry removes the reads it could resolve.
-            // The remaining paths can point inside the repository.
             UncertaintyKind::EnvDependent if read && traits.open_env_reads => Disposition::Open,
             UncertaintyKind::EnvDependent if read => Disposition::Ignored,
             UncertaintyKind::ComputedSpecifier
@@ -592,9 +584,6 @@ impl AffectedOptions {
             {
                 Disposition::Ignored
             }
-            // A read (not a module load) whose path is computed, depends on the working
-            // directory, or is a pattern too broad to expand: bounded by the names of the
-            // code loaded with it.
             UncertaintyKind::ComputedSpecifier
             | UncertaintyKind::CwdDependent
             | UncertaintyKind::PatternTooBroad
@@ -602,8 +591,6 @@ impl AffectedOptions {
             {
                 Disposition::Named
             }
-            // A module load whose target is not known: the module system resolves it from
-            // the loading file's package, so the declared packages bound it.
             _ if u.effect == Effect::Load && self.loads_declared && traits.declared_loads => {
                 Disposition::Declared
             }

@@ -1,18 +1,13 @@
-//! The output formats of `turbo trace lint`: `text`, `json` and `github`.
-
 use std::io::{self, Write};
 
 use serde_json::json;
 
 use super::{Cost, Item, Report, Severity, Stale, Status};
 
-/// `1 test`, `2 tests`.
 fn tests(n: usize) -> String {
     format!("{n} test{}", if n == 1 { "" } else { "s" })
 }
 
-/// `holds N tests on the floor (M only this site)`; for a site that a bound
-/// from outside keeps off the floor, `reached by N tests, …`.
 fn cost_line(c: Cost) -> String {
     if c.reached == 0 {
         "holds no test on the floor (no test reaches this file)".to_owned()
@@ -32,7 +27,6 @@ fn cost_line(c: Cost) -> String {
     }
 }
 
-/// The last line of the text and github formats.
 fn summary(r: &Report) -> String {
     let mut s = format!(
         "{} new, {} baselined, {} suppressed, {} stale",
@@ -55,11 +49,6 @@ fn stale_message(s: &Stale) -> String {
     format!("{}  {}  {}{n}", s.file, s.rule, s.key)
 }
 
-/// `text` with its control characters escaped, and with workflow-command
-/// delimiters broken: a file name or a key from the repository stays on its
-/// line of the readable report, and cannot start a GitHub Actions command when
-/// that report is written to a runner log. Intentional annotations use
-/// [`gh_data`] and [`gh_property`] instead.
 pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_colon = false;
@@ -70,8 +59,6 @@ pub(crate) fn one_line(text: &str) -> String {
             continue;
         }
         if c == ':' && prev_colon {
-            // A space between the colons is not a `::` token, and the runner
-            // does not skip it the way it skips leading whitespace.
             out.push(' ');
         }
         out.push(c);
@@ -80,7 +67,6 @@ pub(crate) fn one_line(text: &str) -> String {
     out
 }
 
-/// The baseline path as printed in the readable report.
 fn shown_baseline(r: &Report) -> String {
     r.baseline
         .as_deref()
@@ -88,7 +74,6 @@ fn shown_baseline(r: &Report) -> String {
         .unwrap_or_else(|| "the baseline".to_owned())
 }
 
-/// One block per new finding.
 fn block(i: &Item, out: &mut dyn Write) -> io::Result<()> {
     let f = &i.finding;
     writeln!(
@@ -113,8 +98,6 @@ fn block(i: &Item, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out)
 }
 
-/// The readable report: new findings (errors, then warnings), stale baseline
-/// entries, the baselined findings as a list by cost, and the summary line.
 pub(crate) fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     let new = |sev: Severity| {
         r.items
@@ -157,7 +140,6 @@ pub(crate) fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         .filter(|i| i.status == Status::Baselined)
         .collect();
     if !baselined.is_empty() {
-        // Most tests first; the sort is stable, so ties stay in file and line order.
         baselined.sort_by_key(|i| std::cmp::Reverse(i.finding.cost.map_or(0, |c| c.reached)));
         writeln!(
             out,
@@ -182,23 +164,6 @@ pub(crate) fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "{}", summary(r))
 }
 
-/// The report as JSON:
-///
-/// ```json
-/// {
-///   "version": 1,
-///   "summary": { "ok": false, "new": 1, "errors": 1, "warnings": 0, "baselined": 0,
-///                "suppressed": 0, "stale": 0, "tests": 6, "floor": 3 },
-///   "findings": [ { "rule": "…", "severity": "error", "status": "new", "file": "…",
-///                   "line": 3, "key": "…", "message": "…",
-///                   "cost": { "reached": 3, "exclusive": 2 }, "fix": "…" } ],
-///   "stale": [ { "rule": "…", "file": "…", "key": "…", "count": 1 } ]
-/// }
-/// ```
-///
-/// Findings are ordered by file, line, rule and key. A suppressed finding has
-/// `reason`. `cost` is null for a rule that does not compute it; `tests` and
-/// `floor` are null when no rule computed the floor.
 pub(crate) fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     let new = |sev: Severity| {
         r.items
@@ -267,14 +232,12 @@ pub(crate) fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out)
 }
 
-/// Escapes the message of a workflow command.
 fn gh_data(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
 }
 
-/// Escapes a property value of a workflow command.
 fn gh_property(s: &str) -> String {
     gh_data(s).replace(':', "%3A").replace(',', "%2C")
 }
@@ -287,12 +250,6 @@ fn gh_command(sev: Severity) -> &'static str {
     }
 }
 
-/// GitHub Actions workflow commands: one annotation per new finding and per
-/// stale entry, then the summary line.
-///
-/// ```text
-/// ::error file=src/load.js,line=3,title=turbo trace unconstrained-load::<message>. Holds 3 tests. Fix: <first fix line>
-/// ```
 pub(crate) fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     for i in r.items.iter().filter(|i| i.status == Status::New) {
         let f = &i.finding;

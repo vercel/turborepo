@@ -33,7 +33,6 @@ pub const UNCERTAINTY_KINDS: [UncertaintyKind; 16] = [
     UncertaintyKind::ShellUnsupported,
 ];
 
-// Invariant: the table lists every kind (unit-tested).
 #[allow(clippy::expect_used)]
 fn unc_index(k: UncertaintyKind) -> u8 {
     UNCERTAINTY_KINDS
@@ -42,7 +41,6 @@ fn unc_index(k: UncertaintyKind) -> u8 {
         .expect("listed kind") as u8
 }
 
-// Invariant: the table lists every kind (unit-tested).
 #[allow(clippy::expect_used)]
 fn kind_index(k: RefKind) -> u8 {
     RefKind::ALL
@@ -61,8 +59,6 @@ pub fn query_unc_kind(i: u8) -> UncertaintyKind {
 
 /// The packed query attribute of a core edge.
 pub fn edge_attr(kind: RefKind, phase: Phase, flags: RefFlags) -> u16 {
-    // Bits 0..4 are shared; core `NAMES` is not carried over and `LOCATED` has
-    // its own query flag bit.
     let mut f = q::RefFlags::from_bits_truncate(flags.bits() as u8 & 0x1f);
     if flags.contains(RefFlags::LOCATED) {
         f |= q::RefFlags::LOCATED;
@@ -127,7 +123,6 @@ pub fn unc_rec(u: &Uncertainty, line: u32) -> UncRec {
     }
 }
 
-// Invariant: the table lists every origin (unit-tested).
 #[allow(clippy::expect_used)]
 fn origin_index(o: turborepo_trace_core::Origin) -> u8 {
     turborepo_trace_core::Origin::ALL
@@ -198,7 +193,6 @@ pub fn extraction_rec(ex: &CachedExtraction) -> ExtractionRec {
                     Base::FileDir => BaseRec::FileDir,
                     Base::Cwd => BaseRec::Cwd,
                     Base::ProjectRoot => BaseRec::ProjectRoot,
-                    // Resolved by the caller through `Tracer::path_of`; see `extraction_rec_in`.
                     Base::Dir(_) => BaseRec::Dir(String::new()),
                     Base::Language(s) => BaseRec::Language((*s).to_string()),
                 },
@@ -259,15 +253,10 @@ fn spec_toks(s: &Specifier<'_>, out: &mut Vec<SpecTok>) {
     }
 }
 
-/// Maximum nesting depth of cached `Specifier::Alternatives`.
 const MAX_SPEC_DEPTH: usize = 32;
-/// Maximum cached specifier tokens in a single reference.
 const MAX_SPEC_TOKENS: usize = 4096;
-/// Maximum cached specifier tokens reconstructed for one file extraction.
 const MAX_EXTRACTION_SPEC_TOKENS: usize = 262_144;
 
-/// Validates that `toks` is a single complete prefix-encoded [`Specifier`]
-/// within [`MAX_SPEC_TOKENS`] and [`MAX_SPEC_DEPTH`] without allocating.
 fn validate_spec(toks: &[ArchivedSpecTok]) -> bool {
     if toks.is_empty() || toks.len() > MAX_SPEC_TOKENS {
         return false;
@@ -367,8 +356,6 @@ fn spec_from(toks: &[ArchivedSpecTok], pos: &mut usize) -> Option<Specifier<'sta
     }
 }
 
-/// `&'static str` for language-defined base anchors, interned once per distinct
-/// string.
 fn static_str(s: &str) -> &'static str {
     static SET: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
     let mut g = SET.lock().unwrap_or_else(|e| e.into_inner());

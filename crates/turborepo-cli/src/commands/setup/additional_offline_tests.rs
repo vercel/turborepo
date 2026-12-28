@@ -30,7 +30,6 @@ fn other_clones_install_additional_tools_from_the_shared_store_offline() {
         };
         assert_eq!(f.run_with(&origin, store, flags).unwrap(), 0, "{flags:?}");
         assert_eq!(other.hits(), 0);
-        // The clone's record now makes offline setup a trusted repeat.
         for flags in [OFFLINE, OFFLINE_FORCE] {
             assert_eq!(f.run_with(&unreachable_origin(), store, flags).unwrap(), 0);
         }
@@ -59,7 +58,6 @@ fn offline_setup_names_each_additional_tool_missing_from_the_store() {
     );
     assert!(f.manifest().is_none());
 
-    // With Node installed by another repository, only the tool is missing.
     let other = Fixture::new();
     let upstream = Upstream::new(&other, false, None);
     assert_eq!(
@@ -115,7 +113,6 @@ fn the_artifact_mirror_serves_host_prefixed_paths_with_canonical_provenance() {
     assert_eq!(run(LOCAL).unwrap(), 0);
     assert_eq!(m.hits(), 2);
     assert!(m.requests().iter().all(|path| path.starts_with("/mirror/")));
-    // turbo.lock keeps the declared URL, never the mirror location.
     let lock = fs::read_to_string(f.owned.root().join("turbo.lock")).unwrap();
     assert!(lock.contains("https://downloads.example.test/fixture-1.2.3.tar.gz"));
     assert!(!lock.contains("127.0.0.1") && !lock.contains("/mirror"));

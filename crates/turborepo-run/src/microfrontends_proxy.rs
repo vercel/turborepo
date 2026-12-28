@@ -1,13 +1,9 @@
-//! Local microfrontends proxy lifecycle for a run.
-
 use tracing::{debug, error, info, warn};
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_microfrontends_proxy::ProxyServer;
 
 use crate::{Error, Run};
 
-/// The local proxy's lifecycle channels. The run keeps the cleanup channels
-/// for normal completion, and the shutdown task takes the interrupt channels.
 pub(crate) struct ProxyShutdown {
     shutdown_handle: tokio::sync::broadcast::Sender<()>,
     cleanup_complete_rx: tokio::sync::oneshot::Receiver<()>,
@@ -24,7 +20,6 @@ impl ProxyShutdown {
     }
 }
 
-/// The proxy channels the run's ordered shutdown task uses on an interrupt.
 pub(crate) struct ProxyInterrupt {
     pub(crate) shutdown_handle: tokio::sync::broadcast::Sender<()>,
     pub(crate) shutdown_complete_rx: tokio::sync::oneshot::Receiver<()>,

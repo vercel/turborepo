@@ -34,9 +34,6 @@ struct WriteRequest {
 enum WorkerRequest {
     WriteRequest(Box<WriteRequest>),
     Flush(oneshot::Sender<()>),
-    /// Shutdown the cache. The first oneshot notifies when shutdown starts and
-    /// allows the user to inspect the status of the uploads. The second
-    /// oneshot notifies when the shutdown is complete.
     Shutdown(oneshot::Sender<Arc<Mutex<UploadMap>>>, oneshot::Sender<()>),
 }
 
@@ -49,12 +46,8 @@ impl AsyncCache {
     ) -> Result<AsyncCache, CacheError> {
         let max_workers = usize::try_from(opts.workers).unwrap_or(usize::MAX);
         let real_cache = Arc::new(CacheMultiplexer::new(opts, repo_root, remote, run_events)?);
-        // Buffer up to max_workers requests so that callers don't block
-        // waiting for a semaphore permit inside the worker loop. The
-        // semaphore already limits actual concurrency.
         let (writer_sender, mut write_consumer) = mpsc::channel(max_workers);
 
-        // start a task to manage workers
         let worker_real_cache = real_cache.clone();
         tokio::spawn(async move {
             let semaphore = Arc::new(Semaphore::new(max_workers));
@@ -112,14 +105,12 @@ impl AsyncCache {
                                     }
                                 }
                                 drop(snapshot);
-                                // Release permit once we're done with the write
                                 drop(permit);
                             }
                             .instrument(worker_span),
                         ))
                     }
                     WorkerRequest::Flush(callback) => {
-                        // Wait on all workers to finish writing
                         while let Some(worker) = workers.next().await {
                             let _ = worker;
                         }
@@ -131,7 +122,6 @@ impl AsyncCache {
                     }
                 };
             }
-            // Drop write consumer to immediately notify callers that cache is shutting down
             drop(write_consumer);
 
             let shutdown_callback = if let Some((closing, done)) = shutdown_callback {
@@ -141,7 +131,6 @@ impl AsyncCache {
                 None
             };
 
-            // wait for all writers to finish
             while let Some(worker) = workers.next().await {
                 let _ = worker;
             }
@@ -157,7 +146,6 @@ impl AsyncCache {
         tokio::spawn(async move {
             while let Some(first) = dry_run_receiver.recv().await {
                 let mut pending = vec![first];
-                // Allow concurrently ready dry-run tasks to share a request.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
                 while pending.len() < 100 {
                     match tokio::time::timeout_at(deadline, dry_run_receiver.recv()).await {
@@ -279,9 +267,6 @@ impl AsyncCache {
     /// Only dry runs use the query endpoint; ordinary cache reads retain their
     /// existing HEAD/GET behavior.
     pub async fn dry_run_exists(&self, key: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
-        // Batching only helps share a remote query. Without a remote cache the
-        // batch is a sequence of local lookups, and joining it would only add
-        // the batch collection window to every dry run.
         if !self.real_cache.has_batched_reader() {
             return self.real_cache.exists(key).await;
         }
@@ -324,8 +309,6 @@ impl AsyncCache {
         self.real_cache.prefetch_remote(keys, concurrency);
     }
 
-    // Used for testing to ensure that the workers resolve
-    // before checking the cache.
     #[tracing::instrument(skip_all)]
     pub async fn wait(&self) -> Result<(), CacheError> {
         let (tx, rx) = oneshot::channel();
@@ -333,7 +316,6 @@ impl AsyncCache {
             .send(WorkerRequest::Flush(tx))
             .await
             .map_err(|_| CacheError::CacheShuttingDown)?;
-        // Wait until flush callback is finished
         rx.await.ok();
         Ok(())
     }
@@ -456,8 +438,6 @@ mod tests {
                 then.status(404);
             })
             .await;
-        // More keys than the concurrency limit exercises refilling the buffer.
-        // Distinct metadata and staggered responses expose result reordering.
         let keys: Vec<_> = (0..40).map(|index| format!("key-{index}")).collect();
         let mut heads = Vec::new();
         for (index, key) in keys.iter().enumerate() {
@@ -516,8 +496,6 @@ mod tests {
             });
             assert_eq!(hit, expected, "incorrect result for {}", keys[index]);
         }
-        // Batch collection may split on a busy runner; every key must still
-        // receive exactly one fallback HEAD.
         assert!(query.calls_async().await >= 1);
         for head in heads {
             head.assert_calls_async(1).await;
@@ -602,7 +580,6 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -668,12 +645,10 @@ mod tests {
             None,
         )?;
 
-        // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
 
         assert_matches!(response, Ok(None));
 
-        // Add test case
         async_cache
             .put(
                 repo_root_path.clone(),
@@ -690,18 +665,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for async cache to process
         async_cache.wait().await.unwrap();
 
         let fs_cache_path =
             repo_root_path.join_components(&[".turbo", "cache", &format!("{hash}.tar.zst")]);
 
-        // Confirm that fs cache file does *not* exist
         assert!(!fs_cache_path.exists());
 
         let response = async_cache.exists(&hash).await?;
 
-        // Confirm that we fetch from remote cache and not local.
         assert_eq!(
             response,
             Some(CacheHitMetadata {
@@ -751,12 +723,10 @@ mod tests {
 
         let async_cache = AsyncCache::new(&opts, &repo_root_path, None, None)?;
 
-        // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
 
         assert_matches!(response, Ok(None));
 
-        // Add test case
         async_cache
             .put(
                 repo_root_path.clone(),
@@ -773,18 +743,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for async cache to process
         async_cache.wait().await.unwrap();
 
         let fs_cache_path =
             repo_root_path.join_components(&[".turbo", "cache", &format!("{hash}.tar.zst")]);
 
-        // Confirm that fs cache file exists
         assert!(fs_cache_path.exists());
 
         let response = async_cache.exists(&hash).await?;
 
-        // Confirm that we fetch from local cache first.
         assert_eq!(
             response,
             Some(CacheHitMetadata {
@@ -795,12 +762,10 @@ mod tests {
             })
         );
 
-        // Remove fs cache file
         fs_cache_path.remove_file()?;
 
         let response = async_cache.exists(&hash).await?;
 
-        // Confirm that we get a cache miss
         assert!(response.is_none());
 
         async_cache.shutdown().await.unwrap();
@@ -927,12 +892,10 @@ mod tests {
             None,
         )?;
 
-        // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
 
         assert_matches!(response, Ok(None));
 
-        // Add test case
         async_cache
             .put(
                 repo_root_path.clone(),
@@ -949,18 +912,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for async cache to process
         async_cache.wait().await.unwrap();
 
         let fs_cache_path =
             repo_root_path.join_components(&[".turbo", "cache", &format!("{hash}.tar.zst")]);
 
-        // Confirm that fs cache file exists
         assert!(fs_cache_path.exists());
 
         let response = async_cache.exists(&hash).await?;
 
-        // Confirm that we fetch from local cache first.
         assert_eq!(
             response,
             Some(CacheHitMetadata {
@@ -971,12 +931,10 @@ mod tests {
             })
         );
 
-        // Remove fs cache file
         fs_cache_path.remove_file()?;
 
         let response = async_cache.exists(&hash).await?;
 
-        // Confirm that we still can fetch from remote cache
         assert_eq!(
             response,
             Some(CacheHitMetadata {

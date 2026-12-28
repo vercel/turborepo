@@ -106,7 +106,6 @@ impl Transports {
             tool_store: None,
             #[cfg(any(test, feature = "test-support"))]
             catalog: None,
-            // Otherwise built from the locked artifact origins.
             artifact: mirrors
                 .artifact
                 .as_ref()
@@ -138,7 +137,6 @@ fn supported(id: &str, tool: &turborepo_setup::lock::Tool) -> bool {
         || tool.adapter == additional::ADAPTER
 }
 
-// Lock-derived, credential-free provenance for each missing host artifact.
 pub fn missing_artifacts(
     lock: &turborepo_setup::lock::Lock,
     platform: Platform,
@@ -699,15 +697,12 @@ pub fn run(
 ) -> Result<ToolReport, Error> {
     let (force, offline) = (request.force, request.offline);
     let mut lock_written = None;
-    // The turbo.lock this run replaced: what changed, when setup has no record
-    // of this clone.
     let mut replaced: Option<std::collections::BTreeMap<String, String>> = None;
     let resolution_mode = if request.update_lock {
         turborepo_setup::lock::reconcile::Mode::Refresh
     } else {
         turborepo_setup::lock::reconcile::Mode::Local
     };
-    // Force and offline never enter resolution or lock publication.
     let write = request.lock == super::LockMode::Write && !force && !offline;
     let root = discovery.snapshot_root()?.as_std_path();
     let host = platform()?;
@@ -724,9 +719,6 @@ pub fn run(
     if write {
         resolvable(&snapshot)?;
     }
-    // Ordinary setup validates matching pins before its no-op writer. Explicit
-    // refresh may repair invalid native selections within this supported cohort;
-    // the candidate callback still gates EVERY new selection before any writer.
     let lock_action = if !write {
         None
     } else if let Some(lock) = snapshot.previous_lock() {
@@ -741,17 +733,12 @@ pub fn run(
         if matching {
             plans(&snapshot, lock)?;
         }
-        // A matching lock makes the writer a no-op, so it gets no message.
         (!matching).then_some(LockAction::Update)
     } else {
         Some(LockAction::Create)
     };
-    // User state is checked before the first writer or download, but after the
-    // read-only lock/plan diagnostics above and below, which never need it.
     let tool_store = transports.as_ref().and_then(Transports::tool_store);
     let open_trust = || -> Result<super::trust::TrustStore, Error> {
-        // Preserve actionable read-only source/Git diagnostics before checking
-        // user state; none of these checks creates a writer or downloads tools.
         preflight()?;
         revalidate(discovery)?;
         storage(root)?;
@@ -821,8 +808,6 @@ pub fn run(
             || check().map_err(io::Error::other),
         )?;
         lock_status(None);
-        // Preserve the original root/sources; accepting a freshly captured lock
-        // here would hide a competing candidate or concurrent declaration edit.
         check()?;
         let published = snapshot.after_publication(&outcome.lock)?;
         if outcome.publication == Some(WriteOutcome::Written) {
@@ -840,7 +825,6 @@ pub fn run(
         transports = Some(sources);
         published
     } else {
-        // Frozen mode names stale declarations instead of a generic mismatch.
         if request.lock == super::LockMode::Frozen
             && let Some(lock) = snapshot.previous_lock()
         {
@@ -864,7 +848,6 @@ pub fn run(
         } else {
             Unsupported::FrozenLockRequired
         }))?;
-    // Only skip provisioning for tools the host can supply.
     let mut exclude_dirs = vec![root.join(".turbo/bin")];
     if let Some(store) = &tool_store {
         exclude_dirs.push(store.clone());
@@ -897,10 +880,7 @@ pub fn run(
         Some(trust) => trust,
         None => open_trust()?,
     };
-    // Read before `ensure` publishes this run's record over it.
     let previous = trust.recorded_versions().or(replaced).unwrap_or_default();
-    // Activation rejects the same shadowing, so never install a cohort that
-    // `turbo run` would refuse.
     let declared: Vec<_> = artifacts.iter().map(ArtifactPlan::inventory_tool).collect();
     turborepo_setup::artifact_provision::check_exports(
         desired.iter().filter(|tool| !declared.contains(tool)),
@@ -920,14 +900,12 @@ pub fn run(
     snapshot.ensure_current()?;
     let selection = Selection::new(desired.clone())?;
     let guard = snapshot.guard()?;
-    // Offline, installed trees are the only source, so each is re-hashed.
     let reuse = if force || offline {
         Reuse::Verified
     } else {
         Reuse::Sealed
     };
     let session = trust.store().begin_setup(root, reuse)?;
-    // Locks may have waited behind another transaction: recheck before traffic.
     preflight()?;
     revalidate(discovery)?;
     snapshot.check_guard(&guard)?;
@@ -948,9 +926,6 @@ pub fn run(
         .enable_all()
         .build()
         .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
-    // The store decides reuse: a sealed tree is reused, re-hashed first under
-    // --force or --offline, and anything else is prepared from verified
-    // artifacts.
     let preparation = turborepo_setup::Preparation::IfNeeded;
     let mut adapters: Vec<&dyn super::adapter::ToolAdapter> = Vec::new();
     if let Some(plan) = &node {
@@ -1040,8 +1015,6 @@ pub fn run(
         tree.stage(tool, destination)
     };
     let ensured = session.ensure(&selection, stage, |env| {
-        // The record binds this repository to the environment only once the
-        // lock, sources and policy it was planned from are still current.
         trust
             .preflight()
             .map_err(|source| turborepo_tool_install::Error::Io {

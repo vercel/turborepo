@@ -92,8 +92,6 @@ fn fixture(root: &std::path::Path, docker: bool) -> Result<PruneInput, Box<dyn s
         schema_version: lock::SCHEMA_VERSION,
         tools,
     })?;
-    // Noncanonical bytes prove prune preserves the committed lock, not a
-    // reserialized selection (including artifact integrity in other tests).
     write(
         root,
         "turbo.lock",
@@ -209,13 +207,10 @@ async fn native_and_additional_provenance_is_copied_without_adapter_allowlists()
             write(temp.path(), file, contents)?;
             let mut tool = tool(id, vec![declaration(file)]);
             if id == "go" {
-                // The lock requires canonical Go toolchain identities.
                 tool.version = "1.25.0".into();
             }
             document.tools.insert(id.into(), tool);
         }
-        // A real managed artifact also remains byte-identical: no resolution or
-        // integrity metadata is synthesized by prune.
         document
             .tools
             .get_mut("custom")
@@ -521,7 +516,6 @@ async fn symlink_sources_and_destinations_are_rejected_before_output() -> TestRe
     assert!(ManagedSetup::plan(&input).is_err());
     assert!(fs::read_dir(external.path())?.next().is_none());
     assert!(fs::read_dir(temp.path().join("out/json"))?.next().is_none());
-    // The final directory need not exist for a parent link to be unsafe.
     let mut nested = input;
     symlink(external.path(), temp.path().join("output-link"))?;
     nested.output_dir = "output-link/nested".into();

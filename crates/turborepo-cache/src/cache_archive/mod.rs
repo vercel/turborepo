@@ -36,8 +36,6 @@ pub enum Error {
     LinkTargetNotOnHeader(#[backtrace] Backtrace),
     #[error("attempted to restore unsupported file type: {0:?}")]
     RestoreUnsupportedFileType(tar::EntryType, #[backtrace] Backtrace),
-    // We don't pass the `FileType` because there's no simple
-    // way to display it nicely.
     #[error("attempted to create unsupported file type")]
     CreateUnsupportedFileType(#[backtrace] Backtrace),
     #[error("tar file is malformed")]

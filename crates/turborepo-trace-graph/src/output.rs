@@ -236,14 +236,12 @@ enum JsonCause<'a> {
         package: &'a str,
         version: &'a str,
     },
-    /// A change inside the scope of a covered uncertainty.
     Scope {
         path: &'a str,
         change: &'static str,
         dir: &'a str,
         pattern: &'a str,
     },
-    /// A changed path named by code loaded with a read whose path is computed.
     Named {
         path: &'a str,
         by: &'a str,
@@ -315,8 +313,6 @@ struct JsonReason<'a> {
 struct JsonUncertain<'a> {
     file: &'a str,
     reasons: Vec<JsonReason<'a>>,
-    /// For a load bounded by the declared packages: why the change selects the
-    /// entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     bound: Option<&'a str>,
 }
@@ -489,7 +485,6 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
         (None, Some(u)) => {
             let kinds: Vec<_> = u.reasons.iter().map(|r| r.0.as_str()).collect();
             match &u.bound {
-                // A load with an unknown target, bounded by the declared packages.
                 Some(b) => format!("uncertain ({}; {}) at", kinds.join(", "), show(b)),
                 None => format!("uncertain ({})", kinds.join(", ")),
             }
@@ -639,7 +634,6 @@ pub fn write_uncertainty_notes<G: GraphView>(
                 show(&join_scope(dir, pattern)),
                 detail
             )?,
-            // A Python record rests on an assumption about the environment: say it.
             (None, crate::change::Disposition::Probed)
                 if g.lang(n.node)
                     .is_some_and(|l| LangTraits::of(l).assumed_environment) =>
@@ -721,8 +715,6 @@ pub fn write_names_assumption<G: GraphView>(
          ({package}) or of the package of the file that holds the read, unless the code says \
          where the path goes (--strict does not assume it)"
     )?;
-    // Go code with such a read: its strings that climb are taken from the working
-    // directory (`crate::names`, "Strings that climb from the working directory").
     if opts.named_climbs_from_cwd
         && notes.iter().any(|n| {
             named(n)
@@ -905,7 +897,6 @@ pub fn write_tree<G: GraphView>(
         writeln!(w, "{}", show(g.path(root)))?;
         printed.insert(root);
         on_stack.insert(root);
-        // Stack frames: node, its children, next child index, line prefix.
         let mut stack: Vec<(NodeId, Vec<NodeId>, usize, String)> =
             vec![(root, children(root), 0, String::new())];
         while let Some(top) = stack.last_mut() {

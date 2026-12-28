@@ -40,9 +40,6 @@ impl Loopback {
     pub fn serve_p521(body: &'static str) -> io::Result<Self> {
         let certificate = CertificateDer::from_pem_slice(P521_SERVER).map_err(io::Error::other)?;
         let key = PrivateKeyDer::from_pem_slice(SERVER_KEY).map_err(io::Error::other)?;
-        // The fixture's server key is P-256, so the handshake needs no P-521
-        // signing. Only the chain's signature does, and that is the client's
-        // provider to get right.
         let config = Arc::new(
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
@@ -137,6 +134,5 @@ pub fn assert_passed(output: &Output) {
         "child failed: {stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // A renamed child would match nothing and still exit successfully.
     assert!(stdout.contains("1 passed"), "child ran no test: {stdout}");
 }

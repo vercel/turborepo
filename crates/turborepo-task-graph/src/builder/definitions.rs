@@ -20,9 +20,6 @@ use crate::{
     loader::ChainLoaderAdapter,
 };
 
-/// Only propagate settings that describe each invocation independently.
-/// Shared outputs, ordering, overrides and execution controls keep the
-/// original command intact.
 fn can_distribute(config: &TaskConfig) -> bool {
     let mut remainder = config.clone();
     remainder.tags = None;
@@ -33,9 +30,6 @@ fn can_distribute(config: &TaskConfig) -> bool {
     remainder == TaskConfig::default()
 }
 
-/// Execution controls that cannot be inherited by independently executed
-/// children; cache, outputs, inputs, environment, and validation dependencies
-/// still carry.
 fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
     config.persistent = None;
     config.interruptible = None;
@@ -43,13 +37,6 @@ fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
     config
 }
 
-/// Memo key for resolved task definitions: the turbo.json chain (by
-/// address; loader-owned for the duration of a build), the task name, and
-/// the package-dependent inputs that survive resolution: path to the repo
-/// root, native execution, and task-local contract facts. An unscoped
-/// per-toolchain `command` map resolves against the package's own
-/// toolchain, so that toolchain's `command` key is one of those facts. See
-/// `task_definition_cached`.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct TaskDefMemoKey {
     chain: Vec<usize>,
@@ -62,31 +49,13 @@ pub(super) struct TaskDefMemoKey {
     registered_task: bool,
 }
 
-/// The outcome of a repo-wide task-definition probe.
 pub(super) enum RepoTaskProbe {
-    /// A loaded scope's catalogue or some package's config chain defines
-    /// the task.
     Defined,
-    /// No scope defines the task: every catalogue and config chain that
-    /// could define it was read.
     NotFound,
-    /// Task lookup reached an unloaded contributor. Load its metadata and
-    /// retry.
     NeedsLoad,
 }
 
 impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
-    // Helper methods used when building the engine
-    /// Checks if there's a task definition somewhere in the repository,
-    /// reporting when the verdict requires loading an inventory-only scope's
-    /// authoritative catalogue first.
-    ///
-    /// A qualified name (`pkg#task`) can only be defined by its own scope's
-    /// catalogue or by any package's config chain, so an inventory-only scope
-    /// other than the named one decides nothing. An unqualified name may be
-    /// defined by any scope's catalogue, so every inventory-only scope's
-    /// owner is recorded. Config chains are read exactly regardless of
-    /// loading.
     pub(super) fn probe_task_definition_in_repo(
         loader: &L,
         package_graph: &PackageGraph,
@@ -109,10 +78,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     .as_ref()
                     .is_none_or(|target| target == &package)
                 {
-                    // This scope's catalogue is unread and may define the
-                    // task; record the owner so the caller can load it and
-                    // re-probe. Other loaded scopes are still checked below:
-                    // an exact config-chain definition needs no loading.
                     unloaded_owners.push(owner.clone());
                 }
                 continue;
@@ -192,9 +157,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .is_some_and(|context| context.native_tasks().registers(task_id.task())))
     }
 
-    /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json
-    /// chain per package. The chain only depends on the package name (not the
-    /// task), so multiple tasks in the same package share the cached chain.
     pub(super) fn task_definition_cached<'b, 'g>(
         &self,
         chains: &ConfigResolver<'b, 'g, ChainLoaderAdapter<'b, L>>,
@@ -208,12 +170,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         let path_to_root = self.path_to_root(task_id.as_inner())?;
         let package_context = self.package_graph.package_task_context(&package_name);
-        // Whether the package's toolchain defines a command for this task.
-        // Tasks without one are phantom/transit tasks (they exist solely for
-        // dependency ordering via `dependsOn: ["^task"]`) and must not hash
-        // global input files — they don't execute, and including the files
-        // would cause their hash to change and cascade into downstream
-        // tasks that depend on them.
         let native_task = package_context
             .as_ref()
             .and_then(|context| context.native_tasks().get(task_id.task()));
@@ -239,12 +195,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .as_ref()
             .is_some_and(|context| context.native_tasks().authors(task_id.task()));
 
-        // Most tasks resolve to an identical definition: the same turbo.json
-        // chain and task name, differing only by the package's depth (for
-        // `$TURBO_ROOT$`/global-input anchoring) and whether the package's
-        // toolchain's execution for the task, and task-local contract facts.
-        // Skip the memo for either package selector and for toolchains
-        // deriving per-package hash wiring (e.g. Cargo crate closures).
         let keep_command = self
             .unexpanded_tasks
             .is_some_and(|tasks| tasks.contains(task_id.as_inner()));
@@ -295,12 +245,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             registered_task,
         )?;
 
-        // Resolve the task's `command` override across all five precedence
-        // levels. Scoped commands (root `pkg#task` keys, Package
-        // Configurations) always win; a package-authored definition (a
-        // package.json script) shadows unscoped defaults; unscoped defaults
-        // fan out per toolchain; and `None` leaves the toolchain's own
-        // resolution (level 5) in charge.
         let mut scoped_command = None;
         let mut unscoped_command = None;
         for (definition, scoped) in &chain_definitions {
@@ -325,8 +269,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .into_iter()
                 .map(|(definition, _)| definition),
         );
-        // Resolve the same defaults when running a variant directly (e.g. on
-        // a separate CI worker) as when reaching it through the aggregate.
         if let NativeTaskExecution::Command(command) = &native_execution
             && let Some(parent) = command.expansion_parent.as_deref()
         {
@@ -376,8 +318,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         && dependency.package().is_none_or(|pkg| pkg == package))
                 });
             }
-            // Direct aliases inherit the batch's inputs and environment,
-            // but only expansion children should be selected by its tags.
             let direct_child = package_context
                 .as_ref()
                 .and_then(|context| context.native_tasks().get(parent))
@@ -390,9 +330,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             defaults.merge(processed_task_definition);
             processed_task_definition = defaults;
         }
-        // An expanded command is an alternative to executing the original,
-        // not extra work. Keep that command if its configuration or arguments
-        // would be lost by moving execution to independently resolved tasks.
         let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
         let pass_through = task_args.args_for_task(task_id.as_inner());
         let can_expand = !self.tasks_only
@@ -400,12 +337,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             && pass_through.is_none()
             && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion().is_some())
             && can_distribute(&processed_task_definition);
-        // A batch combines several named target tasks into one Cargo
-        // invocation. If any member has its own configuration (dependencies,
-        // environment, opt-out), run the named members separately so those
-        // settings are not lost inside the batch. Direct --only or
-        // pass-through invocations keep the batch command because dependencies
-        // are filtered out or arguments cannot be distributed.
         let mut fallback_members = None;
         if !self.tasks_only
             && !keep_command
@@ -513,10 +444,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             );
         }
 
-        // Whether this task will actually execute. A command override is
-        // authoritative in both directions: an argv executes even where the
-        // toolchain defines nothing, and an opt-out never executes even
-        // where it does.
         let executes = match &task_def.command {
             Some(turborepo_types::TaskCommandOverride::Argv(_)) => true,
             Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
@@ -532,12 +459,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             );
         }
 
-        // Apply derived hash wiring from foundational task-contract knowledge.
-        // `$TURBO_DEFAULT$` on a derived task means "everything the toolchain
-        // derives automatically", so explicit `inputs` can append without
-        // forfeiting automatic invalidation; explicit inputs without
-        // `$TURBO_DEFAULT$` take full control. Command overrides replace only
-        // task execution and keep the native task's complete contract.
         if let Some(package_context) = package_context.as_ref().filter(|context| {
             native_contract.as_ref().map_or_else(
                 || {
@@ -549,10 +470,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             )
         }) {
             let wants_automatic_inputs = !had_explicit_inputs || task_def.inputs.default;
-            // Only assembled when the toolchain will actually use it:
-            // `dependencies` walks the package's full transitive closure,
-            // which is far too expensive to compute per task just to hand
-            // to a toolchain that derives nothing (JavaScript).
             let package = PackageName::from(task_id.as_inner().package());
             let dependency_names = self
                 .package_graph
@@ -587,7 +504,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 wants_automatic_inputs,
                 &context,
             ) {
-                // A replacement command can read more than the inferred variant.
                 if wants_automatic_inputs
                     && pass_through.is_none()
                     && task_def.command.is_none()
@@ -670,14 +586,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         .collect())
     }
 
-    /// Given a resolved turbo.json chain for a package, extract the task
-    /// definitions for a specific task by walking the chain and handling
-    /// `extends: false`.
-    /// Resolve the chain into per-file processed definitions, each tagged
-    /// with whether it came from a package-scoped position: a `pkg#task`
-    /// key in the root turbo.json, or any entry in a Package Configuration
-    /// (the file scopes it). The tag drives `command` precedence (see
-    /// [`resolve_command_override`]).
     fn resolve_task_definitions_from_chain(
         turbo_json_chain: &[&TurboJson],
         task_id: &Spanned<TaskId>,
@@ -689,8 +597,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     ) -> Result<Vec<(TaskConfig, bool)>, BuilderError> {
         let mut task_definitions = Vec::new();
 
-        // Walk from most to least specific so an inheritance reset also
-        // skips overridden definitions within the same file.
         for (index, config) in turbo_json_chain.iter().enumerate().rev() {
             for (raw, scoped) in keys.matches(config, true).rev() {
                 let definition = TaskConfig::from_raw(raw.clone(), &config.future_flags)?;
@@ -751,8 +657,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         .with_package_graph(self.package_graph)
     }
 
-    // Provide the chain of turbo.json's to load to fully resolve all extends for a
-    // package turbo.json.
     fn turbo_json_chain<'b>(
         &self,
         turbo_json_loader: &'b L,
@@ -763,19 +667,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     }
 }
 
-/// Resolve a task's `command` override across the five precedence levels
-/// (highest to lowest):
-///
-/// 1. `command` in a Package Configuration
-/// 2. `command` on a package-scoped root key (`web#test`)
-/// 3. a package-authored native definition — a package.json script
-/// 4. `command` on an unscoped root task (argv, or per-toolchain map fanned out
-///    to this package's toolchain)
-/// 5. the toolchain's synthesized command (Cargo verb tables)
-///
-/// Levels 1–2 arrive merged as `scoped_command` (most specific already
-/// won); level 4 as `unscoped_command`. `None` means levels 3/5 are in
-/// charge: the toolchain resolves the command as it always has.
 fn task_io_env_exclusion_conflict(
     task_env: &[String],
     global_env: &[String],
@@ -838,10 +729,6 @@ fn apply_derived_task_io(
     had_explicit_outputs: bool,
     had_explicit_cache: bool,
 ) {
-    // Projected values must reach strict-mode execution, but they need not be
-    // hashed verbatim. Contracts separately put semantic values in
-    // `derived.env`; location-only settings can instead participate through
-    // resolved input/output paths or toolchain identity.
     let pass_through_env = task_def.pass_through_env.get_or_insert_default();
     for var in task_io_env_vars {
         if derived.env.iter().any(|hashed| hashed == var) {
@@ -888,28 +775,18 @@ fn resolve_command_override(
         bool,
     )>,
 ) -> Option<TaskCommandOverride> {
-    // Levels 1–2: an explicit per-package command beats everything,
-    // including the package's own script — the user targeted this package
-    // by name.
     if let Some(command) = scoped_command {
         return match command {
             ProcessedCommand::OptOut(_) => Some(TaskCommandOverride::OptOut),
             ProcessedCommand::Argv(argv) => Some(TaskCommandOverride::Argv(argv.into_inner())),
-            // The validator rejects the map form in scoped positions.
             ProcessedCommand::PerToolchain(_) => None,
         };
     }
 
-    // Level 3: a package-authored definition shadows unscoped defaults —
-    // lean into what the ecosystem does natively. Catalog-synthesized
-    // fallbacks (Cargo verb tables) are authored by nobody and sit below
-    // the defaults instead.
     if package_contract.is_some_and(|(_, authors)| authors) {
         return None;
     }
 
-    // Level 4: unscoped defaults. The map form grants the task only to
-    // packages of the listed toolchains.
     match unscoped_command? {
         ProcessedCommand::Argv(argv) => Some(TaskCommandOverride::Argv(argv.into_inner())),
         ProcessedCommand::PerToolchain(entries) => {
@@ -918,7 +795,6 @@ fn resolve_command_override(
                 .command_map_argv(&entries.into_inner())
                 .map(TaskCommandOverride::Argv)
         }
-        // The validator rejects unscoped opt-outs.
         ProcessedCommand::OptOut(_) => None,
     }
 }
@@ -958,8 +834,6 @@ mod command_override_tests {
         let js_with_script = (&javascript_contract, true);
         let js_without_script = (&javascript_contract, false);
 
-        // Levels 1–2: a scoped command beats everything, including an
-        // authored script and any unscoped default.
         assert_eq!(
             resolve_command_override(
                 Some(argv(&["vitest"])),
@@ -968,7 +842,6 @@ mod command_override_tests {
             ),
             Some(TaskCommandOverride::Argv(vec!["vitest".to_string()])),
         );
-        // A scoped opt-out silences even an authored script.
         assert_eq!(
             resolve_command_override(
                 Some(ProcessedCommand::OptOut(Spanned::new(()))),
@@ -978,21 +851,15 @@ mod command_override_tests {
             Some(TaskCommandOverride::OptOut),
         );
 
-        // Level 3: a package-authored definition shadows the unscoped
-        // default…
         assert_eq!(
             resolve_command_override(None, Some(argv(&["from-default"])), Some(js_with_script),),
             None,
         );
-        // …but a script-less package takes the default (level 4).
         assert_eq!(
             resolve_command_override(None, Some(argv(&["from-default"])), Some(js_without_script),),
             Some(TaskCommandOverride::Argv(vec!["from-default".to_string()])),
         );
 
-        // Level 4 map form: fans out to the matching toolchain only. The
-        // Cargo verb table (level 5) never shadows it — verb tables are
-        // authored by nobody.
         let map = per_toolchain(&[("rust", &["cargo", "nextest", "run"])]);
         assert_eq!(
             resolve_command_override(None, Some(map.clone()), Some(rust)),
@@ -1008,7 +875,6 @@ mod command_override_tests {
             "a toolchain without a map key is untouched",
         );
 
-        // Level 5: nothing configured → the toolchain resolves as usual.
         assert_eq!(resolve_command_override(None, None, Some(rust)), None,);
     }
 }

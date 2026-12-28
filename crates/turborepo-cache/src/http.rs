@@ -74,10 +74,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// Whether the remote cache itself is unavailable, as opposed to refusing
-    /// this particular request. The outage breaker opens only on these.
-    ///
-    /// Exhaustive on purpose: a new failure has to be classified here.
     pub(crate) fn is_outage(&self) -> bool {
         match self {
             Error::Connect | Error::Timeout(_) => true,
@@ -107,13 +103,9 @@ const WRITE_FORBIDDEN_MESSAGE: &str = "Remote cache rejected an upload with 403 
                                        could not be restored; skipping uploads for this run \
                                        (remote cache reads remain enabled)";
 
-/// Why uploads were disabled for the rest of the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritesDisabledReason {
-    /// The status endpoint reported a read-only token. This is the intended
-    /// experience for such tokens, so it is not a warning.
     ReadOnly,
-    /// An upload was still forbidden after token recovery.
     Forbidden,
 }
 
@@ -178,16 +170,12 @@ impl RemoteAvailability {
     }
 }
 
-/// Whether a remote cache operation reads or writes artifacts. A 403 that
-/// survives token recovery disables only the matching access for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteAccess {
     Read,
     Write,
 }
 
-/// A downloaded artifact whose signature (if any) has been verified but which
-/// has not been restored yet.
 struct DownloadedArtifact {
     duration: u64,
     sha: Option<String>,
@@ -197,18 +185,10 @@ struct DownloadedArtifact {
 
 type DownloadResult = Result<Option<DownloadedArtifact>, Error>;
 
-/// The largest compressed artifact body a download stores. Bodies arrive
-/// unverified, so this bounds how much temporary storage a cache responder can
-/// consume. Past the limit the download is a cache miss.
 const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// A download queued ahead of the task that will restore it.
 struct PrefetchSlot {
-    // Claimed by whichever side starts the download first: the prefetcher or
-    // the task's own fetch. The other side never requests the artifact.
     claimed: Arc<AtomicBool>,
-    // The permit travels with the result so a finished download keeps
-    // counting against the prefetch limit until its task takes it.
     result: tokio::sync::oneshot::Receiver<(DownloadResult, tokio::sync::OwnedSemaphorePermit)>,
 }
 
@@ -323,14 +303,10 @@ impl HTTPCache {
         first
     }
 
-    /// Whether uploads are skipped, either because the whole remote cache is
-    /// disabled or because only writes are.
     pub(crate) fn uploads_disabled(&self) -> bool {
         !self.availability().can_write()
     }
 
-    /// Silently skips uploads for the rest of the run while keeping remote
-    /// reads, because the token is read-only.
     pub(crate) fn disable_writes_read_only(&self) -> bool {
         self.disable_writes(WritesDisabledReason::ReadOnly)
     }
@@ -368,8 +344,6 @@ impl HTTPCache {
         }
     }
 
-    /// Helper method to execute a cache operation with automatic token refresh
-    /// on 403 errors.
     async fn execute_with_token_refresh<T, F, Fut>(
         &self,
         access: RemoteAccess,
@@ -459,11 +433,6 @@ impl HTTPCache {
         sha: Option<&str>,
         dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
-        // Spool the compressed artifact: small artifacts stay in memory while
-        // large ones roll to an anonymous temporary file, so retained memory
-        // is bounded regardless of artifact size. Building it reads and
-        // compresses every output file, so it runs on the blocking pool
-        // rather than occupying a Tokio runtime worker.
         let anchor = anchor.to_owned();
         let files = files.to_vec();
         let artifact =
@@ -472,13 +441,6 @@ impl HTTPCache {
             .await
     }
 
-    /// Uploads an already-built archive. Shared with the local cache so a
-    /// combined local+remote write builds and compresses the artifact exactly
-    /// once.
-    ///
-    /// `sha` and `dirty_hash` are the Git state the entry records as its
-    /// provenance, sent as the `x-artifact-*` headers. They arrive as data
-    /// from the caller, which decides when they are worth waiting for.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn put_body(
         &self,
@@ -515,8 +477,6 @@ impl HTTPCache {
             let dirty_hash_ref = dirty_hash_clone.clone();
 
             async move {
-                // Each attempt gets a fresh bounded stream over the same
-                // spooled bytes, so retries send identical content.
                 let stream = body_ref.stream()?;
 
                 let (progress, query) = UploadProgress::<10, 100, _>::new(stream, Some(body_len));
@@ -550,8 +510,6 @@ impl HTTPCache {
         Ok(())
     }
 
-    /// Query remote hits in one request; missing or invalid entries are left to
-    /// the caller to resolve with the single-artifact endpoint.
     pub(crate) async fn batch_exists(
         &self,
         hashes: &[String],
@@ -652,7 +610,6 @@ impl HTTPCache {
         }
     }
 
-    /// Fetches the artifact and restores its files below `anchor`.
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub(crate) async fn fetch(
@@ -688,16 +645,6 @@ impl HTTPCache {
         )))
     }
 
-    /// Starts downloading `hashes` in the background, in order, skipping those
-    /// for which `skip` returns true. At most `concurrency` downloads are in
-    /// flight, the same as tasks fetching for themselves, and at most
-    /// `2 * concurrency` are in flight or finished but not yet taken by their
-    /// task, which bounds how far ahead (and how much memory) the prefetch
-    /// runs. Nothing is restored or recorded here: each artifact is still
-    /// restored, and its hit or miss logged, only when its task fetches it, so
-    /// this just moves the network round trip ahead of the task. Each hash is
-    /// requested at most once; if a task fetches before its download has
-    /// started, the task downloads it itself and the prefetcher skips it.
     pub(crate) fn prefetch(
         self: &Arc<Self>,
         hashes: Vec<String>,
@@ -742,9 +689,6 @@ impl HTTPCache {
                 let Ok(in_flight_permit) = in_flight.clone().acquire_owned().await else {
                     return;
                 };
-                // Dropping a sender without claiming its slot makes the
-                // task's own fetch download the artifact, as if there were no
-                // prefetch.
                 if cache.is_disabled() {
                     return;
                 }
@@ -761,8 +705,6 @@ impl HTTPCache {
         });
     }
 
-    /// Returns this hash's prefetched download, waiting for it if it is in
-    /// flight, or downloads it now if no prefetch has started it.
     async fn take_or_download(&self, hash: &str) -> DownloadResult {
         let slot = self
             .prefetched
@@ -775,14 +717,9 @@ impl HTTPCache {
         {
             return downloaded;
         }
-        // Boxed so this doesn't deepen the (already deep) future type of the
-        // task executor that awaits it.
         Box::pin(self.download(hash, MAX_ARTIFACT_BYTES)).await
     }
 
-    /// Downloads an artifact into a spool and verifies its signature, without
-    /// restoring it. Returns `Ok(None)` when the remote cache doesn't have it,
-    /// or when the body is larger than `max_artifact_bytes`.
     #[tracing::instrument(skip_all)]
     async fn download(&self, hash: &str, max_artifact_bytes: u64) -> DownloadResult {
         let response = self
@@ -824,11 +761,6 @@ impl HTTPCache {
             None
         };
 
-        // Stream the response into a spool instead of collecting the whole
-        // body in memory. Small artifacts stay in memory; large ones roll to
-        // an anonymous temporary file that is cleaned up on drop. When the
-        // Content-Length is known (the common case) the signature is computed
-        // incrementally as chunks arrive.
         let declared_len = response.content_length();
         if let Some(len) = declared_len
             && len > max_artifact_bytes
@@ -868,14 +800,10 @@ impl HTTPCache {
             }
         }
 
-        // Verify the signature before any extraction; a rejected artifact is
-        // dropped with the spool and nothing is restored.
         if let (Some(signer_verifier), Some(expected_tag)) = (&self.signer_verifier, &expected_tag)
         {
             let is_valid = match streaming_tag {
                 Some(tag) => tag.verify(expected_tag)?,
-                // The body length was not known up front, so verify from the
-                // spooled bytes now that the total is known.
                 None => {
                     spool
                         .seek(SeekFrom::Start(0))
@@ -1177,7 +1105,6 @@ mod test {
         cache_with_token_and_provider(token, static_credentials())
     }
 
-    /// A compressed archive containing one file, `name`, with `contents`.
     fn archive_bytes(name: &str, contents: &str) -> Result<Vec<u8>> {
         let source = tempdir()?;
         let source_path = AbsoluteSystemPathBuf::try_from(source.path())?;
@@ -1268,8 +1195,6 @@ mod test {
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .await
                 .unwrap();
-            // The client hangs up once it rejects the body, so a failed write
-            // just ends this server.
             let chunk = [0x5au8; 512];
             for _ in 0..64 {
                 let header = format!("{:x}\r\n", chunk.len());
@@ -1412,8 +1337,6 @@ mod test {
             2,
             |hash| hash == "skipped",
         );
-        // Wait until the prefetcher has started both downloads, so the fetches
-        // below take its results instead of downloading themselves.
         let claimed_by_prefetch = |hash: &str| {
             cache
                 .prefetched
@@ -1440,7 +1363,6 @@ mod test {
             "prefetched"
         );
         assert!(cache.fetch(&repo_root_path, "miss").await?.is_none());
-        // The prefetcher skipped this one, so the fetch downloads it itself.
         assert!(cache.fetch(&repo_root_path, "skipped").await?.is_some());
 
         let denied = server
@@ -1488,7 +1410,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for the server to be ready (with timeout)
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start within timeout"))??;
@@ -1551,7 +1472,6 @@ mod test {
         )
         .unwrap();
 
-        // Should be a cache miss at first
         let miss = cache.fetch(&repo_root_path, hash).await?;
         assert!(miss.is_none());
 
@@ -1584,8 +1504,6 @@ mod test {
         Ok(())
     }
 
-    /// An artifact larger than the in-memory threshold must round-trip through
-    /// the disk-spooled upload and download paths byte-for-byte.
     #[tokio::test]
     async fn test_http_cache_large_artifact_spools_to_disk() -> Result<()> {
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
@@ -1596,8 +1514,6 @@ mod test {
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start within timeout"))??;
 
-        // 16 MiB of incompressible pseudo-random data, so the compressed
-        // artifact exceeds ARTIFACT_MEMORY_THRESHOLD and rolls to disk.
         let mut contents = Vec::with_capacity(16 * 1024 * 1024);
         let mut state: u64 = 0x9E3779B97F4A7C15;
         while contents.len() < 16 * 1024 * 1024 {
@@ -1657,7 +1573,6 @@ mod test {
             )
             .await?;
 
-        // Restore into a different root so the bytes must actually travel.
         let fetch_root = tempdir()?;
         let fetch_root_path = AbsoluteSystemPathBuf::try_from(fetch_root.path())?;
         let fetch_cache = make_cache();
@@ -1734,13 +1649,11 @@ mod test {
             )
             .await?;
 
-        // Verify exists returns scm metadata
         let exists_response = cache.exists(&hash).await?.unwrap();
         assert_eq!(exists_response.source, CacheSource::Remote);
         assert_eq!(exists_response.sha.as_deref(), Some("abc123def456"));
         assert_eq!(exists_response.dirty_hash.as_deref(), Some("dirty789"));
 
-        // Verify fetch returns scm metadata
         let (fetch_response, _files) = cache.fetch(&repo_root_path, &hash).await?.unwrap();
         assert_eq!(fetch_response.source, CacheSource::Remote);
         assert_eq!(fetch_response.sha.as_deref(), Some("abc123def456"));
@@ -1788,7 +1701,6 @@ mod test {
             team_slug: None,
         };
 
-        // No SCM state available
         let cache = HTTPCache::new(
             api_client,
             &opts,
@@ -1813,7 +1725,6 @@ mod test {
             )
             .await?;
 
-        // Without SCM state, sha and dirty_hash should be None
         let exists_response = cache.exists(&hash).await?.unwrap();
         assert_eq!(exists_response.sha, None);
         assert_eq!(exists_response.dirty_hash, None);
@@ -1872,12 +1783,6 @@ mod test {
         }
     }
 
-    /// A 403 that reaches the caller as a transport error instead of a decoded
-    /// error code, which is how `login`, `link`, and the caching-status request
-    /// see one. Artifact requests decode their 403 in `handle_403`, so a
-    /// rejection from the cache service arrives here as
-    /// `UnknownStatus { code: "forbidden" }`, or as `InvalidJson` when the body
-    /// is not the API's error JSON.
     fn transport_forbidden() -> turborepo_api_client::Error {
         let response = reqwest::Response::from(
             http::Response::builder()
@@ -2276,7 +2181,6 @@ mod test {
         assert!(cache.is_disabled());
         assert_eq!(cache.session.token().expose(), "expired-token");
 
-        // Once disabled, neither the operation nor recovery is attempted again.
         let later_attempts = std::sync::atomic::AtomicUsize::new(0);
         let error = cache
             .execute_with_token_refresh(super::RemoteAccess::Read, "other-hash", |_| {
@@ -2375,7 +2279,6 @@ mod test {
             result,
             Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
-        // The upload is skipped without contacting the server.
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
         assert!(!cache.is_disabled());
         assert_eq!(successful_read(&cache).await.unwrap(), "read");
@@ -2434,14 +2337,12 @@ mod test {
 
     #[test]
     fn test_only_unexpected_write_disables_warn() {
-        // A read-only token is the intended experience, not a failure.
         assert_eq!(super::WritesDisabledReason::ReadOnly.warning(), None);
         assert_snapshot!(
             super::WritesDisabledReason::Forbidden.warning().unwrap(),
             @"Remote cache rejected an upload with 403 and write access could not be restored; skipping uploads for this run (remote cache reads remain enabled)"
         );
 
-        // Whichever reason disables writes first is the one reported.
         let cache = cache_with_token("token");
         assert!(cache.disable_writes_read_only());
         assert!(!cache.disable_writes(super::WritesDisabledReason::Forbidden));
@@ -2468,7 +2369,6 @@ mod test {
                 std::thread::spawn(move || cache.disable_after_forbidden())
             })
             .collect();
-        // Only the worker that transitioned the state emits the warning.
         assert_eq!(
             workers
                 .into_iter()
@@ -2480,8 +2380,6 @@ mod test {
         assert!(cache.is_disabled());
     }
 
-    // The operation closure stands in for an artifact HTTP call, so these tests
-    // exercise the same admission and error classification as PUT/GET/HEAD.
     async fn status_error(status: u16) -> turborepo_api_client::Error {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2590,7 +2488,6 @@ mod test {
 
     #[test]
     fn test_cache_auth_mutex_thread_safety() {
-        // Test that the Arc<Mutex<APIAuth>> is properly thread-safe
         use std::{sync::Arc, thread};
 
         let api_client = APIClient::new(
@@ -2626,7 +2523,6 @@ mod test {
             .unwrap(),
         );
 
-        // Test concurrent access to the auth mutex
         let handles: Vec<_> = (0..5)
             .map(|i| {
                 let cache_clone = Arc::clone(&cache);
@@ -2634,14 +2530,12 @@ mod test {
                     let auth = cache_clone.session.auth();
                     assert_eq!(auth.token.expose(), "thread-test-token");
                     assert_eq!(auth.team_id, Some("my-team".to_string()));
-                    // Simulate some work
                     thread::sleep(std::time::Duration::from_millis(10));
                     format!("thread-{i}")
                 })
             })
             .collect();
 
-        // Wait for all threads to complete
         for handle in handles {
             let result = handle.join().unwrap();
             assert!(result.starts_with("thread-"));
@@ -2666,9 +2560,6 @@ mod test {
         assert_eq!(session.token().expose(), "replacement-token");
     }
 
-    /// Serializes tests in this binary that mutate
-    /// `TURBO_REMOTE_CACHE_SIGNATURE_KEY` so they do not race under `cargo
-    /// test`'s in-process threads.
     static SIGNATURE_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct SignatureKeyEnvGuard {
@@ -2684,8 +2575,6 @@ mod test {
             Self { _lock: lock }
         }
 
-        /// Replaces the key while the lock is held, to model a key that is
-        /// edited after the store that signs with it has been built.
         fn replace(&self, value: Option<&str>) {
             Self::write(value);
         }
@@ -2724,10 +2613,7 @@ mod test {
             cache_dir: ".turbo/cache".into(),
             cache: Default::default(),
             workers: 0,
-            remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                true, // signature enabled
-                true, // enforce key length
-            )),
+            remote_cache_opts: Some(crate::RemoteCacheOpts::new(true, true)),
             cache_max_age: None,
             cache_max_size: None,
         };
@@ -2748,7 +2634,6 @@ mod test {
         let err = result.err().expect("expected an error for short key");
         assert_snapshot!(err.to_string(), @"artifact signature error");
 
-        // Verify the source chain carries the detail
         let source = std::error::Error::source(&err).expect("should have a source error");
         assert_snapshot!(
             source.to_string(),
@@ -2772,10 +2657,7 @@ mod test {
             cache_dir: ".turbo/cache".into(),
             cache: Default::default(),
             workers: 0,
-            remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                true,  // signature enabled
-                false, // enforcement OFF (no future flag)
-            )),
+            remote_cache_opts: Some(crate::RemoteCacheOpts::new(true, false)),
             cache_max_age: None,
             cache_max_size: None,
         };
@@ -2810,9 +2692,7 @@ mod test {
 
     #[test]
     fn test_valid_signature_key_accepted_when_enforced() {
-        let _env = SignatureKeyEnvGuard::set(Some(
-            "this-key-is-at-least-32-bytes-!!", // exactly 32 bytes
-        ));
+        let _env = SignatureKeyEnvGuard::set(Some("this-key-is-at-least-32-bytes-!!"));
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2826,10 +2706,7 @@ mod test {
             cache_dir: ".turbo/cache".into(),
             cache: Default::default(),
             workers: 0,
-            remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                true, // signature enabled
-                true, // enforce key length
-            )),
+            remote_cache_opts: Some(crate::RemoteCacheOpts::new(true, true)),
             cache_max_age: None,
             cache_max_size: None,
         };
@@ -2866,10 +2743,7 @@ mod test {
             cache_dir: ".turbo/cache".into(),
             cache: Default::default(),
             workers: 0,
-            remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                true, // signature enabled
-                true, // enforce key length
-            )),
+            remote_cache_opts: Some(crate::RemoteCacheOpts::new(true, true)),
             cache_max_age: None,
             cache_max_size: None,
         };
@@ -2887,15 +2761,12 @@ mod test {
             None,
         );
 
-        // The flag should not force an error when no key exists at all.
-        // It only enforces minimum length on keys that ARE set.
         assert!(result.is_ok());
     }
 
     const BUILD_TIME_KEY: &str = "build-time-signing-key-of-32-bytes!";
     const LATER_KEY: &str = "later-signing-key-also-32-bytes-ok!";
 
-    /// A remote cache that signs and verifies artifacts, built against `url`.
     fn signed_cache(url: &str) -> HTTPCache {
         HTTPCache::new(
             APIClient::new(url, None, None, "2.0.0", false).unwrap(),
@@ -2920,7 +2791,6 @@ mod test {
         .unwrap()
     }
 
-    /// The tag a cache whose signing key is `key` sends for `hash` and `body`.
     fn tag_for(key: &str, hash: &str, body: &[u8]) -> String {
         ArtifactSignatureAuthenticator::new(b"my-team".to_vec(), Some(key.as_bytes().to_vec()))
             .generate_tag(hash.as_bytes(), body)

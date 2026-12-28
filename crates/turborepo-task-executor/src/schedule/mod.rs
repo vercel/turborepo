@@ -61,12 +61,6 @@ pub(crate) type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, Tas
 
 type TaskSignalCallback = Box<dyn FnOnce(Result<(), StopExecution>) + Send>;
 
-/// The scheduler's completion signal for one dispatched task.
-///
-/// The executor reports its stop result before it records summary facts or
-/// saves to the cache, so the graph can release dependents at that point.
-/// Dropping the signal without a report treats the task as successful, as a
-/// dropped task callback did.
 pub(crate) struct TaskSignal {
     on_finish: Option<TaskSignalCallback>,
 }
@@ -91,7 +85,6 @@ impl Drop for TaskSignal {
     }
 }
 
-// This holds the whole world
 pub struct Scheduler<'a> {
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
@@ -136,9 +129,6 @@ pub struct RecursiveTurboError {
     pub text: NamedSource<String>,
 }
 
-/// Classify the authoritative graph task before dispatch can spawn its script.
-/// Keeping this decision independent of the process runner lets the recursion
-/// contract be tested without risking an unbounded child-process loop.
 fn recursive_root_script(
     info: &TaskId<'_>,
     package_context: &PackageTaskContext<'_>,
@@ -270,9 +260,6 @@ impl<'a> Scheduler<'a> {
         self
     }
 
-    // Disabling this lint until we stop adding state to the scheduler.
-    // Once we have the full picture we will go about grouping these pieces of data
-    // together
     #[expect(clippy::too_many_arguments)]
     pub async fn new(
         repo: &'a Workspace,
@@ -305,9 +292,6 @@ impl<'a> Scheduler<'a> {
                 global_env_patterns,
             );
 
-            // The caller may have computed the external dependency hashes
-            // concurrently with other startup work; fall back to computing
-            // them here if not.
             match external_deps_hashes {
                 Some(cache) => task_hasher.set_external_deps_hash_cache(cache),
                 None => turborepo_blocking::block_in_place(|| {
@@ -397,8 +381,6 @@ impl<'a> Scheduler<'a> {
                 )
                 .collect::<Vec<_>>();
 
-            // The producer has already run, so hash its outputs from disk rather than
-            // consulting the run-start repo index.
             let output_hashes = if dependency_outputs.globs.is_empty() {
                 turborepo_task_hash::file_hashes_for_inputs(
                     &self.repo.scm,
@@ -454,9 +436,6 @@ impl<'a> Scheduler<'a> {
         engine: Arc<TaskGraph>,
         telemetry: &GenericEventBuilder,
     ) -> Result<Vec<TaskError>, Error> {
-        // Pre-compute all task hashes and execution envs in parallel using
-        // rayon. Tasks are grouped into topological waves so that each
-        // task's dependency hashes are available before it is hashed.
         let mut task_hashes = self
             .runner
             .compute_hashes(&self.hash_plan, &engine, telemetry)?;
@@ -464,10 +443,6 @@ impl<'a> Scheduler<'a> {
         let concurrency = self.exec.concurrency as usize;
         let factory = ExecContextFactory::new(self, self.manager.clone(), &engine)?;
 
-        // Every hash that isn't deferred is known now, so start downloading
-        // remote artifacts instead of waiting for each task's dependencies to
-        // finish. Only tasks that will try a cache restore when dispatched are
-        // included: caching enabled and a command to run.
         if !self.runner.is_dry() {
             self.run_cache.prefetch_remote(
                 || {
@@ -496,11 +471,6 @@ impl<'a> Scheduler<'a> {
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut tasks: FuturesUnordered<TaskJoinHandle> = FuturesUnordered::new();
 
-        // Errors from the dispatch loop are captured here rather than returned
-        // immediately. This ensures we always drain the FuturesUnordered below,
-        // so that every spawned task's TaskTracker is consumed before the
-        // ExecutionTracker is dropped. Without this, orphaned TaskTrackers can
-        // panic with SendError during shutdown.
         let mut dispatch_error: Option<Error> = None;
 
         loop {
@@ -515,7 +485,6 @@ impl<'a> Scheduler<'a> {
             let task_id = match engine.task_graph().node_weight(node_id) {
                 Some(TaskNode::Task(task_id)) => task_id.clone(),
                 _ => {
-                    // Root task has nothing to do so we don't emit any event for it
                     if done.send(true).is_err() {
                         debug!(
                             "Graph walker done callback receiver was closed before done signal \
@@ -577,8 +546,6 @@ impl<'a> Scheduler<'a> {
         drop(ready_nodes);
         drop(factory);
 
-        // Always drain spawned tasks so every TaskTracker is consumed and
-        // every outcome reaches the caller.
         let mut internal_errors = Vec::new();
         while let Some(result) = tasks.next().await {
             match result {
@@ -594,13 +561,6 @@ impl<'a> Scheduler<'a> {
             }
         }
 
-        // Don't send Event::Stop here. The caller (commands/run.rs) sends Stop
-        // after run.run() returns, which is after scheduler.finish() has emitted
-        // the run summary through the logger. Stopping the TUI here would kill
-        // the event loop before the summary events reach app.log_events.
-
-        // Propagate the dispatch error first — graph walk errors are an
-        // expected consequence of us stopping early, not a root cause.
         if let Some(err) = dispatch_error {
             return Err(err);
         }
@@ -609,7 +569,6 @@ impl<'a> Scheduler<'a> {
             return Err(Error::InternalErrors(InternalErrors::new(internal_errors)));
         }
 
-        // Write out the traced-config.json file if we have one
         self.task_hook.save().await;
 
         let mut task_errors = Vec::new();
@@ -619,8 +578,6 @@ impl<'a> Scheduler<'a> {
         Ok(task_errors)
     }
 
-    /// Finishes scheduling the tasks, creates the run summary, and either
-    /// prints, saves, or sends it to spaces.
     #[tracing::instrument(skip(
         self,
         packages,
@@ -650,7 +607,6 @@ impl<'a> Scheduler<'a> {
         } = self;
         let ui = repo.color_config;
 
-        // output any warnings that we collected while running tasks
         let warnings: Vec<_> = outcomes
             .iter()
             .flat_map(|outcome| outcome.warnings.iter().cloned())
@@ -706,7 +662,6 @@ impl<'a> Scheduler<'a> {
         }
     }
 
-    // Task ID as displayed in error messages
     pub(crate) fn display_task_id(&self, task_id: &TaskId) -> String {
         match self.exec.single_package {
             true => task_id.task().to_string(),
@@ -755,9 +710,6 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
     state
 }
 
-/// The hash facts a run summary reads: hashes and hashing inputs come from
-/// the run's [`HashPlan`], while cache facts come from the finished tasks'
-/// outcomes instead of writes during execution.
 struct SummaryHashes<'a> {
     hashes: TaskHashTracker,
     outcomes: HashMap<TaskId<'static>, &'a TaskOutcome>,
@@ -1016,11 +968,6 @@ impl CompiledOutputGlobs {
     }
 }
 
-/// Output globs are matched against package-relative paths, which may climb
-/// with `..` to a parent directory. Compile them with
-/// [`PatternSet::exact_matcher`] so those paths keep their declared scope
-/// instead of being normalized as base-relative walker patterns, and add the
-/// directory tree variant for literal inclusions the way the walker does.
 fn output_matcher(
     inclusions: &[String],
     exclusions: &[String],

@@ -70,21 +70,12 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     vec![&DockerBuild]
 }
 
-/// How deep below a package root Dockerfiles and compose files are looked for.
 const MAX_DEPTH: usize = 8;
 
-/// How many Docker or compose analyses may enclose one another.
-///
-/// A `RUN docker build` of the file being analyzed, or a compose file whose
-/// Dockerfile runs `docker compose`, would otherwise recurse until the stack
-/// overflows. Indirect chains of distinct files are bounded the same way.
 const MAX_ANALYSIS_DEPTH: u32 = 8;
 
-/// How many Docker or compose analyses one outermost analysis may start.
 const MAX_ANALYSIS_WORK: u32 = 64;
 
-/// Dockerfile/context and compose files currently being analyzed on this
-/// thread.
 struct AnalysisFrame {
     active: BTreeSet<(u8, PathBuf, PathBuf)>,
     depth: u32,
@@ -99,8 +90,6 @@ thread_local! {
     }) };
 }
 
-/// Pops one analysis from [`ANALYSIS`]. The outermost guard clears the frame so
-/// the next Dockerfile starts with a fresh budget.
 struct AnalysisGuard {
     key: (u8, PathBuf, PathBuf),
     outermost: bool,
@@ -121,8 +110,6 @@ impl Drop for AnalysisGuard {
     }
 }
 
-/// Enters an analysis of `file` at `context`. `kind` separates a Dockerfile
-/// from a compose file that share a directory.
 fn enter_analysis(kind: u8, file: &Path, context: &Path) -> Result<AnalysisGuard, &'static str> {
     let key = (kind, fsx::normalize(file), fsx::normalize(context));
     ANALYSIS.with(|f| {
@@ -141,13 +128,10 @@ fn enter_analysis(kind: u8, file: &Path, context: &Path) -> Result<AnalysisGuard
     })
 }
 
-/// A compose-file analysis. A reentry or an exhausted budget is `Err`.
 fn guard_compose(file: &Path) -> Result<AnalysisGuard, &'static str> {
     enter_analysis(1, file, file)
 }
 
-/// The listing recorded for discovery: the file names [`is_dockerfile_name`]
-/// and [`is_compose_name`] accept (a superset), at any depth.
 const DISCOVERY_LISTING: &str = "**/{Dockerfile,dockerfile,Dockerfile.*,dockerfile.*,*.Dockerfile,\
                                  *.dockerfile,compose.yml,compose.yaml,compose.*.yml,compose.*.\
                                  yaml,docker-compose.yml,docker-compose.yaml,docker-compose.*.yml,\
@@ -200,9 +184,6 @@ pub fn is_compose_name(name: &str) -> bool {
         || stem.ends_with(".docker-compose")
 }
 
-/// Whether [`DockerSource`] discovers `file` (by name and location), so a
-/// `docker:` task id for it resolves; otherwise recognizers inline the
-/// analysis.
 fn discoverable(repo_root: &Path, file: &Path, by_name: fn(&str) -> bool) -> bool {
     let Ok(rel) = file.strip_prefix(repo_root) else {
         return false;
@@ -271,12 +252,9 @@ pub struct Analysis {
     pub stopped: bool,
 }
 
-/// Build variables of a stage or the global scope, with an index of the short
-/// known values eviction may reclaim.
 #[derive(Clone, Debug, Default)]
 struct Vars {
     map: BuildVars,
-    /// `(len, name)` of known non-empty short values in `map`.
     short: BTreeSet<(usize, String)>,
 }
 
@@ -322,38 +300,26 @@ impl std::ops::Deref for Vars {
     }
 }
 
-/// Per-stage evaluation state.
 #[derive(Clone, Debug, Default)]
 struct State {
     vars: Vars,
     workdir: String,
-    /// Whether `workdir` is the directory itself rather than the last known
-    /// one before a substitution could not be resolved completely.
     workdir_known: bool,
-    /// Image directory ← repo directory, from `COPY`/`ADD`.
     mounts: Vec<(String, PathBuf)>,
     posix_shell: bool,
 }
 
-/// Aggregate limits for the context-inference pre-scan, which runs before the
-/// budgeted analyzer and therefore keeps its own bounds.
 const MAX_SCAN_VARS: usize = 65_536;
 const MAX_SCAN_STAGES: usize = 65_536;
 const MAX_SCAN_KEY_BYTES: usize = dockerfile::MAX_FILE;
-/// Largest aggregate of known values one batched `ENV` instruction may hold
-/// while it is evaluated.
 const MAX_PENDING_BYTES: usize = dockerfile::MAX_VAR_BYTES + dockerfile::MAX_SMALL_VAR_TOTAL;
 
-/// Most short-value evictions one analysis may perform.
 const MAX_EVICTIONS: usize = 1_000_000;
 
-/// The retained bytes and entries of one context-inference scan.
 struct ScanBudget {
     values: dockerfile::VarBudget,
     keys: usize,
     entries: usize,
-    /// Whether a known value was downgraded here although the analyzer's
-    /// eviction could have kept it.
     diverged: bool,
 }
 
@@ -367,9 +333,6 @@ impl ScanBudget {
         }
     }
 
-    /// Stores `value` for `key`, refunding the value it replaces. Over-budget
-    /// known values are kept as unknown; `false` when the key itself cannot be
-    /// retained.
     fn set(&mut self, vars: &mut BuildVars, key: String, value: dockerfile::VarValue) -> bool {
         if let Some(old) = vars.remove(&key) {
             if let dockerfile::VarValue::Known(v) = old {
@@ -394,8 +357,6 @@ impl ScanBudget {
         true
     }
 
-    /// A copy of `vars` within the aggregate budget, or `None` when its
-    /// entries cannot be retained.
     fn copy(&mut self, vars: &BuildVars) -> Option<BuildVars> {
         let mut out = BuildVars::new();
         for (key, value) in vars {
@@ -427,7 +388,6 @@ impl ScanBudget {
         true
     }
 
-    /// Refunds the budget of a map the scan no longer retains.
     fn release(&mut self, vars: &BuildVars) {
         for (key, value) in vars {
             self.entries = self.entries.saturating_sub(1);
@@ -439,16 +399,10 @@ impl ScanBudget {
     }
 }
 
-/// Evaluates one batched `ENV` instruction against its pre-instruction
-/// environment. The pending batch is bounded; after its large-value allowance
-/// fills, remaining bindings use a per-binding small expansion and a bounded
-/// short-value pool that evicts its longest prior entries, preserving trailing
-/// short bindings within the file-size bound.
 struct EnvBatch {
     values: Vec<(String, dockerfile::VarValue)>,
     pending_bytes: usize,
     exhausted: bool,
-    /// Known non-empty short values retained after exhaustion: `(len, index)`.
     short: BTreeSet<(usize, usize)>,
     short_bytes: usize,
 }
@@ -473,9 +427,6 @@ impl EnvBatch {
                     if self.pending_bytes.saturating_add(text.len()) > MAX_PENDING_BYTES =>
                 {
                     self.exhausted = true;
-                    // The binding that crosses the pending cap still gets
-                    // short-value recovery, so a trailing TASK binding at the
-                    // exact boundary is not discarded.
                     overflowed_env_value(raw, vars, escape)
                 }
                 value => {
@@ -520,8 +471,6 @@ impl EnvBatch {
     }
 }
 
-/// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
-/// defaults applied (for context inference).
 fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
     let mut budget = ScanBudget::new();
     let mut global = BuildVars::new();
@@ -535,8 +484,6 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
         match ins.keyword.as_str() {
             "FROM" => {
                 if in_stage {
-                    // Only named stages can be inherited; drop unnamed state
-                    // instead of retaining it for the rest of the scan.
                     if let Some(alias) = current_alias.take() {
                         if stages.len() >= MAX_SCAN_STAGES {
                             uncertain = true;
@@ -572,9 +519,6 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                         None => BuildVars::new(),
                     }
                 } else {
-                    // A computed image may name an earlier stage and inherit
-                    // its environment, so this stage's sources cannot be
-                    // narrowed to one package when a stage is available.
                     if !stages.is_empty() {
                         uncertain = true;
                     }
@@ -629,8 +573,6 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                 }
             }
             "ONBUILD" => {
-                // ONBUILD runs its trigger in an inheriting stage; its local
-                // inputs cannot be known without that inheritance.
                 uncertain = true;
             }
             "COPY" | "ADD" if ins.flag("from").is_none() => {
@@ -656,16 +598,11 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
     (out, uncertain || budget.diverged)
 }
 
-/// A binding after a batched `ENV` instruction's pending budget is exhausted:
-/// literal short bindings stay known, and expanded bindings use a bounded
-/// small expansion so trailing short known values are still recovered.
 fn overflowed_env_value(raw: &str, vars: &BuildVars, escape: char) -> dockerfile::VarValue {
     if !raw.contains('$') {
         return if raw.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
             dockerfile::VarValue::Known(raw.to_string())
         } else {
-            // A literal that is too large for the short pool is still known
-            // non-empty, preserving `:+` and `+` modifier decisions.
             dockerfile::VarValue::UnknownNonEmpty
         };
     }
@@ -679,8 +616,6 @@ fn overflowed_env_value(raw: &str, vars: &BuildVars, escape: char) -> dockerfile
     }
 }
 
-/// The analyzed value of a substitution: known text, or an unknown value that
-/// is guaranteed non-empty.
 fn var_value(e: dockerfile::Substitution) -> dockerfile::VarValue {
     if e.known() {
         dockerfile::VarValue::Known(e.text)
@@ -696,8 +631,6 @@ fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
     local_sources_scanned(df).0
 }
 
-/// The words of a `COPY`/`ADD` (sources and destination), without heredoc
-/// markers.
 fn source_words(ins: &Instruction) -> Vec<String> {
     let mut w = match &ins.args {
         DArgs::Json(v) => v.clone(),
@@ -723,7 +656,6 @@ pub fn infer_context(
     infer_context_with_uncertainty(fs, ws, dockerfile, df).0
 }
 
-/// [`infer_context`] plus whether the scanner could not resolve all sources.
 fn infer_context_with_uncertainty(
     fs: &Fsx,
     ws: &Workspace,
@@ -736,21 +668,15 @@ fn infer_context_with_uncertainty(
         .unwrap_or_default();
     let (srcs, uncertain) = local_sources_scanned(df);
     if uncertain {
-        // A source whose expansion overflowed or read an unknown variable can
-        // name any path in the repository; do not infer below the root.
         return (ws.root.clone(), true);
     }
     if srcs.is_empty() {
         return (own, false);
     }
-    // Scored by the first path segment of each source in the candidate's listing:
-    // listing a directory is not a probe of the paths below it (which may be
-    // other tasks' outputs).
     let firsts: BTreeSet<&str> = srcs
         .iter()
         .map(|s| s.split('/').next().unwrap_or(s))
         .collect();
-    // A comma in a source's first segment is a literal, not a brace alternative.
     let literal = |s: &str| {
         let mut o = String::new();
         for c in s.chars() {
@@ -780,8 +706,6 @@ fn infer_context_with_uncertainty(
         n
     };
     let score = |d: &Path| {
-        // Only the names checked are observed (a full listing would be shared by every
-        // task of the package).
         let Some(entries) = turborepo_trace_core::record::pause_listings(|| fs.read_dir(d)) else {
             return 0;
         };
@@ -914,8 +838,6 @@ pub fn analyze(
                 ..Default::default()
             };
             let lower = image.to_ascii_lowercase();
-            // A computed image that happens to read as an alias (an expansion
-            // past the cap leaves its prefix) names no stage for certain.
             let alias = if computed {
                 None
             } else {
@@ -928,8 +850,6 @@ pub fn analyze(
                 let inherited = cx.states[j].clone();
                 state = cx.copy_state(&inherited);
             } else if computed {
-                // A computed base: maybe an earlier stage, and inherited inputs
-                // cannot be narrowed to one stage's state.
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
                     format!("FROM `{image_raw}` uses {} (line {})", from_why, ins.line),
@@ -950,7 +870,6 @@ pub fn analyze(
             continue;
         }
         let Some((stage, state)) = cur.as_mut() else {
-            // Before the first FROM: only global ARGs matter.
             if ins.keyword == "ARG" {
                 let mut global = std::mem::take(&mut cx.global);
                 for (k, default) in dockerfile::arg_pairs(&ins.args, df.escape) {
@@ -997,7 +916,6 @@ pub fn analyze(
     a
 }
 
-/// What a substitution whose text is not its argument's value is missing.
 fn unknown_reason(e: &dockerfile::Substitution) -> String {
     if !e.unknown.is_empty() {
         format!("unknown {}", e.unknown.join(", "))
@@ -1008,9 +926,6 @@ fn unknown_reason(e: &dockerfile::Substitution) -> String {
     }
 }
 
-/// An analysis that stopped on a cycle or a nesting budget. One stage carries
-/// the uncertainty and a membership of the whole context, so a caller that
-/// merges the closure still keeps every file the build might copy.
 fn stopped_analysis(path: &Path, ctx: PathBuf, why: &str) -> Analysis {
     let mut spec = TaskSpec::default();
     spec.uncertain(UncertaintyKind::UnknownCommand, why);
@@ -1027,31 +942,21 @@ fn stopped_analysis(path: &Path, ctx: PathBuf, why: &str) -> Analysis {
     }
 }
 
-/// What instruction evaluation needs.
 struct Cx<'a> {
     fs: &'a Fsx,
     ws: &'a Workspace,
     ctx: &'a Path,
     ig: &'a Ignore,
-    /// What build variables may still hold.
     vars: dockerfile::VarBudget,
     escape: char,
-    /// What the `.dockerignore` memberships of this analysis may still retain.
     membership_bytes: Cell<usize>,
-    /// Completed stages, for `FROM` inheritance and pool reclamation.
     states: Vec<State>,
-    /// Eligible short known values across completed stages:
-    /// `(len, stage index, name)`.
     state_short: BTreeSet<(usize, usize, String)>,
-    /// How many short-value evictions this analysis has performed.
     evictions: usize,
-    /// Global ARG values before the first FROM.
     global: Vars,
 }
 
 impl Cx<'_> {
-    /// Drops the variables of a completed stage that no later stage can
-    /// inherit, returning their bytes to the budget like the context scanner.
     fn release_state(&mut self, state: &mut State) {
         for value in state.vars.values() {
             if let dockerfile::VarValue::Known(v) = value {
@@ -1061,7 +966,6 @@ impl Cx<'_> {
         state.vars = Vars::new();
     }
 
-    /// Completes `state`, indexing its eligible short values for eviction.
     fn push_state(&mut self, state: State) {
         let index = self.states.len();
         for (len, name) in &state.vars.short {
@@ -1070,9 +974,6 @@ impl Cx<'_> {
         self.states.push(state);
     }
 
-    /// Evicts one short known value from the active map, the globals or a
-    /// completed stage to make room for another short value within the small
-    /// pool.
     fn evict_small(&mut self, vars: &mut Vars, need: usize) -> bool {
         loop {
             if self.evictions >= MAX_EVICTIONS {
@@ -1122,9 +1023,6 @@ impl Cx<'_> {
         }
     }
 
-    /// Records `value` for `name`, or holds it unknown when the value is not
-    /// known or its bytes pass what build variables may hold. The value it
-    /// replaces is released first, so a smaller value still fits.
     fn store(&mut self, vars: &mut Vars, name: String, value: dockerfile::VarValue) {
         if let Some(dockerfile::VarValue::Known(old)) = vars.remove(&name) {
             self.vars.refund(old.len());
@@ -1137,9 +1035,6 @@ impl Cx<'_> {
             dockerfile::VarValue::Known(v)
                 if v.len() <= dockerfile::MAX_SMALL_VAR_BYTES && !v.is_empty() =>
             {
-                // Keep short values (task names, flags) when the small pool
-                // fills: evict another short known value from the active map
-                // or a completed stage within the same cap.
                 if self.evict_small(vars, v.len()) {
                     dockerfile::VarValue::Known(v)
                 } else {
@@ -1154,8 +1049,6 @@ impl Cx<'_> {
         vars.insert(name, value);
     }
 
-    /// The image of a `FROM`: supplied arguments overlay the declared global
-    /// ARGs the image can read, without copying the whole global map per stage.
     fn base_image(&self, raw: &str, args: &BuildVars) -> dockerfile::Substitution {
         if args.is_empty() {
             return substitute(raw, &self.global, self.escape);
@@ -1170,9 +1063,6 @@ impl Cx<'_> {
         substitute(raw, &gvars, self.escape)
     }
 
-    /// A copy of `vars` whose known values fit the remaining budget: a stage
-    /// state is copied for every `FROM` that names it, so a copy pays for the
-    /// bytes it holds like a fresh assignment does.
     fn copy_vars(&mut self, vars: &Vars) -> Vars {
         let mut out = Vars::new();
         for (name, value) in vars.iter() {
@@ -1245,8 +1135,7 @@ impl Cx<'_> {
             "ENV" => {
                 if let DArgs::Shell(s) = &ins.args {
                     // Every binding in one ENV instruction expands against the
-                    // environment before the instruction. Bound the pending
-                    // expanded values before applying them through the budget.
+                    // environment before the instruction.
                     let pairs = dockerfile::env_pairs(s);
                     let mut batch = EnvBatch::new(pairs.len());
                     for (k, v) in pairs {
@@ -1279,7 +1168,6 @@ impl Cx<'_> {
                 } else if state.workdir_known {
                     state.workdir = image_join(&state.workdir, &e.text);
                 } else {
-                    // Relative to a working directory that is not known.
                     state.workdir_known = false;
                 }
             }
@@ -1308,13 +1196,10 @@ impl Cx<'_> {
         }
     }
 
-    /// `--from=x`: a stage dep or an image.
     fn stage_ref(&self, from: &str, stage: &mut Stage, state: &State, earlier: &[Stage]) {
         let e = substitute(from, &state.vars, self.escape);
         let computed = !e.known();
         let f = e.text;
-        // A computed reference that happens to read as an alias (an expansion
-        // past the cap leaves its prefix) names no stage for certain.
         if !computed {
             let lower = f.to_ascii_lowercase();
             if let Some(j) = earlier
@@ -1336,11 +1221,6 @@ impl Cx<'_> {
         stage.spec.tool("docker", f);
     }
 
-    /// Adds the memberships of the files the source `src` copies, minus
-    /// `extra` excludes, drawn from the analysis's membership budget.
-    ///
-    /// Past [`MAX_MEMBERSHIP_BYTES`] the memberships cover the whole source and
-    /// the task records that its `COPY` inputs are broader than the build's.
     fn memberships(&self, spec: &mut TaskSpec, src: Option<&str>, extra: &[String], reason: &str) {
         let mut budget = self.membership_bytes.get();
         let e = self
@@ -1400,8 +1280,6 @@ impl Cx<'_> {
             if e.known() {
                 excludes.push(e.text);
             } else {
-                // An exclusion taken from partial text could match anything:
-                // drop it and keep the whole source.
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
                     format!(
@@ -1443,8 +1321,6 @@ impl Cx<'_> {
                     .push((dest_abs.clone(), self.ctx.to_path_buf()));
                 continue;
             }
-            // `{c,c/**}` covers a file or a directory source without a filesystem check (a
-            // probe during discovery would be shared by every task of the package).
             self.memberships(&mut stage.spec, Some(&c), &excludes, &reason);
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
@@ -1456,14 +1332,12 @@ impl Cx<'_> {
                         .push((dest_abs.clone(), fsx::join(self.ctx, prefix)));
                 }
             } else if !last.contains('.') && !many {
-                // Probably a directory: its contents go to `dest`.
                 state.mounts.push((dest_abs.clone(), path));
             } else if dest.ends_with('/') || many {
                 if let Some(parent) = path.parent() {
                     state.mounts.push((dest_abs.clone(), parent.to_path_buf()));
                 }
             } else if let (Some(ip), Some(rp)) = (dest_abs.rsplit_once('/'), path.parent()) {
-                // `COPY package.json /app/package.json`: the directory maps too.
                 let ip = if ip.0.is_empty() { "/" } else { ip.0 };
                 state.mounts.push((ip.to_string(), rp.to_path_buf()));
             }
@@ -1604,7 +1478,6 @@ impl Cx<'_> {
                 budget: &Budget::default(),
                 fs: self.fs,
             };
-            // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {
                 registry().recognize(cmd, &rcx, &mut scratch)
             });
@@ -1624,12 +1497,6 @@ impl Cx<'_> {
                 };
                 stage.spec.dep(target, format!("RUN: {}", d.reason));
             }
-            // An unknown container program (`pip`, `apt-get`) does not run a
-            // repository task; its effects stay inside the image. Shell issues and
-            // computed task references can lose a task edge, so they keep the
-            // package-level fallback. A nested `docker build` / `docker compose`
-            // reads the repository: its `UnknownCommand` (a cycle or a nesting
-            // budget) and the context membership stay.
             let dockerish = cmd.program_name().is_some_and(|n| {
                 matches!(
                     n,
@@ -1655,7 +1522,6 @@ impl Cx<'_> {
     }
 }
 
-/// `"word"` quoted for the shell parser.
 fn shell_quote(w: &str) -> String {
     if !w.is_empty()
         && w.bytes()
@@ -1667,10 +1533,8 @@ fn shell_quote(w: &str) -> String {
     }
 }
 
-/// A destination that is not known maps to no image path.
 const UNKNOWN_IMAGE: &str = "\0unknown-image-destination";
 
-/// Joins an image path (POSIX) and normalizes it.
 fn image_join(base: &str, p: &str) -> String {
     let full = if p.starts_with('/') {
         p.to_string()
@@ -1681,7 +1545,6 @@ fn image_join(base: &str, p: &str) -> String {
     format!("/{c}")
 }
 
-/// The repo directory an image directory came from (the longest mapped prefix).
 fn map_image_path(mounts: &[(String, PathBuf)], dir: &str) -> Option<PathBuf> {
     let dir = image_join("/", dir);
     let mut best: Option<(usize, PathBuf)> = None;
@@ -1831,7 +1694,6 @@ impl TaskSource for DockerSource {
     }
 
     fn ci_side_effects(&self) -> bool {
-        // Images, not repository files.
         true
     }
 
@@ -1921,7 +1783,6 @@ const BUILD_VALUE_OPTS: &[&str] = &[
     "-e",
 ];
 
-/// Global options of the `docker` CLI that take a value.
 const GLOBAL_VALUE_OPTS: &[&str] = &[
     "--context",
     "-c",
@@ -1965,7 +1826,6 @@ impl Recognizer for DockerBuild {
         if prog == "docker-compose" || prog == "podman-compose" {
             return compose_command(cmd, 0, cx, out);
         }
-        // Skip global options.
         let mut i = 0;
         while let Some(w) = words.get(i) {
             if GLOBAL_VALUE_OPTS.contains(w) {
@@ -1995,7 +1855,6 @@ impl Recognizer for DockerBuild {
     }
 }
 
-/// Parses `--build-arg K=V` / `--build-arg K` into build vars.
 fn build_args(vals: &[&str], env: &BTreeMap<String, String>) -> BuildVars {
     let mut out = BuildVars::new();
     for v in vals {
@@ -2012,9 +1871,6 @@ fn build_args(vals: &[&str], env: &BTreeMap<String, String>) -> BuildVars {
     out
 }
 
-/// A nested build that reentered an analysis already on the stack, or spent the
-/// nesting budget. The context is a membership, so files the build might copy
-/// stay inputs.
 fn docker_cycle(out: &mut TaskSpec, file: &Path, ctx: &Path, a: &Analysis) -> Recognition {
     let why = a
         .stages
@@ -2066,15 +1922,10 @@ fn build_command(
     let target = opt(&args, &["--target"]);
     let bargs = build_args(&opts(&args, &["--build-arg"]), cx.env);
     for o in opts(&args, &["-o", "--output"]) {
-        // `type=local,dest=out` or a plain path.
         let dest = o
             .split(',')
             .find_map(|p| p.strip_prefix("dest=").or_else(|| p.strip_prefix("dst=")))
             .or_else(|| (!o.contains('=') && o != "-").then_some(o));
-        // `-o <dir>` exports the build result as real files that tests may load
-        // (`require('../build/artifacts/out.js')`), so they link like any build
-        // artifact. Inside CI tasks (`gha:`, `docker:` sources) every output is
-        // reclassified as a side effect anyway (`analyze_package`).
         if let Some(d) = dest {
             out.output_of_kind(cmd.path(d), OutputKind::Artifact);
         }
@@ -2108,8 +1959,6 @@ fn build_command(
     if inferred.stopped {
         return docker_cycle(out, &file, &ctx, &inferred);
     }
-    // The standalone `docker:` task describes this build only for the same context
-    // and no build args.
     let same = inferred.context == fsx::normalize(&ctx) && bargs.is_empty();
     let a = if same {
         inferred
@@ -2136,9 +1985,6 @@ fn build_command(
         };
         out.dep(TaskRef::Id { id }, "docker build");
         out.config(file);
-        // A linked file can still be mid-cycle (`A` builds `B` builds `A`). The
-        // dep does not carry that stop, so the caller keeps the uncertainty and
-        // the whole context.
         if let Some(why) = a.stages.iter().find_map(|s| {
             s.spec.uncertainties.iter().find_map(|u| {
                 (u.detail.contains("reentered") || u.detail.contains("nesting budget"))
@@ -2151,8 +1997,6 @@ fn build_command(
         }
         Recognition::Full
     } else {
-        // A different context or build args: the standalone task does not describe this
-        // build, so its analysis is inlined.
         let spec = a.closure_spec(idx);
         let uncertain = !spec.uncertainties.is_empty();
         out.merge(spec);
@@ -2187,14 +2031,12 @@ fn compose_command(
         ],
     )
     .collect_all();
-    // Global options come before the subcommand.
     let pos = positionals(&args);
     let Some(sub) = pos.first().copied() else {
         return Recognition::Ignored;
     };
     let builds = match sub {
         "build" => true,
-        // `up --no-build` still starts the services, from the images an earlier build made.
         "up" => true,
         "run" | "create" => !args.iter().any(|a| matches!(a, Arg::Opt("--no-build", _))),
         _ => false,
@@ -2221,9 +2063,6 @@ fn compose_command(
     for e in opts(&args, &["--env-file"]) {
         out.config(cmd.path(e));
     }
-    // Without `-f`, `COMPOSE_FILE` names the files (a `VAR=x` prefix, or the
-    // environment of the task: a CI job's `env:`), separated by
-    // `COMPOSE_PATH_SEPARATOR` (`:` by default).
     let env_of = |k: &str| -> Option<String> {
         cmd.assigns
             .iter()
@@ -2271,7 +2110,6 @@ fn compose_command(
         cx.whole_package(out, "docker compose without a compose file");
         return Recognition::Partial;
     }
-    // Services named after the subcommand (for build: every positional).
     let services: Vec<&str> = if sub == "build" {
         pos[1..].to_vec()
     } else {
@@ -2284,7 +2122,6 @@ fn compose_command(
         out.config(f.clone());
         let tasks = compose::tasks(cx.fs, ws, f);
         if !discoverable(cx.repo_root, f, is_compose_name) {
-            // No `docker:` task for this file: inline the services' analysis.
             for t in tasks {
                 let wanted = match &t.id {
                     Some(TaskId::Docker { stage: Some(s), .. }) => {
@@ -2311,15 +2148,11 @@ fn compose_command(
             continue;
         }
         let have: BTreeSet<TaskId> = tasks.iter().filter_map(|t| t.id.clone()).collect();
-        // `up` leaves the project running for the commands after it (the tests a job or
-        // script runs next talk to it), unless it waits for a container to exit: then
-        // the containers are the run itself.
         let file_id = TaskId::docker(rel.clone(), None);
         if starts && have.contains(&file_id) {
             out.starts_service(TaskRef::Id { id: file_id });
         }
         if services.is_empty() || files.len() > 1 {
-            // Several files merge: link the whole files.
             let id = TaskId::docker(rel.clone(), None);
             if have.contains(&id) {
                 out.dep(TaskRef::Id { id }, format!("docker compose {sub}"));
@@ -2343,7 +2176,6 @@ fn compose_command(
     }
 }
 
-/// `docker run`: bind mounts of repo paths are read.
 fn run_command(
     cmd: &Command,
     skip: usize,
@@ -2367,7 +2199,6 @@ fn run_command(
         {
             Some(v)
         } else if !w.starts_with('-') {
-            // The image: the rest is the container command.
             break;
         } else {
             None
@@ -2381,7 +2212,6 @@ fn run_command(
         };
         let Some(host) = host else { continue };
         if !(host.starts_with('.') || host.starts_with('/') || host.contains('$')) {
-            // A named volume.
             continue;
         }
         mounted = true;
@@ -2693,9 +2523,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A bare `ARG` in a derived stage keeps the value inherited from its base
-    /// stage instead of resetting it to unset, so context inference selects
-    /// `apps/web` and keeps its `config.json` as a build input.
     #[test]
     fn a_derived_stage_bare_arg_preserves_the_inherited_value_for_context() {
         let root = std::env::temp_dir().join(format!(
@@ -2755,8 +2582,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A bare `ARG` in a derived stage keeps the inherited stage value during
-    /// full analysis; an explicit default still overrides it.
     #[test]
     fn a_derived_stage_bare_arg_preserves_the_inherited_stage_value() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -2804,9 +2629,6 @@ mod tests {
         );
     }
 
-    /// Every binding in one `ENV` instruction expands against the environment
-    /// before the instruction, so `KEEP=$SRC` keeps the previous `SRC` value
-    /// and context inference selects `apps/web`.
     #[test]
     fn multiple_env_bindings_expand_against_the_previous_environment_for_context() {
         let root = std::env::temp_dir().join(format!(
@@ -2866,9 +2688,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// One `ENV` instruction expands all of its bindings against the previous
-    /// environment before applying any: an existing value is read, and a later
-    /// binding does not see one created earlier in the same instruction.
     #[test]
     fn multiple_env_bindings_expand_against_the_previous_environment_for_stage_values() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -2971,9 +2790,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// `ENV A=$A$A` copies the previous value, so a short Dockerfile doubles it
-    /// again on every line: an assignment past what build variables may hold is
-    /// kept unknown instead of materialized.
     #[test]
     fn sequential_env_doubling_stops_at_the_value_budget() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3015,13 +2831,10 @@ mod tests {
         );
     }
 
-    /// The budget is the analysis's: values that each stay under the cap still
-    /// add up, and the ones past it are held unknown.
     #[test]
     fn the_value_budget_is_shared_by_the_variables() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
         let mut src = String::from("FROM alpine\n");
-        // 15 doublings reach 32 KiB: 40 of them pass the megabyte budget.
         for i in 0..40 {
             src.push_str(&format!("ENV V{i}=x\n"));
             for _ in 0..15 {
@@ -3055,8 +2868,6 @@ mod tests {
         );
     }
 
-    /// A genuinely unknown value stays unknown through `${A:+x}`: the
-    /// instruction may read either branch, so the whole context is kept.
     #[test]
     fn a_dropped_value_is_unknown_in_a_modifier() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3093,8 +2904,6 @@ mod tests {
         );
     }
 
-    /// A `WORKDIR` whose substitution overflows keeps no prefix as the
-    /// directory: following `RUN`s resolve to no wrong package.
     #[test]
     fn an_overflowing_workdir_is_not_its_prefix() {
         let ws = Workspace::from_roots(
@@ -3103,7 +2912,6 @@ mod tests {
         );
         let mut src =
             String::from("FROM alpine\nCOPY apps/web /app\nCOPY apps/api /other\nENV P=./\n");
-        // 15 doublings reach 64 KiB: substituting the WORKDIR overflows.
         for _ in 0..15 {
             src.push_str("ENV P=$P$P\n");
         }
@@ -3142,8 +2950,6 @@ mod tests {
         );
     }
 
-    /// A `COPY` destination whose substitution overflows adds no image-to-repo
-    /// mapping.
     #[test]
     fn an_overflowing_copy_destination_is_not_its_prefix() {
         let ws = Workspace::from_roots(
@@ -3182,8 +2988,6 @@ mod tests {
         );
     }
 
-    /// `RUN` keeps the shell issue and conservative package membership when a
-    /// variable budget dropped the task name.
     #[test]
     fn a_run_with_a_dropped_task_variable_keeps_the_fallback() {
         let root =
@@ -3226,8 +3030,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// An overflowing assignment is still known non-empty, so a `:+` modifier
-    /// resolves the script name and keeps the task dependency.
     #[test]
     fn an_overflowing_value_keeps_its_nonempty_modifier_result() {
         let root =
@@ -3266,8 +3068,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Overflow caused by unknown-variable placeholders does not prove the
-    /// value non-empty: `${B:+src/}file` must stay unknown.
     #[test]
     fn placeholder_overflow_does_not_resolve_a_nonempty_modifier() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3305,7 +3105,6 @@ mod tests {
         );
     }
 
-    /// An overflowing ARG default keeps its non-empty fact too.
     #[test]
     fn an_overflowing_arg_default_keeps_nonempty_modifier_result() {
         let root =
@@ -3344,8 +3143,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A pattern-removal modifier can empty a non-empty value, so the result
-    /// is not marked non-empty.
     #[test]
     fn a_removal_modifier_does_not_keep_nonempty() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3381,7 +3178,6 @@ mod tests {
         );
     }
 
-    /// A RUN with an unknown WORKDIR still keeps cwd-independent task deps.
     #[test]
     fn a_run_in_unknown_workdir_keeps_cwd_independent_deps() {
         let ws = Workspace::from_roots(
@@ -3420,8 +3216,6 @@ mod tests {
         );
     }
 
-    /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`
-    /// unknown, not the literal `${A:+src}` text.
     #[test]
     fn an_arg_default_from_a_dropped_value_stays_unknown() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3458,9 +3252,6 @@ mod tests {
         );
     }
 
-    /// A bare `ARG APP` is unset, not unknown: its conditional default names
-    /// the build context, so standalone discovery finds the inputs above the
-    /// Dockerfile.
     #[test]
     fn an_unset_arg_resolves_its_conditional_default() {
         let df = dockerfile::parse("FROM alpine\nARG APP\nCOPY ${APP:-apps/web} /app\n");
@@ -3480,13 +3271,10 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// An exclusion whose expansion overflows is dropped instead of applied as
-    /// its prefix (`**$H` leaves `**`, which excludes everything).
     #[test]
     fn an_overflowing_exclude_excludes_nothing() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
         let mut src = String::from("FROM alpine\nENV H=x\n");
-        // 16 doublings reach exactly MAX_EXPANSION.
         for _ in 0..16 {
             src.push_str("ENV H=$H$H\n");
         }
@@ -3522,8 +3310,6 @@ mod tests {
         );
     }
 
-    /// A `FROM` overlay of supplied arguments is charged only while the image
-    /// is read, so repeated stages do not exhaust the budget.
     #[test]
     fn from_overlays_give_their_bytes_back() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3558,7 +3344,6 @@ mod tests {
         );
     }
 
-    /// A value replaced by a smaller one frees the bytes it held first.
     #[test]
     fn replacing_a_value_releases_its_bytes() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3594,8 +3379,6 @@ mod tests {
         );
     }
 
-    /// An overflow leaves a prefix that reads like a stage name: it names no
-    /// stage for certain, in `--from` or in `FROM`.
     #[test]
     fn an_overflowing_stage_reference_names_no_stage() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -3651,7 +3434,6 @@ mod tests {
         assert_eq!(a.stages[1].deps, BTreeSet::from([0]));
         assert_eq!(a.stages[1].spec.memberships.len(), 2);
         assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
-        // `COPY apps/${APP}` with an unknown ARG.
         assert!(!a.stages[2].spec.uncertainties.is_empty());
         assert_eq!(a.stages[3].id(), "3");
         assert!(
@@ -3669,10 +3451,6 @@ mod tests {
         );
     }
 
-    /// A `.dockerignore` of N exceptions followed by N exclusions expands to
-    /// N² globs of `COPY` inputs, which a sub-megabyte file turns into
-    /// hundreds of millions of them. Past the budget the `COPY` keeps the whole
-    /// context and the task records that its inputs are broader than the build.
     #[test]
     fn dockerignore_expansion_is_bounded() {
         let ctx = Path::new("/nonexistent-docker");
@@ -3711,9 +3489,6 @@ mod tests {
         assert!(spec.memberships[0].exclude.is_empty());
     }
 
-    /// A Dockerfile nobody's CI job builds can still be discovered. One whose
-    /// `RUN` builds that same file must stop, and keep the context as an input,
-    /// instead of recursing until the stack overflows.
     #[test]
     fn unused_self_referential_dockerfile_stops() {
         let dir = std::env::temp_dir().join(format!("tt-docker-self-{}", std::process::id()));
@@ -3749,8 +3524,6 @@ mod tests {
             "{:?}",
             spec.memberships
         );
-        // The comma-bearing COPY is still a member, either by its own pattern or
-        // by the whole-context fallback.
         let notes = "app,notes.txt";
         assert!(
             spec.memberships.iter().any(|m| {
@@ -3763,7 +3536,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Distinct files that build each other are the same cycle, one step later.
     #[test]
     fn indirect_docker_cycle_stops() {
         let dir = std::env::temp_dir().join(format!("tt-docker-cycle-{}", std::process::id()));
@@ -3808,9 +3580,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A single Compose-inline `ENV` instruction with many bindings cannot
-    /// buffer uncharged expansions: over the pending budget the value is held
-    /// unknown, so the conditional input falls back to the whole context.
     #[test]
     fn compose_inline_env_batch_stays_within_the_value_budget() {
         let root = std::env::temp_dir().join(format!(
@@ -3860,8 +3629,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Many global ARGs and many derived stages must not multiply into a full
-    /// global-map clone per `FROM`.
     #[test]
     fn many_global_args_do_not_multiply_across_stages() {
         let mut src = String::new();
@@ -3892,8 +3659,6 @@ mod tests {
         assert_eq!(stages, 10_001);
     }
 
-    /// A numeric `FROM` image is an external image, not a stage index: it must
-    /// not inherit an earlier stage's variables during context inference.
     #[test]
     fn a_numeric_from_image_does_not_inherit_a_stage_by_index() {
         let root =
@@ -3917,7 +3682,6 @@ mod tests {
             &BuildVars::new(),
         );
         assert_eq!(a.context, root);
-        // Numeric `COPY --from` still names the earlier stage.
         assert!(a.stages[1].deps.contains(&0), "{:?}", a.stages[1].deps);
         assert!(
             a.stages[1]
@@ -3931,8 +3695,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Many derived stages inheriting one near-cap variable stay within the
-    /// context-inference budget instead of retaining a deep copy per stage.
     #[test]
     fn many_derived_stages_stay_within_the_context_budget() {
         let root = std::env::temp_dir().join(format!(
@@ -3956,8 +3718,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Context inference bounds retained ENV values with the aggregate budget;
-    /// a COPY that would read an over-budget value falls back to the root.
     #[test]
     fn context_inference_bounds_retained_env_values() {
         let root = std::env::temp_dir().join(format!(
@@ -3991,8 +3751,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Replacing a retained value in the context scan refunds its bytes, so a
-    /// later value can use the freed budget.
     #[test]
     fn context_inference_refunds_replaced_values() {
         let seed = "x".repeat(MAX_EXPANSION);
@@ -4005,8 +3763,6 @@ mod tests {
         assert!(!local_sources_scanned(&df).1);
     }
 
-    /// A double-quoted ARG default containing only an unset ARG evaluates
-    /// empty in Docker; its quotes must not make the value non-empty.
     #[test]
     fn a_quoted_arg_default_does_not_make_an_unknown_value_nonempty() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -4053,8 +3809,6 @@ mod tests {
         }
     }
 
-    /// Unevaluated nested defaults at the substitution depth limit are unknown
-    /// and do not certify non-emptiness, so a conditional COPY stays broad.
     #[test]
     fn a_depth_limited_env_value_keeps_the_whole_context() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -4096,8 +3850,6 @@ mod tests {
         );
     }
 
-    /// Filling the small-value pool and then making many distinct short
-    /// assignments must not scan the growing variable maps on every failure.
     #[test]
     fn short_value_eviction_does_not_become_quadratic() {
         let mut src = String::new();
@@ -4128,9 +3880,6 @@ mod tests {
         assert_eq!(stages, 1);
     }
 
-    /// Escaped and single-quoted dollars in an ARG default stay literal even
-    /// when the referenced ARG is known empty, so a conditional COPY still
-    /// selects the real source instead of an empty prefix.
     #[test]
     fn escaped_and_single_quoted_arg_defaults_keep_real_sources() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -4166,7 +3915,6 @@ mod tests {
             );
         }
 
-        // Double-quoted dollars without an escape are active substitutions.
         let src =
             "ARG EMPTY=\nFROM alpine\nARG EMPTY\nARG A=\"$EMPTY\"\nCOPY ${A:+src/}file /out\n";
         let df = dockerfile::parse(src);
@@ -4189,8 +3937,6 @@ mod tests {
         );
     }
 
-    /// Explicit-context Compose analysis keeps escaped-dollar ARG defaults
-    /// literal and records the real conditional COPY source.
     #[test]
     fn compose_inline_escaped_arg_default_keeps_real_inputs() {
         let root = std::env::temp_dir().join(format!(
@@ -4227,8 +3973,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// After the batched ENV pending budget fills, later short literal
-    /// bindings still reach the short-value pool (e.g. a task name).
     #[test]
     fn batched_env_overflow_keeps_short_literal_task_bindings() {
         let root = std::env::temp_dir().join(format!(
@@ -4278,8 +4022,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// After the pending budget fills, a trailing expanded binding that
-    /// resolves to a short known value still reaches the small-value pool.
     #[test]
     fn batched_env_overflow_keeps_short_expanded_task_bindings() {
         let root = std::env::temp_dir().join(format!(
@@ -4330,8 +4072,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A trailing expanded short binding survives after many large bindings
-    /// exhaust the pending batch and fill the secondary expansion budget.
     #[test]
     fn batched_env_overflow_keeps_trailing_expanded_task_binding() {
         let root = std::env::temp_dir().join(format!(
@@ -4382,8 +4122,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// The first binding that crosses the pending cap still gets short-value
-    /// recovery, so a `TASK` at the exact 17-binding boundary is preserved.
     #[test]
     fn batched_env_overflow_recovers_the_crossing_task_binding() {
         let root = std::env::temp_dir().join(format!(
@@ -4437,8 +4175,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A long literal binding that crosses the pending cap stays known
-    /// non-empty, so a later `:+` modifier still selects its real task.
     #[test]
     fn batched_env_overflow_crossing_long_literal_stays_nonempty() {
         let root = std::env::temp_dir().join(format!(
@@ -4488,8 +4224,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// An ordinary backslash in a double-quoted ARG default is preserved, so
-    /// the following COPY records the real literal source.
     #[test]
     fn double_quoted_arg_default_preserves_ordinary_backslashes() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -4516,8 +4250,6 @@ mod tests {
         );
     }
 
-    /// A computed FROM might select an earlier stage, so its environment and
-    /// COPY inputs cannot be narrowed below the repository root.
     #[test]
     fn computed_from_inheritance_keeps_context_inference_uncertain() {
         let root = std::env::temp_dir().join(format!(
@@ -4545,8 +4277,6 @@ mod tests {
             &BuildVars::new(),
         );
         assert_eq!(a.context, root);
-        // The earlier named stage carries a local COPY source and must keep
-        // conservative dependency coverage too.
         assert!(
             !a.stages[0].spec.uncertainties.is_empty(),
             "{:?}",
@@ -4573,8 +4303,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// When the scanner cannot retain a short value that the analyzer keeps by
-    /// evicting a longer one, context inference stays conservative.
     #[test]
     fn context_inference_marks_uncertainty_when_budgets_diverge() {
         let root = std::env::temp_dir().join(format!(
@@ -4618,8 +4346,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Scanner-only context uncertainty adds a final-stage whole-context
-    /// fallback even when the analyzer resolves a literal final COPY itself.
     #[test]
     fn inferred_context_uncertainty_adds_final_dependency_coverage() {
         let root = std::env::temp_dir().join(format!(
@@ -4663,8 +4389,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// ONBUILD copies run in inheriting stages; uncertainty from an unresolved
-    /// unused-stage COPY must still cover the ONBUILD base and final stage.
     #[test]
     fn inferred_context_uncertainty_covers_onbuild_stages() {
         let root = std::env::temp_dir().join(format!(
@@ -4707,8 +4431,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Dropping unnamed stages refunds their retained variable budget, so a
-    /// final stage's short value is not treated as unknown.
     #[test]
     fn unnamed_stages_refund_their_context_budget() {
         let root = std::env::temp_dir().join(format!(
@@ -4754,8 +4476,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// An escaped dollar in a global ARG default stays a literal filename when
-    /// redeclared in a stage, rather than expanding another global ARG.
     #[test]
     fn escaped_global_arg_default_keeps_literal_source() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
@@ -4786,8 +4506,6 @@ mod tests {
         );
     }
 
-    /// Quoted fallback and alternate words in ARG parameter expressions use
-    /// Docker lexical rules, including in explicit-context Compose analysis.
     #[test]
     fn quoted_arg_fallback_words_keep_real_sources() {
         let root = std::env::temp_dir().join(format!(

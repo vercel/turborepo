@@ -2,9 +2,6 @@
 //! pruned monorepo. Ecosystem-specific selection and file rendering enter
 //! through package graph prune domains.
 #![allow(clippy::disallowed_macros)]
-// Prune errors carry rich diagnostics from repository, configuration, and
-// engine layers across 26 result-returning functions. Boxing them would change
-// the shared CLI error boundary without reducing the underlying error size.
 #![allow(clippy::result_large_err)]
 
 #[cfg(unix)]
@@ -206,8 +203,6 @@ pub struct PruneInput {
     pub root_config: Option<RootConfig>,
 }
 
-/// Decisions made before pruning writes any workspace or native-domain files.
-/// The materializer consumes the same selection that in-process tests inspect.
 #[derive(Debug)]
 struct PruneSelectionPlan {
     workspaces: Vec<PackageName>,
@@ -294,9 +289,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             .apply(BOLD.apply_to(&prune.out_directory)),
     );
 
-    // A lockfile can link workspaces that no manifest of the selection names.
-    // Domains report those as extra packages; they join the seeds until the
-    // selection holds everything every domain asks to keep.
     let mut linked_workspaces = Vec::new();
     let (selection, plans) = loop {
         let mut workspaces = prune.internal_dependencies(&linked_workspaces)?;
@@ -344,7 +336,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     for workspace in workspaces {
         let context = prune.package_context(&workspace)?;
 
-        // We don't want to do any copying for the root workspace
         if let PackageName::Other(workspace) = workspace {
             let mode = context
                 .task_contract()
@@ -356,18 +347,10 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                 mode,
                 PrunePackageMode::NativeCopy | PrunePackageMode::NativeDomain(_)
             ) {
-                // A package anchored at the repo root (the synthetic Cargo
-                // workspace package) has no directory of its own; its
-                // workspace-level files come from the toolchain's prune plan.
                 if context.kind() == PackageTaskContextKind::Aggregate
                     || context.directory().components().next().is_none()
                 {
                     if input.future_flags.affected_using_task_inputs {
-                        // No directory copy does not mean no task namespace:
-                        // preserve configured tasks and native task overrides.
-                        // The aggregate's install closure retains its members,
-                        // which seed the domain plan (not the aggregate, which
-                        // is not itself a lockfile package).
                         workspace_names.push(workspace);
                     }
                     continue;
@@ -390,9 +373,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     }
     prune.copy_file_dependencies(&workspace_names)?;
 
-    // Files carried into every pruned repository regardless of toolchain.
-    // These do not depend on the JavaScript lockfile subgraph, so they run
-    // for a pure Cargo workspace too.
     for (relative_path, required_for_install) in ADDITIONAL_FILES.as_slice() {
         let path = relative_path.to_anchored_system_path_buf();
         prune.copy_file(&path, *required_for_install)?;
@@ -414,8 +394,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         prune.copy_global_dependencies(root_config)?;
     }
 
-    // Project plans from immutable knowledge captured by this graph's
-    // discovery generation; every ecosystem writes through the same record.
     for (_, plan) in &plans {
         for file in &plan.files {
             prune.apply_plan_file(file)?;
@@ -428,8 +406,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         }
     }
 
-    // The pruned output is complete; let each planned generation-owned domain
-    // polish its own files in place (e.g. Cargo canonicalizes its lockfile).
     for domain in planned_domains {
         let finalized_files = prune
             .package_graph
@@ -448,8 +424,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Reject a prune output directory that is a symlink so we never traverse or
-/// write outside the intended output root.
 fn verify_output_dir(dir: &AbsoluteSystemPath) -> Result<(), Error> {
     match dir.symlink_metadata() {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::Io {
@@ -464,9 +438,6 @@ fn verify_output_dir(dir: &AbsoluteSystemPath) -> Result<(), Error> {
     }
 }
 
-/// Verify that `dest` is contained within `root` and that neither `root`, any
-/// existing intermediate directory component inside `root`, nor `dest` itself
-/// is a symlink.
 fn verify_output_destination(
     root: &AbsoluteSystemPath,
     dest: &AbsoluteSystemPath,
@@ -582,10 +553,6 @@ fn resolve_output_permissions(
     }
 }
 
-/// Atomically write `contents` to `dest` under `root` without following
-/// symlinks at any path component. Staging files are created with owner-only
-/// permissions before any bytes are written, and final permissions preserve
-/// restrictive source or existing destination modes.
 fn write_output_file(
     root: &AbsoluteSystemPath,
     dest: &AbsoluteSystemPath,
@@ -632,9 +599,6 @@ fn write_output_file(
     Ok(())
 }
 
-/// Copy `from` to `dest` under `root` without following symlinks at any
-/// component of `dest`. Staging files are created with owner-only permissions
-/// before copying any bytes, and final permissions are applied before rename.
 fn copy_output_file(
     root: &AbsoluteSystemPath,
     from: &AbsoluteSystemPath,
@@ -761,17 +725,12 @@ struct Prune {
     scope: Vec<PackageName>,
     use_gitignore: bool,
     root_config: Option<RootConfig>,
-    /// The contents of the package directories being copied, resolved by a
-    /// single walk of the repository. See [`Prune::plan_package_copies`].
     copy_plan: OnceLock<copy::CopyPlan>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum CopyDestination {
-    // Copies to full and json
     Docker,
-    // Copies to out, full, and json
-    // This behavior comes from a bug in the Go impl that people depend on.
     All,
 }
 
@@ -795,9 +754,6 @@ fn resolve_prune_targets(
         let Some(context) = package_graph.package_task_context(workspace) else {
             return Err(Error::MissingWorkspace(workspace.clone()));
         };
-        // A package anchored at the repository root (e.g. the synthetic
-        // Cargo workspace package) has no directory of its own; pruning it
-        // would mean copying the whole repository.
         if context.kind() == PackageTaskContextKind::Aggregate
             || context.directory().components().next().is_none()
         {
@@ -906,20 +862,11 @@ impl Prune {
         })
     }
 
-    /// Resolve the contents of every package directory this prune will copy in
-    /// one walk of the repository.
-    ///
-    /// Copying a package has to honor the ignore files above it, which anchors
-    /// its walk at the repository root. Doing that once per package makes the
-    /// cost of a prune grow with `packages * repository fan-out`, which is
-    /// most of the runtime in a repository with hundreds of packages.
     fn plan_package_copies(&self, workspaces: &[PackageName]) -> Result<(), Error> {
         let directories: Vec<AbsoluteSystemPathBuf> = workspaces
             .iter()
             .filter(|workspace| !matches!(workspace, PackageName::Root))
             .filter_map(|workspace| self.package_graph.package_task_context(workspace))
-            // A package anchored at the repository root has no directory of
-            // its own and is never copied as a unit.
             .filter(|context| context.directory().components().next().is_some())
             .map(|context| self.root.resolve(context.directory()))
             .collect();
@@ -934,8 +881,6 @@ impl Prune {
         Ok(())
     }
 
-    /// The planned copies, falling back to walking each source on demand for
-    /// directories that were not known ahead of time.
     fn copy_plan(&self) -> &copy::CopyPlan {
         self.copy_plan
             .get_or_init(|| copy::CopyPlan::unplanned(self.use_gitignore, Some(&self.root)))
@@ -977,8 +922,6 @@ impl Prune {
     }
 
     fn copy_patch_file(&self, patch: &RelativeUnixPathBuf) -> Result<(), Error> {
-        // Revalidate at the copy boundary and read only the canonical source
-        // that was checked. Never traverse the original symlink/.. path again.
         let source = resolve_prune_patch_source_path(&self.root, patch)?;
         let full_to = self.validate_patch_destination_path(patch, &self.full_directory)?;
         let docker_to = self
@@ -1025,8 +968,6 @@ impl Prune {
             }
         }
 
-        // Return the normalized path so copying cannot follow components that
-        // were eliminated during validation (particularly symlink/..).
         Ok(patch_path)
     }
 
@@ -1135,10 +1076,6 @@ impl Prune {
         Ok(())
     }
 
-    /// Copy a non-JavaScript package's directory into the pruned output.
-    /// Mirrors [`Self::copy_workspace`], except the docker "json" layer
-    /// receives the package's actual manifest (e.g. `Cargo.toml`) rather
-    /// than a `package.json`, and there are no npm bin stubs to create.
     fn copy_package_dir(
         &self,
         package_directory: &AnchoredSystemPath,
@@ -1200,7 +1137,6 @@ impl Prune {
         let definition_name = package_json_path
             .file_name()
             .ok_or(Error::WorkspaceAtFilesystemRoot)?;
-        // Load from the authoritative definition path, not retained graph data.
         let workspace_package_json =
             PackageJson::load(&package_json_path).map_err(|error| match error {
                 turborepo_repository::package_json::Error::Io { source: io, .. }
@@ -1284,9 +1220,6 @@ impl Prune {
         Ok(())
     }
 
-    /// Copy directories for `file:` protocol dependencies into the pruned
-    /// output. These are local packages referenced by path that aren't
-    /// workspaces, so they wouldn't otherwise be included.
     fn copy_file_dependencies(&self, workspace_names: &[String]) -> Result<(), Error> {
         let all_workspaces = std::iter::once(PackageName::Root).chain(
             workspace_names
@@ -1294,22 +1227,12 @@ impl Prune {
                 .map(|name| PackageName::Other(name.clone())),
         );
 
-        // Several retained workspaces can declare the same `file:` dependency
-        // (e.g. two apps both using `file:../../vendor/sdk`). Every reference
-        // that survives the checks below resolves to the same anchored source
-        // path, so copying per reference would walk and copy the identical
-        // directory into the same destinations once per reference. Track the
-        // sources already copied so each distinct dependency is copied once
-        // per destination. Only exact normalized paths are deduplicated:
-        // overlapping ancestor/descendant paths and symlink aliases are not
-        // collapsed.
         let mut copied_sources: HashSet<AnchoredSystemPathBuf> = HashSet::new();
 
         for workspace in all_workspaces {
             let context = self.package_context(&workspace)?;
             let workspace_abs_dir = self.root.resolve(context.directory());
 
-            // `file:` dependencies from declaration knowledge.
             for declaration in context.external_declarations().iter() {
                 let Some(path_str) = declaration.specifier().strip_prefix("file:") else {
                     continue;
@@ -1319,11 +1242,8 @@ impl Prune {
                     continue;
                 };
 
-                // Resolve the file: path relative to the workspace directory.
-                // join_unix_path normalizes the result (resolves ..)
                 let abs_dep_path = workspace_abs_dir.join_unix_path(relative_path);
 
-                // Skip if the path is outside the repo root
                 let Ok(anchored) = AnchoredSystemPathBuf::new(&self.root, &abs_dep_path) else {
                     trace!(
                         "file: dependency {path_str} from {workspace} is outside repo root, \
@@ -1337,9 +1257,6 @@ impl Prune {
                     continue;
                 }
 
-                // Lexical containment does not account for a symlinked ancestor
-                // inside the repository pointing outside it. Only copy paths
-                // whose resolved location stays within the repository root.
                 if !path_is_contained(&self.root, &abs_dep_path) {
                     trace!(
                         "file: dependency {path_str} from {workspace} resolves outside repo root, \
@@ -1371,8 +1288,6 @@ impl Prune {
     }
 
     fn internal_dependencies(&self, linked: &[PackageName]) -> Result<Vec<PackageName>, Error> {
-        // Install-oriented package closure including required same-name peer
-        // workspaces — from relationship knowledge, not PackageJson peer tables.
         let seeds: Vec<_> = self.scope.iter().chain(linked).cloned().collect();
         let mode = if self.production {
             turborepo_repository::package_graph::PruneDependencyMode::ProductionOnly
@@ -1385,8 +1300,6 @@ impl Prune {
             .package_closure(&seeds, mode)?)
     }
 
-    /// Copy files matched by `globalDependencies` globs when the
-    /// `pruneIncludesGlobalFiles` future flag is enabled.
     fn copy_global_dependencies(&self, root_config: &RootConfig) -> Result<(), Error> {
         if !root_config.future_flags().prune_includes_global_files {
             return Ok(());
@@ -1418,8 +1331,6 @@ impl Prune {
 
         for file_path in &matched_files {
             let anchored = AnchoredSystemPathBuf::new(&self.root, file_path)?;
-            // turbo.json is already written by copy_turbo_json as a pruned
-            // version. Don't overwrite it with the original.
             if anchored.as_str() == CONFIG_FILE || anchored.as_str() == CONFIG_FILE_JSONC {
                 continue;
             }
@@ -1437,8 +1348,6 @@ impl Prune {
         workspaces: &[String],
         managed_setup: bool,
     ) -> Result<(), Error> {
-        // A retained package can have both a shared definition and a more
-        // specific toolchain override, regardless of its current graph ID.
         let selectors = workspaces
             .iter()
             .filter_map(|identity| {
@@ -1711,8 +1620,6 @@ mod tests {
         }
     }
 
-    /// Add two independent native domains to the existing JS/Cargo graph.
-    /// Scope identity and prune intent come from observations, not executables.
     struct OtherNativePruneObservation {
         root: AbsoluteSystemPathBuf,
         domain: PruneDomainId,
@@ -2096,8 +2003,6 @@ mod tests {
         assert!(selected.contains(&PackageName::Root));
         for aggregate in ["cargo-workspace", "go-workspace", "python-workspace"] {
             assert!(!selected.contains(&PackageName::from(aggregate)));
-            // Task-aware selection can retain aggregate namespaces, but must
-            // not copy root directories or seed a native domain with them.
             closure.push(PackageName::from(aggregate));
         }
         let plan = PruneSelectionPlan::new(&prune.package_graph, closure, true).unwrap();
@@ -2242,8 +2147,6 @@ mod tests {
         let invalid_config = root.join_components(&["packages", "web", "turbo.json"]);
         invalid_config.ensure_dir().unwrap();
         invalid_config.create_with_contents("not JSON").unwrap();
-        // Legacy closure must not load task configuration when task-aware
-        // selection is disabled, even if the selected package config is bad.
         let initial = prune.internal_dependencies(&[]).unwrap();
         prune.production = true;
         let production = prune.internal_dependencies(&[]).unwrap();
@@ -2507,8 +2410,6 @@ mod tests {
         );
         assert!(!prune.full_directory.join_component("stale").exists());
 
-        // Definition-path IO is the fail-closed source for package.json during
-        // workspace copy.
         assert!(prune.internal_dependencies(&[]).is_ok());
         let context = prune.package_context(&web).unwrap();
         let definition_path = prune.package_definition_path(&context).unwrap();
@@ -2785,7 +2686,6 @@ mod tests {
             .iter()
             .map(|(path, _)| path.as_str())
             .collect();
-        // Update this list when adding new entries to ADDITIONAL_FILES.
         assert_eq!(
             file_names,
             vec![
@@ -2997,14 +2897,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
 
-        // Staging files must be born 0600 before any bytes are written.
         let (staging_path, staging_file) = create_staging_file(&root, ".npmrc").unwrap();
         let staging_mode = staging_file.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(staging_mode, 0o600);
         drop(staging_file);
         std::fs::remove_file(staging_path.as_std_path()).unwrap();
 
-        // Copying a 0600 .npmrc preserves 0600 permissions.
         let src_dir = root.join_component("src");
         let out_dir = root.join_component("out");
         src_dir.create_dir_all().unwrap();
@@ -3020,8 +2918,6 @@ mod tests {
         let copied_mode = dest_npmrc.symlink_metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(copied_mode, 0o600);
 
-        // Overwriting an existing 0600 generated file preserves 0600 even if
-        // source permissions are broader.
         let dest_lock = out_dir.join_component("vlt-lock.json");
         dest_lock.create_with_contents("{}").unwrap();
         dest_lock.set_mode(0o600).unwrap();
@@ -3246,8 +3142,6 @@ mod tests {
         let out_ws = repo_root.join_components(&["out", "pnpm-workspace.yaml"]);
         assert!(out_ws.symlink_metadata().unwrap().file_type().is_file());
 
-        // Also verify a vlt repo falling back to a symlinked pnpm-workspace.yaml
-        // (copied directly by `Prune::copy_file`) succeeds without `--docker`.
         let vlt_dir = tempfile::tempdir().unwrap();
         let vlt_root = AbsoluteSystemPathBuf::try_from(vlt_dir.path()).unwrap();
         vlt_root
@@ -3351,8 +3245,6 @@ mod tests {
             }"#,
         )
         .unwrap();
-        // Write invalid JSON on disk so prune fails if it re-reads instead of
-        // reusing the supplied RootConfig.
         turbo_json_path
             .create_with_contents("not valid json")
             .unwrap();

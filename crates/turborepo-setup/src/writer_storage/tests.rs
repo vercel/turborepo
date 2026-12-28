@@ -233,3 +233,109 @@ fn pinned_directory_handles_do_not_follow_a_replaced_cache_path() {
     assert!(!outside.path().join("setup-lock").exists());
     assert!(!root.path().join("saved-cache/setup-lock/staged").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn repository_directory_lock_cannot_block_writers() {
+    let root = repository();
+    let readable = File::open(root.path()).unwrap();
+    readable.lock().unwrap();
+    let path = root.path().to_owned();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        let mut storage = WriterStorage::acquire(&path).unwrap();
+        storage.replace(b"private lock\n").unwrap();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer must not wait on the readable repository directory");
+    writer.join().unwrap();
+    drop(readable);
+    assert_eq!(
+        WriterStorage::acquire(root.path())
+            .unwrap()
+            .read_lock()
+            .unwrap()
+            .unwrap(),
+        b"private lock\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_lock_uses_a_private_anchor_outside_the_repository() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = repository();
+    let storage = WriterStorage::acquire(root.path()).unwrap();
+    let probe = File::open(root.path()).unwrap();
+    probe
+        .try_lock()
+        .expect("repository directory must not be locked");
+    probe.unlock().unwrap();
+    let canonical = root.path().canonicalize().unwrap();
+    let anchor = crate::writer_storage::test_anchor(root.path());
+    assert!(!anchor.starts_with(&canonical));
+    let metadata = std::fs::symlink_metadata(&anchor).unwrap();
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.mode() & 0o077, 0);
+    let anchored = File::open(&anchor).unwrap();
+    assert!(matches!(
+        anchored.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(storage);
+    anchored.try_lock().unwrap();
+    anchored.unlock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_root_uses_the_user_data_directory() {
+    let data = std::path::Path::new("/tmp/data");
+    assert_eq!(
+        lock_root_in(Some(data.to_path_buf())).unwrap(),
+        data.join("turborepo").join("locks")
+    );
+    assert!(lock_root_in(None).is_err());
+    assert_eq!(
+        data_dir_from(Some(data.to_path_buf()), None),
+        Some(data.to_path_buf())
+    );
+    assert_eq!(
+        data_dir_from(None, Some(data.to_path_buf())),
+        Some(data.join(".local/share"))
+    );
+    assert_eq!(data_dir_from(Some(path("relative")), None), None);
+}
+
+#[cfg(unix)]
+fn path(value: &str) -> std::path::PathBuf {
+    value.into()
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_candidates_skip_repository_contained_roots() {
+    let root = repository();
+    let canonical = root.path().canonicalize().unwrap();
+    let data = root.path().join("home/.local/share");
+    let candidates = lock_root_candidates_from(Some(data.clone()));
+    assert_eq!(
+        candidates,
+        [
+            data.join("turborepo").join("locks"),
+            Path::new("/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
+            Path::new("/var/tmp").join(format!("turborepo-locks-{}", unsafe { libc::geteuid() })),
+        ]
+    );
+    let fallback = tempfile::tempdir().unwrap();
+    let fallback_root = fallback.path().join("locks");
+    let store =
+        lock_store_from_candidates(&canonical, &[candidates[0].clone(), fallback_root.clone()])
+            .unwrap();
+    assert_eq!(store.root(), fs::canonicalize(&fallback_root).unwrap());
+    assert!(!store.root().starts_with(&canonical));
+    assert!(!candidates[0].exists());
+}

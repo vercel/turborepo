@@ -156,8 +156,6 @@ impl ProxyServer {
                         Ok(conn) => conn,
                         Err(err) => {
                             error!("Failed to accept connection: {}", err);
-                            // Back off so a persistent accept failure (such as a
-                            // transient descriptor limit) cannot spin the loop.
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         }
@@ -558,7 +556,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // Hold the only permit so the next accepted connection is over the limit.
         let permit = server
             .connection_semaphore
             .clone()

@@ -360,8 +360,6 @@ impl Journey {
                 assert!(text.contains(&format!("secret={secret}")), "{mode}: {text}");
             }
         }
-        // This build as a repository-local turbo covers every adapter's
-        // requirement: managed run hands off to it and the tools hold.
         let scope = self
             .root()
             .join("node_modules")

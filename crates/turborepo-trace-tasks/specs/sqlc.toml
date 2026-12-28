@@ -1,11 +1,3 @@
-# sqlc: `sqlc generate|vet|compile|diff|verify [-f config]`. The config is `-f`, else
-# `sqlc.{yaml,yml,json}` in the cwd; paths are relative to it.
-# - v2: `sql[].schema` / `queries` (files, directories of `*.sql`, globs) are inputs;
-#   `sql[].gen.go.out` is the Go files sqlc writes (honouring `output_*_file_name`), other
-#   `gen.<lang>.out` and `codegen[].out` directories are outputs as a whole. Plugins are
-#   toolchain.
-# - v1: `packages[].schema` / `queries` inputs, `packages[].path` Go output.
-# `diff` compares against what `generate` would write, so the outputs are its inputs.
 id = "sqlc"
 programs = ["sqlc"]
 toolchain = ["go:github.com/sqlc-dev/sqlc/cmd/sqlc"]

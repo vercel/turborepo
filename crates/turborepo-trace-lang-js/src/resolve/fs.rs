@@ -1,17 +1,3 @@
-//! [`oxc_resolver::FileSystem`] on top of the core [`DirCache`], so JS
-//! resolution shares the tracer's single fs cache, so `oxc_resolver` does
-//! not keep a second one.
-//!
-//! - existence and kind queries (`metadata`, `symlink_metadata`) are answered
-//!   from cached directory listings (`readdir` + `d_type`), not `stat`;
-//! - `package.json` and `tsconfig.json` reads go through
-//!   [`DirCache::read_cached`], so a missing manifest in an ancestor directory
-//!   costs no syscall and every file is read once;
-//! - `read_link` and `canonicalize` use the cache's memoized `readlink` walk.
-//!
-//! Lookups match listing names exactly, like Linux, even on case-insensitive
-//! macOS volumes.
-
 use std::{
     io,
     path::{Path, PathBuf},
@@ -30,10 +16,7 @@ use super::overlay::{Entry, Overlay};
 #[derive(Clone, Debug)]
 pub struct CachedFs {
     fs: Arc<DirCache>,
-    /// Another revision's files where they differ from the disk ([`Overlay`]).
     overlay: Option<Arc<Overlay>>,
-    /// The file system of a config loader ([`CachedFs::for_loader`]): a
-    /// manifest is read through the loader's view.
     loader: bool,
 }
 
@@ -56,14 +39,10 @@ impl CachedFs {
         }
     }
 
-    /// What the overlay has at `path`, if it answers for it.
     fn overlaid(&self, path: &Path) -> Option<Entry> {
         self.overlay.as_ref()?.entry(&self.fs, path)
     }
 
-    /// The path to ask the working tree for `path` when the overlay has no
-    /// entry for it: `path` itself, or with an overlay the place the
-    /// revision's links lead to ([`Overlay::on_disk`]).
     fn on_disk<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
         match &self.overlay {
             Some(o) => o.on_disk(&self.fs, path),
@@ -71,15 +50,10 @@ impl CachedFs {
         }
     }
 
-    /// The bytes of `path`: the overlay's, else the cached read (a manifest's
-    /// resolution view when `path` is a `package.json`; the loader's view
-    /// for a config loader).
     fn bytes(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         if let Some(o) = &self.overlay
             && let Some(r) = o.read(&self.fs, path)
         {
-            // A file of the revision is read like one of the working tree: an observation
-            // of whoever asks (recorded where its links lead, as a diff names it).
             if r.is_ok() && self.fs.records() {
                 turborepo_trace_core::record::read(&o.on_disk(&self.fs, path));
             }
@@ -95,12 +69,6 @@ impl CachedFs {
         }
     }
 
-    /// This file system as the loader of a `tsconfig.json` gets it: a
-    /// `package.json` is
-    /// its [`turborepo_trace_core::manifest::loader_view`], the fields the
-    /// resolution of an `extends` entry can read, so that no load can
-    /// depend on anything else of a manifest (and its record says as much:
-    /// [`turborepo_trace_core::record::loader_read`]).
     pub(super) fn for_loader(&self) -> Self {
         CachedFs {
             loader: true,
@@ -113,42 +81,10 @@ impl CachedFs {
         &self.fs
     }
 
-    /// The revision this file system shows, if not the working tree.
     pub(super) fn overlay(&self) -> Option<&Arc<Overlay>> {
         self.overlay.as_ref()
     }
 
-    /// Records the answer "`path` is a directory".
-    ///
-    /// An answer is an observation, whichever answer it is. A miss is recorded
-    /// by the cache and a file by its read; a yes to "is it a directory?"
-    /// had no record, and the loader of a tsconfig asks that first (the
-    /// target of an `extends`, a project reference: `<path>/tsconfig.json`
-    /// when it is one, `<path>.json` when it is not). The record is the
-    /// directory's membership of its parent, under its own name: its
-    /// state is what is there (nothing, a file, a directory), and a path that
-    /// comes to be one or ceases to be one matches it and nothing else
-    /// does. The loader drops the ones that something it read lies in
-    /// (`Tsconfigs::load`): the file says as much.
-    ///
-    /// Only for whoever records what the file system answers (a config load): a
-    /// module resolution reports what it looked for itself, with recording
-    /// paused. Not for a `node_modules` directory, a scope directory or a
-    /// package directory in one: whether each level of a walk up has one,
-    /// and the package in it, is the walk's record.
-    ///
-    /// A directory **inside** a package directory is recorded like any other.
-    /// The loader names a config by the path it was asked for, so a config
-    /// of a workspace package that was reached through the package's
-    /// `node_modules` link asks about its own relative `extends` target by
-    /// the `node_modules` path (`app/node_modules/@acme/tsconfig/base`),
-    /// and the answer is one about a directory of the repository
-    /// (`tooling/tsconfig/base`). The record is made at the path as
-    /// asked, like a read or a miss there, and the store puts it where the
-    /// package directory leads (`turborepo_trace_store`'s
-    /// `normalize::locate`): at the real directory for a link to a
-    /// workspace package, nowhere for a path inside a package that is
-    /// installed (the package's identity covers what is in it).
     fn is_a_directory(&self, path: &Path) {
         if !self.fs.records() || !turborepo_trace_core::record::is_recording() {
             return;
@@ -164,8 +100,6 @@ impl CachedFs {
         }
     }
 
-    /// The kind of `path` in the working tree (at the place the overlay's
-    /// revision has it).
     fn stat(&self, path: &Path) -> io::Result<Stat> {
         self.fs
             .stat(&self.on_disk(path))
@@ -173,8 +107,6 @@ impl CachedFs {
     }
 }
 
-/// The metadata of a path the overlay answers for: a plain file or directory,
-/// or nothing.
 fn overlaid_metadata(e: Entry) -> io::Result<FileMetadata> {
     match e {
         Entry::File => Ok(FileMetadata::new(true, false, false)),
@@ -183,10 +115,6 @@ fn overlaid_metadata(e: Entry) -> io::Result<FileMetadata> {
     }
 }
 
-/// Whether `path` lies below the package directory of its innermost
-/// `node_modules` directory (`node_modules/react/lib`,
-/// `node_modules/@scope/pkg/x`): not the `node_modules` directory itself, a
-/// scope directory or the package directory.
 fn inside_installed_package(path: &Path) -> bool {
     let mut after: Option<Vec<&std::ffi::OsStr>> = None;
     for c in path.components() {
@@ -208,14 +136,11 @@ fn inside_installed_package(path: &Path) -> bool {
     after.len() > name_len
 }
 
-/// Whether `path` names a `package.json`.
 fn is_manifest(path: &Path) -> bool {
     path.file_name() == Some(std::ffi::OsStr::new("package.json"))
 }
 
 impl FileSystem for CachedFs {
-    /// Only used by `ResolverGeneric::new`; the tracer always passes its shared
-    /// cache through `new_with_file_system`.
     fn new() -> Self {
         CachedFs {
             fs: Arc::new(DirCache::new()),
@@ -249,9 +174,6 @@ impl FileSystem for CachedFs {
         Ok(match redirect_missing_bases(&self.fs, path, &text) {
             Ok(Some(t)) => t,
             Ok(None) => text,
-            // The rewrite stopped. oxc reports the config as unreadable; the
-            // tracer records that as a recoverable parse failure instead of
-            // spending unbounded time on the text.
             Err(detail) => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, detail));
             }
@@ -285,7 +207,6 @@ impl FileSystem for CachedFs {
         }
         let s = self.stat(path)?;
         Ok(if s.is_symlink {
-            // (Where it leads is asked next, with `metadata`.)
             FileMetadata::new(false, false, true)
         } else {
             if s.kind == FileKind::Dir {
@@ -320,33 +241,8 @@ impl FileSystem for CachedFs {
     }
 }
 
-/// The virtual, empty tsconfig that stands in for an `extends` base from a
-/// package that is not installed.
 pub(crate) const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
 
-/// Rewrites the `extends` entries of the tsconfig text `text` (at `path`) that
-/// name a package which is installed nowhere above the config: each becomes
-/// [`MISSING_BASE`]. `Ok(None)` when nothing changes. `Err` when the rewrite
-/// budget is exceeded: a recoverable diagnostic, not a partial rewrite.
-///
-/// Without this, one missing base (`"extends":
-/// "@tsconfig/node24/tsconfig.json"` in a checkout without `node_modules`)
-/// makes oxc reject the whole config, so its own `paths` and `baseUrl` (and
-/// those of the bases that do exist) would be lost for every file below
-/// it. A base that lives in a third-party package can't define first-party path
-/// mappings: its `paths` and `baseUrl` would be relative to the package's own
-/// directory. So the config without that base resolves first-party imports
-/// exactly as the full one. The lookups for the package directory go through
-/// the shared cache, so an install that adds it is seen like any other probed
-/// path.
-///
-/// Relative, absolute and `#import` bases are left alone (a missing one is a
-/// real error), and so is a bare specifier that names the package the config
-/// lies in (a self-reference: the nearest `package.json` has it as its name).
-///
-/// One forward pass: unchanged segments and replacements are appended to a new
-/// buffer. `Err` is a recoverable diagnostic when the text or the number of
-/// `extends` entries exceeds the budget (the caller must not keep rewriting).
 pub(crate) fn redirect_missing_bases(
     fs: &DirCache,
     path: &Path,
@@ -395,13 +291,9 @@ pub(crate) fn redirect_missing_bases(
     Ok(Some(out))
 }
 
-/// Bytes of config text, plus the spans visited, a rewrite will scan.
 const REDIRECT_BUDGET: usize = 1 << 20;
-/// `extends` entries one config may name before the rewrite stops.
 const REDIRECT_MAX_SPANS: usize = 256;
 
-/// Whether `spec` is a bare package specifier that is installed nowhere above
-/// `dir` (and is not the package `dir` itself).
 fn missing_package_base(fs: &DirCache, dir: &Path, spec: &str) -> bool {
     if spec.is_empty() || spec.starts_with(['.', '/', '#']) || spec.contains('\\') {
         return false;
@@ -418,17 +310,6 @@ fn missing_package_base(fs: &DirCache, dir: &Path, spec: &str) -> bool {
     !package_reachable(fs, dir, &name)
 }
 
-/// Whether package `name` is installed in a `node_modules` at or above `dir`,
-/// or is the name of the package `dir` lies in (a self-reference: the nearest
-/// `package.json` at or above `dir`, which is the one the loader asks). A
-/// manifest that merely lists `name` among its dependencies doesn't make it
-/// reachable: that is the usual shape of a checkout without `node_modules`.
-///
-/// Every lookup here is one of the config's load ([`super::tsconfig`]: what a
-/// load is computed from), so it reads no more than the answer needs: of the
-/// manifests above `dir`, the nearest. With every ancestor's manifest read, the
-/// repository's root manifest would be an input of every config that extends a
-/// package nobody installed.
 fn package_reachable(fs: &DirCache, dir: &Path, name: &str) -> bool {
     let mut cur = Some(dir);
     let mut scope_found = false;
@@ -439,13 +320,10 @@ fn package_reachable(fs: &DirCache, dir: &Path, name: &str) -> bool {
         let manifest = d.join("package.json");
         if !scope_found && fs.is_file(&manifest) {
             scope_found = true;
-            // (Through the loader's view of a manifest: the name is in it.)
             if fs.read_manifest_loader(&manifest).is_ok_and(|b| {
-                serde_json::from_slice::<serde_json::Value>(&b)
-                    // An unreadable manifest: leave the base alone.
-                    .map_or(true, |v| {
-                        v.get("name").and_then(|n| n.as_str()) == Some(name)
-                    })
+                serde_json::from_slice::<serde_json::Value>(&b).map_or(true, |v| {
+                    v.get("name").and_then(|n| n.as_str()) == Some(name)
+                })
             }) {
                 return true;
             }
@@ -455,14 +333,10 @@ fn package_reachable(fs: &DirCache, dir: &Path, name: &str) -> bool {
     false
 }
 
-/// The byte spans (quotes included) of the string values of the top-level
-/// `extends` key of a JSON-with-comments document: one string or an array of
-/// strings. `None` if there is no such key or the document can't be scanned.
 fn extends_strings(text: &str) -> Option<Vec<(usize, usize)>> {
     let b = text.as_bytes();
     let mut i = 0usize;
     let mut depth = 0i32;
-    // Skips whitespace and comments from `i`.
     let skip = |mut i: usize| -> usize {
         loop {
             while i < b.len() && b[i].is_ascii_whitespace() {
@@ -479,7 +353,6 @@ fn extends_strings(text: &str) -> Option<Vec<(usize, usize)>> {
             }
         }
     };
-    // The end (exclusive) of the string starting at the quote at `i`.
     let string_end = |i: usize| -> Option<usize> {
         let mut j = i + 1;
         while j < b.len() {
@@ -552,8 +425,6 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let r = turborepo_trace_core::fs::normalize(t.path());
         fs::create_dir_all(r.join("app/node_modules/@installed/base")).unwrap();
-        // The root package is `@me/root` and lists the missing bases as dependencies,
-        // as a checkout without `node_modules` does.
         fs::write(
             r.join("package.json"),
             "{\"name\":\"@me/root\",\"devDependencies\":{\"@tsconfig/node24\":\"24.0.3\",\"\
@@ -564,13 +435,10 @@ mod tests {
         let at = r.join("app/tsconfig.json");
         let redirect = |text: &str| redirect_missing_bases(&cache, &at, text);
         let rewritten = |text: &str| redirect(text).unwrap().unwrap();
-        // A package that is installed nowhere: redirected, the rest of the text
-        // untouched.
         assert_eq!(
             rewritten("{ // c\n \"extends\": \"@tsconfig/node24/tsconfig.json\", \"x\": 1 }"),
             format!("{{ // c\n \"extends\": \"{MISSING_BASE}\", \"x\": 1 }}")
         );
-        // Arrays: only the missing entries.
         assert_eq!(
             rewritten(
                 "{\"extends\": [\"./base.json\", \"missing-pkg\", \"@installed/base/x.json\"]}"
@@ -580,7 +448,6 @@ mod tests {
                  \"@installed/base/x.json\"]}}"
             )
         );
-        // Installed, relative, absolute, subpath imports and self references stay.
         for keep in [
             "@installed/base/tsconfig.json",
             "./base.json",
@@ -595,7 +462,6 @@ mod tests {
                 "{keep}"
             );
         }
-        // Only the top-level key counts, and strings that merely contain it don't.
         assert_eq!(
             redirect("{\"compilerOptions\": {\"extends\": \"missing-pkg\"}, \"a\": \"extends\"}"),
             Ok(None)
@@ -605,8 +471,6 @@ mod tests {
         let huge = "x".repeat(REDIRECT_BUDGET + 1);
         assert!(redirect(&huge).is_err());
 
-        // Through the filesystem adapter, oxc sees the redirected text and the empty
-        // base.
         fs::write(&at, "{\"extends\": \"missing-pkg/tsconfig.json\"}").unwrap();
         let cfs = CachedFs::new_shared(Arc::new(DirCache::new()));
         assert!(cfs.read_to_string(&at).unwrap().contains(MISSING_BASE));
@@ -645,7 +509,6 @@ mod tests {
                 &fs::canonicalize(r.join("d/package.json")).unwrap()
             )
         );
-        // Everything went through the shared cache.
         assert!(cache.stats().dirs_read > 0);
     }
 }

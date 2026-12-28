@@ -124,14 +124,10 @@ pub(crate) async fn run(
 ) -> Result<(), cli::Error> {
     let color_config = base.color_config;
 
-    // Git-aware filters use lockfile changes while resolving package scope.
-    // Plain listings and package details only query workspace relationships.
     let needs_external_dependencies = base.opts.scope_opts.affected_range.is_some()
         || !base.opts.scope_opts.filter_patterns.is_empty();
     let run_builder =
         RunBuilder::new(base.discovery_builder_input()?, None)?.skip_repo_index_and_scm_state();
-    // Package details and task-based scope selection need the complete graph.
-    // Listing has no requested tasks, so include all tasks before filtering.
     let needs_task_graph = !packages.is_empty() || run_builder.needs_task_graph_for_scope();
     let run_builder = if needs_task_graph {
         run_builder.add_all_tasks().do_not_validate_engine()
@@ -145,7 +141,6 @@ pub(crate) async fn run(
     };
     let run = run_builder.plan(telemetry).await?;
 
-    // A pure Cargo workspace has no JavaScript package manager to display.
     let package_manager_name = run
         .pkg_dep_graph()
         .javascript()
@@ -183,8 +178,6 @@ pub(crate) async fn run(
                 })?;
             }
             Some(OutputFormat::Pretty) | None => {
-                // Preserve the existing partial-output behavior when an argument is missing:
-                // print every valid package before reporting the first missing package.
                 let valid_count = packages
                     .iter()
                     .position(|package| {

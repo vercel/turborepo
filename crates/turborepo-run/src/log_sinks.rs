@@ -246,7 +246,6 @@ mod tests {
         handle.info("json-only info").emit();
         handle.warn("json-only warn").emit();
 
-        // TuiSink was disabled rather than buffering events forever in --json mode.
         let (sender, mut receiver) = TuiSender::new();
         sinks.tui.connect(sender);
         assert!(

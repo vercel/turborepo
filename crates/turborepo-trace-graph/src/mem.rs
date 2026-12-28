@@ -1,5 +1,3 @@
-//! [`MemGraph`]: an in-memory [`GraphView`] with a builder, used by tests and JSON import.
-
 use std::collections::HashMap;
 
 use turborepo_trace_core::glob::Glob;
@@ -25,7 +23,6 @@ struct Pkg {
     root: Box<str>,
 }
 
-/// Per-edge details kept out of the hot adjacency arrays.
 #[derive(Copy, Clone, Debug)]
 struct EdgeDetail {
     line: u32,
@@ -51,18 +48,13 @@ struct UncRec {
     line: u32,
     span: Option<Span>,
     detail: Box<str>,
-    /// Covered: scope directory and pattern.
     scope: Option<(Box<str>, Box<str>)>,
     effect: Effect,
     origin: Origin,
-    /// For a `generated_file` record with an assumption, which assumption it
-    /// is.
     assumption: Option<ReadAssumption>,
-    /// See [`Uncertainty::loading_file`].
     loading_file: Option<u32>,
 }
 
-/// A grouped list: items of node `i` are `items[off[i]..off[i + 1]]`.
 #[derive(Clone, Debug, Default)]
 struct Grouped<T> {
     off: Vec<u32>,
@@ -70,8 +62,6 @@ struct Grouped<T> {
 }
 
 impl<T> Grouped<T> {
-    /// Groups `pairs` by key, keeping insertion order within a key. Pairs added
-    /// in key order (the common case) are not moved.
     fn build(n: u32, mut pairs: Vec<(u32, T)>) -> Self {
         if !pairs.is_sorted_by_key(|p| p.0) {
             pairs.sort_by_key(|p| p.0);
@@ -117,7 +107,6 @@ pub struct MemGraph {
     members: Grouped<(StrRef, StrRef)>,
 }
 
-/// A `start..end` range into a string arena.
 type StrRef = (u32, u32);
 
 fn arena_push(buf: &mut String, s: &str) -> StrRef {
@@ -272,7 +261,6 @@ impl Default for GraphBuilder {
     }
 }
 
-/// Strips a leading `./` and trailing `/`.
 pub(crate) fn normalize(path: &str) -> &str {
     let p = path.strip_prefix("./").unwrap_or(path);
     let p = if p == "." { "" } else { p };
@@ -588,7 +576,6 @@ impl GraphBuilder {
             }
         }
 
-        // Resolved edges: counting sort by source into CSR (stable).
         let mut offsets = vec![0u32; n as usize + 1];
         let mut unresolved = Vec::new();
         for (i, (&f, &t)) in self.e_from.iter().zip(&self.e_to).enumerate() {

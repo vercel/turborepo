@@ -17,9 +17,6 @@ pub struct TaskSummaryFactory<'a, E, H> {
     env_at_start: &'a EnvironmentVariableMap,
     summary: &'a SummaryConfig,
     global_env_mode: EnvMode,
-    /// Per-package external resolution fingerprints computed for task hashing.
-    /// Summaries reuse this exact cache so serialized and OpenTelemetry values
-    /// cannot drift from task-hash inputs.
     external_deps_hashes: Option<&'a HashMap<String, String>>,
 }
 
@@ -97,12 +94,6 @@ where
     ) -> Result<SharedTaskSummary<T>, Error> {
         let task_definition = self.task_definition(task_id)?;
 
-        // TODO: command should be optional
-        // A resolved `command` override displays as its literal argv —
-        // truthful by construction. Otherwise the package's toolchain owns
-        // the display string (JavaScript: the script text; Cargo: the cargo
-        // invocation), derived from the same tables as execution so display
-        // cannot drift from what runs.
         let command = summary_command(package_context, task_definition, task_id.task());
 
         let expanded_outputs = self
@@ -224,19 +215,12 @@ where
         (dependencies, dependents)
     }
 
-    /// Resolve the same stored fingerprint task hashing uses.
-    ///
-    /// Prefer the per-run cache produced for hashing. When that cache is absent
-    /// (tests or callers that did not precompute), read package resolution
-    /// knowledge directly. Never rehash closures.
     fn hash_of_external_dependencies(&self, task_id: &TaskId) -> Result<String, Error> {
         let package = PackageName::from(task_id.package());
         if let Some(hashes) = self.external_deps_hashes {
             if let Some(hash) = hashes.get(task_id.package()) {
                 return Ok(hash.clone());
             }
-            // Single-package hashing leaves the cache empty; preserve the empty
-            // serialized fingerprint used by dry-run/summary output.
             if hashes.is_empty() {
                 return Ok(String::new());
             }
@@ -344,7 +328,6 @@ mod tests {
         }
     }
 
-    /// The summary config a run builds from options that carry no arguments.
     static NO_ARGS: SummaryConfig = SummaryConfig {
         dry_run: None,
         should_save: false,
@@ -381,9 +364,6 @@ mod tests {
         (tempdir, graph)
     }
 
-    /// The same package-graph boundary used by run planning, with discovery and
-    /// manifests supplied in memory rather than reading files or spawning
-    /// tools.
     async fn injected_summary_graph() -> (tempfile::TempDir, PackageGraph) {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, WorkspaceData},
@@ -641,8 +621,6 @@ mod tests {
             ("lib".to_string(), "lib-closure".to_string()),
         ]);
         for enabled in [true, false] {
-            // These are the per-task facts supplied by TaskHasher: its own
-            // contract tests verify how Next.js inference changes the hash.
             let hashes = PlanHashes {
                 hashes: HashMap::from([
                     (
@@ -793,7 +771,6 @@ mod tests {
         assert!(matches!(plan(&hashes), Err(Error::MissingEnvVars(id)) if id == task));
     }
 
-    /// Supplies Go module and native task observations without invoking `go`.
     struct PlannedGoContributor {
         root: AbsoluteSystemPathBuf,
     }
@@ -895,8 +872,6 @@ mod tests {
             [PackageName::from("lib")]
         );
 
-        // These are already-resolved planning and hashing facts: the factory
-        // projects them; it does not execute Go or resolve inputs itself.
         let definition = TaskDefinition {
             inputs: turborepo_types::TaskInputs::new(vec!["../../go.work".into()])
                 .with_default(true),
@@ -1187,7 +1162,6 @@ mod tests {
             .map(|(pkg, task, ..)| TaskId::new(pkg, task).into_owned())
             .collect();
         let engine = PlanEngine {
-            // Resolved plan definitions: library build and format are not cacheable.
             definitions: ids
                 .iter()
                 .zip(cases.iter())
@@ -1316,8 +1290,6 @@ mod tests {
             }
         }
 
-        // Inject native observations and JS manifests at the graph boundary: no uv,
-        // Python, or assembled turbo executable is needed for this projection test.
         let temp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let native = |name: &str, display: &str| {
@@ -1644,8 +1616,6 @@ mod tests {
 
         let summary = factory.task_summary(task_id, None).unwrap();
         assert_eq!(summary.shared.hash_of_external_dependencies, expected);
-        // No-lockfile JavaScript graphs remain explicitly unavailable/empty,
-        // never missing, so summaries preserve the empty serialized fingerprint.
         assert_eq!(summary.shared.hash_of_external_dependencies, "");
     }
 

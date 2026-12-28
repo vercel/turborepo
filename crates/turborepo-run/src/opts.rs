@@ -247,8 +247,6 @@ impl Opts {
         let api_client_opts = api_client_opts_from_config(&config);
         let api_auth = api_auth_from(&api_client_opts);
 
-        // Resolve cache directory once to avoid duplicate git process spawning.
-        // This is used by both RunOpts and CacheOpts.
         let cache_dir_result = config.resolve_cache_dir(repo_root);
         debug!(
             "Opts::new cache_dir_result: path={}, is_shared_worktree={}",
@@ -303,9 +301,6 @@ impl Opts {
             } else if !config.enabled() {
                 Some(RemoteCacheDisabledReason::InConfig)
             } else {
-                // Linked and enabled in config, but remote cache is still disabled.
-                // This means CLI flags (--no-cache + --force, or --cache=local:rw)
-                // disabled both remote read and write.
                 Some(RemoteCacheDisabledReason::ByFlags)
             }
         } else {
@@ -331,16 +326,11 @@ impl Opts {
     }
 }
 
-/// Resolve the log file path from the config layers.
-///
-/// Priority: CLI flag (`--log-file`) > turbo.json/env (`logFile` /
-/// `TURBO_LOG_FILE`).
 fn resolve_log_file_path(
     repo_root: &AbsoluteSystemPath,
     cli_flag: Option<&Option<String>>,
     config_value: Option<&turborepo_config::LogFileConfig>,
 ) -> Option<AbsoluteSystemPathBuf> {
-    // CLI: --log-file (present with no value → default, with value → custom)
     if let Some(maybe_path) = cli_flag {
         return Some(match maybe_path {
             Some(path) => resolve_path_relative_to_root(repo_root, path),
@@ -348,7 +338,6 @@ fn resolve_log_file_path(
         });
     }
 
-    // turbo.json / env var (merged by the config layer)
     match config_value {
         Some(turborepo_config::LogFileConfig::Enabled) => Some(default_log_file_path(repo_root)),
         Some(turborepo_config::LogFileConfig::Path(path)) => {
@@ -387,21 +376,6 @@ fn resolve_path_relative_to_root(
     }
 }
 
-/// Normalizes `resolved` and confirms that it stays under `repo_root` once the
-/// filesystem resolves it.
-///
-/// The components are normalized before the comparison because a `..` can hide
-/// behind a directory that does not exist yet: `missing/../../outside` only
-/// becomes a traversal once `missing` is created. The deepest existing
-/// ancestor is then canonicalized, since that is the path a later
-/// `create_dir_all` and open actually resolve through, and a symlinked
-/// directory can point outside the repository.
-///
-/// Both sides are compared as the filesystem resolves them, never as they are
-/// spelled. The root arrives already resolved, because the caller resolves it
-/// (a macOS temporary directory is `/private/var` to the filesystem, and the
-/// CLI resolves the root on Windows), while a configured path keeps the
-/// spelling it was written with.
 fn confine_to_root(
     repo_root: &AbsoluteSystemPath,
     resolved: AbsoluteSystemPathBuf,
@@ -434,12 +408,7 @@ struct OptsInputs<'a> {
     config: &'a ResolvedConfig,
     api_auth: &'a Option<APIAuth>,
     ambient: Ambient,
-    /// Pre-computed cache directory result to avoid duplicate git process
-    /// spawning. This is computed once in `Opts::new()` and shared by
-    /// `RunOpts` and `CacheOpts`.
     cache_dir_result: &'a CacheDirResult,
-    /// Resolved log file path, if enabled via `--log-file`, `logFile` in
-    /// turbo.json, or `TURBO_LOG_FILE` env var.
     log_file_path: Option<&'a AbsoluteSystemPath>,
 }
 
@@ -460,7 +429,6 @@ pub struct RunOpts {
     pub env_mode: EnvMode,
     /// Whether using shared cache from main worktree (for user messaging).
     pub is_shared_worktree_cache: bool,
-    // Whether or not to infer the framework for each workspace.
     pub framework_inference: bool,
     pub continue_on_error: ContinueMode,
     pub pass_through_args: Vec<String>,
@@ -521,7 +489,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
                 },
             ),
 
-            // Streaming is the default behavior except when running on GitHub Actions
             LogOrder::Auto | LogOrder::Stream => (
                 false,
                 ResolvedLogOrder::Stream,
@@ -534,9 +501,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             ),
         };
 
-        // A run's output is resolved once, so the `--json` overrides of the
-        // log order and the presenter live in one place rather than here and
-        // at the sink call sites.
         let output = OutputPlan::resolve(OutputRequest {
             json: inputs.invocation.json,
             dry_run: inputs.invocation.dry_run,
@@ -567,10 +531,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
     }
 }
 
-/// Create ScopeOpts from OptsInputs.
-///
-/// This is a helper function since we can't implement `TryFrom` for a foreign
-/// type.
 #[expect(
     clippy::result_large_err,
     reason = "scope options preserve structured config errors"
@@ -629,10 +589,6 @@ pub fn api_client_opts_from_config(config: &ResolvedConfig) -> APIClientOpts {
     }
 }
 
-/// The credential described by resolved API client options.
-///
-/// A team without a token is not a credential: `APIAuth` always carries a
-/// token, and a team alone leaves the remote cache unlinked.
 fn api_auth_from(api_client_opts: &APIClientOpts) -> Option<APIAuth> {
     let token = api_client_opts.token.as_ref()?;
     Some(APIAuth {
@@ -656,7 +612,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             return Err(Error::OverlappingCacheOptions);
         }
 
-        // defaults to fully enabled cache
         let mut cache = cache.unwrap_or_default();
 
         if inputs.config.remote_only() {
@@ -674,11 +629,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             cache.remote.write = false;
         }
 
-        if !is_linked {
-            cache.remote.read = false;
-            cache.remote.write = false;
-        } else if !inputs.config.enabled() {
-            // We're linked, but if the user has explicitly disabled remote cache
+        if !is_linked || !inputs.config.enabled() {
             cache.remote.read = false;
             cache.remote.write = false;
         };
@@ -698,7 +649,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
         let cache_max_size = inputs.config.cache_max_size()?;
 
         let cache_opts = CacheOpts {
-            // Use pre-computed cache directory to avoid duplicate git process spawning
             cache_dir: inputs.cache_dir_result.path.clone(),
             cache,
             workers: inputs.invocation.cache_workers,
@@ -839,8 +789,6 @@ mod test {
             assert!(auth.is_linked());
         }
 
-        // A team without a token stays on the API client options but is not a
-        // credential: `APIAuth` always carries a token.
         let config = ResolvedConfig::from(ConfigLayer {
             team_id: Some("team-id".into()),
             ..Default::default()
@@ -1123,8 +1071,6 @@ mod test {
         .expect("log file path is resolved")
     }
 
-    /// Builds the sink the run sets up before any task executes, which creates
-    /// missing directories and truncates the file it opens.
     fn create_log_file(path: &AbsoluteSystemPathBuf) {
         turborepo_log::StructuredLogSink::builder()
             .file_path(path.as_std_path())
@@ -1207,9 +1153,6 @@ mod test {
         );
     }
 
-    /// The repository root reaches this code already resolved, while a
-    /// configured path keeps the spelling it was written with. Both name the
-    /// same directory, so the path stays inside the repository.
     #[test]
     #[cfg(unix)]
     fn log_file_path_spelled_through_symlinked_root_is_used() {
@@ -1280,7 +1223,6 @@ mod test {
             remote_only: test_opts.remote_only,
             remote_cache_read_only: test_opts.remote_cache_read_only,
             cache: test_opts.cache.map(str::parse).transpose()?,
-            // Set token and team to simulate a logged in/linked user.
             token: Some("token".into()),
             team_slug: Some("team".to_string()),
             ..Default::default()
@@ -1300,13 +1242,6 @@ mod test {
         Ok(())
     }
 
-    /// Config resolution reads the real process environment, and the
-    /// environment running these tests legitimately carries turbo
-    /// configuration — TURBO_CACHE in CI, an OIDC-minted TURBO_TOKEN, a
-    /// developer's local settings. None of it may leak into tests that
-    /// assert against resolution defaults. temp-env serializes
-    /// env-mutating tests behind a mutex, so this is safe under `cargo test`
-    /// (threads).
     fn with_clean_turbo_env<R>(f: impl FnOnce() -> R) -> R {
         const TURBO_ENV: &[&str] = &[
             "TURBO_API",
@@ -1341,7 +1276,6 @@ mod test {
             let config = TurborepoConfigBuilder::new(&repo_root)
                 .with_override_config(ConfigLayer {
                     force: Some(true),
-                    // Set token and team to simulate a logged in/linked user.
                     token: Some("token".into()),
                     team_slug: Some("team".to_string()),
                     ..Default::default()

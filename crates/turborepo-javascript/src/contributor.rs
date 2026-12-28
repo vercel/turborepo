@@ -418,8 +418,6 @@ impl JavaScriptContributor {
     pub async fn discover_packages(&self) -> Result<DiscoveredPackages, Error> {
         {
             use tracing::Instrument;
-            // The lockfile read starts before package discovery so it overlaps
-            // discovery and manifest parsing, as the builder's read did.
             let pending_lockfile = self.start_lockfile_read();
             let response = self
                 .discovery
@@ -438,10 +436,6 @@ impl JavaScriptContributor {
                 Some(known) => *known,
                 None => response.package_manager,
             };
-            // Parse manifests in parallel; manifest parsing dominates discovery
-            // time on large repositories. A handful of manifests parse faster on
-            // the calling thread than fanned out across the rayon pool, where
-            // every woken worker also allocates in its own memory region.
             let packages = {
                 let _span = tracing::info_span!("manifest_parse").entered();
                 turborepo_blocking::block_in_place(|| {

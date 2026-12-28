@@ -47,7 +47,6 @@ pub fn scan_generators(cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec)
         }
     }
     if !any {
-        // A missing schema or one without generators: the default client location.
         let dir = if cx.fs.is_dir(&main) {
             main.clone()
         } else {
@@ -84,9 +83,7 @@ pub fn scan_format(_cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
     }
 }
 
-/// Directories listed under one schema folder, independent of matching files.
 const MAX_SCHEMA_DIRS: usize = 1024;
-/// Entries examined under one schema folder.
 const MAX_SCHEMA_ENTRIES: usize = 8192;
 const MAX_SCHEMA_DEPTH: usize = 8;
 
@@ -112,8 +109,6 @@ fn note_truncated(fs: &Fsx, out: &mut TaskSpec, main: &Path, truncated: bool) {
     );
 }
 
-/// The schema files of the main schema location `main`; with `out`, also adds
-/// the schema inputs (the file, and a `**/*.prisma` membership for a folder).
 fn schema_files(fs: &Fsx, main: &Path, mut out: Option<&mut TaskSpec>) -> SchemaWalk {
     let mut files = Vec::new();
     if fs.is_dir(main) {
@@ -140,9 +135,6 @@ fn schema_files(fs: &Fsx, main: &Path, mut out: Option<&mut TaskSpec>) -> Schema
     }
 }
 
-/// Every `*.prisma` file below `dir` (except in `migrations`), and the
-/// membership. Each canonical directory is listed once. `true` when the walk
-/// stopped before the tree was finished; the membership stays.
 fn folder(fs: &Fsx, dir: &Path, out: Option<&mut TaskSpec>, files: &mut Vec<PathBuf>) -> bool {
     if let Some(o) = out {
         o.membership(dir.to_path_buf(), "**/*.prisma", "prisma schema folder");
@@ -195,7 +187,6 @@ fn generator(cx: &RecognizeCx<'_>, dir: &Path, b: &Block, out: &mut TaskSpec) {
         .get("provider")
         .map(|p| string_value(p).unwrap_or(p).to_string())
         .unwrap_or_default();
-    // A generator run as a command (`provider = "node ./gen.js"`).
     if let Some(script) = provider.strip_prefix("node ") {
         out.entry(fsx::join(dir, script.trim()), EntryLang::Js);
     } else if !provider.is_empty()
@@ -229,10 +220,6 @@ fn generator(cx: &RecognizeCx<'_>, dir: &Path, b: &Block, out: &mut TaskSpec) {
     }
 }
 
-/// The default client: the packages `@prisma/client` and `.prisma/client`, as
-/// resolved from the task's package, and from the nearest directory above the
-/// schema where `@prisma/client` is installed when that is not on the package's
-/// resolution path.
 fn default_client(cx: &RecognizeCx<'_>, schema_dir: &Path, out: &mut TaskSpec) {
     let mut installed = None;
     let mut d = Some(schema_dir);
@@ -313,7 +300,6 @@ pub fn blocks(text: &str) -> Vec<Block> {
 }
 
 fn strip_comment(line: &str) -> &str {
-    // `//` outside a string.
     let b = line.as_bytes();
     let mut in_str = false;
     let mut i = 0;
@@ -329,8 +315,6 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// A quoted string value (`"x"` → `x`); `None` for `env("X")` and other
-/// expressions.
 fn string_value(v: &str) -> Option<&str> {
     let v = v.trim();
     v.strip_prefix('"')
@@ -338,7 +322,6 @@ fn string_value(v: &str) -> Option<&str> {
         .filter(|s| !s.contains('"'))
 }
 
-/// `env("X")` → `X`.
 fn env_name(v: &str) -> Option<&str> {
     let r = v.trim().strip_prefix("env(")?.strip_suffix(')')?;
     string_value(r)

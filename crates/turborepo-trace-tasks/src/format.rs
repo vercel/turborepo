@@ -44,7 +44,6 @@ use crate::{
     spec::{Command, TaskSpec},
 };
 
-/// How deep `pnpm <script>` chains are followed.
 const MAX_DEPTH: usize = 3;
 
 /// Whether `arg` switches a formatter from writing to checking.
@@ -90,13 +89,9 @@ pub fn script_formats_in_place(dir: &Path, name: &str, cx: &RecognizeCx<'_>) -> 
     script_formats_in_place_at(dir, name, cx, 0)
 }
 
-/// A `package.json` script body.
 enum ScriptBody {
-    /// No such script.
     Absent,
-    /// A string command line.
     Text(String),
-    /// Present, but not a string. Not proven formatting-only.
     Opaque,
 }
 
@@ -129,9 +124,6 @@ fn script_formats_in_place_at(dir: &Path, name: &str, cx: &RecognizeCx<'_>, dept
     }
 }
 
-/// `pre<name>` and `post<name>` run as script bodies, not as `npm run`. Their
-/// own hooks do not run. A hook that invokes another script is followed by
-/// [`format_only_at`], which checks that script's hooks.
 fn hooks_format_only(dir: &Path, name: &str, cx: &RecognizeCx<'_>, depth: usize) -> bool {
     for prefix in ["pre", "post"] {
         let hook = format!("{prefix}{name}");
@@ -160,8 +152,6 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
         if !c.redirects.is_empty() {
             return false;
         }
-        // The script of the same package that a package-manager command runs, before
-        // wrappers are stripped (`pnpm fmt:all` is not a wrapper around a program).
         if let Some(name) = local_script(c)
             && !matches!(script_body(cx.fs, dir, name), ScriptBody::Absent)
         {
@@ -175,8 +165,6 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
     })
 }
 
-/// The script name of `pnpm <script> …`, `yarn <script> …`, `npm run <script>
-/// …` with no option that sends it to another package.
 fn local_script(cmd: &Command) -> Option<&str> {
     let pm = cmd.program_name()?;
     if !matches!(pm, "pnpm" | "yarn" | "npm" | "bun") {

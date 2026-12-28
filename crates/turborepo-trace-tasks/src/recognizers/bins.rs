@@ -83,12 +83,6 @@ pub struct Resolved {
     pub recognition: Recognition,
 }
 
-/// A memo of pure functions of the filesystem, per shared dir cache. The
-/// first computation runs under [`turborepo_trace_core::record::capture`];
-/// every use, the first included, replays what it observed into the caller's
-/// frame, so callers record exactly what recomputing would. Computations run
-/// outside the lock (concurrent misses may compute twice; the first
-/// result is kept).
 pub(crate) struct RecMemo<K, V> {
     map: Mutex<RecMemoMap<K, V>>,
 }
@@ -142,10 +136,8 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
     }
 }
 
-/// Memo key: the dir cache's identity, a path, and a caller-supplied tag.
 type MemoKey = (u64, PathBuf, u128);
 
-/// Values computed once per dir cache and path, for one tag.
 pub(crate) struct Memo<V> {
     map: Mutex<HashMap<MemoKey, (Weak<DirCache>, V)>>,
 }
@@ -157,8 +149,6 @@ impl<V: Clone> Memo<V> {
         }
     }
 
-    /// The memoized value for `(key, tag)`, or `f()` (run under the lock). The
-    /// flag tells whether the value was memoized.
     pub(crate) fn get_or(
         &self,
         fs: &Fsx,
@@ -181,17 +171,12 @@ impl<V: Clone> Memo<V> {
     }
 }
 
-/// [`wrapper::scan`], memoized. Every task that runs the bin records what the
-/// scan observed (its spec depends on it): the files it read and the paths its
-/// import resolution looked for. With a plain memo the probes landed on
-/// whichever task scanned first, which depends on thread scheduling.
 fn scan_memo(fs: &Fsx, file: &Path, pkg_dir: &Path) -> wrapper::Scan {
     static R: OnceLock<RecMemo<PathBuf, wrapper::Scan>> = OnceLock::new();
     R.get_or_init(RecMemo::new)
         .get_or(fs, file.to_path_buf(), || wrapper::scan(fs, file, pkg_dir))
 }
 
-/// Whether `prog` (as written) is an explicit `node_modules/.bin/x` path.
 fn is_dot_bin(prog: &str) -> bool {
     prog.starts_with("node_modules/.bin/") || prog.contains("/node_modules/.bin/")
 }
@@ -204,8 +189,6 @@ pub fn resolve_unknown(
     cx: &RecognizeCx<'_>,
     out: &mut TaskSpec,
 ) -> Option<Resolved> {
-    // Forwarding re-enters the registry; bins wrapping each other must not recurse
-    // forever.
     thread_local! {
         static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
@@ -264,7 +247,6 @@ pub fn resolve_unknown(
     Some(r)
 }
 
-/// The language of a bin file: by extension, else by shebang.
 fn bin_lang(fs: &Fsx, file: &Path) -> EntryLang {
     let l = EntryLang::of(file);
     if l != EntryLang::Auto {
@@ -278,7 +260,6 @@ fn bin_lang(fs: &Fsx, file: &Path) -> EntryLang {
     let Some(sb) = first.strip_prefix("#!") else {
         return EntryLang::Auto;
     };
-    // `#!/usr/bin/env -S node --flags`, `#!/usr/bin/python3`.
     let interp = sb
         .split_whitespace()
         .map(|w| w.rsplit('/').next().unwrap_or(w))
@@ -324,14 +305,9 @@ fn first_party(
         EntryLang::Js => {
             out.entry(file.to_path_buf(), EntryLang::Js);
             let scan = scan_memo(cx.fs, file, pkg_dir);
-            // The bin is part of how the task runs what it starts: its entry file and the
-            // files of its package that the entry imports define the task
-            // ([`crate::runs`]).
             for f in &scan.files {
                 out.defines(f.clone());
             }
-            // A bin that forwards its arguments to the program named first is a prefix:
-            // the command is the one behind it.
             if scan.forwards
                 && cmd
                     .argv
@@ -362,9 +338,6 @@ fn first_party(
                         ),
                     );
                 }
-                // The bin starts tests and not all files of its package were read: one
-                // of the others can change how (the environment it passes on), so the
-                // task is not known to run them as the tool alone would.
                 if scan.capped && out.runs.len() > runs_before {
                     out.test_run(
                         format!("{name} (a bin whose sources are not all read)"),
@@ -402,8 +375,6 @@ fn first_party(
             }
         }
         lang => {
-            // A shell script or native binary: its contents are an input, its effects
-            // unknown.
             out.entry(file.to_path_buf(), lang);
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
@@ -417,8 +388,6 @@ fn first_party(
     }
 }
 
-/// `Partial` plus a cwd membership if the Python file reads relative to the
-/// cwd.
 fn python_cwd(fs: &Fsx, file: &Path, cmd: &Command, name: &str, out: &mut TaskSpec) -> Recognition {
     let src = fs.read(file).unwrap_or_default();
     let src = String::from_utf8_lossy(&src);
@@ -443,8 +412,6 @@ fn third_party(
     out: &mut TaskSpec,
 ) -> Resolved {
     out.tool("npm", package);
-    // The package is a known tool under another binary name (`tsc6` from
-    // `@typescript/typescript6`): the tool's recognizer handles the argv.
     if let Some(t) = wrapper::tool_of_package(package)
         && t != name
     {

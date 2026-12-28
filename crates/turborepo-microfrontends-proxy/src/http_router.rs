@@ -30,8 +30,8 @@ struct TrieNode {
     exact_children: HashMap<Arc<str>, TrieNode>,
     param_child: Option<Box<TrieNode>>,
     excluded_param_children: Vec<(Vec<Arc<str>>, TrieNode)>,
-    wildcard_match: Option<usize>,      // for * (zero or more)
-    wildcard_plus_match: Option<usize>, // for + (one or more)
+    wildcard_match: Option<usize>,
+    wildcard_plus_match: Option<usize>,
     terminal_match: Option<usize>,
 }
 
@@ -52,8 +52,8 @@ enum Segment {
     Exact(Arc<str>),
     Param,
     ParamExcluding(Vec<Arc<str>>),
-    Wildcard,     // matches zero or more segments (*)
-    WildcardPlus, // matches one or more segments (+)
+    Wildcard,
+    WildcardPlus,
 }
 
 impl Router {
@@ -71,7 +71,6 @@ impl Router {
                 )
             })?;
 
-            // Validate port for security (SSRF prevention)
             validate_port(port)
                 .map_err(|e| format!("Invalid port {port} for application '{app_name}': {e}"))?;
 
@@ -145,7 +144,6 @@ impl Router {
     }
 
     pub fn match_route(&self, path: &str) -> RouteMatch {
-        // Normalize path: strip leading and trailing slashes
         let mut path = path;
         while let Some(stripped) = path.strip_prefix('/') {
             path = stripped;
@@ -219,7 +217,6 @@ impl TrieNode {
 
     fn lookup(&self, segments: &[&str]) -> Option<usize> {
         if segments.is_empty() {
-            // Wildcard * matches zero segments, but + does not
             return self.terminal_match.or(self.wildcard_match);
         }
 
@@ -245,7 +242,6 @@ impl TrieNode {
             return Some(app_idx);
         }
 
-        // Both * and + match one or more segments
         if let Some(app_idx) = self.wildcard_match.or(self.wildcard_plus_match) {
             return Some(app_idx);
         }
@@ -256,13 +252,10 @@ impl TrieNode {
 
 /// Validates a path expression according to the rules from https://github.com/pillarjs/path-to-regexp
 fn validate_path_expression(path: &str) -> Result<(), String> {
-    // Check for optional paths syntax (not supported)
     if path.contains('{') && !path.contains("\\{") {
         return Err(format!("Optional paths are not supported: {path}"));
     }
 
-    // Check for unescaped ? (optional modifier, not supported)
-    // We need to detect ? that's not preceded by \ or (
     let mut prev_char: Option<char> = None;
     for ch in path.chars() {
         if ch == '?' {
@@ -275,14 +268,11 @@ fn validate_path_expression(path: &str) -> Result<(), String> {
         prev_char = Some(ch);
     }
 
-    // Check for multiple wildcards per path segment
-    // Split by / and check each segment for multiple unescaped :
     for segment in path.split('/') {
         let mut colon_count = 0;
         let mut prev_char: Option<char> = None;
         for ch in segment.chars() {
             if ch == ':' {
-                // Check if it's escaped
                 let escaped = prev_char == Some('\\');
                 if !escaped {
                     colon_count += 1;
@@ -301,8 +291,6 @@ fn validate_path_expression(path: &str) -> Result<(), String> {
 }
 
 fn unescape_regex_literal(literal: &str) -> String {
-    // Config strings retain the JSONC escape layer, while direct parser inputs only
-    // contain the regex escape layer. Unescape until both representations converge.
     let mut unescaped = literal.to_string();
     loop {
         let mut next = String::with_capacity(unescaped.len());
@@ -365,7 +353,6 @@ impl PathPattern {
             );
         }
 
-        // Validate the path expression
         validate_path_expression(pattern)?;
 
         let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
@@ -393,10 +380,6 @@ impl PathPattern {
                     );
                 }
 
-                // Proxy supports a limited regex subset and compares negative-lookahead
-                // alternatives as exact path segments. Negative lookaheads are checked
-                // first so escaped parentheses inside exclusions are not mistaken for a
-                // plain parameter name.
                 if param_name.contains("((?!")
                     || (param_name.contains('(') && !param_name.contains("\\("))
                 {
@@ -416,7 +399,6 @@ impl PathPattern {
                     }
                 }
 
-                // Handle modifiers
                 if param_name.ends_with('*') {
                     if !is_last_segment {
                         let clean_name = param_name.trim_end_matches('*');
@@ -500,19 +482,15 @@ impl PathPattern {
                     path_idx += 1;
                 }
                 Segment::Wildcard => {
-                    // * matches zero or more segments
                     return true;
                 }
                 Segment::WildcardPlus => {
-                    // + matches one or more segments
-                    // We already consumed at least one segment by being in this loop
                     return true;
                 }
             }
         }
 
         if pattern_idx < self.segments.len() {
-            // Only * can match zero remaining segments
             matches!(self.segments[pattern_idx], Segment::Wildcard)
         } else {
             path_idx == path_segments.len()
@@ -617,15 +595,12 @@ mod tests {
         assert!(pattern_wildcard.matches("/post/abc"));
     }
 
-    // Comprehensive test suite based on the provided test cases
     #[test]
     fn test_basic_routes() {
-        // Root path
         let p = PathPattern::parse("/").unwrap();
         assert!(p.matches("/"));
         assert!(!p.matches("/foo"));
 
-        // Simple exact matches
         let p = PathPattern::parse("/home").unwrap();
         assert!(p.matches("/home"));
         assert!(!p.matches("/"));
@@ -772,7 +747,6 @@ mod tests {
 
     #[test]
     fn test_special_chars_in_path() {
-        // Parameters should work with special characters
         let p = PathPattern::parse("/foo/:foo").unwrap();
         assert!(p.matches("/foo/:foo"));
 
@@ -787,7 +761,6 @@ mod tests {
         assert!(p.matches("/foo/bar$"));
     }
 
-    // Validation error tests
     #[test]
     fn test_reject_optional_syntax() {
         let err = PathPattern::parse("/foo{bar}").unwrap_err();
@@ -847,7 +820,6 @@ mod tests {
     #[test]
     fn test_reject_optional_modifier() {
         let err = PathPattern::parse("/:path?").unwrap_err();
-        // The ? will be caught by the validate_path_expression check for unescaped ?
         assert!(err.contains("Optional") && err.contains("not supported"));
     }
 }

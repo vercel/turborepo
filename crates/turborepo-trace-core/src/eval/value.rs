@@ -238,9 +238,6 @@ impl Value {
         }
     }
 
-    /// Replaces alternatives with a single pattern that over-approximates them:
-    /// when all alternatives are known strings, their common prefix and
-    /// suffix around a wildcard; otherwise a bare wildcard.
     fn collapse(self) -> Value {
         let Value::Alternatives(alts) = self else {
             return self;
@@ -293,7 +290,6 @@ impl Value {
         ])
     }
 
-    /// Pattern parts of a non-alternative value.
     fn into_parts(self) -> Vec<PatPart> {
         match self {
             Value::Str(s) => vec![PatPart::Lit(s)],
@@ -360,9 +356,6 @@ impl From<&Part<'_>> for PatPart {
     }
 }
 
-/// Whether concatenating `a` and `b` stays within [`MAX_EVAL_BYTES`] without
-/// building the result. A product over [`MAX_ALTERNATIVES`] collapses instead
-/// of allocating every pair, so only the inputs' own sizes are checked.
 fn concat_within_budget(a: &Value, b: &Value) -> bool {
     let ac = a.alt_count();
     let bc = b.alt_count();
@@ -380,8 +373,6 @@ fn push_part(out: &mut Vec<PatPart>, p: PatPart) {
         (_, PatPart::Lit(s)) if s.is_empty() => {}
         (Some(PatPart::Lit(a)), PatPart::Lit(b)) => a.push_str(&b),
         (Some(PatPart::Wild { reason: a }), PatPart::Wild { reason: b }) => {
-            // Bound before allocation: merging owned reason text is exponential
-            // when each step concatenates the previous merge with itself.
             let extra = b.len().saturating_add(1);
             if a.len().saturating_add(extra) > MAX_REASON_BYTES {
                 return;
@@ -452,7 +443,6 @@ mod tests {
             Value::pattern([lit(""), wild("x"), lit(""), lit("a")]),
             Value::Pattern(vec![wild("x"), lit("a")])
         );
-        // Pattern + pattern merges the boundary literals.
         let a = Value::pattern([lit("a/"), wild("x"), lit("/")]);
         let b = Value::pattern([lit("b"), wild("y")]);
         assert_eq!(
@@ -471,7 +461,6 @@ mod tests {
         let v = Value::str("./").concat(Value::alternatives([Value::str("x"), Value::str("y")]));
         assert_eq!(v.to_specifier().to_string(), "./x | ./y");
 
-        // Dedup and flatten.
         let v = Value::alternatives([
             Value::str("a"),
             Value::alternatives([Value::str("a"), Value::str("b")]),
@@ -482,7 +471,6 @@ mod tests {
         );
         assert_eq!(Value::alternatives([Value::str("a")]), Value::str("a"));
 
-        // Over the cap: collapse to common prefix/suffix around a wildcard.
         let many = Value::alternatives((10..30).map(|i| Value::str(format!("./l/{i}.json"))));
         assert_eq!(
             many,
@@ -499,7 +487,6 @@ mod tests {
         );
         assert!(matches!(mixed, Value::Unknown { .. }));
 
-        // Product over the cap collapses instead of exploding.
         let a = Value::alternatives((0..4).map(|i| Value::str(format!("a{i}"))));
         let b = Value::alternatives((0..4).map(|i| Value::str(format!("b{i}"))));
         let v = Value::str("./").concat(a).concat(b);
@@ -550,7 +537,6 @@ mod tests {
             "/",
         );
         assert!(matches!(joined, Value::Unknown { reason } if reason.as_ref() == EVAL_TOO_LARGE));
-        // A normal path is unchanged.
         assert_eq!(
             Value::str("assets/").concat(Value::str("x.txt")),
             Value::str("assets/x.txt")

@@ -1,9 +1,3 @@
-//! Module for summarizing and tracking a run.
-//! We have two separate types of structs here: Trackers and Summaries.
-//! A tracker tracks the live data and then gets turned into a summary for
-//! displaying it. We have this split because the tracker representation is not
-//! exactly what we want to display to the user.
-
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -89,12 +83,6 @@ pub struct RunSummary<'a> {
     run_events: Option<RunEventSender>,
 }
 
-/// How a run summary appears in JSON.
-///
-/// One declaration serves both repository shapes. A monorepo lists its
-/// packages; a single package lists none, and names each task without a
-/// package prefix, so [`SinglePackageRunSummary`] differs only in the task list
-/// it renders.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunSummaryJson<'a, T> {
@@ -116,8 +104,6 @@ struct RunSummaryJson<'a, T> {
 }
 
 impl<'a> RunSummary<'a> {
-    /// This summary in the JSON shape, with the task list and package list the
-    /// caller renders.
     fn json<'b, T>(
         &'b self,
         tasks: Vec<T>,
@@ -341,8 +327,6 @@ impl RunTracker {
             Some(DryRunMode::Text) => RunType::DryText,
         };
 
-        // Deferred to summary time so we don't pay the cost of git subprocess
-        // calls (branch + sha) during the critical path of task execution.
         let scm_state = match self.scm_state {
             Some(ScmStatePrefetch(handle)) => match handle.await {
                 Ok(state) => state,
@@ -354,8 +338,6 @@ impl RunTracker {
         let summary_state = self.summary_state.unwrap_or_default();
         let run_events = self.run_events.clone();
 
-        // Build task summaries in parallel — each task_summary call is read-only
-        // on the engine, hash tracker, and package graph.
         let tasks = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             let results: Vec<Result<TaskSummary, crate::task_factory::Error>> = summary_state
@@ -436,11 +418,6 @@ impl RunTracker {
     {
         let end_time = Local::now();
 
-        // For the common case (no --dry, no --summarize, no observability, no
-        // requested report), skip the expensive TaskSummary construction,
-        // SCMState::get (a git subprocess), and full RunSummary assembly. We
-        // only need execution stats and failed task identification for
-        // terminal output.
         if !self.want_report
             && summary.dry_run.is_none()
             && !summary.should_save
@@ -449,9 +426,6 @@ impl RunTracker {
             let summary_state = self.summary_state.clone().unwrap_or_default();
 
             if !is_watch {
-                // Extract failed tasks before moving summary_state into
-                // ExecutionSummary. SummaryState derives Clone, but we only
-                // need the task list for failure identification.
                 let failed_tasks: Vec<TaskState> = summary_state
                     .tasks
                     .iter()
@@ -550,7 +524,6 @@ impl Serialize for SinglePackageRunSummary<'_> {
 }
 
 impl<'a> RunSummary<'a> {
-    /// Announce this run's facts on the run event stream for observers.
     fn emit_completed(&self) {
         let Some(execution) = self.execution.as_ref() else {
             return;
@@ -582,12 +555,7 @@ impl<'a> RunSummary<'a> {
         ui: ColorConfig,
         is_watch: bool,
     ) -> Result<(), Error> {
-        // Handle observability shutdown before the dry run check to ensure graceful
-        // cleanup even when metrics are not being emitted.
-        // Note: shutdown respects the configured timeout_ms (default 10s) to prevent
-        // hanging indefinitely on network issues.
         if let Some(handle) = self.observability_handle.take() {
-            // Only record metrics for actual runs, not dry runs
             if !matches!(self.run_type, RunType::DryJson | RunType::DryText) {
                 self.emit_completed();
             }
@@ -667,8 +635,6 @@ impl<'a> RunSummary<'a> {
     ) -> Result<(), Error> {
         self.normalize();
 
-        // Render everything into one buffered handle on stdout. Writing
-        // through `io::stdout()` directly made every line its own write.
         let stdout = turborepo_stdio::stdout();
         let mut out = io::BufWriter::with_capacity(TEXT_OUTPUT_BUFFER_BYTES, stdout.lock());
 
@@ -1172,8 +1138,6 @@ impl<'a> RunSummary<'a> {
                 source,
             })?;
 
-            // If there's an error, we can silently ignore it, we don't need to block the
-            // entire print.
             if let Ok(task_definition_json) =
                 serde_json::to_string(&task.shared.resolved_task_definition)
             {
@@ -1223,30 +1187,24 @@ impl<'a> RunSummary<'a> {
         let mut rendered_json = if self.monorepo {
             serde_json::to_string_pretty(&self)
         } else {
-            // Deref coercion used to get an immutable reference from the mutable reference.
             let monorepo_rsm = SinglePackageRunSummary::new(&*self);
             serde_json::to_string_pretty(&monorepo_rsm)
         }?;
-        // Go produces an extra newline at the end of the JSON
         rendered_json.push('\n');
         Ok(rendered_json)
     }
 
     fn normalize(&mut self) {
-        // Remove execution summary for dry runs
         if matches!(self.run_type, RunType::DryJson) {
             self.execution = None;
         }
 
-        // For single packages, we don't need the packages
-        // and each task summary needs some cleaning
         if !self.monorepo {
             self.packages.clear();
         }
 
         self.tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
-        // Sort dependencies
         for task in &mut self.tasks {
             task.shared.dependencies.sort();
             task.shared.dependents.sort();
@@ -1272,15 +1230,10 @@ impl<'a> RunSummary<'a> {
             .collect()
     }
 
-    /// Saves the run summary to disk asynchronously.
-    ///
-    /// Uses `tokio::task::spawn_blocking` to perform the file I/O on a
-    /// blocking thread pool, avoiding blocking the async runtime.
     async fn save(&mut self) -> Result<(), Error> {
         let json = self.format_json()?;
         let summary_path = self.get_path();
 
-        // Perform file I/O in a blocking task to avoid blocking the async runtime
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             summary_path
                 .ensure_dir()
@@ -1303,7 +1256,6 @@ impl<'a> RunSummary<'a> {
     }
 }
 
-/// The per-task facts a finished run reports on the event stream.
 fn completed_task(task: &TaskSummary) -> CompletedTask {
     let execution = task.shared.execution.as_ref();
     CompletedTask {
@@ -1316,8 +1268,6 @@ fn completed_task(task: &TaskSummary) -> CompletedTask {
             .as_ref()
             .map_or_else(String::new, ToString::to_string),
         external_inputs_hash: task.shared.hash_of_external_dependencies.clone(),
-        // TODO: Keep passthrough CLI args out of OTEL payloads until we define
-        // a sensitive-data redaction policy for `cli_arguments`.
         command: task.shared.command.clone(),
         duration_ms: execution.map(|exec| exec.end_time - exec.start_time),
         cache_status: task.shared.cache.status(),
@@ -1326,14 +1276,8 @@ fn completed_task(task: &TaskSummary) -> CompletedTask {
     }
 }
 
-/// Buffer size for the `--dry` text rendering. Its output is a few lines per
-/// task, so a large monorepo's dry run prints megabytes.
 const TEXT_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Escapes repository-controlled text in the dry-run summary. Control
-/// characters become visible escapes so a value stays on one line, and
-/// workflow-command delimiters (`::` and legacy `##[`) are broken so a
-/// checkout cannot emit a GitHub Actions workflow command into the step log.
 fn escape_dry_run_text(text: &str) -> Cow<'_, str> {
     let needs_escape =
         text.chars().any(is_unsafe_dry_run_char) || text.contains("::") || text.contains("##[");
@@ -1388,10 +1332,6 @@ fn is_unsafe_dry_run_char(c: char) -> bool {
         )
 }
 
-/// Writes serialized JSON without letting string values contain a raw
-/// workflow-command delimiter. Escaping the byte as a JSON unicode escape
-/// keeps the parsed document identical while raw stdout carries no `::` or
-/// legacy `##[` sequence.
 struct JsonDelimiterWriter<'a, W: Write> {
     writer: &'a mut W,
     previous_was_colon: bool,
@@ -1451,7 +1391,6 @@ impl<W: Write> Write for JsonDelimiterWriter<'_, W> {
 
 fn write_pretty_json(writer: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
     serde_json::to_writer_pretty(&mut JsonDelimiterWriter::new(writer), value)?;
-    // Match the two trailing newlines produced by `println!` and `format_json`.
     writer
         .write_all(b"\n\n")
         .map_err(|source| crate::tracker::Error::IO {
@@ -1566,9 +1505,6 @@ mod tests {
             single.as_object().expect("view is an object"),
         );
 
-        // Both shapes render one declaration, so the view may only differ where
-        // a single package does: it has no package list, and a task is named
-        // without its package. Any other difference means the shapes drifted.
         assert!(
             !single.contains_key("packages"),
             "a single package lists none"

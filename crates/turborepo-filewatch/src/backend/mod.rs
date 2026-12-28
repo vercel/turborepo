@@ -225,8 +225,6 @@ pub(crate) fn is_not_found(err: &notify::Error) -> bool {
 }
 
 pub(crate) fn is_missing_watch(err: &notify::Error) -> bool {
-    // A backend or another reconciliation pass may already have removed the
-    // watch. Only cleanup is idempotent; watch registration must still fail.
     matches!(err.kind, notify::ErrorKind::WatchNotFound) || is_not_found(err)
 }
 

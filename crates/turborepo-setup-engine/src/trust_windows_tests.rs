@@ -57,7 +57,6 @@ fn records_are_owner_only_and_round_trip_with_the_path_spelling() {
     let record = trust.load().unwrap().unwrap();
     assert_eq!(record.env, env());
     assert_eq!(record.lock_sha256, Some(hash(b"{}")));
-    // The record keeps the canonical verbatim root it was loaded against.
     assert!(
         trust
             .root
@@ -67,15 +66,12 @@ fn records_are_owner_only_and_round_trip_with_the_path_spelling() {
     );
     assert_eq!(record.root, trust.root);
     assert!(trust.same_directory(&record).unwrap());
-    // Store paths are canonical without `\\?\`, which `.cmd` forwarders need.
     assert_eq!(
         trust.path().parent(),
         Some(&*dunce::canonicalize(f.records()).unwrap())
     );
-    // Verified from the live security descriptors, not from path metadata.
     dacl::check(&dacl::open(&f.records(), true).unwrap()).unwrap();
     dacl::check(&dacl::open(&trust.path(), false).unwrap()).unwrap();
-    // The records directory is protected, so parent grants never reach it.
     let shared = f.home.path().join("repos");
     assert!(icacls(&shared, &["/grant", "*S-1-1-0:(OI)(CI)(M)"]));
     assert!(trust.load().unwrap().is_some());
@@ -123,7 +119,6 @@ fn unsafe_windows_user_state_fails_closed_without_following_links() {
     for case in 0..6 {
         let f = Fixture::new();
         let trust = if case == 5 {
-            // A directory created by anyone else is never adopted.
             fs::create_dir_all(f.records()).unwrap();
             assert!(icacls(&f.records(), EVERYONE_READ));
             f.trust()

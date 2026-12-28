@@ -61,9 +61,7 @@ fn ordinary_float_preserves_but_refresh_selects_newer_and_repeat_is_noop() {
         }
     })
     .unwrap();
-    // Explicitly select non-frozen refresh so the local fixture also runs in CI.
     assert_eq!(f.run(&u, REFRESH).unwrap(), 0);
-    // pnpm's tree is reused beside the new Node.
     assert_eq!(u.hits(), 5);
     let new = selected(&f);
     assert_eq!(new.tools()["node"].version, "24.1.0");
@@ -87,7 +85,7 @@ fn ordinary_float_preserves_but_refresh_selects_newer_and_repeat_is_noop() {
     let modified = fs::metadata(&lock_path).unwrap().modified().unwrap();
     let before = publication_guards::state(f.owned.root());
     assert_eq!(f.run(&u, REFRESH).unwrap(), 0);
-    assert_eq!(u.hits(), 9); // Metadata + exact pnpm bytes, no provisioning downloads.
+    assert_eq!(u.hits(), 9);
     assert_eq!(same_file::Handle::from_path(&lock_path).unwrap(), inode);
     assert_eq!(
         fs::metadata(&lock_path).unwrap().modified().unwrap(),
@@ -287,7 +285,7 @@ fn refresh_late_guards_keep_original_discovery_and_snapshot_across_publication()
             });
             assert!(fired.get(), "after={after} case={case}");
             assert!(result.is_err(), "after={after} case={case}");
-            assert_eq!(u.hits(), 4); // Never reach provisioning or recapture edited state.
+            assert_eq!(u.hits(), 4);
             if case == 6 {
                 assert!(!root.join(".turbo").exists());
                 fs::rename(root.join(".git"), old_root.join(".git")).unwrap();

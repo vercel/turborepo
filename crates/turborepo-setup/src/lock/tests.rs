@@ -204,7 +204,6 @@ fn transport_digest_and_layout_are_strict_without_secret_diagnostics() {
     part.as_object_mut().unwrap().remove("rootPrefix");
     assert!(parse(&binary).is_ok());
 
-    // Alternate formats of the same payload obey the primary's source rules.
     let xz = "https://downloads.example.test/tool.tar.xz";
     let mut value = fixture();
     value.pointer_mut(pointer).unwrap()["alternates"] =
@@ -249,7 +248,7 @@ fn collision_scope_includes_any_and_windows_aliases_not_inactive_platforms() {
     value["tools"]["other"] = tool("fixture", "macos-x64");
     assert!(parse(&value).is_err());
     value["tools"]["fixture"] = tool("fixture", "linux-x64-gnu");
-    assert!(parse(&value).is_ok()); // Mutually exclusive platforms.
+    assert!(parse(&value).is_ok());
     value["tools"]["other"] = tool("FIXTURE.exe", "windows-x64");
     value["tools"]["fixture"] = tool("fixture", "windows-x64");
     assert!(parse(&value).is_err());
@@ -368,13 +367,11 @@ fn only_native_pnpm_parts_pin_sha512_instead_of_sha256() {
         Some(ArtifactDigest::Sha512(&"b".repeat(128)))
     );
     assert_eq!(parts["native"].sha256_or(()), Err(()));
-    // The wire form keeps the field name and omits the absent digest.
     let wire = serde_json::to_value(lock.document()).unwrap();
     assert_eq!(
         wire["tools"]["pnpm"],
         pnpm(native.clone(), package.clone())["tools"]["pnpm"]
     );
-    // Old SHA-256 native parts stay valid.
     parse(&pnpm(artifact("pnpm"), package.clone())).unwrap();
 
     let mut both = native.clone();
@@ -406,7 +403,6 @@ fn only_native_pnpm_parts_pin_sha512_instead_of_sha256() {
             package.clone(),
             "artifact requires a lowercase SHA-512 digest",
         ),
-        // pnpm's wrapper package keeps its SHA-256.
         (
             native.clone(),
             sha512(package.clone()),
@@ -415,7 +411,6 @@ fn only_native_pnpm_parts_pin_sha512_instead_of_sha256() {
     ] {
         assert_eq!(parse(&pnpm(native, package)), Err(Error::Invalid(error)));
     }
-    // No other adapter can drop its SHA-256, even for a part named `native`.
     for (adapter, version) in [
         ("node", "12.0.0"),
         ("npm", "12.0.0"),

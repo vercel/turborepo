@@ -24,7 +24,6 @@ pub enum DoubleDash {
 #[derive(Clone)]
 pub struct Args<'a> {
     words: &'a [Word],
-    /// argv index of `words[0]`.
     start: usize,
     i: usize,
     with_value: &'a [&'a str],
@@ -292,7 +291,6 @@ pub fn positionals<'a>(args: &[Arg<'a>]) -> Vec<&'a str> {
 /// directory a `**` membership, anything else (existing or not) an input file.
 pub fn add_path_input(fs: &Fsx, cmd: &Command, arg: &str, reason: &str, out: &mut TaskSpec) {
     if arg.contains('$') || arg.contains('`') {
-        // A computed path: the registry adds the package directory for dynamic words.
         return;
     }
     if crate::glob::is_glob(arg) {
@@ -301,9 +299,6 @@ pub fn add_path_input(fs: &Fsx, cmd: &Command, arg: &str, reason: &str, out: &mu
     }
     let p = cmd.path(arg);
     if out.written.contains(&p) {
-        // An absolute path the command writes out: not looked up where it lands on this
-        // machine. A directory that it may name inside the repository is a membership,
-        // like a directory inside; the files it may name are the input's readings.
         for (dir, _) in fs.readings(&p) {
             if fs.is_dir(&dir) {
                 out.membership(dir, "**", reason);
@@ -317,16 +312,8 @@ pub fn add_path_input(fs: &Fsx, cmd: &Command, arg: &str, reason: &str, out: &mu
     }
 }
 
-/// Excluding globs one task keeps across its memberships. A negation is
-/// copied into every membership of a directory that contains it, and both
-/// lists come from the analyzed command or config, so N glob arguments and N
-/// negations ask for N² globs from a few KiB of input. Real commands keep a
-/// few dozen pairs at most.
 const MAX_TASK_EXCLUDES: usize = 4096;
 
-/// The exclusions the task may still keep, counting the ones its memberships
-/// already hold. Counting stops once the budget is gone, so a spent task is
-/// not walked in full again.
 fn excludes_left(out: &TaskSpec) -> usize {
     let mut kept = 0;
     for m in &out.memberships {
@@ -345,12 +332,8 @@ pub fn add_glob(fs: &Fsx, base: &Path, pattern: &str, reason: &str, out: &mut Ta
     if let Some(neg) = pattern.strip_prefix('!') {
         let (prefix, rest) = crate::glob::split_static_prefix(neg);
         let dir = fsx::join(base, prefix);
-        // Exclude from every membership whose dir contains it. Past the budget a
-        // negation is dropped: its memberships then cover files the command does
-        // not read as well, and cover nothing less.
         let mut left = excludes_left(out);
         if left == 0 {
-            // The negation that spent the budget recorded why.
             return;
         }
         for m in out
@@ -625,8 +608,6 @@ mod tests {
             .count()
     }
 
-    /// A script of N glob arguments and N negations used to keep N² exclusion
-    /// globs. The memberships stay, so the task still reads every file it read.
     #[test]
     fn negations_stay_within_the_exclusion_budget() {
         let base = Path::new("/repo/packages/app");
@@ -655,9 +636,6 @@ mod tests {
         assert_eq!(broad_notes(&out), 1, "{:?}", out.uncertainties);
     }
 
-    /// The same script written as one repeated glob: the duplicates are
-    /// separate memberships until `normalize`, so they must not multiply
-    /// the exclusions either.
     #[test]
     fn repeated_positive_globs_do_not_multiply_exclusions() {
         let base = Path::new("/repo/packages/app");
@@ -679,8 +657,6 @@ mod tests {
         assert_eq!(broad_notes(&out), 1, "{:?}", out.uncertainties);
     }
 
-    /// An ordinary command keeps every negation on every membership it reaches,
-    /// and no note about a budget.
     #[test]
     fn ordinary_negations_apply_everywhere() {
         let base = Path::new("/repo/packages/app");

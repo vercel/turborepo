@@ -1,6 +1,3 @@
-//! Go task selection from injected repository observations, without invoking Go
-//! or turbo.
-
 use std::{collections::HashMap, sync::Arc};
 
 use serde_json::json;
@@ -131,9 +128,6 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
     let lib_build = TaskNode::Task(TaskId::new("lib", "build").into_owned());
     let mut reference = None;
 
-    // Indirect through the workspace aggregate, direct build, --only over
-    // both selected modules, an explicit task, a package filter, and multiple
-    // task entrypoints. filterUsingTasks pruning is tested in the CLI smoke.
     for (tasks, workspaces, only) in [
         (vec!["typecheck"], vec!["go-workspace"], false),
         (vec!["build"], vec!["api", "lib"], false),
@@ -166,9 +160,6 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
         }
         let dependencies = all_dependencies(&engine);
         let api_deps = &dependencies[&api_build];
-        // --only preserves an edge to lib when lib#build is also selected;
-        // filtering to api alone omits that execution edge, not the authored
-        // ^build in the resolved definition.
         assert_eq!(
             api_deps.contains(&lib_build),
             !only || workspaces.contains(&"lib"),
@@ -246,8 +237,6 @@ fn package_definitions_layer_by_selector_not_internal_id() {
             }
         })),
     )]));
-    // Entrypoints have already been resolved to graph IDs. Probing the
-    // JavaScript package must not discover the Go package's native build.
     assert!(
         !EngineBuilder::has_task_definition_in_repo(
             &loader,

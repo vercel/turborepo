@@ -90,12 +90,9 @@ use crate::extract::{
 /// below it is repository-relative.
 pub const ROOT: &str = "/__turbotrace_root__";
 
-/// Evaluation steps per [`bind`] call.
 const MAX_STEPS: u32 = 4_000_000;
-/// Evaluation steps per site file.
 const FILE_STEPS: u32 = 100_000;
 
-/// `TURBO_TRACE_DEBUG_BIND_TRACE`, a debug aid of [`Binder::sink`].
 fn trace_part() -> Option<&'static str> {
     static PART: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     PART.get_or_init(|| {
@@ -119,22 +116,12 @@ pub fn file_steps() -> u32 {
             .unwrap_or(FILE_STEPS)
     })
 }
-/// Alternatives kept per value. A value has one alternative per supplier, so a
-/// helper with thousands of callers has thousands; what bounds the work is the
-/// step budget.
 const MAX_ALTS: usize = 50_000;
-/// Combinations of one operation.
 const MAX_COMBOS: usize = 20_000;
-/// Alternatives of the second-largest operand of one operation. One operand may
-/// have an alternative per caller (thousands); two such operands are a cross
-/// product of values that mostly never meet, and each combination costs a
-/// string.
 const MAX_CROSS: usize = 16;
 
-/// Known text longer than this is not a path (`PATH_MAX`).
 const MAX_TEXT: usize = 4096;
 
-/// The length of the known text of a value.
 fn text_len(v: &Val) -> usize {
     let value = |v: &Value| match v {
         Value::Str(s) => s.len(),
@@ -153,8 +140,6 @@ fn text_len(v: &Val) -> usize {
     }
 }
 
-/// Whether an operation over operands with these numbers of alternatives is
-/// given up.
 fn too_many(lens: impl Iterator<Item = usize>) -> bool {
     let (mut product, mut first, mut second) = (1usize, 0usize, 0usize);
     for n in lens {
@@ -168,19 +153,9 @@ fn too_many(lens: impl Iterator<Item = usize>) -> bool {
     }
     product > MAX_COMBOS || second > MAX_CROSS
 }
-/// Re-export hops followed.
 const MAX_HOPS: u32 = 12;
-/// Nested hole bindings.
 const MAX_DEPTH: u32 = 24;
-/// Nested calls followed through return summaries.
 const MAX_FRAMES: usize = 4;
-/// Declarations of one module in one importing file that are followed one by
-/// one, counted with what each of them costs. A file declares a module once in
-/// all but generated input, and following that one declaration is what binding
-/// does anyway; declaring it many times over repeats the work once per
-/// declaration, which is what this bound is for. Past it the file is taken to
-/// do anything with the export (`Use::Opaque`), which keeps it a user of it and
-/// names no site.
 const MAX_IMPORT_USES: usize = 65_536;
 
 /// A module-loading edge into a file.
@@ -251,15 +226,11 @@ pub trait World {
     }
 }
 
-/// Where a value comes from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Prov {
     file: u32,
     line: u32,
-    /// Hole bindings crossed.
     depth: u32,
-    /// The value stands for callers that cannot be enumerated, at the callee
-    /// itself.
     home: bool,
 }
 
@@ -268,14 +239,9 @@ enum Val {
     Js(JsVal),
     Object(Rc<Obj>),
     Array(Rc<Arr>),
-    /// A function: file and id.
     Func(u32, u32),
 }
 
-/// Equality of the contents. A container is shared on its way through the
-/// binder, not copied, so the same container is met again and again when
-/// alternatives are joined: it equals itself without a look inside (nothing in
-/// a value is unequal to itself).
 impl PartialEq for Val {
     fn eq(&self, other: &Val) -> bool {
         match (self, other) {
@@ -292,11 +258,6 @@ impl PartialEq for Val {
 struct Obj {
     props: Vec<(String, Vals)>,
     open: Option<Vals>,
-    /// The value of a known property is all the property can hold: an object
-    /// literal of the facts, whose property values already include the open
-    /// value where it applies (not for a property written after the last
-    /// spread). Otherwise (the exports of a module) the open value is one
-    /// more alternative of every property.
     complete: bool,
 }
 
@@ -312,9 +273,6 @@ struct Alt {
     p: Prov,
 }
 
-/// Two alternatives are the same when value and supplier are. The supplier is
-/// compared first: alternatives of one value mostly differ in who supplies
-/// them, and that takes four numbers, not the text of a value.
 impl PartialEq for Alt {
     fn eq(&self, other: &Alt) -> bool {
         self.p == other.p && self.v == other.v
@@ -323,12 +281,9 @@ impl PartialEq for Alt {
 
 type Vals = Vec<Alt>;
 
-/// How a file uses an export of another file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Use {
-    /// Calls it: the index of the call in the file's facts.
     Call(u32, usize),
-    /// Lets it escape, or loads the module in a way the facts do not describe.
     Opaque(u32),
 }
 
@@ -508,14 +463,9 @@ pub fn values(world: &dyn World, file: u32, x: &X) -> Vec<Supplied> {
 
 /// Binds the sinks of `roots` (see the module documentation).
 pub fn bind(world: &dyn World, roots: &[u32], select: Select) -> Bound {
-    // Files whose budget ran out in an earlier round: their sites stay open
-    // whatever a later round finds, so they are not bound again (what they load
-    // is already known).
     let mut spent: HashSet<u32> = HashSet::new();
     let total = MAX_STEPS.max(file_steps().saturating_mul(4));
     let (mut out, settled) = settle(world, total, |b| {
-        // Every file gets its own share of the budget, so that one expensive file does
-        // not leave the sites of the others open.
         let mut left = total;
         let mut exhausted = false;
         for &f in roots {
@@ -554,7 +504,6 @@ pub fn bind(world: &dyn World, roots: &[u32], select: Select) -> Bound {
         std::mem::take(&mut b.out)
     });
     if !settled {
-        // Loaders kept turning up: the callers of some function are not all known.
         out.closed.clear();
         out.tables.clear();
         out.exhausted = true;
@@ -562,13 +511,8 @@ pub fn bind(world: &dyn World, roots: &[u32], select: Select) -> Bound {
     out
 }
 
-/// Rounds of binding until the loaders of bound modules are stable.
 const MAX_ROUNDS: usize = 4;
 
-/// Runs `run` with a fresh binder, again with the loaders the last run found
-/// (files that load a module through a bound site: the graph has no edge for
-/// them), until a run finds no loader that could change what it computed.
-/// `false`: it did not settle.
 fn settle<T>(
     world: &dyn World,
     steps: u32,
@@ -629,8 +573,6 @@ fn settle<T>(
                 continue;
             }
             loaders.entry(module).or_default().push(loader);
-            // Only a module whose users or other holders were asked for can change the
-            // result.
             let matters = b.asked_users.contains(&module)
                 || b.asked_exports
                     .get(&module)
@@ -656,65 +598,39 @@ fn settle<T>(
 struct Binder<'w> {
     w: &'w dyn World,
     facts: HashMap<u32, Option<Arc<FileFacts>>>,
-    /// Bound holes: `(file, function, parameter, reads)`.
     holes: HashMap<(u32, u32, u32, Vec<Step>), Rc<Vals>>,
     busy: Vec<(u32, u32, u32)>,
-    /// Calls being evaluated through their return summary (innermost last).
     frames: Vec<Frame>,
-    /// What `require` of a file returns to a loader: `(module, loader)`.
     modules: HashMap<(u32, u32), Rc<Vals>>,
     module_busy: Vec<u32>,
-    /// Users of an export: `(file, name)`.
     users: HashMap<(u32, String), Rc<Vec<Use>>>,
-    /// Exports whose users are being collected (outermost first).
     users_busy: Vec<(u32, String)>,
-    /// The outermost position in `users_busy` that a lookup ran into again (a
-    /// cycle of re-exports) since the current collection started.
     users_hit: usize,
-    /// Files that load a module through a bound site, by module (from earlier
-    /// rounds).
     loaders: HashMap<u32, Vec<u32>>,
-    /// `(loader, module)`: modules bound sites load, found in this round.
     loads: HashSet<(u32, u32)>,
-    /// Modules whose users were asked for.
     asked_users: HashSet<u32>,
-    /// Modules whose exports were followed, with the loaders they were followed
-    /// for.
     asked_exports: HashMap<u32, Vec<u32>>,
-    /// Whether a function can change the object it is handed: `(file, function,
-    /// position, property)`.
     changes: HashMap<(u32, u32, u32, Option<Prop>), bool>,
     changes_busy: Vec<(u32, u32, u32, Option<Prop>)>,
-    /// [`Binder::cwd_modules`] by specifier.
     cwd_modules: HashMap<String, Rc<[u32]>>,
     steps: u32,
     out: Bound,
-    /// With `TURBO_TRACE_DEBUG_BIND_ROUNDS`: evaluations and alternatives
-    /// produced per kind of expression.
     prof: Option<HashMap<&'static str, (u64, u64)>>,
 }
 
-/// The arguments of a call whose callee's return summary is being evaluated.
 struct Frame {
     file: u32,
     func: u32,
-    /// The file of the call and where its values come from.
     caller: u32,
     here: Prov,
     args: Vec<Arg>,
     rest: Option<Arg>,
-    /// Arguments evaluated so far: `(position, reads)`.
     seen: HashMap<(u32, Vec<Step>), Rc<Vals>>,
 }
 
-/// An argument of a call being evaluated through the callee's return summary.
 #[derive(Clone)]
 enum Arg {
-    /// Not evaluated until the summary reads it, and then only as far as it is
-    /// read (a function handed a whole generated source text may only look
-    /// at an option next to it).
     Lazy(Rc<X>),
-    /// A value (the array a rest parameter stands for).
     Vals(Rc<Vals>),
 }
 
@@ -722,7 +638,6 @@ fn unknown(tag: Tag, text: &str) -> JsVal {
     JsVal::Unknown(origin::mark(tag, "", text))
 }
 
-/// A piece of a known string (a character, its length): unknown.
 fn fragment(p: Prov) -> Alt {
     Alt {
         v: Val::Js(JsVal::Unknown(origin::mark(
@@ -734,18 +649,13 @@ fn fragment(p: Prov) -> Alt {
     }
 }
 
-/// Module loads only.
 const LOADS: Select = Select {
     loads: true,
     reads: Reads::Off,
 };
 
-/// The payload of the unknown that stands for "a module relative to the working
-/// directory, evaluated for the tests' working directories".
 const PER_TEST_CWD: &str = "cwd-per-test";
 
-/// `rel` below the repository directory `dir`; `None` when it leaves the
-/// repository.
 fn join_repo(dir: &str, rel: &str) -> Option<String> {
     if rel.starts_with('/') {
         return None;
@@ -777,13 +687,8 @@ fn scope<'a>(consts: &'a HashMap<&'static str, (JsVal, bool)>) -> Scope<'a, 'sta
     }
 }
 
-/// The "file" of a value that stands for alternatives the evaluation had to
-/// give up on.
 const NOWHERE: u32 = u32::MAX;
 
-/// Alternatives were given up (too many values or combinations, the step
-/// budget): what was dropped is not known, and neither is who supplied it. Such
-/// a value keeps every site that depends on it open at the site itself.
 fn gave_up() -> Alt {
     Alt {
         v: Val::Js(unknown(Tag::Unknown, "too many alternatives")),
@@ -797,8 +702,6 @@ fn gave_up() -> Alt {
 }
 
 fn push(out: &mut Vals, a: Alt) {
-    // Duplicates come from the same supplier, next to each other: long lists are
-    // only checked near their end (a duplicate that stays is harmless).
     let near = out
         .len()
         .saturating_sub(if out.len() > 256 { 32 } else { 256 });
@@ -808,13 +711,10 @@ fn push(out: &mut Vals, a: Alt) {
     if out.len() < MAX_ALTS {
         out.push(a);
     } else if let Some(last) = out.last_mut() {
-        // Never drop an alternative silently.
         *last = gave_up();
     }
 }
 
-/// One read on the way from a hole to a value: `.name`, any property, any
-/// element.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Step {
     Field(Prop),
@@ -822,7 +722,6 @@ enum Step {
     Elem,
 }
 
-/// `x` as reads of a value: the value and the reads, outermost last.
 fn read_path(x: &X) -> (&X, Vec<Step>) {
     let mut steps = Vec::new();
     let mut x = x;
@@ -848,7 +747,6 @@ fn read_path(x: &X) -> (&X, Vec<Step>) {
     }
 }
 
-/// `x` as reads of a hole: the function, the parameter and the path.
 #[allow(dead_code)]
 fn hole_path(x: &X) -> Option<(u32, u32, Vec<Step>)> {
     let mut steps = Vec::new();
@@ -894,8 +792,6 @@ impl Binder<'_> {
         true
     }
 
-    // ---- sinks ----
-
     fn file(&mut self, file: u32, select: Select) {
         let Some(facts) = self.facts(file) else {
             return;
@@ -913,13 +809,10 @@ impl Binder<'_> {
         if closed_sinks.is_empty() {
             return;
         }
-        // Tables whose every key is bound: a value can only be selected by a supplier.
         for t in &facts.tables {
             if !t.keyed_only {
                 continue;
             }
-            // And whose values only reach sites that are closed (a site that does not
-            // depend on holes keeps its own references).
             let all_closed = t
                 .sinks
                 .iter()
@@ -950,11 +843,7 @@ impl Binder<'_> {
         }
     }
 
-    /// Binds one sink; `true` when it is closed.
     fn sink(&mut self, file: u32, s: &Sink, direct: bool) -> bool {
-        // An unknown of the file itself among the alternatives keeps the site's record
-        // whatever the callers pass: every entry that reaches the file is selected on
-        // every change, so what the callers pass adds nothing and is not evaluated.
         let own_unknown = |x: &X| matches!(x, X::Const(JsVal::Unknown(_)));
         let stays = match &s.value {
             X::Alts(xs) => xs.iter().any(own_unknown),
@@ -981,18 +870,12 @@ impl Binder<'_> {
             self.eval(file, &s.value, here, 0)
         };
         if !direct && self.only_strings(file, s, here) {
-            // A container or a function never reaches the site: the test around it
-            // lets strings through and nothing else. An unknown stays (it can be one).
             vals.retain(|a| matches!(a.v, Val::Js(_)));
         }
         let mut home = false;
         let mut deps = Vec::new();
         let mut seen: std::collections::HashSet<(u32, u32, DepValue)> =
             std::collections::HashSet::new();
-        // `TURBO_TRACE_DEBUG_BIND_TRACE=<part of a path>`: the unknown alternatives of
-        // every sink that a matching file supplies (or that stay at home in a
-        // matching site file), with the whole reason text: how the unknown came
-        // about.
         if let Some(part) = trace_part() {
             for a in &vals {
                 let at_home = a.p.home && (a.p.file == file || a.p.file == NOWHERE);
@@ -1006,8 +889,6 @@ impl Binder<'_> {
                 }
                 let what = match &a.v {
                     Val::Js(JsVal::Unknown(r)) => format!("unknown {r}"),
-                    // A constant that is no string (a number, a container of the
-                    // extractor's domain): its kind and the start of its text.
                     Val::Js(j)
                         if matches!(
                             lower(j, s.rule),
@@ -1036,10 +917,6 @@ impl Binder<'_> {
             }
         }
         for a in &vals {
-            // Callers that cannot be enumerated, or an unknown of the file itself (a call
-            // that is not followed, an operation that is not modelled): the site's own
-            // record stays. A piece of a known string (a character, its length) is an
-            // unknown like any other: `.` is a module specifier.
             let own =
                 a.p.file == file && a.p.depth == 0 && matches!(&a.v, Val::Js(JsVal::Unknown(_)));
             if (a.p.home && (a.p.file == file || a.p.file == NOWHERE)) || own {
@@ -1051,18 +928,13 @@ impl Binder<'_> {
                 origin: Origin::Unknown,
                 detail: "not a string".to_owned(),
             };
-            // The dependencies of this alternative, each with its supplier.
             let mut values: Vec<(DepValue, Prov)> = Vec::new();
             match &a.v {
                 Val::Js(j) => values.extend(lower(j, s.rule).map(|v| (v, a.p))),
-                // `require` of anything but a string throws. `import()`, a worker and a
-                // child process take the string form of their argument: `[object
-                // Object]` for a plain object, the source text for a function.
                 Val::Object(_) | Val::Func(..) | Val::Array(_)
                     if load && s.kind == RefKind::Require => {}
                 Val::Func(..) if load => {}
                 Val::Object(o) if load => {
-                    // An object that brings its own string form can name a module.
                     let own_form = o.open.is_some()
                         || o.props
                             .iter()
@@ -1072,9 +944,6 @@ impl Binder<'_> {
                     }
                 }
                 Val::Array(arr) if load => {
-                    // The string form of an array is its elements joined by commas: a
-                    // path only when there is one element. A worker or a child process
-                    // can take a list of arguments: any element.
                     let single = matches!(s.kind, RefKind::DynamicImport | RefKind::Import);
                     let cands: Vec<&Vals> = if !single {
                         arr.elems.iter().chain(arr.rest.iter()).collect()
@@ -1094,8 +963,6 @@ impl Binder<'_> {
                         match &e.v {
                             Val::Js(j) => values.extend(lower(j, s.rule).map(|v| (v, p))),
                             Val::Func(..) => {}
-                            // `[{…}]` is `[object Object]` unless the object brings its
-                            // own string form.
                             Val::Object(o)
                                 if o.open.is_none()
                                     && !o.props.iter().any(|(k, _)| {
@@ -1114,7 +981,6 @@ impl Binder<'_> {
                         && self.w.path(p.file).contains(part)
                 })
             {
-                // Which container stands for "not a string": its keys or lengths.
                 let what = match &a.v {
                     Val::Object(o) => format!(
                         "object, keys {:?}, open {}",
@@ -1150,8 +1016,6 @@ impl Binder<'_> {
             }
             for (value, p) in values {
                 if load {
-                    // The site's file holds the module it loads: it is a user of the
-                    // module's exports that the graph has no edge for.
                     for t in self.load_targets(file, &value) {
                         self.loads.insert((file, t));
                     }
@@ -1171,12 +1035,8 @@ impl Binder<'_> {
             }
         }
         if self.steps == 0 {
-            // Out of budget: the values are incomplete. Keep the callee's record.
             return false;
         }
-        // Keep the name-based fallback if any code caller has an unknown
-        // argument. Still retain known paths and environment reads on their
-        // suppliers: neither requires guessing from the text of the reader.
         if direct {
             let mut exact = false;
             let mut partial = home;
@@ -1219,12 +1079,6 @@ impl Binder<'_> {
         true
     }
 
-    /// Whether the site `s` of `file` only runs where its argument is a string:
-    /// a `typeof` test of the argument guards it ([`Sink::string_only`]),
-    /// or a call does whose every callee is a test for a string of the
-    /// argument's position ([`super::facts::FnFact::tests_string`]). A
-    /// callee that is not a function with facts, or one of several that is
-    /// no such test, decides nothing.
     fn only_strings(&mut self, file: u32, s: &Sink, here: Prov) -> bool {
         if s.string_only {
             return true;
@@ -1252,7 +1106,6 @@ impl Binder<'_> {
         false
     }
 
-    /// The modules a bound module load of `file` with value `v` can reach.
     fn load_targets(&mut self, file: u32, v: &DepValue) -> Vec<u32> {
         match v {
             DepValue::Path(p) => self.w.module_at(p),
@@ -1270,8 +1123,6 @@ impl Binder<'_> {
         }
     }
 
-    // ---- evaluation ----
-
     fn js_alts(&self, file: u32, j: &JsVal, p: Prov, out: &mut Vals) {
         for leaf in evaluator::split_alts(j.clone()) {
             push(
@@ -1284,8 +1135,6 @@ impl Binder<'_> {
         }
     }
 
-    /// `j` with paths anchored at the directory of `file` made absolute below
-    /// [`ROOT`].
     fn reanchor(&self, file: u32, j: JsVal) -> JsVal {
         match j {
             JsVal::Path(Anchor::FileDir, v) | JsVal::Url(Anchor::FileDir, v) => {
@@ -1316,7 +1165,6 @@ impl Binder<'_> {
             return out;
         }
         let d = depth + 1;
-        // Reads are pushed down to where the value is built ([`Binder::eval_read`]).
         if matches!(x, X::Field(..) | X::AnyField(_) | X::Elem(_)) {
             let (base, path) = read_path(x);
             let vals = self.eval_read(file, base, &path, here, d);
@@ -1353,9 +1201,6 @@ impl Binder<'_> {
                     out.push(gave_up());
                     return out;
                 }
-                // A text longer than any path (generated source that a function is handed
-                // next to the path it reads) is not built: an unknown where its parts come
-                // from, which costs nothing however many alternatives the parts have.
                 let longest = |vs: &Vals| vs.iter().map(|a| text_len(&a.v)).max().unwrap_or(0);
                 if longest(&l) + longest(&r) > MAX_TEXT {
                     let floor = [&l, &r]
@@ -1395,15 +1240,11 @@ impl Binder<'_> {
                 self.apply(*f, &args, here, &mut out);
             }
             X::Opaque(xs) => {
-                // Some function of the operands: unknown, with their origins.
                 let mut reasons: Vec<String> = Vec::new();
-                // The suppliers of each operand.
                 let mut ops: Vec<Vec<Prov>> = Vec::new();
                 let mut never = false;
                 for a in xs {
                     let vals = self.eval(file, a, here, d);
-                    // An operand without a value (a hole nobody fills): the operation
-                    // never runs.
                     never |= vals.is_empty();
                     let mut ps: Vec<Prov> = Vec::new();
                     for v in vals {
@@ -1439,10 +1280,6 @@ impl Binder<'_> {
                 } else {
                     JsVal::Unknown(origin::derive(&reasons.join(" "), "derived value"))
                 };
-                // The supplier of a combination of operands is its deepest one, so every
-                // supplier that is the deepest of some combination supplies the unknown:
-                // the ones at least as deep as the shallowest alternative of every
-                // operand. (One unknown for all of them would leave the others without.)
                 let floor = ops
                     .iter()
                     .map(|ps| ps.iter().map(|p| p.depth).min().unwrap_or(0))
@@ -1479,7 +1316,6 @@ impl Binder<'_> {
                     for t in &tables {
                         let mut sel = Vals::new();
                         self.member(t, name.as_ref(), &mut sel);
-                        // The key decides: its supplier owns the selection.
                         for mut a in sel {
                             if k.p.depth >= a.p.depth {
                                 a.p = k.p;
@@ -1488,9 +1324,6 @@ impl Binder<'_> {
                         }
                     }
                 }
-                // A key that is `undefined` or `null` reads the properties of those names
-                // (the engine's rule); such keys are not values here, so a table that has
-                // them always yields them.
                 for t in &tables {
                     if let Val::Object(o) = &t.v {
                         for (name, v) in &o.props {
@@ -1557,9 +1390,6 @@ impl Binder<'_> {
                 }
             }
             X::Reach { base, steps } => {
-                // Everything the reads reach, starting from each value of the base.
-                // Containers are visited once (by identity: a value is shared, not
-                // copied, on its way here).
                 let mut work = self.eval(file, base, here, d);
                 let mut seen: HashSet<usize> = HashSet::new();
                 while let Some(a) = work.pop() {
@@ -1570,7 +1400,6 @@ impl Binder<'_> {
                     let fresh = match &a.v {
                         Val::Object(o) => seen.insert(Rc::as_ptr(o) as usize),
                         Val::Array(r) => seen.insert(Rc::as_ptr(r) as usize),
-                        // An unknown stays one under any read.
                         Val::Js(JsVal::Unknown(_)) => {
                             push(&mut out, a);
                             continue;
@@ -1580,8 +1409,6 @@ impl Binder<'_> {
                     if !fresh {
                         continue;
                     }
-                    // What the reads make of a string (a piece of it) is unknown and
-                    // not read further.
                     if matches!(&a.v, Val::Js(_)) {
                         for s in steps {
                             match s {
@@ -1593,8 +1420,6 @@ impl Binder<'_> {
                         push(&mut out, a);
                         continue;
                     }
-                    // A function has the properties its file assigns to something by
-                    // name (`f.handler = …`), no elements, and is no array.
                     if let Val::Func(ff, _) = &a.v {
                         let writes = self.facts(*ff).map(|f| f.writes.clone());
                         let assigned = steps.iter().any(|s| match s {
@@ -1623,7 +1448,6 @@ impl Binder<'_> {
                             Read::Elem => self.elem(&a, &mut next),
                         }
                     }
-                    // Visited once (by identity): no need to look for a duplicate.
                     if out.len() < MAX_ALTS {
                         out.push(a);
                     } else {
@@ -1633,9 +1457,6 @@ impl Binder<'_> {
                 }
             }
             X::Changed { by, prop } => {
-                // The object is changed where a callee that changes it is the one that
-                // is called: the unknown belongs to whoever supplies that callee (the
-                // reading file itself for a function it imports).
                 for (callee, pos) in by {
                     for p in self.changers(file, callee, *pos, prop.as_ref(), here, d) {
                         push(
@@ -1649,7 +1470,6 @@ impl Binder<'_> {
                 }
             }
         }
-        // The budget also covers what was produced (alternatives are copied around).
         self.steps = self.steps.saturating_sub(out.len() as u32);
         if let Some(prof) = &mut self.prof {
             let name = match x {
@@ -1677,17 +1497,6 @@ impl Binder<'_> {
         out
     }
 
-    /// The value of `x` after the reads `path`, without building what the reads
-    /// do not look at:
-    ///
-    /// - reads of a hole are applied to each caller's argument before the
-    ///   callers are joined (a helper with thousands of callers whose option
-    ///   objects all differ still has few distinct values of one option);
-    /// - a property of an object literal is that property (the others are not
-    ///   evaluated), an element of an array literal its elements;
-    /// - a read of a call result is that read of the callee's return summary (a
-    ///   function that returns `{ file, source }` is not asked for the source
-    ///   when the file is read).
     fn eval_read(&mut self, file: u32, x: &X, path: &[Step], here: Prov, depth: u32) -> Vals {
         let Some((step, rest)) = path.split_first() else {
             return self.eval(file, x, here, depth);
@@ -1712,7 +1521,6 @@ impl Binder<'_> {
                 if !matches!(step, Step::Field(Prop::AsArray | Prop::ArrayElem)) =>
             {
                 let picked: Vec<&X> = match step {
-                    // The last definition of a name is the one that counts.
                     Step::Field(Prop::Name(n)) => props
                         .iter()
                         .rev()
@@ -1762,9 +1570,6 @@ impl Binder<'_> {
         out
     }
 
-    /// The result of calling `callee` with `args` (and the spread `rest`) in
-    /// `file`, after the reads `path`: the callee's return summary with the
-    /// arguments in place of its holes.
     #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
@@ -1782,8 +1587,6 @@ impl Binder<'_> {
         }
     }
 
-    /// The result of calling the value `c` (one alternative of a callee) with
-    /// `args` in `file` ([`Binder::call`]).
     #[allow(clippy::too_many_arguments)]
     fn call_value(
         &mut self,
@@ -1796,7 +1599,6 @@ impl Binder<'_> {
         d: u32,
         out: &mut Vals,
     ) {
-        // An unknown stays one under any read.
         let opaque = |out: &mut Vals| {
             push(
                 out,
@@ -1821,14 +1623,12 @@ impl Binder<'_> {
             if self.frames.len() >= MAX_FRAMES
                 || self.frames.iter().any(|f| f.file == tf && f.func == id)
             {
-                // Recursion, or too deep.
                 opaque(out);
                 return;
             }
             let mut argv: Vec<Arg> = args.iter().map(|a| Arg::Lazy(Rc::new(a.clone()))).collect();
             let mut restv = rest.map(|r| Arg::Lazy(Rc::new(r.clone())));
             if let Some(i) = rest_param {
-                // `...args`: the array of the remaining arguments.
                 let i = (i as usize).min(args.len());
                 let elems: Vec<Vals> = args[i..]
                     .iter()
@@ -1852,14 +1652,12 @@ impl Binder<'_> {
                 rest: restv,
                 seen: HashMap::new(),
             });
-            // What the callee computes belongs to the file that calls it.
             let vals = self.eval_read(tf, &returns, path, here, d);
             self.frames.pop();
             vals.into_iter().for_each(|a| push(out, a));
         }
     }
 
-    /// Any element of `a`.
     fn elem(&self, a: &Alt, out: &mut Vals) {
         match &a.v {
             Val::Array(arr) => {
@@ -1867,12 +1665,8 @@ impl Binder<'_> {
                     e.iter().for_each(|x| push(out, x.clone()));
                 }
             }
-            // A character of a known string.
             Val::Js(JsVal::Str(Value::Str(_))) => push(out, fragment(a.p)),
             Val::Js(j) => push(out, derived(j, "element", a.p)),
-            // A plain object or a function is not iterable (iterating it throws); an
-            // object with properties the facts do not list (a `Map`, a spread of
-            // something unknown) can hold anything.
             Val::Object(o) if o.open.is_none() => {}
             Val::Func(..) => {}
             Val::Object(_) => push(
@@ -1885,7 +1679,6 @@ impl Binder<'_> {
         }
     }
 
-    /// `vals` after the reads `path`.
     fn project(&self, mut vals: Vals, path: &[Step]) -> Vals {
         for step in path {
             let mut next = Vals::new();
@@ -1901,8 +1694,6 @@ impl Binder<'_> {
         vals
     }
 
-    /// The modules `require(arg)` / `import(arg)` in `file` loads, as values:
-    /// for each specifier the argument can be, what that module exports.
     fn required(&mut self, file: u32, arg: &X, here: Prov, depth: u32, out: &mut Vals) {
         for a in self.eval(file, arg, here, depth) {
             let derived_unknown = |what: &str| Alt {
@@ -1917,8 +1708,6 @@ impl Binder<'_> {
                 continue;
             };
             let targets: Vec<u32> = match lower(j, BaseRule::Module) {
-                // Outside the repository, below the temporary directory, the empty
-                // string: what such a module exports is not known.
                 None => {
                     push(out, derived_unknown("module outside the repository"));
                     continue;
@@ -1935,8 +1724,6 @@ impl Binder<'_> {
                 }
                 Some(DepValue::Path(p)) => self.w.module_at(&p),
                 Some(DepValue::Cwd(s)) => {
-                    // Every working directory a test runs in. Entries without a known
-                    // working directory keep a record (it does not count for tests).
                     push(
                         out,
                         Alt {
@@ -1971,10 +1758,6 @@ impl Binder<'_> {
         }
     }
 
-    /// The modules that a load of `spec` relative to the working directory
-    /// reaches in the working directories tests run in. The same for every
-    /// site and caller, and a lookup per working directory: computed once
-    /// per specifier.
     fn cwd_modules(&mut self, spec: &str) -> Rc<[u32]> {
         if let Some(ts) = self.cwd_modules.get(spec) {
             return ts.clone();
@@ -1994,14 +1777,7 @@ impl Binder<'_> {
         ts
     }
 
-    /// What `require` of the file `t` returns to the file `loader`: the value
-    /// of `module.exports`, or an object of the module's exports. Its
-    /// constants are the module's own: the file that holds a literal
-    /// supplies it. Every other file that holds the module's exports and
-    /// does more than read them supplies an unknown: it can have changed
-    /// them before `loader` looks.
     fn module(&mut self, t: u32, loader: u32, depth: u32) -> Rc<Vals> {
-        // The loader holds the module object: a user of its exports without an edge.
         self.loads.insert((loader, t));
         let asked = self.asked_exports.entry(t).or_default();
         if !asked.contains(&loader) {
@@ -2043,8 +1819,6 @@ impl Binder<'_> {
         }
         self.module_busy.pop();
         let whole = !out.is_empty();
-        // Exports the facts do not list: re-exports, and exports written in a way that
-        // is not followed.
         let open = (!facts.reexports.is_empty() || facts.exports_open).then(|| {
             vec![Alt {
                 v: Val::Js(unknown(Tag::Import, "an export that is not followed")),
@@ -2085,10 +1859,6 @@ impl Binder<'_> {
         out
     }
 
-    /// The files other than `loader` that hold the exports of the module `t`
-    /// and can change them: an importer that does more than read and call
-    /// them, re-exports them, has no facts, or loads the module in a way
-    /// the facts do not describe.
     fn holders(&mut self, t: u32, loader: u32) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         let mut imps = self.w.importers(t);
@@ -2110,7 +1880,6 @@ impl Binder<'_> {
                         described = true;
                         writes |= i.writes;
                     }
-                    // A re-export hands the exports to files this check does not see.
                     writes |= gf.reexports.iter().any(|r| r.at == at);
                     described && !writes
                 }
@@ -2123,9 +1892,6 @@ impl Binder<'_> {
         out
     }
 
-    /// Whether one of the values of `callee` (an expression of `file`) can
-    /// change the object it is handed at `pos`, as far as a read of `prop`
-    /// is concerned. A callee that is not a function with facts can.
     fn callee_changes(
         &mut self,
         file: u32,
@@ -2140,14 +1906,6 @@ impl Binder<'_> {
             .is_empty()
     }
 
-    /// The values of the callee `callee` of `file`, each with whoever supplies
-    /// it.
-    ///
-    /// The result of a call as the callee (`xs.map(merge(spec))`): the function
-    /// that is called decides what the callee is, so what cannot be said
-    /// about the result (a function without a return summary, a result that
-    /// is not a function) belongs to whoever supplied that function, like
-    /// the function itself.
     fn callee_values(&mut self, file: u32, callee: &X, here: Prov, depth: u32) -> Vals {
         match callee {
             X::Alts(xs) => {
@@ -2195,8 +1953,6 @@ impl Binder<'_> {
         }
     }
 
-    /// The suppliers of the values of `callee` that can change the object they
-    /// are handed at `pos` (see [`Binder::callee_changes`]).
     fn changers(
         &mut self,
         file: u32,
@@ -2227,8 +1983,6 @@ impl Binder<'_> {
                     true
                 }
             };
-            // A callee the reading file knows by itself (an import) changes the object
-            // wherever the read happens; one a caller supplies only where that caller is.
             let p = if c.p.depth > here.depth || c.p.file == NOWHERE {
                 c.p
             } else {
@@ -2241,16 +1995,11 @@ impl Binder<'_> {
         out
     }
 
-    /// Whether the function `id` of `file` can change the object it gets as
-    /// parameter `pos` ([`RECEIVER`]: as `this`), as far as a read of
-    /// `prop` is concerned: its file assigns such a property somewhere, or
-    /// it hands the object to a callee that can.
     fn changes(&mut self, file: u32, id: u32, pos: u32, prop: Option<&Prop>) -> bool {
         let key = (file, id, pos, prop.cloned());
         if let Some(b) = self.changes.get(&key) {
             return *b;
         }
-        // A cycle of calls: it changes the object only if one of its members does.
         if self.changes_busy.contains(&key) {
             return false;
         }
@@ -2273,10 +2022,7 @@ impl Binder<'_> {
             }
             return true;
         };
-        let mut r = f.uses_arguments
-            || facts.writes.hits(prop)
-            // Writes through `this` are not among the file's named writes.
-            || (pos == RECEIVER && f.uses_this);
+        let mut r = f.uses_arguments || facts.writes.hits(prop) || (pos == RECEIVER && f.uses_this);
         if r && debug {
             turborepo_stdio::stderrln!(
                 "bind changes: {} {} #{pos} read {:?}: arguments {} file writes {} this {}",
@@ -2320,13 +2066,10 @@ impl Binder<'_> {
         r
     }
 
-    /// `a.name` (`None`: any property).
     fn member(&self, a: &Alt, name: Option<&Prop>, out: &mut Vals) {
         if let Some(Prop::Elem) = name {
             return self.elem(a, out);
         }
-        // As the receiver of an array method: an array is itself; a string, a function
-        // and an object without such a method have none (the call throws).
         if let Some(prop @ (Prop::AsArray | Prop::ArrayElem)) = name {
             match &a.v {
                 Val::Array(_) if *prop == Prop::ArrayElem => self.elem(a, out),
@@ -2402,8 +2145,6 @@ impl Binder<'_> {
                 }
             },
             Val::Js(j @ JsVal::Unknown(_)) => push(out, derived(j, "property", a.p)),
-            // A property of a known string: its length or a character (a piece of it);
-            // any other name is a method or nothing.
             Val::Js(JsVal::Str(Value::Str(_))) => {
                 if name.is_none_or(|p| match p {
                     Prop::Name(n) => n == "length" || n.parse::<usize>().is_ok(),
@@ -2412,8 +2153,6 @@ impl Binder<'_> {
                     push(out, fragment(a.p));
                 }
             }
-            // A property of another string-like value or of a function: unknown at the
-            // supplier.
             Val::Js(_) | Val::Func(..) => push(
                 out,
                 Alt {
@@ -2430,7 +2169,6 @@ impl Binder<'_> {
             return;
         }
         if args.iter().any(Vec::is_empty) {
-            // An argument that is never a string: the call throws.
             return;
         }
         let consts = HashMap::new();
@@ -2478,10 +2216,6 @@ impl Binder<'_> {
         }
     }
 
-    // ---- exports ----
-
-    /// The value of the export path `name` of the module `spec` as imported by
-    /// `file`.
     fn imported(&mut self, file: u32, spec: &str, name: &str, here: Prov, depth: u32) -> Vals {
         let mut out = Vals::new();
         let unresolved = |out: &mut Vals| {
@@ -2526,7 +2260,6 @@ impl Binder<'_> {
                     home: false,
                 };
                 for a in self.eval(f, &x, p, depth + 1) {
-                    // A constant of another module: the importer supplies it.
                     let a = match a.v {
                         Val::Js(_) if a.p.depth <= here.depth => Alt { v: a.v, p: here },
                         _ => a,
@@ -2538,11 +2271,6 @@ impl Binder<'_> {
         out
     }
 
-    /// The files and expressions that define the export `name` of `file`,
-    /// through re-exports: every assignment of a CommonJS export, the
-    /// explicit re-export if there is one (it wins over `export *`), else
-    /// every `export *` that has the name. `None`: not found, or not
-    /// followed to the end.
     fn export_values(&mut self, file: u32, name: &str, hops: u32) -> Option<Vec<(u32, X)>> {
         if hops > MAX_HOPS || !self.tick() {
             return None;
@@ -2562,7 +2290,6 @@ impl Binder<'_> {
             for r in &facts.reexports {
                 let inner = match r.names.iter().find(|(_, e)| e == name) {
                     Some((i, _)) if i != "*" => explicit.then_some(i.as_str()),
-                    // The namespace of the module under this name: not a value here.
                     Some(_) if explicit => return None,
                     Some(_) => None,
                     None if r.star && name != "default" && !explicit => Some(name),
@@ -2572,7 +2299,6 @@ impl Binder<'_> {
                 for t in self.w.targets(file, r.at) {
                     match self.export_values(t, inner, hops + 1) {
                         Some(v) => out.extend(v),
-                        // A named re-export of something that is not found there.
                         None if explicit => return None,
                         None => {}
                     }
@@ -2585,7 +2311,6 @@ impl Binder<'_> {
         None
     }
 
-    /// The names `file` exports the function `func` under.
     fn export_names(facts: &FileFacts, func: u32) -> Vec<String> {
         fn has(x: &X, func: u32) -> bool {
             match x {
@@ -2602,15 +2327,12 @@ impl Binder<'_> {
             .collect()
     }
 
-    /// How the files of the graph use the export `name` of `file`.
     fn users(&mut self, file: u32, name: &str, hops: u32) -> Rc<Vec<Use>> {
         let key = (file, name.to_owned());
         self.asked_users.insert(file);
         if let Some(u) = self.users.get(&key) {
             return u.clone();
         }
-        // A cycle of re-exports ends here: what is collected between the first visit of
-        // this export and now lacks its users (and is not kept, see below).
         if let Some(i) = self.users_busy.iter().position(|k| *k == key) {
             self.users_hit = self.users_hit.min(i);
             return Rc::new(Vec::new());
@@ -2618,8 +2340,6 @@ impl Binder<'_> {
         let my = self.users_busy.len();
         self.users_busy.push(key.clone());
         let hit_before = std::mem::replace(&mut self.users_hit, usize::MAX);
-        // A set: barrels that re-export each other reach the same user along many
-        // paths.
         let mut out: Vec<Use> = Vec::new();
         let mut seen: std::collections::HashSet<Use> = std::collections::HashSet::new();
         let mut add = |out: &mut Vec<Use>, u: Use| {
@@ -2628,21 +2348,11 @@ impl Binder<'_> {
             }
         };
         let mut importers = self.w.importers(file);
-        // Files that load the module through a bound site hold all of its exports.
         if let Some(ls) = self.loaders.get(&file) {
             importers.extend(ls.iter().map(|l| Importer { file: *l, at: None }));
         }
         let files: Vec<u32> = importers.iter().map(|i| i.file).collect();
         self.w.prefetch(&files);
-        // The importers of one file are next to each other: a run of them is the
-        // declarations of one file. Following one declaration costs a pass over
-        // the file's import and re-export facts (it looks for the ones at its own
-        // offset) and a pass over its calls (any of them may be the one that uses
-        // the export through it), so a file that declares the same module many
-        // times over repeats both once per declaration. Past `MAX_IMPORT_USES`
-        // facts read the declarations are not followed one by one and the file is
-        // taken to do anything with the export (`Use::Opaque`): it stays a user of
-        // it, with no site named for it.
         let mut run = 0;
         while run < importers.len() {
             let g = importers[run].file;
@@ -2682,8 +2392,6 @@ impl Binder<'_> {
                         add(&mut out, Use::Opaque(g));
                     }
                     for (ci, c) in gf.calls.iter().enumerate() {
-                        // `ns[key](arg)` can call any export. Keep the opaque
-                        // user as well: a possible call is not an exhaustive one.
                         if matches!(&c.callee, X::Import {module,name} if module == &i.spec && name == "*.*")
                         {
                             add(&mut out, Use::Opaque(g));
@@ -2691,7 +2399,6 @@ impl Binder<'_> {
                         }
                         match calls_import(&c.callee, &i.spec, name) {
                             Some(true) => add(&mut out, Use::Call(g, ci)),
-                            // `f.call(...)`, `f.bind(...)`, a method of the export.
                             Some(false) => add(&mut out, Use::Opaque(g)),
                             None => {}
                         }
@@ -2709,7 +2416,6 @@ impl Binder<'_> {
                         outer.push(name);
                     }
                     if r.names.iter().any(|(i, _)| i == "*") || hops >= MAX_HOPS {
-                        // The namespace as an export, or a chain too long to follow.
                         add(&mut out, Use::Opaque(g));
                         continue;
                     }
@@ -2728,8 +2434,6 @@ impl Binder<'_> {
         }
         let out = Rc::new(out);
         self.users_busy.pop();
-        // Complete unless a lookup inside ran into an export further out that is still
-        // being collected.
         let hit = self.users_hit;
         self.users_hit = hit_before.min(hit);
         if hit >= my {
@@ -2738,10 +2442,6 @@ impl Binder<'_> {
         out
     }
 
-    // ---- holes ----
-
-    /// What the callers pass as parameter `index` of the function `func` of
-    /// `file`.
     fn hole(
         &mut self,
         file: u32,
@@ -2752,7 +2452,6 @@ impl Binder<'_> {
         direct: bool,
     ) -> Rc<Vals> {
         let key = (file, func, index);
-        // A call being evaluated through its return summary: its own arguments.
         if let Some(pos) = self
             .frames
             .iter()
@@ -2766,12 +2465,10 @@ impl Binder<'_> {
             let arg = match (fr.args.get(index as usize), &fr.rest) {
                 (Some(a), _) => Some(a.clone()),
                 (None, Some(r)) => Some(r.clone()),
-                // A missing argument is `undefined`: no value.
                 (None, None) => None,
             };
             let (caller, at) = (fr.caller, fr.here);
             let vals = match arg {
-                // In the caller, where the caller's own holes are the frames below.
                 Some(Arg::Lazy(x)) => self.eval_read(caller, &x, path, at, 0),
                 Some(Arg::Vals(v)) => self.project((*v).clone(), path),
                 None => Vals::new(),
@@ -2804,7 +2501,6 @@ impl Binder<'_> {
             },
         };
         if self.busy.contains(&key) || self.busy.len() as u32 >= MAX_DEPTH || !self.tick() {
-            // Recursion through holes, or too deep: unknown at the callee.
             return Rc::new(vec![home(0)]);
         }
         let Some(facts) = self.facts(file) else {
@@ -2817,8 +2513,6 @@ impl Binder<'_> {
             return Rc::new(vec![home(f.line)]);
         }
         self.busy.push(key);
-        // The callers are other activations: the frames of calls being evaluated
-        // through their return summary do not apply to them.
         let frames = std::mem::take(&mut self.frames);
         let mut out = Vals::new();
         let depth = here.depth + 1;
@@ -2827,7 +2521,6 @@ impl Binder<'_> {
                 if *escapes {
                     push(&mut out, home(f.line));
                 }
-                // Calls in the file that the engine does not join: `new C(...)`.
                 for c in &facts.calls {
                     if matches!(&c.callee, X::Func(id) if *id == func) {
                         let p = Prov {
@@ -2850,8 +2543,6 @@ impl Binder<'_> {
                             Use::Call(g, ci) => {
                                 let Some(gf) = self.facts(*g) else { continue };
                                 let Some(c) = gf.calls.get(*ci) else { continue };
-                                // A complex caller keeps the original site, but must not
-                                // hide a known argument supplied by a different caller.
                                 if direct
                                     && (c.rest.is_some()
                                         || !matches!(
@@ -2902,21 +2593,17 @@ impl Binder<'_> {
                     }
                 }
             }
-            // A callback's parameters are bound by the callee of the call it is passed
-            // to, a method's by whoever holds the object: not followed.
             Source::Callback { .. } | Source::Unseen => push(&mut out, home(f.line)),
         }
         self.busy.pop();
         self.frames = frames;
         let out = Rc::new(out);
-        // A value computed while a caller's hole was still open may be incomplete.
         if !direct && self.steps > 0 && (self.busy.is_empty() || !out.iter().any(|a| a.p.home)) {
             self.holes.insert(memo, out.clone());
         }
         out
     }
 
-    /// The value of parameter `index` at a call with `args` in `file`.
     #[allow(clippy::too_many_arguments)]
     fn argument(
         &mut self,
@@ -2930,7 +2617,6 @@ impl Binder<'_> {
     ) {
         let i = index as usize;
         if rest_param == Some(index) {
-            // `...args`: the array of the remaining arguments.
             let elems = args
                 .iter()
                 .skip(i)
@@ -2955,12 +2641,9 @@ impl Binder<'_> {
                 push(out, v);
             }
         }
-        // A missing argument is `undefined`: no value.
     }
 }
 
-/// Whether the callee `x` is the export path `name` of the module imported as
-/// `spec` (`Some(true)`), or a member of it (`Some(false)`).
 fn calls_import(x: &X, spec: &str, name: &str) -> Option<bool> {
     match x {
         X::Import { module, name: n } if module == spec => {
@@ -2980,7 +2663,6 @@ fn calls_import(x: &X, spec: &str, name: &str) -> Option<bool> {
     }
 }
 
-/// The deepest provenance: the supplier of a combined value.
 fn deepest(ps: impl IntoIterator<Item = Prov>, here: Prov) -> Prov {
     let mut best = here;
     for p in ps {
@@ -2991,7 +2673,6 @@ fn deepest(ps: impl IntoIterator<Item = Prov>, here: Prov) -> Prov {
     best
 }
 
-/// An unknown derived from the unknown `j`.
 fn derived(j: &JsVal, what: &str, p: Prov) -> Alt {
     let v = match j {
         JsVal::Unknown(r) => JsVal::Unknown(origin::derive(r, what)),
@@ -3000,7 +2681,6 @@ fn derived(j: &JsVal, what: &str, p: Prov) -> Alt {
     Alt { v: Val::Js(v), p }
 }
 
-/// A value as an operand of `+` or a path function.
 fn operand(v: &Val, left: bool) -> JsVal {
     let reason = || origin::mark(Tag::Unknown, "", "not a string");
     match v {
@@ -3010,7 +2690,6 @@ fn operand(v: &Val, left: bool) -> JsVal {
     }
 }
 
-/// The string values of the tables `x` reads by key.
 fn table_values(x: &X, out: &mut Vec<String>) {
     match x {
         X::Index { table, .. } => strings(table, out),
@@ -3044,8 +2723,6 @@ fn strings(x: &X, out: &mut Vec<String>) {
     }
 }
 
-/// A bound value as a dependency of a site with base rule `rule`. `None`: never
-/// a file (the empty string) or outside the repository.
 fn lower(j: &JsVal, rule: BaseRule) -> Option<DepValue> {
     let open = |r: &str| {
         let (origin, payload) = origin::combine([r]);
@@ -3090,13 +2767,11 @@ fn lower(j: &JsVal, rule: BaseRule) -> Option<DepValue> {
                         Some(rest) if rest.starts_with('/') => {
                             Some(DepValue::Path(rest[1..].to_owned()))
                         }
-                        // Another absolute path: outside the repository.
                         _ => None,
                     },
                     Value::Pattern(parts) => match parts.first() {
                         Some(PatPart::Lit(head)) => match head.strip_prefix(ROOT) {
                             Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                                // The known directory before the first unknown part.
                                 let rest = rest.trim_start_matches('/');
                                 let dir = match rest.rfind('/') {
                                     Some(i) => &rest[..i],

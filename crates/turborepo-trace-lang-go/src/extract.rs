@@ -78,7 +78,6 @@ pub const APIS: &[ApiEntry] = &[
     ),
     ApiEntry::new(&["net/http"], "Dir", RefKind::FsReadDir),
     ApiEntry::new(&["net/http"], "ServeFile", RefKind::FsRead).arg(2),
-    // `plugin.Open(path)` loads a Go plugin (`-buildmode=plugin` shared object).
     ApiEntry::new(&["plugin"], "Open", RefKind::SharedLib).role(ArgRole::LoaderWrapper),
 ];
 
@@ -90,35 +89,23 @@ pub enum GoAnchor {
     SrcDir,
 }
 
-/// A partially evaluated Go path value (shared [`Anchored`] model).
 type GoVal = Anchored<GoAnchor>;
 
-/// Maximum local bindings tracked per file.
 const MAX_LOCALS: usize = 256;
 
-/// The record of a path built from `runtime.Caller`.
 const CALLER_DETAIL: &str = "path built from runtime.Caller: the source directory at build time, \
                              which exists at run time only next to the source tree";
 
-/// Entries whose argument list is variadic from [`ApiEntry::arg`] on.
 const VARIADIC: &[&str] = &["ParseFiles"];
 
-/// Entries whose argument is a glob pattern (`path.Match` syntax).
 const GLOBS: &[&str] = &["ParseGlob", "Glob"];
 
-/// Template methods matched on any receiver (`t.ParseFiles`,
-/// `template.New(n).ParseGlob`) when a template package is imported.
 const TEMPLATE_METHODS: &[&str] = &["ParseFiles", "ParseGlob"];
 
-/// Maximum number of tokens scanned for one call's argument list.
 const MAX_ARG_TOKENS: usize = 4096;
 
-/// Cumulative bytes of local values cloned or stored in one file. Past this,
-/// further clones collapse to an unknown value instead of copying the binding.
 const MAX_FILE_EVAL_BYTES: usize = 1 << 20;
 
-/// A Go string whose bytes are not valid UTF-8. The runtime path is not
-/// rewritten into a different Unicode path.
 const UNREPRESENTABLE: &str = "Go string is not valid UTF-8; path not represented";
 
 /// Whether a file name carries a `_GOOS`/`_GOARCH` constraint (for any target).
@@ -159,31 +146,16 @@ struct Recognizer<'s, 'o> {
     /// A `_test.go` file: `go test` runs in the package directory, so relative
     /// paths are anchored there.
     is_test: bool,
-    /// Import bindings: package name → import path (the last import wins).
     bindings: HashMap<&'s str, Cow<'s, str>>,
-    /// Dot-imported paths, deduplicated.
     dot: Vec<Cow<'s, str>>,
-    /// Whether a template package is imported.
     template_import: bool,
-    /// Package-level string constants assigned once, collected on first use
-    /// (only files with a tracked API call need them).
     consts: Option<HashMap<&'s [u8], Option<String>>>,
-    /// Local and package-level bindings `name := expr` / `name = expr` in
-    /// source order (name, value, span of the value), collected with
-    /// `consts`.
     locals: Option<Vec<(&'s [u8], GoVal, Span)>>,
-    /// The file's base name (`runtime.Caller(0)`'s file).
     file_name: Option<String>,
-    /// `time/tzdata` is imported (the zoneinfo database is embedded).
     tzdata_import: bool,
-    /// The first `time.LoadLocation` call.
     load_location: Option<Span>,
-    /// Arguments of tracked APIs whose value is anchored at the source
-    /// directory.
     anchored_args: Vec<Span>,
-    /// Bytes charged for cloned or stored local values.
     eval_bytes: Cell<usize>,
-    /// Oversized evaluations, flushed when the sink is writable.
     eval_notes: RefCell<Vec<(Span, &'static str)>>,
 }
 
@@ -234,12 +206,6 @@ pub fn extract<'s>(src: &'s [u8], path: Option<&Path>, out: &mut RefSink<'s>) {
     r.run();
     r.finish();
     r.flush_eval_notes();
-    // A call that changes the working directory: every relative path of the files
-    // of the directory can be taken from elsewhere after it, a literal one in a
-    // test file too (which is otherwise taken from the package directory). The
-    // record is reached from every test of the directory (a test file depends
-    // on its package mates), so a change query bounds those paths by names or
-    // opens them.
     for span in crate::names::chdir_calls(src) {
         out.push(
             RawRef::new(RefKind::FsRead, Specifier::Unknown, span)
@@ -273,7 +239,6 @@ impl<'s> Recognizer<'s, '_> {
         memchr::memchr_iter(b'\n', &self.src[s..e]).count()
     }
 
-    /// Index of the next non-comment token at or after `i`.
     fn next_sig(&self, mut i: usize) -> Option<usize> {
         while i < self.toks.len() {
             if !self.toks[i].is_comment() {
@@ -284,8 +249,6 @@ impl<'s> Recognizer<'s, '_> {
         None
     }
 
-    /// Records `Name [Type] = "lit"` at brace depth 0 where `Name` starts its
-    /// line.
     fn collect_consts(&mut self) {
         let mut consts = HashMap::new();
         let sig: Vec<usize> = (0..self.toks.len())
@@ -302,7 +265,6 @@ impl<'s> Recognizer<'s, '_> {
             if depth != 0 || !t.is_punct(self.src, b'=') || k == 0 {
                 continue;
             }
-            // `=` must not be part of `==`, `!=`, `:=`, `<=`, ...
             let prev = self.toks[sig[k - 1]];
             if prev.kind == Kind::Punct {
                 continue;
@@ -321,7 +283,6 @@ impl<'s> Recognizer<'s, '_> {
                     continue;
                 }
             }
-            // The name: the first token on the `=` line, after `const`/`var`.
             let mut start = k - 1;
             while start > 0 && self.newline_between(&self.toks[sig[start - 1]], &prev) == 0 {
                 let p = self.toks[sig[start - 1]];
@@ -336,7 +297,6 @@ impl<'s> Recognizer<'s, '_> {
             {
                 first = self.toks[sig[start + 1]];
             }
-            // Only `Name =` or `Name Type =`.
             let between = k - start;
             if first.kind != Kind::Ident || between > 3 {
                 continue;
@@ -352,9 +312,7 @@ impl<'s> Recognizer<'s, '_> {
     }
 
     fn run(&mut self) {
-        // Comment group tracking for the cgo preamble: (first, last) token index.
         let mut group: Option<(usize, usize)> = None;
-        // The last four significant token indices, most recent first.
         let mut sig: [Option<usize>; 4] = [None; 4];
         let mut i = 0;
         while i < self.toks.len() {
@@ -390,8 +348,6 @@ impl<'s> Recognizer<'s, '_> {
         self.toks[i].is_punct(self.src, b'.')
     }
 
-    /// Parses an import declaration starting at the `import` keyword. Returns
-    /// the index after it.
     fn import_decl(&mut self, kw: usize, preamble: Option<(usize, usize)>) -> usize {
         let Some(j) = self.next_sig(kw + 1) else {
             return self.toks.len();
@@ -399,8 +355,6 @@ impl<'s> Recognizer<'s, '_> {
         if !self.toks[j].is_punct(self.src, b'(') {
             return self.import_spec(j, preamble);
         }
-        // Block: specs until `)`. Comments directly before a spec are its doc (the cgo
-        // preamble for `"C"`), else the declaration's doc applies.
         let mut i = j + 1;
         let mut group: Option<(usize, usize)> = None;
         while i < self.toks.len() {
@@ -425,7 +379,6 @@ impl<'s> Recognizer<'s, '_> {
                 continue;
             }
             if !(t.is_string() || t.kind == Kind::Ident || t.is_punct(self.src, b'.')) {
-                // Malformed: resume normal scanning here.
                 return i;
             }
             i = self.import_spec(i, doc);
@@ -433,7 +386,6 @@ impl<'s> Recognizer<'s, '_> {
         i
     }
 
-    /// Parses `[name] "path"` at `i`. Returns the index after it.
     fn import_spec(&mut self, i: usize, preamble: Option<(usize, usize)>) -> usize {
         let t = self.toks[i];
         let (name, si) = if t.is_string() {
@@ -478,8 +430,6 @@ impl<'s> Recognizer<'s, '_> {
                     Cow::Borrowed(p) => default_binding(p),
                     Cow::Owned(_) => "",
                 };
-                // An import path written with escapes (legal, never seen in practice) binds
-                // no name for API matching.
                 if !b.is_empty() {
                     self.bindings.insert(b, path.clone());
                 }
@@ -498,7 +448,6 @@ impl<'s> Recognizer<'s, '_> {
         si + 1
     }
 
-    /// `#include` lines of the cgo preamble in comment tokens `first..=last`.
     fn cgo_preamble(&mut self, first: usize, last: usize) {
         for ti in first..=last {
             let t = self.toks[ti];
@@ -559,7 +508,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `//go:embed` patterns in a line comment.
     fn embed_directive(&mut self, t: &Tok) {
         let src: &'s [u8] = self.src;
         let text = &src[t.span.range()];
@@ -633,7 +581,6 @@ impl<'s> Recognizer<'s, '_> {
         self.bindings.get(name).map(|p| &**p)
     }
 
-    /// Checks whether the `(` at `k` opens a call of a tracked API.
     fn maybe_call(&mut self, k: usize, sig: &[Option<usize>; 4]) {
         let tok = |i: Option<usize>| i.map(|i| self.toks[i]);
         let Some(p1) = tok(sig[0]).filter(|t| t.kind == Kind::Ident) else {
@@ -705,8 +652,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Top-level argument token ranges `[a, b)` of the call whose `(` is at
-    /// `k`.
     fn call_args(&self, k: usize) -> Option<Vec<(usize, usize)>> {
         let mut depth = 0usize;
         let mut args = Vec::new();
@@ -766,7 +711,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `a + b + ...` over tokens `[a, b)`.
     fn eval_sum(&self, a: usize, b: usize) -> GoVal {
         let (a, b) = self.trim_comments(a, b);
         if a >= b {
@@ -801,9 +745,6 @@ impl<'s> Recognizer<'s, '_> {
             .unwrap_or_else(|| GoVal::unknown("empty expression"))
     }
 
-    /// The binding of local or package-level name `name` (the last one before
-    /// `before`). Cloning charges the per-file byte budget; an oversized clone
-    /// is an unknown value, not a copy of the binding.
     fn local(&self, name: &[u8], before: u32) -> Option<GoVal> {
         let (_, v, span) = self
             .locals
@@ -881,7 +822,6 @@ impl<'s> Recognizer<'s, '_> {
         if t.is_punct(self.src, b'(') && self.toks[b - 1].is_punct(self.src, b')') {
             return self.eval_sum(a + 1, b - 1);
         }
-        // pkg.Func(args)
         if b - a >= 4
             && t.kind == Kind::Ident
             && self.toks[a + 1].is_punct(self.src, b'.')
@@ -924,7 +864,6 @@ impl<'s> Recognizer<'s, '_> {
         GoVal::unknown(self.source(a, b))
     }
 
-    /// Collects `consts` and `locals` once.
     fn ensure_bindings(&mut self) {
         if self.consts.is_none() {
             self.collect_consts();
@@ -934,10 +873,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `a, b := x`, `var a = x`, `a = x` anywhere in the file, in source order.
-    /// A single target gets the value; `_, file, _, _ := runtime.Caller(0)`
-    /// binds `file` to the source file. Scopes are not tracked: later
-    /// bindings of a name shadow earlier ones for uses after them.
     fn collect_locals(&mut self) {
         self.locals = Some(Vec::new());
         let sig: Vec<usize> = (0..self.toks.len())
@@ -953,13 +888,11 @@ impl<'s> Recognizer<'s, '_> {
             if prev.kind == Kind::Punct && !short {
                 continue;
             }
-            // `=` must not start `==`.
             if sig.get(k + 1).is_some_and(|&n| {
                 self.toks[n].is_punct(self.src, b'=') && self.toks[n].span.start == t.span.end
             }) {
                 continue;
             }
-            // Targets: identifiers separated by commas, back to the start of the line.
             let mut j = if short { k - 1 } else { k };
             let mut targets: Vec<&'s [u8]> = Vec::new();
             let mut ok = true;
@@ -997,7 +930,6 @@ impl<'s> Recognizer<'s, '_> {
                 }
             }
             targets.reverse();
-            // The value: up to the end of the line at depth 0.
             let start = k + 1;
             let mut end = start;
             let mut depth = 0i32;
@@ -1059,12 +991,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Paths joined from the file's own location that are not bound to a name:
-    /// `return filepath.Join(filepath.Dir(file), "..", "schemas",
-    /// "job.json")`, an argument of a helper. Every `filepath.Join(…)` /
-    /// `path.Join(…)` call whose value is a literal path to a file anchored
-    /// at the source directory, except inside the argument of a tracked API
-    /// (that call is a reference already).
     fn joined_from_location(&self) -> Vec<(Value, Span)> {
         let mut out = Vec::new();
         for i in 2..self.toks.len() {
@@ -1084,7 +1010,6 @@ impl<'s> Recognizer<'s, '_> {
             else {
                 continue;
             };
-            // The matching `)`.
             let mut depth = 0usize;
             let mut close = None;
             for j in open..self.toks.len().min(open + MAX_ARG_TOKENS) {
@@ -1112,10 +1037,6 @@ impl<'s> Recognizer<'s, '_> {
             if v.anchor != Some(GoAnchor::SrcDir) {
                 continue;
             }
-            // A literal path to a file is a reference to exactly that file. A directory is
-            // a base for something this call does not say: the names scan
-            // counts it as a use of the location instead (`crate::names`), with
-            // the same test.
             let n = v.normalized();
             if n.as_str().is_some_and(crate::names::literal_file_path) {
                 out.push((n, span));
@@ -1124,10 +1045,6 @@ impl<'s> Recognizer<'s, '_> {
         out
     }
 
-    /// End of file: anchored path values bound to names or joined from the
-    /// file's location become assets (they never reached a tracked API in a
-    /// way we model), and `time.LoadLocation` without `time/tzdata` reads
-    /// the system zoneinfo database.
     fn finish(&mut self) {
         self.flush_eval_notes();
         if memchr::memmem::find(self.src, b"runtime.Caller").is_some() {
@@ -1179,7 +1096,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// A reference for API entry `e` with the evaluated argument `spec`.
     fn api_ref(&self, e: &ApiEntry, spec: Specifier<'static>, span: Span) -> RawRef<'s> {
         let absolute = match &spec {
             Specifier::Literal(s) => s.starts_with('/'),
@@ -1210,7 +1126,6 @@ impl<'s> Recognizer<'s, '_> {
     }
 }
 
-/// `filepath.Clean` on an anchored or plain value.
 fn clean(v: GoVal) -> GoVal {
     let anchored = v.anchor.is_some();
     GoVal {
@@ -1219,9 +1134,6 @@ fn clean(v: GoVal) -> GoVal {
     }
 }
 
-/// `fmt.Sprintf(format, args...)` with a known format: `%s`, `%v`, `%d`, `%q`
-/// take the next argument (`%q` quoted is unknown), `%%` is `%`; other verbs
-/// are wildcards. An unknown format is unknown.
 fn sprintf(format: &GoVal, args: &[GoVal]) -> GoVal {
     let Some(f) = format.val.as_str().filter(|_| format.anchor.is_none()) else {
         return GoVal::unknown("fmt.Sprintf with a computed format");
@@ -1235,7 +1147,6 @@ fn sprintf(format: &GoVal, args: &[GoVal]) -> GoVal {
             lit.push(c);
             continue;
         }
-        // Flags, width and precision.
         let mut verb = None;
         while let Some(&n) = chars.peek() {
             chars.next();
@@ -1262,9 +1173,6 @@ fn sprintf(format: &GoVal, args: &[GoVal]) -> GoVal {
     out.concat(GoVal::str(lit))
 }
 
-/// Turns `path.Match` metacharacters (`*`, `?`, `[…]`) in the known parts of
-/// `v` into wildcards, so the resolver globs them. `?` and classes
-/// over-approximate to `*`.
 fn glob_value(v: Value) -> Value {
     fn split(s: &str, out: &mut Vec<PatPart>) {
         let b = s.as_bytes();
@@ -1392,7 +1300,6 @@ mod tests {
         let u = got[0].uncertainty.as_ref().unwrap();
         assert_eq!(u.kind, UncertaintyKind::CwdDependent);
         assert_eq!(&*u.detail, CHDIR_DETAIL);
-        // Into a temporary directory: no record.
         let src = "package p\n\nfunc TestX(t *testing.T) {\n\tt.Chdir(t.TempDir())\n}\n";
         assert!(
             refs_at(src, "/p/x_test.go")
@@ -1423,20 +1330,16 @@ mod tests {
                 ("C".into(), IMPORT_BASE),
                 ("math.h".into(), CGO_SYSTEM_BASE),
                 ("local.h".into(), Base::FileDir),
-                // other.h is separated from `import "fmt"` (not "C") by a blank line anyway.
                 ("fmt".into(), IMPORT_BASE),
             ]
         );
         assert_eq!(&src[r[2].span.range()], "local.h");
-        // Block comment preamble directly before import "C".
         let src = "package a\n/*\n#include <stdio.h>\n  #include \"x/y.h\"\n*/\nimport \"C\"\n";
         let r = refs(src);
         assert_eq!(r.len(), 3);
         assert_eq!(&src[r[2].span.range()], "x/y.h");
-        // A blank line detaches the comment.
         let src = "package a\n// #include <stdio.h>\n\nimport \"C\"\n";
         assert_eq!(refs(src).len(), 1);
-        // Inside an import block.
         let src = "package a\nimport (\n\t\"fmt\"\n\t// #include \"z.h\"\n\t\"C\"\n)\n";
         let r = refs(src);
         assert_eq!(r.len(), 3);
@@ -1555,8 +1458,6 @@ func f(name string) {
 
     #[test]
     fn paths_joined_from_the_location_are_assets_wherever_they_are() {
-        // Returned by a helper, passed to a function, bound to a name,
-        // and given to a tracked API: one reference each, none twice.
         let src = r#"package a
 
 import (

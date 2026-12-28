@@ -56,8 +56,6 @@ fn exit_with_heap_profile(code: i32) -> ! {
     crate::process_exit::exit(code);
 }
 
-// Global turbo sets this environment variable to its cwd so that local
-// turbo can use it for package inference.
 pub(crate) const INVOCATION_DIR_ENV_VAR: &str = "TURBO_INVOCATION_DIR";
 
 pub(crate) fn configuration_inputs(
@@ -154,24 +152,15 @@ fn set_run_flags<'a>(
             execution_args,
         }
         | Command::Watch { execution_args, .. } => {
-            // Don't overwrite the flag if it's already been set for whatever reason
             execution_args.single_package = execution_args.single_package
                 || repo_state
                     .as_ref()
                     .map(|repo_state| matches!(repo_state.mode, RepoMode::SinglePackage))
                     .unwrap_or(false);
-            // If this is a run command, and we know the actual invocation path, set the
-            // inference root, as long as the user hasn't overridden the cwd
             if cli_args.cwd.is_none() {
                 if let Ok(invocation_dir) = env::var(INVOCATION_DIR_ENV_VAR) {
-                    // TODO: this calculation can probably be wrapped into the path library
-                    // and made a little more robust or clear
                     let invocation_path = Utf8Path::new(&invocation_dir);
 
-                    // If repo state doesn't exist, we're either local turbo running at the root
-                    // (cwd), or inference failed.
-                    // If repo state does exist, we're global turbo, and want to calculate
-                    // package inference based on the repo root
                     let this_dir = AbsoluteSystemPathBuf::cwd()?;
                     let repo_root = repo_state.as_ref().map_or(&this_dir, |r| &r.root);
                     if let Some(relative_path) = inferred_package_root(invocation_path, repo_root) {
@@ -184,7 +173,6 @@ fn set_run_flags<'a>(
             }
         }
         Command::Query { .. } => {
-            // Query uses the root execution selector rather than ExecutionArgs.
             cli_args.single_package |= repo_state
                 .as_ref()
                 .is_some_and(|state| matches!(state.mode, RepoMode::SinglePackage));
@@ -284,8 +272,6 @@ fn maintain_agent_guidance(
         return;
     }
 
-    // This is best-effort startup guidance. Normal command configuration
-    // loading remains responsible for reporting configuration diagnostics.
     let config = match resolve_configuration_once(resolved, repo_root, args, env) {
         Ok(configuration) => &configuration.config,
         Err(error) => {
@@ -405,13 +391,10 @@ fn get_command(cli_args: &mut Args) -> Result<Command, Error> {
     if let Some(command) = mem::take(&mut cli_args.command) {
         Ok(command)
     } else {
-        // If there is no command, we set the command to `Command::Run` with
-        // `self.parsed_args.run_args` as arguments.
         default_to_run_command(cli_args)
     }
 }
 
-// Shared by real dispatch and owned CLI fixtures, never a user-facing override.
 pub(crate) fn dispatch_setup(
     args: &Args,
     execute: impl FnOnce(&Args, &SetupArgs) -> Result<i32, setup::Error>,
@@ -475,18 +458,12 @@ pub(crate) fn run(
     env: &Env,
     invocation: Invocation<'_>,
 ) -> Result<i32, Error> {
-    // Help, version, and argument errors exit during parsing. Handle them
-    // before creating worker threads, but after the shim has selected the
-    // correct local binary and configured diagnostics.
     let mut cli_args = {
         let _span = tracing::info_span!("cli_arg_parsing").entered();
         Args::new(invocation.args().to_vec())
     };
     cli_args.test_run |= env.test_run();
 
-    // Setup must not bootstrap task configuration, agent guidance, HTTP
-    // clients, or worker runtimes. Help already exited during parsing. Its
-    // standard telemetry starts only after the outcome is final.
     if let Some(result) = dispatch_setup(&cli_args, |args, setup_args| {
         dispatch_pre_runtime(
             setup::Setup {
@@ -499,8 +476,6 @@ pub(crate) fn run(
     }) {
         return result.map_err(Into::into);
     }
-    // Runs at every prompt: no telemetry, update checks, agent guidance,
-    // repository-local handoff, or worker runtimes.
     if let Some(Command::Hook { shell, export }) = &cli_args.command {
         return dispatch_pre_runtime(
             hook::Hook {
@@ -511,8 +486,6 @@ pub(crate) fn run(
         );
     }
 
-    // Exec leaves stdout, stderr, and the repository to the program: no
-    // version banner, telemetry, agent guidance, or worker runtimes.
     if let Some(Command::Exec { print_env, command }) = &cli_args.command {
         return dispatch_pre_runtime(
             exec::Exec {
@@ -526,18 +499,12 @@ pub(crate) fn run(
         );
     }
 
-    // `turbo trace` is experimental: without TURBO_EXPERIMENTAL_TRACE,
-    // `Args::new` already parsed `turbo trace ...` as `turbo run trace ...`.
-    // Arguments built another way stop here, before telemetry, agent guidance,
-    // worker runtimes or any repository discovery.
     if matches!(cli_args.command, Some(Command::Trace { .. }))
         && let Some(exit_code) = trace::refuse_unless_enabled()
     {
         return Ok(exit_code);
     }
 
-    // Initialize rayon's global pool before the tokio runtime so we
-    // control thread count and avoid lazy initialization during a hot path.
     init_rayon_pool();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -585,10 +552,6 @@ async fn run_main(
 
     let mut command = get_command(&mut cli_args)?;
 
-    // Skip the standalone version banner when the command reports the version
-    // itself: `run`/`watch` print it as the first bullet of the run prelude
-    // (and omit it entirely in --json mode), and `turbo query` executions that
-    // print a JSON document embed it in that document.
     let reports_own_version = matches!(&command, Command::Run { .. } | Command::Watch { .. })
         || matches!(
             &command,
@@ -609,15 +572,12 @@ async fn run_main(
         turborepo_stdio::stderrln!("{}", GREY.apply_to(format!("• turbo {}", get_version())));
     }
 
-    // Apply repository mode and package inference to command execution flags.
     set_run_flags(&mut command, &repo_state, &mut cli_args)?;
 
     let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
 
     cli_args.command = Some(command);
     let mut resolved = None;
-    // Also guard direct/wrapper --skip-infer paths before telemetry activation
-    // or agent-file maintenance; shim handoff validation is not sufficient.
     if matches!(
         cli_args.command,
         Some(Command::Run { .. } | Command::Watch { .. })
@@ -648,7 +608,6 @@ async fn run_main(
     let root_telemetry = GenericEventBuilder::new(telemetry);
     root_telemetry.track_start();
 
-    // track system info
     root_telemetry.track_platform(TurboState::platform_name());
     root_telemetry.track_version(TurboState::version());
     root_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
@@ -657,11 +616,8 @@ async fn run_main(
             .map(|n| n.get())
             .unwrap_or(1),
     );
-    // track args
     cli_args.track(&root_telemetry);
 
-    // The command result is not propagated with `?`: telemetry ends and
-    // closes after every command, including one that fails.
     let cli_result = dispatch_command(
         &cli_args,
         &root_telemetry,

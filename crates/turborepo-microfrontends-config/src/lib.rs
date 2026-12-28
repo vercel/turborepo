@@ -52,12 +52,10 @@ pub struct MicrofrontendsConfigs {
 #[derive(Debug, Clone, PartialEq)]
 struct ConfigInfo {
     config: Config,
-    // A map from tasks declared in the configuration to the application that they belong to
     tasks: HashMap<TaskId<'static>, String>,
     ports: HashMap<TaskId<'static>, u16>,
     version: &'static str,
     path: Option<RelativeUnixPathBuf>,
-    // Whether to use the Turborepo proxy (true) or create a proxy task (false)
     use_turborepo_proxy: bool,
 }
 
@@ -92,9 +90,6 @@ impl MicrofrontendsConfigs {
             &'a AnchoredSystemPath,
             Result<Option<MfeConfig>, Error>,
         );
-        // Probing every package directory for a config is two file reads per
-        // package; do them in parallel. Package order is preserved (rayon's
-        // indexed collect), so downstream config processing is unaffected.
         let loaded: Vec<LoadedConfig> = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             packages
@@ -283,11 +278,6 @@ impl MicrofrontendsConfigs {
         package_name: &PackageName,
         mut turbo_json: Result<Option<TurboJson>, LoaderError>,
     ) -> Result<Option<TurboJson>, LoaderError> {
-        // We add all of the microfrontend configurations as global dependencies so any
-        // changes will invalidate all tasks.
-        // TODO: Move this to only apply to packages that are part of the
-        // microfrontends. This will require us operating on task definitions
-        // instead of `turbo.json`s which currently isn't feasible.
         if matches!(package_name, PackageName::Root)
             && let Ok(Some(turbo_json)) = &mut turbo_json
         {
@@ -295,10 +285,6 @@ impl MicrofrontendsConfigs {
                 .global_deps
                 .append(&mut self.configuration_file_paths());
         }
-        // If package either
-        // - contains the proxy task
-        // - a member of one of the microfrontends
-        // then we need to modify its task definitions
         if let Some(FindResult {
             dev,
             proxy,
@@ -306,28 +292,21 @@ impl MicrofrontendsConfigs {
             ..
         }) = self.package_turbo_json_update(package_name)
         {
-            // If using Turborepo's built-in proxy, don't add proxy task to task graph
             if use_turborepo_proxy {
                 return turbo_json;
             }
 
-            // We need to modify turbo.json, use default one if there isn't one present
             let mut turbo_json = turbo_json?.unwrap_or_default();
 
-            // If the current package contains the proxy task, then add that definition
             if proxy.package() == package_name.as_str() {
                 let had_extends = !turbo_json.extends.is_empty();
                 turbo_json.with_proxy(self.mfe_package);
                 if matches!(package_name, PackageName::Root) && !had_extends {
-                    // The root cannot extend itself; with_proxy's default
-                    // `extends: ["//"]` would create a cycle.
                     turbo_json.extends = Default::default();
                 }
             }
 
             if let Some(dev) = dev {
-                // If this package has a dev task that's part of the MFE, then we make sure the
-                // proxy gets included in the task graph.
                 turbo_json.with_task(
                     TaskName::from(dev.task()).into_owned(),
                     &proxy.as_task_name(),
@@ -385,11 +364,9 @@ impl MicrofrontendsConfigs {
 
             dev_task.or(proxy_owner)
         });
-        // We invert the standard comparing order so higher versions are prioritized
         results.sorted_by(|a, b| b.version.cmp(a.version)).next()
     }
 
-    // Returns a list of repo relative paths to all MFE configurations
     fn configuration_file_paths(&self) -> Vec<String> {
         self.configs
             .values()
@@ -407,8 +384,6 @@ impl MicrofrontendsConfigs {
 fn microfrontend_packages(
     package_graph: &PackageGraph,
 ) -> impl Iterator<Item = (&str, PackageName, &turbopath::AnchoredSystemPath)> {
-    // Borrow each node's name from the graph via a set lookup rather than a
-    // scan of every real package name per node (quadratic in package count).
     let real_package_names: HashSet<&str> = package_graph.real_package_names().collect();
     package_graph.node_views().filter_map(move |(node, view)| {
         if !matches!(
@@ -451,7 +426,6 @@ impl TurboJsonUpdater for MicrofrontendsConfigs {
     }
 }
 
-// Internal struct used to capture the results of checking the package graph
 struct PackageGraphResult {
     configs: HashMap<String, ConfigInfo>,
     missing_default_apps: Vec<String>,
@@ -471,16 +445,12 @@ impl PackageGraphResult {
         let mut referenced_packages = HashSet::new();
         let mut mfe_package = None;
         let mut has_mfe_dependency = false;
-        // We sort packages to ensure deterministic behavior
         let sorted_packages = packages.sorted_by(|(a, _), (b, _)| a.cmp(b));
         for (package_name, config) in sorted_packages {
-            // Check if this package is the @vercel/microfrontends package itself (workspace
-            // package)
             if package_name == MICROFRONTENDS_PACKAGE {
                 mfe_package = Some(MICROFRONTENDS_PACKAGE);
             }
 
-            // Check if any package depends on @vercel/microfrontends
             if package_has_mfe_dependency
                 .get(package_name)
                 .copied()
@@ -489,56 +459,36 @@ impl PackageGraphResult {
                 has_mfe_dependency = true;
             }
 
-            let Some(config) = config.or_else(|err| {
-                match &err {
-                    turborepo_microfrontends::Error::UnsupportedVersion(_) => {
-                        warn!("Ignoring microfrontends config in {package_name}: {err}");
-                        Ok(None)
-                    }
-                    turborepo_microfrontends::Error::ChildConfig { reference } => {
-                        referenced_default_apps
-                            .insert(application_package(&packages_in_graph, reference).to_owned());
-                        Ok(None)
-                    }
-                    turborepo_microfrontends::Error::JsonParse(msg)
-                        if msg.contains("Found an unknown key") =>
-                    {
-                        // Only allow unknown keys if this package has @vercel/microfrontends
-                        // dependency
-                        let has_mfe_dep = package_has_mfe_dependency
-                            .get(package_name)
-                            .copied()
-                            .unwrap_or(false);
-                        if has_mfe_dep {
-                            // Package uses @vercel/microfrontends, so Vercel-specific fields are
-                            // allowed
-                            Ok(None)
-                        } else {
-                            // Package doesn't use @vercel/microfrontends, reject Vercel-specific
-                            // fields
-                            Err(err)
-                        }
-                    }
-                    _ => Err(err),
+            let Some(config) = config.or_else(|err| match &err {
+                turborepo_microfrontends::Error::UnsupportedVersion(_) => {
+                    warn!("Ignoring microfrontends config in {package_name}: {err}");
+                    Ok(None)
                 }
+                turborepo_microfrontends::Error::ChildConfig { reference } => {
+                    referenced_default_apps
+                        .insert(application_package(&packages_in_graph, reference).to_owned());
+                    Ok(None)
+                }
+                turborepo_microfrontends::Error::JsonParse(msg)
+                    if msg.contains("Found an unknown key") =>
+                {
+                    let has_mfe_dep = package_has_mfe_dependency
+                        .get(package_name)
+                        .copied()
+                        .unwrap_or(false);
+                    if has_mfe_dep { Ok(None) } else { Err(err) }
+                }
+                _ => Err(err),
             })?
             else {
                 continue;
             };
             let mut info = ConfigInfo::new(config, &packages_in_graph);
-            // Use Turborepo proxy if:
-            // - No @vercel/microfrontends package in workspace AND
-            // - No package depends on @vercel/microfrontends
             let pkg_has_mfe_dep = package_has_mfe_dependency
                 .get(package_name)
                 .copied()
                 .unwrap_or(false);
             info.use_turborepo_proxy = mfe_package.is_none() && !pkg_has_mfe_dep;
-            // Application names do not have to correspond to packages in this workspace.
-            // This is common in polyrepo configurations where routes point at
-            // applications hosted in other repositories. A differing package
-            // name, however, comes from an explicit `packageName` mapping and
-            // is expected to identify a local workspace package.
             referenced_packages.extend(
                 info.tasks
                     .iter()
@@ -577,8 +527,6 @@ struct FindResult<'a> {
     use_turborepo_proxy: bool,
 }
 
-// Both development tasks and child configurations refer to package.json
-// names. Only accept graph identities from the JavaScript inventory.
 fn application_package<'a>(packages: &HashSet<&'a str>, name: &'a str) -> &'a str {
     packages
         .get(name)
@@ -1033,7 +981,6 @@ mod test {
 
     #[test]
     fn test_use_turborepo_proxy_disabled_when_vercel_microfrontends_present() {
-        // Create a microfrontends config
         let config = MfeConfig::from_str(
             &serde_json::to_string_pretty(&json!({
                 "applications": {
@@ -1048,8 +995,6 @@ mod test {
         )
         .unwrap();
 
-        // When @vercel/microfrontends package is present, use_turborepo_proxy should be
-        // false
         let result_with_mfe_package = PackageGraphResult::new(
             HashSet::default(),
             vec![
@@ -1073,8 +1018,6 @@ mod test {
             "use_turborepo_proxy should be false when @vercel/microfrontends is present"
         );
 
-        // When @vercel/microfrontends package is NOT present, use_turborepo_proxy
-        // should be true
         let result_without_mfe_package = PackageGraphResult::new(
             HashSet::default(),
             vec![("web", Ok(Some(config)))].into_iter(),
@@ -1258,7 +1201,6 @@ mod test {
 
     #[test]
     fn test_use_turborepo_proxy_false_when_package_has_mfe_dependency() {
-        // Create a microfrontends config
         let config = MfeConfig::from_str(
             &serde_json::to_string_pretty(&json!({
                 "applications": {
@@ -1270,8 +1212,6 @@ mod test {
         )
         .unwrap();
 
-        // When a package depends on @vercel/microfrontends, use_turborepo_proxy should
-        // be false
         let mut mfe_dependencies = HashMap::new();
         mfe_dependencies.insert("web", true);
 
@@ -1292,8 +1232,6 @@ mod test {
             "use_turborepo_proxy should be false when package depends on @vercel/microfrontends"
         );
 
-        // When package does NOT depend on @vercel/microfrontends, use_turborepo_proxy
-        // should be true
         let result_without_dependency = PackageGraphResult::new(
             HashSet::default(),
             vec![("web", Ok(Some(config)))].into_iter(),
@@ -1377,7 +1315,6 @@ mod test {
         )
         .unwrap();
 
-        // Config in "web" package (root route app)
         let result = PackageGraphResult::new(
             HashSet::from_iter(["web", "docs"].iter().copied()),
             vec![("web", Ok(Some(config.clone())))].into_iter(),
@@ -1385,7 +1322,6 @@ mod test {
         );
         assert!(result.is_ok(), "Config in root app package should succeed");
 
-        // Config in "docs" package (not the root route app) - now allowed for polyrepo
         let result = PackageGraphResult::new(
             HashSet::from_iter(["web", "docs"].iter().copied()),
             vec![("docs", Ok(Some(config)))].into_iter(),
@@ -1399,7 +1335,6 @@ mod test {
 
     #[test]
     fn test_config_with_package_name_mapping() {
-        // Config file can be in any package, packageName mapping still works
         let config = MfeConfig::from_str(
             &serde_json::to_string_pretty(&json!({
                 "applications": {
@@ -1550,7 +1485,6 @@ mod test {
 
     #[test]
     fn test_vercel_fields_rejected_without_dependency() {
-        // Config with Vercel-specific fields
         let config_result = MfeConfig::from_str(
             &serde_json::to_string_pretty(&json!({
                 "$schema": "https://example.com/schema.json",
@@ -1568,7 +1502,6 @@ mod test {
             "microfrontends.json",
         );
 
-        // Should fail for package without @vercel/microfrontends dependency
         let result = PackageGraphResult::new(
             HashSet::from_iter(["web"].iter().copied()),
             vec![("web", config_result.map(Some))].into_iter(),
@@ -1584,7 +1517,6 @@ mod test {
 
     #[test]
     fn test_vercel_fields_accepted_with_dependency() {
-        // Config with Vercel-specific fields
         let config_result = MfeConfig::from_str(
             &serde_json::to_string_pretty(&json!({
                 "$schema": "https://example.com/schema.json",
@@ -1602,7 +1534,6 @@ mod test {
             "microfrontends.json",
         );
 
-        // Should succeed for package with @vercel/microfrontends dependency
         let mut deps = std::collections::HashMap::new();
         deps.insert("web", true);
 
@@ -1620,15 +1551,6 @@ mod test {
 
     #[test]
     fn test_vercel_fields_accepted_when_other_package_has_dependency() {
-        // This tests the scenario where:
-        // - "host" package has the config with Vercel-specific fields (like
-        //   assetPrefix)
-        // - "host" package does NOT have @vercel/microfrontends dependency
-        // - "app" package DOES have @vercel/microfrontends dependency
-        // The config should be accepted because ANY package has the dependency.
-        //
-        // In from_disk, we pre-compute any_has_mfe_dep and pass it to all config loads,
-        // so the config gets parsed leniently even if its own package lacks the dep.
         let config_with_vercel_fields = MfeConfig::from_str_with_mfe_dep(
             &serde_json::to_string_pretty(&json!({
                 "version": "1",
@@ -1642,20 +1564,17 @@ mod test {
             }))
             .unwrap(),
             "microfrontends.json",
-            true, // Simulates any_has_mfe_dep=true (some package has the dep)
+            true,
         );
 
-        // Config should parse successfully with lenient mode
         assert!(
             config_with_vercel_fields.is_ok(),
             "Config with Vercel fields like assetPrefix should be accepted when parsed with \
              has_mfe_dependency=true (simulating another package having the dep)"
         );
 
-        // Now verify it works through PackageGraphResult as well
         let config = config_with_vercel_fields.unwrap();
 
-        // "app" has the MFE dependency, "host" does not
         let mut deps = HashMap::new();
         deps.insert("host", false);
         deps.insert("app", true);

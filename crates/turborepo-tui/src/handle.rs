@@ -105,10 +105,7 @@ impl TuiSender {
     /// Stop rendering TUI and restore terminal to default configuration
     pub async fn stop(&self) {
         let (callback_tx, callback_rx) = oneshot::channel();
-        // Send stop event, if receiver has dropped ignore error as
-        // it'll be a no-op.
         self.primary.send(Event::Stop(callback_tx)).ok();
-        // Wait for callback to be sent or the channel closed.
         callback_rx.await.ok();
     }
 
@@ -135,9 +132,7 @@ impl TuiSender {
     /// Fetches the size of the terminal pane
     pub async fn pane_size(&self) -> Option<PaneSize> {
         let (callback_tx, callback_rx) = oneshot::channel();
-        // Send query, if no receiver to handle the request return None
         self.primary.send(Event::PaneSizeQuery(callback_tx)).ok()?;
-        // Wait for callback to be sent
         callback_rx.await.ok()
     }
 

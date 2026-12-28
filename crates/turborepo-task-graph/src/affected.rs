@@ -38,9 +38,6 @@ pub enum AffectednessError {
     ConservativeSymlinkFallback,
 }
 
-/// Fallback inputs when a task has no definition in the engine.
-/// `default: true` means all files in the package directory are considered
-/// inputs, matching turbo's default hashing behavior.
 static DEFAULT_TASK_INPUTS: TaskInputs = TaskInputs {
     globs: Vec::new(),
     derived_globs: Vec::new(),
@@ -390,13 +387,6 @@ mod tests {
         }
     }
 
-    // Single-file matching (default inputs, exclusions, explicit globs,
-    // $TURBO_ROOT$ traversal) is thoroughly tested in
-    // `turborepo_scm::input_matching::tests`. The tests below only
-    // cover behavior unique to `match_tasks_against_changed_files`:
-    // multi-task iteration, the DEFAULT_TASK_INPUTS fallback, and the
-    // cross-package $TURBO_ROOT$ scenario that motivated this module.
-
     #[tokio::test]
     async fn multiple_tasks_selective_matching() {
         let tmp = tempfile::tempdir().unwrap();
@@ -416,7 +406,6 @@ mod tests {
             ),
         ]);
 
-        // .md change: only build is affected
         let result = match_tasks_against_changed_files(
             &engine,
             &pkg_graph,
@@ -426,7 +415,6 @@ mod tests {
         assert_eq!(result.len(), 1, "only build should match .md: {result:?}");
         assert!(result.contains_key(&a_build));
 
-        // .test.ts change: build and test are affected, typecheck is not
         let result = match_tasks_against_changed_files(
             &engine,
             &pkg_graph,
@@ -449,7 +437,6 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
 
-        // Register task in the graph but do NOT add a definition.
         let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let a_build = TaskId::new("lib-a", "build");
         engine.get_index(&a_build);
@@ -468,9 +455,6 @@ mod tests {
         );
     }
 
-    /// The key scenario: a task in package B has $TURBO_ROOT$ inputs
-    /// but package B itself has no source file changes. The function
-    /// must still detect it because it iterates ALL engine tasks.
     #[cfg(unix)]
     #[tokio::test]
     async fn symlink_target_changes_match_logical_inputs() {
@@ -1007,7 +991,6 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
             .unwrap();
-        // The target's parent directory was replaced by a regular file.
         std::fs::write(root.join_component("shared").as_std_path(), "regular file").unwrap();
         std::os::unix::fs::symlink(
             "../../shared/input.txt",
@@ -1053,8 +1036,6 @@ mod tests {
                 .as_std_path(),
         )
         .unwrap();
-        // Replacing `shared` with a regular file deletes the intermediary
-        // symlink `shared/mid` without touching the physical input.
         std::fs::remove_file(root.join_components(&["shared", "mid"]).as_std_path()).unwrap();
         std::fs::remove_dir(root.join_component("shared").as_std_path()).unwrap();
         std::fs::write(root.join_component("shared").as_std_path(), "regular file").unwrap();
@@ -1140,7 +1121,6 @@ mod tests {
                 .as_std_path(),
         )
         .unwrap();
-        // Retarget the intermediary link without touching the physical files.
         std::fs::remove_file(mid.as_std_path()).unwrap();
         std::os::unix::fs::symlink("../new", mid.as_std_path()).unwrap();
 
@@ -1325,7 +1305,6 @@ mod tests {
                 .as_std_path(),
         )
         .unwrap();
-        // Replace the intermediary directory symlink with a regular file.
         std::fs::remove_file(mid.as_std_path()).unwrap();
         std::fs::write(mid.as_std_path(), "regular file").unwrap();
 
@@ -1685,8 +1664,6 @@ mod tests {
         std::fs::write(shared.join_component("file.txt").as_std_path(), "target").unwrap();
         let consumer = root.join_components(&["packages", "lib-a"]);
         std::fs::create_dir_all(consumer.as_std_path()).unwrap();
-        // A UTF-8 logical link points into a path whose component cannot be
-        // represented as UTF-8. The matcher must not silently drop this path.
         std::os::unix::fs::symlink(
             std::ffi::OsStr::from_bytes(b"../../inter\xff"),
             consumer.join_component("linked").as_std_path(),
@@ -1721,8 +1698,6 @@ mod tests {
             ),
         ]);
 
-        // Only a root-level file changed. lib-a has default inputs so its
-        // source dir didn't change. lib-b's $TURBO_ROOT$ input DID change.
         let result =
             match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["config.txt"]))
                 .unwrap();
@@ -1730,18 +1705,12 @@ mod tests {
             result.contains_key(&b_build),
             "lib-b#build should match via $TURBO_ROOT$ input: {result:?}"
         );
-        // lib-a's default inputs only match files within packages/lib-a/
         assert!(
             !result.contains_key(&a_build),
             "lib-a#build should not match a root file with default inputs: {result:?}"
         );
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/12338
-    ///
-    /// Two tasks both use $TURBO_DEFAULT$ but reference different $TURBO_ROOT$
-    /// files. Changing only one root file should only affect the task that
-    /// declared it, not the other.
     #[tokio::test]
     async fn turbo_root_inputs_are_isolated_between_tasks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1762,7 +1731,6 @@ mod tests {
             ),
         ]);
 
-        // Only build-config.txt changes at the root.
         let result =
             match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["build-config.txt"]))
                 .unwrap();

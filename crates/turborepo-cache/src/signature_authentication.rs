@@ -11,7 +11,6 @@ use thiserror::Error;
 type HmacSha256 = Hmac<Sha256>;
 
 pub(crate) const MIN_SIGNATURE_KEY_LENGTH: usize = 32;
-/// The variable a run takes its artifact signing key from.
 pub(crate) const SIGNATURE_KEY_ENV_VAR: &str = "TURBO_REMOTE_CACHE_SIGNATURE_KEY";
 const SIGNATURE_MESSAGE_PREFIX: &[u8] = b"artifact-signature:v2";
 
@@ -48,15 +47,10 @@ pub enum SignatureError {
 #[derive(Debug)]
 pub(crate) struct ArtifactSignatureAuthenticator {
     pub(crate) team_id: Vec<u8>,
-    // Read once, when the remote store is built. `None` when the environment
-    // sets no key, which signing reports at the artifact rather than at build.
     secret_key: Option<Vec<u8>>,
 }
 
 impl ArtifactSignatureAuthenticator {
-    /// Reads the signing key once, so every artifact a run signs or verifies
-    /// uses the key the run started with, and the length check made when the
-    /// store was built applies to that same key.
     pub(crate) fn from_env(team_id: Vec<u8>) -> Self {
         Self::new(
             team_id,
@@ -93,10 +87,6 @@ impl ArtifactSignatureAuthenticator {
             .ok_or(SignatureError::NoSignatureSecretKey)
     }
 
-    /// Writes every field that precedes the artifact body. The body is the
-    /// final length-prefixed field, so knowing `body_len` up front lets
-    /// callers stream the body in bounded chunks instead of holding the whole
-    /// artifact in memory.
     fn start_tag_generator(
         &self,
         hash: &[u8],
@@ -122,8 +112,6 @@ impl ArtifactSignatureAuthenticator {
         Ok(mac)
     }
 
-    /// Starts an incremental tag computation for a body that will be fed in
-    /// chunks, e.g. while a download streams to disk.
     pub(crate) fn start_streaming_tag(
         &self,
         hash: &[u8],
@@ -134,8 +122,6 @@ impl ArtifactSignatureAuthenticator {
         })
     }
 
-    /// Computes the tag for a body that is read in bounded chunks rather than
-    /// held in memory all at once.
     #[tracing::instrument(skip_all)]
     pub(crate) fn generate_tag_reader(
         &self,
@@ -148,8 +134,6 @@ impl ArtifactSignatureAuthenticator {
         Ok(tag.finalize_tag())
     }
 
-    /// Validates a body that is read in bounded chunks rather than held in
-    /// memory all at once.
     #[tracing::instrument(skip_all)]
     pub(crate) fn validate_reader(
         &self,
@@ -206,10 +190,6 @@ fn update_message_field(mac: &mut HmacSha256, field: &[u8]) {
     mac.update(field);
 }
 
-/// An in-progress tag computation over an artifact body that arrives in
-/// bounded chunks. Produced by
-/// [`ArtifactSignatureAuthenticator::start_streaming_tag`], which has already
-/// absorbed the fixed message fields and the body's length prefix.
 pub(crate) struct StreamingTag {
     mac: HmacSha256,
 }
@@ -386,8 +366,6 @@ mod tests {
             Some(b"streaming-secret-key-that-is-long-enough".to_vec()),
         );
 
-        // A body larger than the reader's internal chunk size, with bytes
-        // that do not repeat so chunk boundaries cannot mask ordering bugs.
         let mut body = Vec::with_capacity(300_000);
         let mut state: u64 = 0x853c49e6748fea9b;
         for _ in 0..300_000 {
@@ -409,14 +387,12 @@ mod tests {
             &expected
         )?);
 
-        // An incremental tag fed with irregular chunk sizes must agree too.
         let mut tag = signature.start_streaming_tag(b"stream-hash", body.len() as u64)?;
         for chunk in body.chunks(7_777) {
             tag.update(chunk);
         }
         assert!(tag.verify(&expected)?);
 
-        // Tampering with a single byte must fail validation.
         let mut tampered = body.clone();
         tampered[150_000] ^= 0xFF;
         assert!(!signature.validate_reader(
@@ -453,11 +429,9 @@ mod tests {
 
         assert!(signature.validate_tag(hash, artifact_body, tag.as_ref())?);
 
-        // Generate some bad tag that is not correct
         let bad_tag = BASE64_STANDARD.encode(b"bad tag");
         assert!(!signature.validate(hash, artifact_body, &bad_tag)?);
 
-        // Use a different key and confirm the original tag is no longer valid
         let different_signature = ArtifactSignatureAuthenticator::new(
             test_case.team_id.to_vec(),
             Some(b"some other key".to_vec()),
@@ -465,10 +439,8 @@ mod tests {
 
         assert!(!different_signature.validate_tag(hash, artifact_body, tag.as_ref())?);
 
-        // Generate new tag with the different key
         let tag = different_signature.generate_tag(hash, artifact_body)?;
 
-        // Confirm it's valid with the same key
         assert!(different_signature.validate(hash, artifact_body, &tag)?);
         Ok(())
     }
@@ -517,7 +489,6 @@ mod tests {
 
     #[test]
     fn test_short_key_still_works_for_signing() {
-        // Without the future flag, short keys must still work (backward compat)
         let auth = ArtifactSignatureAuthenticator::new(b"team".to_vec(), Some(b"short".to_vec()));
         let tag = auth.generate_tag(b"hash", b"body").unwrap();
         assert!(auth.validate(b"hash", b"body", &tag).unwrap());

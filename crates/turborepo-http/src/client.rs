@@ -174,16 +174,12 @@ impl ClientConfig {
     /// Applies what this config states about redirects, decoding, retries and
     /// certificate verification to a builder the caller owns.
     fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
-        // Nothing built here skips certificate or hostname verification, and
-        // an injected builder cannot turn them off.
         #[cfg(feature = "rustls-tls")]
         let builder = builder
             .danger_accept_invalid_certs(false)
             .danger_accept_invalid_hostnames(false);
         let builder = match self.redirects {
             Redirects::Follow => builder,
-            // A refused hop is the response itself: no second request follows
-            // it, and no referer is added.
             Redirects::Refuse => builder.redirect(Policy::none()),
         };
         let builder = match self.decoding {
@@ -264,8 +260,6 @@ fn append_certificates_from_bytes(
         return builder;
     }
 
-    // A file that is one certificate with no other PEM section in it: a bare
-    // DER file, or a PEM block the reader above could not itemize.
     if let Ok(cert_der) = CertificateDer::from_pem_slice(bytes) {
         let (with_root, _) = add_root_certificate(builder, cert_der.as_ref(), source);
         return with_root;

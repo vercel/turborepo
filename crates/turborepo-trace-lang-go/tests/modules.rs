@@ -1,8 +1,3 @@
-//! Module resolution edge cases on synthetic layouts: the MVS fallback for old
-//! `go.mod` files, vendor modes, `go.work` replacements and standard library
-//! detection.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -20,8 +15,6 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// A resolver for trace base `base`; the module cache is `<base>/mod` unless
-/// `opts` names one.
 fn resolver(base: &Path, opts: GoOptions) -> (GoResolver, Arc<DirCache>) {
     let fs = Arc::new(DirCache::new());
     let options = TraceOptions {
@@ -59,7 +52,6 @@ fn mvs_fallback_selects_the_highest_required_version() {
     write(
         r,
         &[
-            // Pre-1.17 go.mod: b is only required through a.
             (
                 "app/go.mod",
                 "module example.com/app\n\ngo 1.16\n\nrequire example.com/a v1.0.0\n",
@@ -99,18 +91,15 @@ fn mvs_fallback_selects_the_highest_required_version() {
         ),
         _ => unreachable!(),
     }
-    // A direct requirement resolves without MVS.
     let loc = res.locate(&fs, &r.join("app"), "example.com/a");
     assert_eq!(
         dir_of(&loc),
         Some(r.join("mod/example.com/a@v1.0.0").as_path())
     );
-    // Unknown modules are reported.
     assert!(matches!(
         &*res.locate(&fs, &r.join("app"), "example.com/nope"),
         PkgLoc::Missing(_)
     ));
-    // Dotless paths that are not in std are not modules.
     let loc = res.locate(&fs, &r.join("app"), "notstd/pkg");
     assert!(
         matches!(&*loc, PkgLoc::Missing(m) if m.contains("not in std")),
@@ -154,7 +143,6 @@ fn vendor_modes() {
         dir_of(&res.locate(&fs, r, "example.com/d")),
         Some(r.join("mod/example.com/d@v1.0.0").as_path())
     );
-    // go < 1.14 does not vendor automatically.
     write(
         r,
         &[(
@@ -194,7 +182,6 @@ fn workspace_replacements_win() {
     let (res, fs) = resolver(r, GoOptions::default());
     let loc = res.locate(&fs, &r.join("app"), "example.com/x");
     assert_eq!(dir_of(&loc), Some(r.join("forks/x").as_path()), "{loc:?}");
-    // Without workspace mode the module's own replacement applies.
     let (res, fs) = resolver(
         &r.join("app"),
         GoOptions {
@@ -244,7 +231,6 @@ fn workspace_wildcard_overrides_module_exact_version() {
     );
 }
 
-/// The modules a not-downloaded import may come from, as `module@version`.
 fn candidates(loc: &PkgLoc) -> Vec<String> {
     match loc {
         PkgLoc::NotDownloaded(ms) => ms.iter().map(|(m, v, _)| format!("{m}@{v}")).collect(),
@@ -268,7 +254,6 @@ fn a_required_module_that_was_never_downloaded() {
                  example.com/old => example.com/fork v2.0.0\n\nreplace example.com/loc => ./loc\n",
             ),
             ("main.go", "package main\n"),
-            // Downloaded: a (without the package `missing`), and the outer nested module.
             ("mod/example.com/a@v1.0.0/a.go", "package a\n"),
             ("mod/example.com/nest@v0.5.0/nest.go", "package nest\n"),
             ("loc/go.mod", "module example.com/loc\n"),
@@ -276,7 +261,6 @@ fn a_required_module_that_was_never_downloaded() {
         ],
     );
     let (res, fs) = resolver(r, GoOptions::default());
-    // Not in the module cache: the requirement names the module version.
     let loc = res.locate(&fs, r, "example.com/b/pkg/sub");
     assert_eq!(candidates(&loc), ["example.com/b@v1.1.0"]);
     match &*loc {
@@ -285,8 +269,6 @@ fn a_required_module_that_was_never_downloaded() {
         }
         _ => unreachable!(),
     }
-    // The cache directory of a module with upper-case letters is escaped; the
-    // identity is not.
     let loc = res.locate(&fs, r, "example.com/Upper/c");
     assert_eq!(candidates(&loc), ["example.com/Upper/c@v1.0.0"]);
     match &*loc {
@@ -295,29 +277,22 @@ fn a_required_module_that_was_never_downloaded() {
         }
         _ => unreachable!(),
     }
-    // Below two nested modules: the inner one is not downloaded and may hold the
-    // package; the outer one is on disk and does not.
     let loc = res.locate(&fs, r, "example.com/nest/deep/x");
     assert_eq!(candidates(&loc), ["example.com/nest/deep@v0.2.0"]);
-    // A module replaced by another module version is that version.
     let loc = res.locate(&fs, r, "example.com/old/pkg");
     assert_eq!(candidates(&loc), ["example.com/fork@v2.0.0"]);
-    // A downloaded module that lacks the package does not provide it.
     assert!(matches!(
         &*res.locate(&fs, r, "example.com/a/missing"),
         PkgLoc::Missing(_)
     ));
-    // Neither does a local replacement (first-party code that is simply not there).
     assert!(matches!(
         &*res.locate(&fs, r, "example.com/loc/missing"),
         PkgLoc::Missing(_)
     ));
-    // No requirement at all.
     assert!(matches!(
         &*res.locate(&fs, r, "example.com/unknown/pkg"),
         PkgLoc::Missing(_)
     ));
-    // What is on disk still resolves to files.
     assert_eq!(
         dir_of(&res.locate(&fs, r, "example.com/a")),
         Some(r.join("mod/example.com/a@v1.0.0").as_path())

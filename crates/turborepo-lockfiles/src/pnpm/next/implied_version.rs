@@ -1,6 +1,3 @@
-//! Port of pnpm `implied_version.rs` and `next_format/linked.rs`: the
-//! version a project dependency written as its specifier alone resolves to.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{

@@ -1,23 +1,3 @@
-//! The rule `go-working-directory`: a Go file that changes the working
-//! directory of the process.
-//!
-//! `go test` runs a package's tests in the package directory, and turbo trace
-//! takes their relative paths from there: a literal read of a test file is a
-//! reference to the file next to the package, and a string that climbs with
-//! parent steps (`"../../shared/a.json"`) names its rest at the directories it
-//! climbs to (`turborepo_trace_lang_go::names`, "Strings that climb"). A call
-//! of `Chdir` (`os.Chdir`, `t.Chdir`; not into a temporary directory) moves
-//! every relative path read after it. Inside the package that is followed: the
-//! call is a read with an unknown path that every test of the directory
-//! reaches, so `--strict` opens it, and by default the names of the
-//! directory's Go files name their shape anywhere. What is left is assumed: a
-//! string of another package (a helper) read relative to where the test moved
-//! is held to its package, and a package that changes the working directory
-//! in its `init` moves the paths of every test that imports it, which nothing
-//! follows. This rule lists every such call, so that both can be checked.
-//!
-//! The key of a finding is the file's directory.
-
 use anyhow::Result;
 
 use super::{Ctx, Finding};
@@ -25,7 +5,6 @@ use super::{Ctx, Finding};
 #[cfg_attr(not(feature = "go"), allow(dead_code))]
 const RULE: &str = "go-working-directory";
 
-/// The findings of `go-working-directory`.
 pub(crate) fn changes(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     #[cfg(not(feature = "go"))]
     {

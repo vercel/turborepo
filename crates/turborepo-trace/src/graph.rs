@@ -1,6 +1,3 @@
-//! The whole-repo graph: `graph build`, and opening it refreshed
-//! for the commands.
-
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -86,7 +83,6 @@ pub struct BuildCmd {
 }
 
 impl GraphLoc {
-    /// `(root, graph dir)`, both absolute.
     pub(crate) fn resolve(&self) -> Result<(PathBuf, PathBuf)> {
         let abs = |p: &Path| -> Result<PathBuf> {
             if p.is_absolute() {
@@ -131,8 +127,6 @@ impl GraphLoc {
         }
     }
 
-    /// The request's working directory, canonicalized when it exists; the
-    /// repository root when the request names none.
     pub(crate) fn working_dir(&self, root: &Path) -> PathBuf {
         let cwd = match &self.cwd {
             Some(c) if c.is_absolute() => c.clone(),
@@ -164,7 +158,6 @@ impl BuildOpts {
     }
 }
 
-/// The options a stored graph was built with, for refreshes.
 pub(crate) fn stored_options(root: &Path, out: &Path, cache_dir: Option<&Path>) -> GraphOptions {
     match Manifest::read(out) {
         Some(m) => graph_options(root, out, &m.options, cache_dir),
@@ -177,7 +170,6 @@ pub(crate) fn stored_options(root: &Path, out: &Path, cache_dir: Option<&Path>) 
     }
 }
 
-/// The build options recorded in a manifest.
 pub(crate) fn graph_options(
     root: &Path,
     out: &Path,
@@ -244,27 +236,17 @@ fn print_report(r: &turborepo_trace_store::BuildReport, out: &Path) {
     );
 }
 
-/// What the open-graph stage reads: where the graph lives, whether to refresh
-/// it, and whether to print timings.
 pub(crate) struct OpenGraph<'a> {
-    /// Where the graph lives.
     pub(crate) loc: &'a GraphLoc,
-    /// Use the stored graph as is, without refreshing it.
     pub(crate) no_refresh: bool,
-    /// Print timings to stderr.
     pub(crate) stats: bool,
 }
 
-/// What the open-graph stage produces: the composed graph and the refresh
-/// report (`None` with `no_refresh`).
 pub(crate) struct OpenedGraph {
-    /// The composed graph.
     pub(crate) graph: Graph,
-    /// What refreshing the graph reported (`None` with `no_refresh`).
     pub(crate) report: Option<turborepo_trace_store::BuildReport>,
 }
 
-/// The graph alone ([`open_graph`] without the refresh report).
 pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Graph> {
     let opened = open_graph(OpenGraph {
         loc,
@@ -274,23 +256,11 @@ pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Grap
     Ok(opened.graph)
 }
 
-/// `g` with the facts derived from the composed graph applied:
-/// working-directory-relative references resolved per test, or from the
-/// directory of the task that runs a build script
-/// (`turborepo_trace_store::Graph::cwd_patch`), and the repository's
-/// hints (`turborepo_trace_store::Hints`, from the file named by
-/// `TURBO_TRACE_DEBUG_HINTS`: the tests' configuration; `turbo trace` reads
-/// none). `TURBO_TRACE_DEBUG_CWD=0` turns the whole derived layer off, hints
-/// included (A/B measurements). Values that other files supply are bound
-/// to their suppliers (`crate::xfile`; `TURBO_TRACE_DEBUG_BIND=0` turns that
-/// off).
 pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patched<'_, Graph>> {
     let (patch, _) = derived_patch(g, stats)?;
     Ok(turborepo_trace_graph::Patched::new(g, patch))
 }
 
-/// The derived patch and the closed tables binding returned for the string
-/// scan ([`crate::names::ClosedSpan`]).
 pub(crate) fn derived_patch(
     g: &Graph,
     stats: bool,
@@ -310,20 +280,13 @@ pub(crate) fn derived_patch(
         (_, false) => (turborepo_trace_graph::Patch::new(), Vec::new()),
     };
     let (mut patch, warnings) = (patch, warnings);
-    // Paths that travel through environment variables
-    // (`turborepo_trace_store::compose::env`).
     let env = turborepo_trace_core::debug::var_os("ENV").is_none_or(|v| v != "0");
     let env_stats = env.then(|| {
         let decls = hints.as_ref().map_or(&[][..], |h| h.env.as_slice());
-        // A cross-file evaluator for assignments a file cannot evaluate alone plugs in
-        // here (`Graph::env_patch_with`); without one those assignments stay unknown.
         let (p, s, cached) = g.env_patch_cached(decls, &|_, _| None);
         patch.merge(p);
         (s, cached)
     });
-    // Manual mocks that files other than tests register: an edge from the module to
-    // the mock (`turborepo_trace_store::compose::mocks`). Not a switch: without
-    // it nothing depends on those mocks.
     let (p, mock_edges, mock_cached) = g.mock_patch_cached();
     patch.merge(p);
     if stats && mock_edges > 0 {
@@ -350,8 +313,6 @@ pub(crate) fn derived_patch(
             if *cached { " (cached)" } else { "" }
         );
     }
-    // Values that other files supply (cross-file binding): dependencies of the
-    // suppliers, and the tables binding closed.
     let mut tables = Vec::new();
     let patch = {
         let mut patch = patch;
@@ -375,8 +336,6 @@ pub(crate) fn derived_patch(
     Ok((patch, tables))
 }
 
-/// The open-graph stage: builds or refreshes the stored graph, unless
-/// `no_refresh` (then it must exist), and composes it.
 pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
     let OpenGraph {
         loc,
@@ -392,8 +351,6 @@ pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
             members: loc.members.clone(),
             ..stored_options(&root, &out, Some(&cache))
         };
-        // The language flags of the last `graph build` (their digest is part of the
-        // options digest: different flags would rebuild every shard).
         let r = turborepo_trace_store::build(&opts, &langs::all(&langs::LangArgs::load(&out)))?;
         turborepo_trace_core::timing::mark("graph: build returned (its locals dropped)");
         if stats {
@@ -429,7 +386,6 @@ pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
     Ok(OpenedGraph { graph: g, report })
 }
 
-/// `graph build`.
 pub(crate) fn cmd_build(b: BuildCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let (root, dir) = b.loc.resolve()?;
     let cache = turborepo_trace_store::cache_dir(&dir, b.loc.cache_base.as_deref());
@@ -453,9 +409,6 @@ pub(crate) fn cmd_build(b: BuildCmd, out: &mut dyn Write) -> Result<ExitCode> {
             "traced": r.traced,
             "reused": r.reused,
             "written": r.written,
-            // Tree parts (a shard's observed tree state) reused and re-checked, and
-            // what a refresh wrote besides shards: all zero and false when nothing
-            // changed.
             "tree_reused": r.tree_reused[0],
             "tree_checked": r.tree_reused[1],
             "walk_cached": r.walk_cached,
@@ -463,8 +416,6 @@ pub(crate) fn cmd_build(b: BuildCmd, out: &mut dyn Write) -> Result<ExitCode> {
             "obs_cache_written": r.obs_written,
             "analyzed_files": r.analyzed_files,
             "reused_extractions": r.reused_extractions,
-            // Files of the traced shards that were not analyzed: their records
-            // came from the previous shard (nothing they observed changed).
             "kept_files": r.kept_files,
             "timings_ms": {
                 "walk": r.timings_ms[0], "validate": r.timings_ms[1],
@@ -505,8 +456,6 @@ mod tests {
         paths
     }
 
-    /// The open-graph stage's policy: a refresh and a read of the stored graph
-    /// compose the same graph, and only the refresh reports what it built.
     #[test]
     fn open_graph_refresh_and_stored_read_agree() {
         let d = tempfile::tempdir().unwrap();

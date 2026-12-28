@@ -98,22 +98,18 @@ impl biome_deserialize::Deserializable for LocalHost {
     ) -> Option<Self> {
         use biome_deserialize::VisitableType;
 
-        // Check what type we have
         match value.visitable_type()? {
-            // Deserialize as a plain number (just the port)
             VisitableType::NUMBER => {
                 let port_num = u16::deserialize(value, name, diagnostics)?;
                 Some(LocalHost {
                     port: Some(port_num),
                 })
             }
-            // Deserialize as a string (host with optional port)
             VisitableType::STR => {
                 let host_str = String::deserialize(value, name, diagnostics)?;
                 let port = parse_port_from_host(&host_str);
                 Some(LocalHost { port })
             }
-            // Deserialize as an object (with explicit port field)
             VisitableType::MAP => {
                 #[derive(Deserializable, Default)]
                 struct LocalHostObject {
@@ -145,7 +141,6 @@ impl ConfigV1 {
             .with_allow_comments()
             .with_allow_trailing_commas();
 
-        // Lenient mode recognizes child configs before parsing a full config.
         if strictness == Strictness::Lenient {
             let (config, errs) = turborepo_spanned::json::deserialize_from_json_str::<ChildConfig>(
                 input,
@@ -170,7 +165,6 @@ impl ConfigV1 {
         let Some(config) = config else {
             return Err(Error::biome_error(errs));
         };
-        // Only accept the config if there were no errors during parsing
         if !errs.is_empty() {
             return Err(Error::biome_error(errs));
         }
@@ -180,10 +174,6 @@ impl ConfigV1 {
                 return Err(Error::biome_error(errors));
             }
         }
-        // Accept any version. This allows the Turborepo proxy to work with
-        // configurations that have different version numbers than expected,
-        // as long as the structure is compatible with what Turborepo needs
-        // to route traffic.
         Ok(ParseResult::Actual(config))
     }
 
@@ -682,7 +672,6 @@ mod test {
         let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
         match config {
             ParseResult::Actual(config_v1) => {
-                // Should fall back to generated port
                 assert!(config_v1.port("web").is_some());
                 let port = config_v1.port("web").unwrap();
                 assert!((MIN_PORT..MAX_PORT).contains(&port));
@@ -693,7 +682,6 @@ mod test {
 
     #[test]
     fn test_user_config_format() {
-        // Test the exact format from the user's issue
         let input = r#"{
         "$schema": "https://openapi.vercel.sh/microfrontends.json",
         "applications": {
@@ -719,7 +707,6 @@ mod test {
         let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
         match config {
             ParseResult::Actual(config_v1) => {
-                // Verify the ports are correctly parsed
                 assert_eq!(config_v1.port("microfrontends-marketing"), Some(3000));
                 assert_eq!(config_v1.port("microfrontends-docs"), Some(3001));
             }
@@ -806,8 +793,6 @@ mod test {
 
     #[test]
     fn test_missing_required_applications() {
-        // Even though applications has defaults, if JSON structure is invalid it should
-        // fail
         let input = r#"{"applications": {, "web": {}}}"#;
         let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient);
         assert!(

@@ -1,20 +1,3 @@
-//! Running only the tests that a change can affect.
-//!
-//! The inferred test task of a workspace runs every test of it:
-//! `cargo test --workspace --locked`. `turbo trace` knows which tests a change
-//! can affect. The run asks it once, after the engine is built, and narrows
-//! the inferred commands to the selected tests.
-//!
-//! Only inferred commands are narrowed: turbo wrote them, so turbo may say
-//! what they run. A `command` in turbo.json runs as it is written.
-//!
-//! The run does not know `turbo trace`: the command that builds the run hands
-//! it an [`AffectedTests`], which gets the inferred commands and answers with
-//! what each of them is narrowed to. The answer goes into the task's
-//! definition ([`TaskDefinition::added_args`], or an opt-out), so the task's
-//! hash, its execution and `--dry` all see the narrowed command, and a
-//! narrowed run is never a cache hit for a full one.
-
 use std::{collections::HashMap, future::Future, pin::Pin};
 
 use turbopath::AbsoluteSystemPath;
@@ -30,56 +13,36 @@ use turborepo_types::{TaskCommandOverride, TaskDefinition};
 
 use crate::plan::RunEngine;
 
-/// What the selection may read of the run.
 pub struct AffectedTestsContext<'a> {
     pub repo_root: &'a AbsoluteSystemPath,
     pub package_graph: &'a PackageGraph,
     pub scm: &'a SCM,
-    /// The root `turbo.json` the run reads.
     pub root_turbo_json: &'a AbsoluteSystemPath,
-    /// The local cache directory of the run.
     pub cache_dir: &'a AbsoluteSystemPath,
-    /// The base ref configuration resolved, when set.
     pub scm_base: Option<&'a str>,
-    /// The head ref configuration resolved, when set.
     pub scm_head: Option<&'a str>,
-    /// Managed-tool overrides for any toolchain subprocesses selection spawns.
     pub probe_env: &'a ProbeEnv,
-    /// The run's cache, when one is open: the trace graph travels through it.
     pub cache: Option<&'a AsyncCache>,
-    /// The run's cache actions and graph cache limits.
     pub cache_opts: &'a CacheOpts,
 }
 
-/// A task of the run whose command a toolchain inferred.
 pub struct InferredCommand<'a> {
     pub id: &'a TaskId<'static>,
-    /// The tool and its arguments, without pass-through arguments:
-    /// `cargo test --workspace --locked`.
     pub argv: Vec<String>,
 }
 
-/// What a test task is narrowed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Narrowed {
-    /// These arguments are added to the task's command, after its own.
     Args(Vec<String>),
-    /// Test targets for shards that can use a narrower command.
     Cargo {
         args: Vec<String>,
         binaries: std::collections::BTreeMap<String, Vec<String>>,
         libraries: std::collections::BTreeMap<String, turborepo_types::CargoLibraryTests>,
     },
-    /// No test of the task is selected: it does not run.
     Skip,
 }
 
-/// Narrows test tasks to the tests a change can affect.
 pub trait AffectedTests: Send + Sync {
-    /// What to narrow, by task. A task that is left out runs as it is: one
-    /// that starts no tests, one whose command the selection cannot narrow,
-    /// and every task when there is no selection. The selection may await the
-    /// graph transport through the run's cache.
     fn narrow<'a>(
         &'a self,
         cx: &'a AffectedTestsContext<'a>,
@@ -87,8 +50,6 @@ pub trait AffectedTests: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = HashMap<TaskId<'static>, Narrowed>> + Send + 'a>>;
 }
 
-/// Select before committing to an expansion. An inferred aggregate still has
-/// its original command; a user-supplied command must never be narrowed.
 pub(crate) async fn select(
     selection: &dyn AffectedTests,
     cx: &AffectedTestsContext<'_>,
@@ -116,9 +77,6 @@ pub(crate) fn apply(engine: &mut RunEngine, narrowed: HashMap<TaskId<'static>, N
     }
 }
 
-/// The command a toolchain inferred for the task, when the task runs it: no
-/// `command` in turbo.json, and a tool of the toolchain (a package.json
-/// script is the package's, not inferred).
 fn inferred_argv(
     package_graph: &PackageGraph,
     id: &TaskId<'_>,
@@ -145,7 +103,6 @@ fn inferred_argv(
 }
 
 fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
-    // A `command` of turbo.json is not narrowed.
     if definition.command.is_some() {
         return;
     }

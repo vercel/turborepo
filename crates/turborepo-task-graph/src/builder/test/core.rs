@@ -47,7 +47,6 @@ fn test_entrypoint_exclusions_preserve_referenced_tasks(
         .build()
         .unwrap();
 
-    // Exclusions choose entrypoints, not which referenced tasks may be visited.
     assert!(engine.task_definition(&TaskId::new("a", "build")).is_some());
     assert!(
         engine
@@ -536,12 +535,6 @@ fn native_aggregate_rejects_pass_through_with_qualified_children() {
 fn test_dependencies_on_unspecified_packages() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
-    // app1 -> libA
-    //              \
-    //                > libB -> libD
-    //              /
-    //       app2 <
-    //              \ libC
     let package_graph = mock_package_graph(
         &repo_root,
         package_jsons! {
@@ -1113,7 +1106,6 @@ fn test_engine_tasks_only_package_deps() {
         .build()
         .unwrap();
 
-    // With task only we shouldn't do package tasks dependencies either
     let expected = deps! {
         "b#build" => ["___ROOT___"]
     };
@@ -1152,15 +1144,11 @@ fn test_engine_tasks_only_task_dep() {
         .build()
         .unwrap();
 
-    // With task only we shouldn't do package tasks dependencies either
     let expected = deps! {
         "b#build" => ["___ROOT___"]
     };
     assert_eq!(all_dependencies(&engine), expected);
 }
-
-// Note: test_validate_task_name has been moved to turborepo-task-graph crate
-// See: crates/turborepo-task-graph/src/validate.rs
 
 #[test]
 fn test_run_package_task_exact() {
@@ -1418,7 +1406,6 @@ fn test_path_to_root() {
             .as_str(),
         "."
     );
-    // libA is located at packages/libA
     assert_eq!(
         engine
             .path_to_root(&TaskId::new("libA", "build"))

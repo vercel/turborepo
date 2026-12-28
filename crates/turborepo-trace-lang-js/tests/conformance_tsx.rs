@@ -1,6 +1,3 @@
-//! The plugin-testkit conformance suite for TSX (JSX on, TS generics vs JSX).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -15,7 +12,6 @@ const SAMPLES: &[&str] = &[
     "const g = <T extends object>(x: T) => import('./a')",
     "const el = <div>{require('./a')}</div>",
     "const el = <a b={import('./a')} />",
-    // Type arguments on an element, a type parameter with a default, a generic function type.
     "const el = <Sel<Opt, true> v={require('./a')} />",
     "const el = <Fld<() => void>>{import('./a')}</Fld>",
     "const h = <A = any,>(x: A) => require('./a')",

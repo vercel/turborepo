@@ -133,7 +133,6 @@ pub fn parse(src: &str) -> Vec<Item> {
                     continue;
                 }
                 let mut line = strip_indent(raw).to_string();
-                // `\` continuation.
                 while line.ends_with('\\') && i < lines.len() {
                     line.pop();
                     line.push(' ');
@@ -212,7 +211,6 @@ pub fn parse(src: &str) -> Vec<Item> {
         if t.starts_with("unexport ") {
             continue;
         }
-        // Assignment: `[export] name := expr` (possibly continued with an open paren).
         let (export, body) = match t.strip_prefix("export ") {
             Some(r) => (true, r.trim_start()),
             None => (false, t),
@@ -221,7 +219,6 @@ pub fn parse(src: &str) -> Vec<Item> {
             let n = n.trim();
             if is_ident(n) {
                 let mut expr = e.trim().to_string();
-                // Multi-line expressions: keep reading while parens/brackets are open.
                 while depth_of(&expr) > 0 && i < lines.len() {
                     expr.push(' ');
                     expr.push_str(lines[i].trim());
@@ -236,7 +233,6 @@ pub fn parse(src: &str) -> Vec<Item> {
                 continue;
             }
         }
-        // Recipe header: `@?name params...: deps && deps`.
         if let Some(colon) = header_colon(t) {
             let head = t[..colon].trim();
             let tail = t[colon + 1..].trim();
@@ -307,7 +303,6 @@ fn is_ident(s: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-/// Open-paren/bracket depth at the end of `s` (outside quotes).
 fn depth_of(s: &str) -> i32 {
     let mut d = 0;
     let mut q: Option<char> = None;
@@ -326,8 +321,6 @@ fn depth_of(s: &str) -> i32 {
     d
 }
 
-/// The position of the recipe header's `:` (outside quotes and parens, not
-/// `:=`, not `::`).
 fn header_colon(t: &str) -> Option<usize> {
     let b = t.as_bytes();
     let mut q: Option<u8> = None;
@@ -360,7 +353,6 @@ fn header_colon(t: &str) -> Option<usize> {
     None
 }
 
-/// Splits on `sep` outside quotes and parens.
 fn split_top(s: &str, sep: char) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -393,7 +385,6 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
     out
 }
 
-/// Splits on whitespace outside quotes and parens.
 fn split_ws_top(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -434,23 +425,14 @@ fn split_ws_top(s: &str) -> Vec<String> {
 /// known.
 pub type Vars = BTreeMap<String, Option<String>>;
 
-/// Per-value cap for one materialized expansion (concatenation, join, replace,
-/// clone).
 const EVAL_VALUE_CAP: usize = 64 * 1024;
-/// Aggregate bytes charged for expansions in one discovery.
 const EVAL_TOTAL_CAP: usize = 8 * 1024 * 1024;
-/// Nesting cap for every recursive parser entry, including unary path atoms.
 const EVAL_DEPTH_CAP: usize = 32;
-/// Parser and expression steps in one discovery.
 const EVAL_WORK_CAP: u32 = 100_000;
-/// Import and module steps in one discovery.
 const DISCOVER_WORK_CAP: u32 = 100_000;
-/// Bytes of justfile source retained in one discovery.
 const PARSED_BYTE_CAP: usize = 8 * 1024 * 1024;
-/// Recipes, aliases, and modules retained in one discovery.
 const DISCOVER_TASK_CAP: usize = 2_048;
 
-/// Shared expansion and discovery budget. Over-budget values stay unknown.
 struct ExpandBound {
     bytes: Cell<usize>,
     eval_work: Cell<u32>,
@@ -504,7 +486,6 @@ impl ExpandBound {
         self.exhausted.set(true);
     }
 
-    /// Charges `n` bytes if it fits the per-value and aggregate caps.
     fn admit(&self, n: usize) -> bool {
         if self.exhausted() {
             return false;
@@ -563,7 +544,6 @@ impl ExpandBound {
     }
 }
 
-/// What expressions can see besides variables.
 struct EvalCx<'a> {
     vars: &'a Vars,
     justfile_dir: &'a Path,
@@ -571,8 +551,6 @@ struct EvalCx<'a> {
     bound: &'a ExpandBound,
 }
 
-/// Evaluates a just expression (static subset); `None` when not statically
-/// known. An over-budget value is unknown and marks [`ExpandBound`].
 fn eval(expr: &str, cx: &EvalCx<'_>) -> Option<String> {
     if cx.bound.exhausted() {
         return None;
@@ -688,7 +666,6 @@ impl ExprParser<'_> {
         true
     }
 
-    /// Materializes `f()` only when `n` bytes fit the shared budget.
     fn owned(&self, n: usize, f: impl FnOnce() -> String) -> Option<String> {
         self.cx.bound.admit(n).then(f)
     }
@@ -726,8 +703,6 @@ impl ExprParser<'_> {
         if !self.enter(depth) {
             return None;
         }
-        // Unary `/` is iterative. A recursive atom-to-atom call bypasses the
-        // nesting cap and overflows the tracer stack (`/ / / …`).
         let mut slashes = 0usize;
         while self.t.get(self.i) == Some(&Tok::Op('/')) {
             if !self.enter(depth.saturating_add(slashes)) {
@@ -773,7 +748,6 @@ impl ExprParser<'_> {
                             Some(v) => args.push(v),
                             None => {
                                 all_known = false;
-                                // Skip to the next `,` or `)` at this level.
                                 self.i = save;
                                 let mut d = 0;
                                 while let Some(t) = self.t.get(self.i) {
@@ -910,9 +884,6 @@ impl ExprParser<'_> {
     }
 }
 
-/// Interpolates `{{expr}}` in a recipe line: unknown values become an unknown
-/// shell variable (named after the parameter when the expression is one), so
-/// the word is computed. `{{{{` is a literal `{{`.
 fn interpolate(line: &str, cx: &EvalCx<'_>, params: &[String]) -> String {
     if line.len() > cx.bound.value_cap || cx.bound.exhausted() {
         cx.bound.note();
@@ -1010,7 +981,6 @@ struct Loader<'a> {
     parsed: BTreeMap<PathBuf, Arc<Vec<Item>>>,
 }
 
-/// Settings that apply to a module's recipes.
 #[derive(Default, Clone)]
 struct Settings {
     export: bool,
@@ -1048,9 +1018,6 @@ impl Loader<'_> {
         false
     }
 
-    /// Collects the items of `file` and its imports (recursively) in order.
-    /// Parsed files are cached. Namespace expansion still counts against the
-    /// shared task and work budget.
     fn collect(
         &mut self,
         file: &Path,
@@ -1129,8 +1096,6 @@ impl Loader<'_> {
             shell_ok: true,
             ..Default::default()
         };
-        // Pass 1: settings and variables, in order (just allows forward references, but
-        // static values are almost always defined before use).
         for (src_file, it) in &items {
             let ecx = EvalCx {
                 vars: &vars,
@@ -1184,7 +1149,6 @@ impl Loader<'_> {
                 env.insert(k.clone(), v.clone());
             }
         }
-        // Pass 2: recipes, aliases, modules.
         for (src_file, it) in &items {
             if self.stop_expanding() {
                 break;
@@ -1403,8 +1367,6 @@ impl Loader<'_> {
     }
 }
 
-/// Clones variable values that still fit the budget. An over-budget value is
-/// unknown instead of a second copy.
 fn clone_vars(vars: &Vars, bound: &ExpandBound) -> Vars {
     let mut out = Vars::new();
     for (k, v) in vars {
@@ -1428,9 +1390,6 @@ fn clone_env(env: &BTreeMap<String, String>, bound: &ExpandBound) -> BTreeMap<St
     out
 }
 
-/// An inline node/python recipe body: relative string-literal paths that exist
-/// are entries (code) or inputs (data), and the directory's files of that
-/// language are a membership (local modules it may import).
 fn inline_code(fs: &Fsx, code: &str, cwd: &Path, lang: EntryLang, spec: &mut TaskSpec) {
     for s in string_literals(code) {
         if s.is_empty() || s.contains('\n') || s.contains("://") {
@@ -1459,7 +1418,6 @@ fn inline_code(fs: &Fsx, code: &str, cwd: &Path, lang: EntryLang, spec: &mut Tas
     spec.membership(cwd.to_path_buf(), pat, "inline recipe code");
 }
 
-/// Contents of `'…'` and `"…"` literals.
 fn string_literals(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let c: Vec<char> = code.chars().collect();
@@ -1570,7 +1528,6 @@ impl Recognizer for JustCli {
         let id = |n: &str| TaskRef::Id {
             id: TaskId::other("just", format!("{dir}:{n}")),
         };
-        // `--set k v` takes two values: drop the second.
         let mut pos: Vec<&str> = Vec::new();
         let mut skip = false;
         for a in &args {
@@ -1585,7 +1542,6 @@ impl Recognizer for JustCli {
             }
         }
         if pos.is_empty() {
-            // The default recipe: `[default]`, else the first one.
             let items = parse(&cx.fs.read_to_string(&file).unwrap_or_default());
             let recipes: Vec<&Recipe> = items
                 .iter()
@@ -1603,8 +1559,6 @@ impl Recognizer for JustCli {
             }
             return Recognition::Full;
         }
-        // Arguments may be recipe names or parameters: every word that names a recipe
-        // resolves (a sound over-approximation); `mod recipe` is also `mod::recipe`.
         for (i, p) in pos.iter().enumerate() {
             let p = p.split_once('=').map_or(*p, |_| "");
             if p.is_empty() {

@@ -1,8 +1,3 @@
-//! pytest adapter tests on `fixtures/frameworks/pytest-*`: rootdir and config
-//! detection, config inputs, discovery, conftest chains, `--import-mode` roots
-//! and plugins.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(feature = "python")]
 
@@ -77,7 +72,6 @@ fn pyproject_config_and_discovery() {
         .iter()
         .map(|t| rel(&root, t))
         .collect();
-    // build/, .hidden/ (norecursedirs) and --ignore=tests/skipme are excluded.
     assert_eq!(
         tests,
         [
@@ -108,7 +102,6 @@ fn pyproject_config_and_discovery() {
         roles,
         [InputRole::Conftest, InputRole::Conftest, InputRole::Plugin]
     );
-    // `--import-mode=importlib`: only `pythonpath` is added for the test.
     assert_eq!(ti.import_roots.front, [root.join("src")]);
     assert!(ti.import_roots.back.is_empty());
     assert_eq!(ti.package.as_ref().map(|p| p.name.as_str()), Some("demo"));
@@ -136,7 +129,6 @@ fn pyproject_config_and_discovery() {
             root.join("tests/__init__.py")
         ]
     );
-    // importlib mode: only pythonpath goes on sys.path.
     let (front, back) = pytest::test_import_roots(&new_fs(), &cfg, &test_b);
     assert_eq!(front, [root.join("src")]);
     assert!(back.is_empty());
@@ -146,8 +138,6 @@ fn pyproject_config_and_discovery() {
 fn rootdir_rules_and_confcutdir() {
     let root = fixture("pytest-rootdir");
     let test = root.join("pkg/sub/thing_spec.py");
-    // setup.cfg without [tool:pytest] is not a config; pytest.ini wins over
-    // tox.ini.
     let (rootdir, config) = pytest::rootdir_for(&new_fs(), &test);
     assert_eq!(rootdir, root);
     assert_eq!(config, Some(root.join("pytest.ini")));
@@ -162,7 +152,6 @@ fn rootdir_rules_and_confcutdir() {
         .collect();
     assert_eq!(tests, ["pkg/sub/thing_spec.py"]);
     let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &new_fs());
-    // confcutdir = pkg: the root conftest.py is not loaded.
     assert_eq!(entry_names(&root, &ti), ["pkg/conftest.py"]);
     assert_eq!(
         ti.probes,

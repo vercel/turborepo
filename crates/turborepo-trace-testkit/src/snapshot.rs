@@ -1,6 +1,3 @@
-//! Fixture snapshot support: trace a fixture tree and render
-//! machine-independent JSON for [`insta`].
-
 use std::path::{Path, PathBuf};
 
 use turborepo_trace_core::{TracerBuilder, fs::normalize, output};
@@ -16,8 +13,6 @@ use turborepo_trace_core::{TracerBuilder, fs::normalize, output};
 ///
 /// Panics if the tracer cannot be built, the trace fails, or the output cannot
 /// be written: this is a test helper.
-// Invariant: test support: the working directory exists; test support: writing to a Vec cannot
-// fail; test support: the JSON writer emits UTF-8.
 #[allow(clippy::expect_used)]
 pub fn fixture_json(
     builder: TracerBuilder,
@@ -52,11 +47,9 @@ pub fn fixture_json(
 
 /// Replaces every occurrence of `base` (as a JSON string or path prefix) with
 /// `<fixture>`.
-// Invariant: test support: a string always serializes.
 #[allow(clippy::expect_used)]
 pub fn redact_base(json: &str, base: &Path) -> String {
     let base = base.to_string_lossy();
-    // Paths are JSON-escaped in the output; escape the needle the same way.
     let escaped = serde_json::to_string(base.as_ref()).expect("serialize path");
     let needle = &escaped[1..escaped.len() - 1];
     let mut out = String::with_capacity(json.len());
@@ -64,7 +57,6 @@ pub fn redact_base(json: &str, base: &Path) -> String {
     while let Some(i) = rest.find(needle) {
         let after = &rest[i + needle.len()..];
         out.push_str(&rest[..i]);
-        // Only whole path components: `/a/b` must not match `/a/bc`.
         if after.starts_with('"') || after.starts_with('/') {
             out.push_str("<fixture>");
         } else {

@@ -130,15 +130,10 @@ pub enum Error {
 pub type GitHashes = HashMap<RelativeUnixPathBuf, OidHash>;
 
 fn is_os_resource_error(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(24) // EMFILE: too many open files
-        | Some(12) // ENOMEM: out of memory
-    )
+    matches!(e.raw_os_error(), Some(24) | Some(12))
 }
 
 fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
-    // Walk the error source chain looking for an underlying io::Error.
     let mut source: Option<&dyn std::error::Error> = Some(e);
     while let Some(err) = source {
         if let Some(io_err) = err.downcast_ref::<std::io::Error>()
@@ -148,8 +143,6 @@ fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
         }
         source = err.source();
     }
-    // wax wraps errors in ways that can break the downcast chain.
-    // Fall back to checking the Display string.
     let msg = e.to_string();
     msg.contains("Too many open files") || msg.contains("os error 24")
 }
@@ -187,12 +180,7 @@ impl Error {
 fn read_git_error_to_string<R: Read>(stderr: &mut R) -> Option<String> {
     let mut buf = String::new();
     let bytes_read = stderr.read_to_string(&mut buf).ok()?;
-    if bytes_read > 0 {
-        // something failed with git, report that error
-        Some(buf)
-    } else {
-        None
-    }
+    if bytes_read > 0 { Some(buf) } else { None }
 }
 
 pub(crate) fn wait_for_success<R: Read, T>(
@@ -203,29 +191,13 @@ pub(crate) fn wait_for_success<R: Read, T>(
     parse_result: Result<T, Error>,
 ) -> Result<T, Error> {
     if let Err(parse_err) = parse_result {
-        // In this case, we don't care about waiting for the child to exit,
-        // we need to kill it. It's possible that we didn't read all of the output,
-        // or that the child process doesn't know to exit.
-        // For good measure close off `stdin`
         child.stdin.take();
         match child.kill() {
             Ok(()) => {
-                // If we successfully sent the signal, then we wait for process to exit
-                // Do not error if wait fails as that can indicate the pid has already been
-                // reaped.
                 child.wait().ok();
             }
             Err(e) => {
                 debug!("failed to kill git process: {e}");
-                // There are exactly 3 reasons why killing a child could fail:
-                // - Invalid signal number (Unix only, would indicate Rust stdlib is faulty)
-                // - Insufficient permission (Windows + Unix) (Not sure how this could happen
-                //   given we're talking about a child process)
-                // - Process has already exited (Windows + Unix)
-                // The final option is by far the most likely in which case `try_call` is a
-                // nonblocking option that will reap the child pid if it has
-                // already exited. We use this over `wait` to avoid blocking on a process
-                // exiting which possibly did not receive our kill signal.
                 child.try_wait().ok();
             }
         };
@@ -247,8 +219,6 @@ pub(crate) fn wait_for_success<R: Read, T>(
         );
         return Err(Error::Git(err_text, Backtrace::capture()));
     }
-    // TODO: if we've successfully parsed the output, but the command is hanging for
-    // some reason, we will currently block forever.
     let exit_status = child.wait().map_err(|source| crate::Error::Io {
         operation: "wait_for_success",
         source,
@@ -257,7 +227,6 @@ pub(crate) fn wait_for_success<R: Read, T>(
     if exit_status.success() {
         return parse_result;
     }
-    // We successfully parsed, but the command failed.
     let stderr_output = read_git_error_to_string(stderr);
     let stderr_text = stderr_output
         .map(|stderr| format!(" stderr: {stderr}"))
@@ -283,15 +252,8 @@ pub struct GitRepo {
     attrs: OnceLock<Option<crlf::GitAttrs>>,
     github_actions_remote_base_ref_fallback: bool,
     file_hash_mode: FileHashMode,
-    /// Optional recorder for the slowest-to-hash files. Set by long-running
-    /// consumers (the file watcher) so they can diagnose a stalled startup.
     slowest_files: Option<std::sync::Arc<SlowestFiles>>,
-    /// Change-detection results started early by [`SCM::prefetch_changes`].
-    /// Shared by clones so the handle that consumes a result need not be the
-    /// one that started it.
     change_prefetch: std::sync::Arc<git::ChangePrefetch>,
-    /// The pre-built repository index this handle hashes package inputs
-    /// through, when a caller chose that view with [`SCM::with_repo_index`].
     repo_index: Option<Arc<RepoGitIndex>>,
 }
 
@@ -587,9 +549,6 @@ impl SCM {
     /// is too small to benefit. Callers choose this view for hashing with
     /// [`SCM::with_repo_index`].
     pub fn build_repo_index(&self, package_count: usize) -> Option<RepoGitIndex> {
-        // The repo index trades 2N subprocess spawns for 2 repo-wide git
-        // commands + a BTreeMap build. For small repos, the overhead of
-        // scanning the entire repo outweighs the subprocess savings.
         if package_count < 16 {
             debug!(
                 "skipping repo index for small repo (package_count={})",
@@ -733,7 +692,6 @@ mod tests {
 
         #[cfg(unix)]
         let mut cmd = {
-            // Shell script to simulate a command that hangs
             let sh = r#"
             echo "some error text" >&2
             echo "started"
@@ -756,18 +714,12 @@ mod tests {
             .unwrap();
         let mut stderr = cmd.stderr.take().unwrap();
         let mut stdout = cmd.stdout.take().unwrap();
-        // read from stdout to ensure the process has started
         let mut buf = vec![0; 8];
         stdout.read_exact(&mut buf).unwrap();
-        // simulate a parsing error. Any error will work here
         let parse_result: Result<(), super::Error> =
             Err(Error::GitVersion("any error".to_string()));
-        // Previously, this would hang forever trying to read from stderr
         let err =
             wait_for_success(cmd, &mut stderr, "hanging.sh", &root, parse_result).unwrap_err();
-        // Note that we aren't guaranteed to have captured stderr, notably on windows.
-        // We should, however, have our injected error of "any error" in the error
-        // message.
         assert!(err.to_string().contains("any error"));
     }
 

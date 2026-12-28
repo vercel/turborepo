@@ -99,15 +99,9 @@ impl LspPackages {
                 continue;
             };
             let definition_path = graph.repo_root().resolve(definition_path);
-            // Remove every graph-owned source before feature filtering. An
-            // aggregate or native package must not reappear as an unscoped JS
-            // compatibility package.
             let Some(source) = sources.remove(&definition_path) else {
                 continue;
             };
-            // Presence in `sources` proves this authoritative definition was
-            // parsed as package.json; provenance does not determine LSP
-            // package capabilities.
             if graph.is_aggregate_scope(&identity) {
                 continue;
             }
@@ -182,9 +176,6 @@ impl LspPackages {
     fn task_index(&self) -> &HashMap<String, Vec<Option<String>>> {
         self.task_index.get_or_init(|| {
             let mut tasks = HashMap::<String, Vec<Option<String>>>::new();
-            // Identity membership must be O(1): with P packages sharing S
-            // scripts, rescanning the accumulated identities for every
-            // observation costs S * P * (P - 1) / 2 comparisons.
             let mut seen = HashSet::<(&str, Option<&str>)>::new();
             for package in &self.packages {
                 let identity = package.identity.as_ref().map(PackageName::as_str);
@@ -237,8 +228,6 @@ impl LspPackages {
                     .any(|name| name == task)
             })
             .filter_map(|package| {
-                // Native task locations are not yet normalized into repository
-                // knowledge. JavaScript source remains optional enrichment.
                 let source = package.source.as_deref()?;
                 let parse =
                     jsonc_parser::parse_to_ast(source, &Default::default(), &Default::default())
@@ -349,7 +338,6 @@ pub struct Backend {
     packages: LspPackageCache,
     glob_validation: GlobValidationCache,
 
-    // this is only used for turbo optimize
     pidlock: Mutex<Option<pidlock::Pidlock>>,
 }
 
@@ -392,7 +380,6 @@ impl LanguageServer for Backend {
                 .to_str()
                 .ok_or(Error::invalid_params("root is not a valid utf-8 path"))?;
 
-            // convert uri file:///absolute-path to AbsoluteSystemPathBuf
             let repo_root = AbsoluteSystemPathBuf::new(repo_root)
                 .map_err(|_| Error::invalid_params("root is not an absolute path"))?;
 
@@ -452,7 +439,6 @@ impl LanguageServer for Backend {
                         )
                         .await;
 
-                    // in this case, just say we don't support any features
                     return Ok(InitializeResult {
                         ..Default::default()
                     });
@@ -488,9 +474,6 @@ impl LanguageServer for Backend {
                     *lock_or_recover(&self.pidlock) = Some(lock);
                 }
                 Err(pidlock::PidlockError::AlreadyOwned) => {
-                    // Another LSP instance (e.g., another VSCode window) already holds the lock.
-                    // This lock is only used for exclusive optimize features, so proceed without
-                    // it.
                     self.client
                         .log_message(
                             MessageType::INFO,
@@ -534,13 +517,7 @@ impl LanguageServer for Backend {
                     ..Default::default()
                 }),
                 execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec![
-                        // "turbo.run".to_string(),
-                        // todo: port these from JS land
-                        // "turbo.daemon.start".to_string(),
-                        // "turbo.daemon.status".to_string(),
-                        // "turbo.daemon.stop".to_string(),
-                    ],
+                    commands: vec![],
                     work_done_progress_options: Default::default(),
                 }),
                 workspace: Some(WorkspaceServerCapabilities {
@@ -585,7 +562,7 @@ impl LanguageServer for Backend {
                     Some(files) => files,
                     None => return Ok(None),
                 }
-                .to_owned() // cloning is cheap
+                .to_owned()
             };
 
             let text = rope.chunks().join("");
@@ -598,12 +575,9 @@ impl LanguageServer for Backend {
                 &Default::default(),
             );
 
-            // iterate pipeline items, and see if any of their ranges intersect
-            // with the reference request's position
             let parse = match parse {
                 Ok(parse) => parse,
                 Err(_err) => {
-                    // if it is not a valid json, then there are no references
                     return Ok(None);
                 }
             };
@@ -618,11 +592,10 @@ impl LanguageServer for Backend {
                 .flatten()
                 .find_map(|task| {
                     let mut range = task.range;
-                    range.start += 1; // account for quote
+                    range.start += 1;
                     let key_range = range.start + task.name.as_str().len();
                     range.end = key_range;
 
-                    // convert ast range to lsp range
                     let lsp_range = convert_ranges(&rope, range);
 
                     if lsp_range.start < params.text_document_position.position
@@ -634,7 +607,6 @@ impl LanguageServer for Backend {
                     }
                 })
         }) else {
-            // no overlap with any task definitions, exit
             return Ok(None);
         };
 
@@ -652,8 +624,6 @@ impl LanguageServer for Backend {
                     .log_message(MessageType::WARNING, e.to_string())
                     .await;
 
-                // there aren't really any other errors we can return here, other than
-                // an internal error
                 let mut error = Error::internal_error();
                 error.message = "failed to get package list from the daemon".into();
                 return Err(error);
@@ -675,7 +645,7 @@ impl LanguageServer for Backend {
                 Some(files) => files,
                 None => return Ok(None),
             }
-            .to_owned() // cloning is cheap
+            .to_owned()
         };
 
         let text = rope.chunks().join("");
@@ -691,10 +661,6 @@ impl LanguageServer for Backend {
         let parse = match parse {
             Ok(parse) => parse,
             Err(_err) => {
-                // todo: do we error here?
-                // self.client
-                //     .log_message(MessageType::ERROR, format!("{:?}", err))
-                //     .await;
                 return Ok(None);
             }
         };
@@ -711,7 +677,7 @@ impl LanguageServer for Backend {
         let mut tasks = vec![];
         for task in pipeline {
             let mut range = task.range;
-            range.start += 1; // account for quote
+            range.start += 1;
             let key_range = range.start + task.name.as_str().len();
             range.end = key_range;
 
@@ -985,7 +951,6 @@ impl Backend {
         let packages = self.package_discovery().await;
         let tasks = packages.as_ref().map(|packages| packages.task_index());
 
-        // we still want to emit diagnostics if we can't infer tasks
         let tasks_and_packages = tasks.map(|tasks| {
             (
                 tasks,
@@ -1009,7 +974,7 @@ impl Backend {
 
             let parse = match parse {
                 Ok(parse) => parse,
-                Err(_) => return, // if it is not a valid json, then there are no diagnostics
+                Err(_) => return,
             };
 
             let object = parse.value.as_ref().and_then(|v| v.as_object());
@@ -1034,7 +999,7 @@ impl Backend {
 
             for property in pipeline.into_iter().flatten() {
                 let mut object_range = property.range;
-                object_range.start += 1; // account for quote
+                object_range.start += 1;
                 let object_key_range = object_range.start + property.name.as_str().len();
                 object_range.end = object_key_range;
 
@@ -1051,7 +1016,6 @@ impl Backend {
                     );
                 }
 
-                // inputs, outputs
                 globs.extend(
                     ["inputs", "outputs"]
                         .iter()
@@ -1065,7 +1029,6 @@ impl Backend {
                         .flatten(),
                 );
 
-                // dependsOn
                 if let Some(array) = property
                     .value
                     .as_object()
@@ -1093,7 +1056,6 @@ impl Backend {
                                 });
                                 suffix
                             } else {
-                                // prevent task from depending on itself, if it is not a '^' task
                                 if string.value == property.name.as_str() {
                                     diagnostics.push(Diagnostic {
                                         message: "A task cannot depend on itself.".to_string(),
@@ -1146,9 +1108,8 @@ impl Backend {
             }
 
             for glob in globs {
-                // read string and parse glob
                 if let Some(string) = glob.as_string_lit() {
-                    let expression = string.value.strip_prefix('!').unwrap_or(&string.value); // strip the negation
+                    let expression = string.value.strip_prefix('!').unwrap_or(&string.value);
                     if let Some(error) = self.glob_validation.error(expression) {
                         diagnostics.push(Diagnostic {
                             message: format!("Invalid glob: {error}"),
@@ -1243,14 +1204,13 @@ fn report_invalid_packages_and_tasks(
 ) {
     let (package, task) = package_task
         .value
-        .split_once('#') // turbo packages may not have # in them
+        .split_once('#')
         .map(|(p, t)| (Some(p), t))
         .unwrap_or((None, &package_task.value));
 
     let range = convert_ranges(rope, collapse_string_range(package_task.range));
 
     match (tasks.get(task), package) {
-        // we specified a package, but that package doesn't exist
         (_, Some(package)) if !packages.contains(&package) => {
             diagnostics.push(Diagnostic {
                 message: format!("The package `{package}` does not exist in {packages:?}"),
@@ -1260,9 +1220,6 @@ fn report_invalid_packages_and_tasks(
                 ..Default::default()
             });
         }
-        // that task exists, and we have a package defined, but the task
-        // doesn't exist in that
-        // package
         (Some(list), Some(package))
             if !list
                 .iter()
@@ -1279,10 +1236,7 @@ fn report_invalid_packages_and_tasks(
                 ..Default::default()
             });
         }
-        // transit nodes are configured tasks that intentionally do not have a
-        // matching package script.
         (None, None) if transit_nodes.contains(task) => {}
-        // the task doesn't exist anywhere, so we have a problem
         (None, None) => {
             diagnostics.push(Diagnostic {
                 message: format!("The task `{task}` does not exist."),
@@ -1292,8 +1246,6 @@ fn report_invalid_packages_and_tasks(
                 ..Default::default()
             });
         }
-        // we have specified a package, but the task doesn't exist at
-        // all
         (None, Some(package)) => {
             diagnostics.push(Diagnostic {
                 message: format!("The task `{task}` does not exist in the package `{package}`."),
@@ -1303,10 +1255,7 @@ fn report_invalid_packages_and_tasks(
                 ..Default::default()
             });
         }
-        // task exists in a given package, so we're good
         (Some(_), Some(_)) => {}
-        // the task exists and we haven't specified a package, so we're
-        // good
         (Some(_), None) => {}
     }
 }
@@ -1555,8 +1504,6 @@ mod tests {
         .build()
         .await
         .expect("package graph");
-        // Identity and definition path belong to graph knowledge, while the
-        // current source payload owns scripts until native task APIs exist.
         let stale_source = r#"{"name":"stale","metadata":"\"source-task\"","scripts":{"source-task":"new command"}}"#;
         let packages = LspPackages::from_graph(
             &graph,
@@ -1662,14 +1609,10 @@ mod tests {
         ]);
         let packages = LspPackages::unscoped(sources);
 
-        // Both unscoped packages share `build` and `test`, but each script
-        // records the unscoped identity only once.
         let index = packages.task_index();
         assert_eq!(index.get("build"), Some(&vec![None]));
         assert_eq!(index.get("test"), Some(&vec![None]));
 
-        // The index is derived once per package snapshot and reused for
-        // every later document change instead of being rebuilt.
         assert!(std::ptr::eq(index, packages.task_index()));
     }
 
@@ -1849,7 +1792,6 @@ mod tests {
                 .exact_matcher()
                 .err()
                 .map(|error| error.to_string());
-            // The first call builds the glob and the second reuses the result.
             assert_eq!(cache.error(expression), expected, "{expression}");
             assert_eq!(cache.error(expression), expected, "{expression}");
         }
@@ -1859,8 +1801,6 @@ mod tests {
 
     #[test]
     fn glob_validation_rejects_deeply_nested_expressions() {
-        // Validating a contributor's globs must report an error for an
-        // expression whose nesting would exhaust the stack instead of crashing.
         let cache = GlobValidationCache::default();
         let expression = format!("{}a{}", "{a,".repeat(10_000), "}".repeat(10_000));
         assert!(cache.error(&expression).is_some());

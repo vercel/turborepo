@@ -36,7 +36,6 @@
 //! # use turborepo_trace_graph::GraphView;
 //! ```
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 pub mod barrel;

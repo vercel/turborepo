@@ -528,7 +528,6 @@ mod tests {
             Error::from(DeserializationDiagnostic::new("日本語日本語")),
             Error::from(DeserializationDiagnostic::new("second error")),
         ];
-        // "日本語" is 9 bytes; a 7-byte cap must walk back to byte 6 ("日本").
         let diags =
             ParseDiagnostic::from_biome_diagnostics_bounded(errors, "turbo.json", "{}", 10, 7);
 

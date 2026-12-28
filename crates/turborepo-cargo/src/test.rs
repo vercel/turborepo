@@ -514,8 +514,6 @@ fn write_fixture_workspace(root: &AbsoluteSystemPathBuf) {
          \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
     );
     write(root, &["crates", "lib-a-test-util", "src", "lib.rs"], "");
-    // The lockfile must match the manifests exactly: discovery validates
-    // it with `cargo metadata --locked` before computing closures.
     write(
         root,
         &["Cargo.lock"],
@@ -1209,8 +1207,6 @@ fn test_cargo_output_layout_fails_closed_for_unsupported_controls() {
         );
     }
 
-    // The same in-memory observations flow through the native task contract:
-    // automatic caching cannot be enabled without restorable outputs.
     let contributor = CargoContributor::new(root.clone());
     let package_context = task_context(&contributor, &root, "app", "crates/app");
     let contract = CargoTaskContract::new(root.clone(), package.clone(), Some(workspace.clone()));
@@ -1727,9 +1723,6 @@ fn test_discover_crates_via_metadata() {
         "plain lib crate is not an entrypoint"
     );
     assert!(lib_a.deliverables.is_empty());
-    // The dev-dep edge lib-a -> lib-a-test-util closes a cycle with the
-    // normal edge lib-a-test-util -> lib-a, so it remains an input without
-    // ordering tasks.
     assert_eq!(
         lib_a.relationships,
         vec![Relationship::internal_input(
@@ -1805,8 +1798,6 @@ fn test_workspace_name_discovered_and_validated() {
     let workspace = discover_crates(&root).unwrap();
     assert_eq!(workspace.name.as_deref(), Some("fixture-ws"));
 
-    // A name colliding with a crate is an error naming the crate's
-    // location, not a silent skip.
     write(
         &root,
         &["Cargo.toml"],
@@ -1819,7 +1810,6 @@ fn test_workspace_name_discovered_and_validated() {
         "expected collision error, got: {err}"
     );
 
-    // Shape rules match crate names: `#` can never appear in a task key.
     write(
         &root,
         &["Cargo.toml"],
@@ -1831,7 +1821,6 @@ fn test_workspace_name_discovered_and_validated() {
         Error::InvalidWorkspaceName { .. }
     ));
 
-    // A non-string name is rejected rather than coerced.
     write(
         &root,
         &["Cargo.toml"],
@@ -1848,8 +1837,6 @@ fn test_workspace_name_discovered_and_validated() {
 async fn test_missing_workspace_name_is_an_error() {
     let (_tmp, root) = tempdir_root();
     write_fixture_workspace(&root);
-    // Remove the name: crates exist, so the workspace package would be
-    // synthesized — and every package must have a name.
     write(
         &root,
         &["Cargo.toml"],
@@ -1872,8 +1859,6 @@ async fn test_missing_workspace_name_is_an_error() {
         "workspace naming must be validated before the lockfile, got: {err}"
     );
 
-    // Crate discovery itself still works: the name is only mandatory
-    // for package synthesis.
     assert_eq!(discover_crates(&root).unwrap().crates.len(), 3);
 }
 
@@ -1913,9 +1898,6 @@ fn test_discover_crates_includes_root_crate() {
 
 #[test]
 fn test_discover_crates_auto_includes_path_dependency_members() {
-    // `tools/helper` matches no `members` glob but is a path dependency
-    // of a member; Cargo treats it as an automatic workspace member and
-    // so must we (via `cargo metadata`).
     let (_tmp, root) = tempdir_root();
     write(
         &root,
@@ -2109,8 +2091,6 @@ async fn test_cargo_toolchain_emits_native_relationships() {
     };
     assert_eq!(completeness, &ResolutionCompleteness::Complete);
     assert_eq!(resolution_packages.len(), 4);
-    // Producers supply normalized identities; generation construction owns
-    // byte-compatible package fingerprints.
     assert!(
         resolution_packages
             .iter()
@@ -2150,8 +2130,6 @@ async fn test_cargo_toolchain_emits_native_relationships() {
         root.join_components(&["crates", "app", "Cargo.toml"])
     );
 
-    // The workspace aggregate is anchored at the root manifest
-    // and depends on every crate.
     let workspace = &packages[1];
     assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
     let workspace_relationships = &workspace.native_relationships;
@@ -2231,8 +2209,6 @@ version = "0.1.0"
     };
     assert_eq!(completeness, &ResolutionCompleteness::Complete);
 
-    // `--no-deps` discovery has no resolved graph and cannot see the
-    // patch, which is why its relationships are reported as unresolved.
     let workspace = discover_crates(&root).unwrap();
     assert!(!workspace.internal_relationships_resolved);
 }
@@ -2368,16 +2344,12 @@ async fn test_cargo_task_commands() {
     let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
     let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
 
-    // Entrypoint build: scoped to the crate, serialized on the cargo
-    // group, run from the workspace root.
     let cmd = resolve_cargo_cmd(&app_context, "build", None, None)
         .expect("entrypoint build resolves");
     assert_eq!(cmd.args, os_args(&["build", "--package=app", "--locked"]));
     assert_eq!(cmd.cwd, root);
     assert_eq!(cmd.serial_group.as_deref(), Some("cargo"));
 
-    // `run` is exempt from the serial group and forwards pass-through
-    // args to the binary after `--`.
     let cmd = resolve_cargo_cmd(&app_context, "dev", Some(&["--port".to_string()]), None).expect("entrypoint dev resolves to cargo run");
     assert_eq!(
         cmd.args,
@@ -2385,8 +2357,6 @@ async fn test_cargo_task_commands() {
     );
     assert_eq!(cmd.serial_group, None);
 
-    // Other subcommands attach pass-through args as cargo flags, no
-    // separator.
     let cmd = resolve_cargo_cmd(
             &app_context,
             "build",
@@ -2398,7 +2368,6 @@ async fn test_cargo_task_commands() {
         os_args(&["build", "--package=app", "--locked", "--release"])
     );
 
-    // A filtered library build resolves directly to that package.
     let cmd = resolve_cargo_cmd(&lib_a_context, "build", None, None)
         .expect("library build resolves");
     assert_eq!(cmd.args, os_args(&["build", "--package=lib-a", "--locked"]));
@@ -2417,7 +2386,6 @@ async fn test_cargo_task_commands() {
     assert_eq!(cmd.args, os_args(&["fmt", "--package=lib-a", "--", "--check"]));
     assert_eq!(cmd.serial_group, None);
 
-    // The workspace package runs verification verbs at workspace scope.
     let cmd = resolve_cargo_cmd(&workspace_context, "lint", None, None)
         .expect("workspace lint resolves to clippy");
     assert_eq!(cmd.args, os_args(&["clippy", "--workspace", "--locked"]));
@@ -2427,8 +2395,6 @@ async fn test_cargo_task_commands() {
     assert_eq!(cmd.args, os_args(&["fmt", "--all"]));
     assert_eq!(cmd.serial_group, None);
 
-    // Harness-forwarding subcommands separate pass-through args with
-    // `--`; e.g. `turbo test -- --nocapture` reaches the test harness.
     let cmd = resolve_cargo_cmd(
             &workspace_context,
             "test",
@@ -2445,7 +2411,6 @@ async fn test_cargo_task_commands() {
         "workspace-wide build would duplicate entrypoint builds"
     );
 
-    // Display strings derive from the same tables.
     assert_eq!(app_context.native_tasks().get("build").and_then(|t| t.display()), Some("cargo build --package=app --locked"));
     assert_eq!(workspace_context.native_tasks().get("test").and_then(|t| t.display()), Some("cargo test --workspace --locked"));
     assert_eq!(lib_a_context.native_tasks().get("test").and_then(|t| t.display()), Some("cargo test --package=lib-a --locked"));
@@ -2514,10 +2479,6 @@ async fn test_cargo_command_override_frame() {
     let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
     let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
 
-    // An override applies to any crate and any task. cwd is the package's
-    // directory, and an argv still invoking cargo keeps the serial group
-    // (the group
-    // exists because of cargo's build-directory lock).
     let override_argv = vec!["cargo".to_string(), "fuzz".to_string(), "run".to_string()];
     let cmd = resolve_cargo_cmd(&lib_a_context, "fuzz", None, Some(&override_argv))
         .expect("override defines the task for a library crate");
@@ -2526,9 +2487,6 @@ async fn test_cargo_command_override_frame() {
     assert_eq!(cmd.cwd, root.join_components(&["crates", "lib-a"]));
     assert_eq!(cmd.serial_group.as_deref(), Some("cargo"));
 
-    // A non-cargo argv drops the group; pass-through args append
-    // verbatim (no separator injection). Overrides must not require the
-    // cargo binary, even for tasks present in the native catalog.
     let override_argv = vec!["./scripts/test.sh".to_string()];
     let cmd = resolve_cargo_cmd(
         &workspace_context,
@@ -2539,7 +2497,6 @@ async fn test_cargo_command_override_frame() {
     .expect("override resolves");
     assert_eq!(cmd.program, std::ffi::OsString::from("./scripts/test.sh"));
     assert_eq!(cmd.args, os_args(&["--fast"]));
-    // The workspace package's directory is the repo root.
     assert_eq!(cmd.cwd, root);
     assert_eq!(cmd.serial_group, None);
 }
@@ -2617,8 +2574,6 @@ async fn test_lint_and_format_inputs_include_tool_config_above_crates() {
         assert!(format.input_globs.contains(&glob.to_string()), "{glob}");
     }
 
-    // Clippy lints local dependencies too, so configuration above a
-    // dependency in another subtree applies; rustfmt formats only the crate.
     let distant_dependency = task_context(&toolchain, &root, "lib-a", "libs/lib-a");
     let lint = contracts["app"]
         .derived_task_io(
@@ -2703,16 +2658,12 @@ async fn test_cargo_derived_task_io() {
         environment: &environment,
     };
 
-    // defines_task mirrors the verb tables.
     assert!(app_ctx.native_tasks().defines("build"));
     assert!(app_ctx.native_tasks().defines("test"));
     assert!(lib_ctx.native_tasks().defines("test"));
     assert!(lib_ctx.native_tasks().defines("build"));
     assert!(workspace_ctx.native_tasks().defines("test"));
 
-    // Entrypoint build with automatic inputs: workspace files + the
-    // dependency crate closure as inputs (own sources via default
-    // hashing), deliverables as outputs.
     let deps = [lib_ctx.clone()];
     let io = app_contract
         .derived_task_io(&app_ctx, "build", "../..", &deps, true, &context)
@@ -2942,8 +2893,6 @@ async fn test_cargo_derived_task_io() {
         .expect("entrypoint build derives IO");
     assert_eq!(unsupported.outputs, toolchain::DerivedOutputs::Unavailable);
 
-    // Explicit inputs without $TURBO_DEFAULT$: workspace files still
-    // apply, but no closure globs and no default-hashing override.
     let io = app_contract
         .derived_task_io(&app_ctx, "build", "../..", &deps, false, &context)
         .expect("entrypoint build derives IO");
@@ -2951,14 +2900,11 @@ async fn test_cargo_derived_task_io() {
     assert!(!io.input_globs.iter().any(|glob| glob.contains("lib-a")));
     assert_eq!(io.package_default_inputs, None);
 
-    // Non-build entrypoint verbs cache no deliverables.
     let io = app_contract
         .derived_task_io(&app_ctx, "dev", "../..", &deps, true, &context)
         .expect("entrypoint dev derives IO");
     assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
 
-    // The workspace package hashes crate directories instead of the
-    // repo root's default file set.
     let deps = [app_ctx.clone(), lib_ctx.clone()];
     let io = workspace_contract
         .derived_task_io(&workspace_ctx, "test", "", &deps, true, &context)
@@ -2969,8 +2915,6 @@ async fn test_cargo_derived_task_io() {
     assert!(io.input_globs.contains(&"Cargo.toml".to_string()));
     assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
 
-    // Library verification hashes dev dependencies even when their cycle
-    // prevents them from appearing in the package graph.
     let cycle_inputs = [test_util_ctx];
     let io = library_contract
         .derived_task_io(&lib_ctx, "test", "../..", &cycle_inputs, true, &context)
@@ -2984,8 +2928,6 @@ async fn test_cargo_derived_task_io() {
     );
     assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
 
-    // Library build artifacts are Cargo-internal and cannot be restored as
-    // stable Turborepo outputs, so implicit caching fails closed.
     let io = library_contract
         .derived_task_io(&lib_ctx, "build", "../..", &cycle_inputs, true, &context)
         .expect("library build derives IO");
@@ -3311,9 +3253,6 @@ app-build = { path = "../app-build" }
     let table_form = discover_crates_from_manifests(&root).unwrap();
     assert_expected(&table_form);
 
-    // Rewrite the same manifest paths with the inline spellings: the
-    // workspace dependency view, the root member's dependency tables, and
-    // the member's dependency tables all become inline tables.
     write_root_and_member(
         r#"
 dependencies = { root-normal = { path = "crates/root-normal" } }
@@ -3468,8 +3407,6 @@ fn test_package_scope_inventory_reports_members_and_aggregate() {
     let (members, aggregate) = package_scope_inventory(&root)
         .expect("the inventory must not require cargo or rustc")
         .expect("a workspace with crates has an aggregate scope");
-    // The inventory's member order follows manifest paths, which is not a
-    // public invariant; compare the names as a sorted set.
     let mut names = members
         .iter()
         .map(|(name, _)| name.as_str())
@@ -3508,8 +3445,6 @@ fn test_package_scope_inventory_requires_workspace_name() {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
 
-    // Crates without a `[workspace.metadata]` name leave the aggregate
-    // scope unnamed; the inventory fails exactly like full discovery.
     assert!(matches!(
         package_scope_inventory(&root),
         Err(Error::MissingWorkspaceName)
@@ -3529,8 +3464,6 @@ async fn test_discover_package_scopes_reports_roots_and_aggregate() {
         workspace_roots,
         vec![WorkspaceRoot::new("cargo", root.clone())]
     );
-    // One scope per crate plus the workspace aggregate, which is anchored
-    // at the root manifest like full discovery's synthetic package.
     assert_eq!(scopes.len(), 4);
     let aggregate = scopes.last().unwrap();
     assert_eq!(aggregate.name(), Some("fixture-ws"));

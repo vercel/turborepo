@@ -14,14 +14,12 @@ pub(crate) fn generate_port_from_name(name: &str) -> u16 {
 }
 
 pub(crate) fn parse_port_from_host(host: &str) -> Option<u16> {
-    // Remove protocol if present
     let without_protocol = if let Some(idx) = host.find("://") {
         &host[idx + 3..]
     } else {
         host
     };
 
-    // Extract port after the last colon
     if let Some(colon_idx) = without_protocol.rfind(':')
         && let Ok(port) = without_protocol[colon_idx + 1..].parse::<u16>()
     {

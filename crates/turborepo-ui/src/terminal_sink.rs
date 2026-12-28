@@ -427,7 +427,6 @@ impl TerminalSink {
 
         let mut rendered = Vec::with_capacity(bytes.len() + bytes.len() / 2);
 
-        // Split on newlines. For each complete line, render prefix + line.
         for line in split_inclusive_byte(bytes, b'\n') {
             if line.ends_with(b"\n") {
                 let prefix = self
@@ -533,8 +532,6 @@ impl LogSink for TerminalSink {
                 if self.stdout_reserved {
                     return;
                 }
-                // Print the raw message — it may carry its own ANSI
-                // formatting (e.g., summary colors). Don't wrap in GREY.
                 let prefix = self.timestamp_prefix(event.timestamp());
                 let message = self.prefix_lines(&prefix, &format!("{}\n", event.message()));
                 self.stdout.write(message.as_bytes(), policy.raw_terminal);
@@ -592,8 +589,6 @@ impl LogSink for TerminalSink {
         if self.stdout_reserved || self.is_tui_active() {
             return;
         }
-        // Error tasks use a red header instead of ::group::, so
-        // emitting ::endgroup:: would be unpaired.
         if self.ci_annotations && !is_error {
             self.stdout.write_line("::endgroup::");
         }
@@ -638,12 +633,8 @@ impl TerminalSink {
             _ => return None,
         };
 
-        // Build the output up front so it can be newline-normalized in one
-        // pass before writing (important under raw mode).
         let mut human = String::new();
 
-        // Task-scoped events get the task ID prefix so the user
-        // knows which task produced the warning/error.
         if let Source::Task(id) = event.source() {
             human.push_str(
                 &self
@@ -1040,7 +1031,6 @@ mod tests {
             assert_eq!(has_bare_lf(bytes), bare, "{bytes:?}");
             assert_eq!(normalize_newlines(bytes) != bytes, bare, "{bytes:?}");
         }
-        // Long input exercises the vectorized scan, with the only bare LF last.
         let mut long = b"line\r\n".repeat(10_000);
         assert!(!has_bare_lf(&long));
         long.push(b'\n');
@@ -1083,8 +1073,6 @@ mod tests {
         assert_eq!(render(b"b\r\n", false), b"P:b\r\n");
         assert_eq!(render(b"x\ry\n", false), b"P:x\rP:y\n");
         assert_eq!(render(b"a\n", true), b"P:a\r\n");
-        // Each `\r`-delimited chunk is normalized on its own, as when the
-        // chunks were written separately.
         assert_eq!(render(b"b\r\n", true), b"P:b\r\r\n");
         assert_eq!(render(b"x\ry\n", true), b"P:x\rP:y\r\n");
     }

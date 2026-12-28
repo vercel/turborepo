@@ -49,11 +49,6 @@ impl TaskSource for GoGenerateSource {
         if !cx.fs.is_file(&root.join("go.mod")) {
             return Vec::new();
         }
-        // The scan is not recorded: discovery observations are shared by every task of
-        // the package, and a directive task depends only on its own file (a
-        // config input) and on what its command reads. Adding or editing a
-        // `.go` file re-discovers the package anyway, since the file belongs to
-        // it.
         let (scanned, walk_truncated): (Vec<(PathBuf, Vec<u8>)>, bool) =
             turborepo_trace_core::record::pause(|| {
                 let mut files = Vec::new();
@@ -126,8 +121,6 @@ impl TaskSource for GoGenerateSource {
     }
 }
 
-/// `.go` files below `dir` that belong to this package and module. Directory
-/// symlinks are not entered. `true` when the walk stopped early.
 fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
     const MAX_DIRS: usize = 4096;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
