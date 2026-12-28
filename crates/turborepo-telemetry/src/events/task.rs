@@ -105,15 +105,10 @@ impl PackageTaskEventBuilder {
             };
         }
 
-        // don't obfuscate the package in development mode
-        let package = if cfg!(debug_assertions) {
-            package.to_string()
-        } else {
-            TelemetryConfig::one_way_hash(package)
-        };
+        let package = TelemetryConfig::one_way_hash(package);
 
-        // don't obfuscate the task in development mode or if it's in the allowlist
-        let task = if cfg!(debug_assertions) || ALLOWLIST.contains(&task) {
+        // don't obfuscate the task if it's in the allowlist
+        let task = if ALLOWLIST.contains(&task) {
             task.to_string()
         } else {
             TelemetryConfig::one_way_hash(task)
@@ -188,5 +183,39 @@ impl PackageTaskEventBuilder {
             send_in_ci: true,
         });
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::Telemetry;
+
+    fn task_identities(package: &str, task: &str) -> (String, String) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let builder = PackageTaskEventBuilder::new(package, task, Telemetry::Enabled(tx));
+        builder.track_env_mode("strict");
+        let TelemetryEvent::Task(event) = rx.try_recv().expect("expected a task event") else {
+            panic!("expected a task event");
+        };
+        (event.package, event.task)
+    }
+
+    #[test]
+    fn hashes_private_identities_in_debug_builds() {
+        let (package, task) = task_identities("private-package", "private-task");
+        assert_ne!(package, "private-package");
+        assert_ne!(task, "private-task");
+        assert!(!package.is_empty());
+        assert!(!task.is_empty());
+    }
+
+    #[test]
+    fn keeps_allowlisted_task_names() {
+        let (package, task) = task_identities("private-package", "build");
+        assert_ne!(package, "private-package");
+        assert_eq!(task, "build");
     }
 }
