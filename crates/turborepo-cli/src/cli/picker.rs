@@ -63,8 +63,8 @@ impl Choice {
 
 /// Visibly escapes terminal control, line-separator, and bidi override
 /// characters in untrusted repository text so crafted task or package names
-/// cannot inject escape sequences or spoof picker labels and command previews.
-fn escape_terminal_controls(text: &str) -> String {
+/// cannot inject escape sequences or spoof listing labels and command previews.
+pub(crate) fn escape_terminal_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_unsafe_terminal_char(c) {
