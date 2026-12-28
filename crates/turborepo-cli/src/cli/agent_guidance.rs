@@ -242,18 +242,15 @@ fn write_temp_file(
     let Some(parent) = agents_path.parent() else {
         return Err(io::Error::other("AGENTS.md has no parent directory"));
     };
-    let permissions = original
-        .and_then(|_| fs::metadata(agents_path).ok())
-        .map(|metadata| metadata.permissions());
+    let permissions = match original {
+        Some(_) => Some(fs::metadata(agents_path)?.permissions()),
+        None => None,
+    };
 
     loop {
         let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let temp_path = parent.join(format!(".AGENTS.md.{}.{}.tmp", std::process::id(), id));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
+        let mut file = match create_temp_file(&temp_path, permissions.is_some()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -275,6 +272,23 @@ fn write_temp_file(
     }
 }
 
+fn create_temp_file(temp_path: &Path, private: bool) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Existing guidance may be private; stage it where other local users
+        // cannot read it before the original mode is restored.
+        if private {
+            options.mode(0o600);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(temp_path)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -287,8 +301,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        BEGIN_MARKER, END_MARKER, MANAGED_BLOCK, MaintenanceStatus, find_bundled_docs_index,
-        maintain, replace_if_unchanged, upsert,
+        BEGIN_MARKER, END_MARKER, MANAGED_BLOCK, MaintenanceStatus, create_temp_file,
+        find_bundled_docs_index, maintain, replace_if_unchanged, upsert,
     };
 
     fn install_docs(root: &Path) -> std::path::PathBuf {
@@ -490,6 +504,21 @@ mod tests {
 
         assert!(!replace_if_unchanged(&agents, &temp_file, Some("initial content")).unwrap());
         assert_eq!(fs::read_to_string(agents).unwrap(), "user edit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_private_staging_file_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let staged = temp.path().join(".AGENTS.md.tmp");
+        let _file = create_temp_file(&staged, true).unwrap();
+
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[cfg(unix)]
