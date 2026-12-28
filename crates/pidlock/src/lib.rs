@@ -131,7 +131,6 @@ impl Pidlock {
             }
         }
 
-        // acquiring something with a valid owner is an error
         if self.get_owner()?.is_some() {
             return Err(PidlockError::AlreadyOwned);
         }
@@ -184,23 +183,13 @@ impl Pidlock {
     /// doesn't exist, or the specified pid is not a valid process id on the
     /// system, it clears it.
     pub fn get_owner(&self) -> Result<Option<u32>, PidFileError> {
-        // The pid file lives in a checkout, so it is read as a regular file under
-        // a byte bound: a committed link to a host stream is refused instead of
-        // read until memory runs out.
         let contents = match read_regular_file_bounded(&self.path, MAX_CONFIG_FILE_BYTES) {
             Ok(contents) => contents,
             Err(io_err) => {
-                // If the file doesn't exist, there's no owner. If, on the
-                // other hand, some other IO error occurred, we don't know
-                // the situation and need to return an error
                 if io_err.kind() == io::ErrorKind::NotFound {
                     return Ok(None);
                 } else {
                     warn!("corrupted/invalid pid file at {:?}: {}", self.path, io_err);
-                    // Return an error, because None implies that we would succeed at
-                    // creating a pid file, but we won't. We require the file to not
-                    // exist if we're going to create it.
-                    // TODO: should we instead try deleting the file like with stale pids?
                     return Err(PidFileError::IO(io_err, self.path.display().to_string()));
                 }
             }
@@ -258,8 +247,6 @@ mod tests {
 
     use super::{PidFileError, Pidlock, PidlockError, PidlockState};
 
-    // This was removed from the library itself, but retained here
-    // to assert backwards compatibility with std::process::id
     fn getpid() -> u32 {
         unsafe { libc::getpid() as u32 }
     }
@@ -385,9 +372,7 @@ mod tests {
 
         drop(file);
 
-        // expect a stale pid file to be cleaned up
         let mut pidfile = Pidlock::new(path.clone());
-        // We clear stale pid files when acquiring them, we expect this to succeed
         assert!(pidfile.acquire().is_ok());
     }
 
@@ -406,7 +391,6 @@ mod tests {
         drop(file);
 
         let mut pidfile = Pidlock::new(path.clone());
-        // Contents are invalid
         assert_matches!(
             pidfile.acquire(),
             Err(PidlockError::File(PidFileError::Invalid { .. }))
@@ -428,8 +412,6 @@ mod tests {
         drop(file);
 
         let mut pidfile = Pidlock::new(path.clone());
-        // We expect an IO error from trying to read as a utf8 string when it's just
-        // bytes
         assert_matches!(
             pidfile.acquire(),
             Err(PidlockError::File(PidFileError::IO(..)))

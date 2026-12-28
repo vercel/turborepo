@@ -23,7 +23,6 @@ use crate::{
 };
 
 const STARTUP_DELAY: Duration = Duration::from_millis(500);
-// We skip testing PTY usage on Windows
 const TEST_PTY: bool = !cfg!(windows);
 
 struct ObservedOutput {
@@ -114,8 +113,6 @@ impl OutputReader {
         let mut rx = self.updates.clone();
         let output = tokio::time::timeout(timeout, async {
             loop {
-                // Mark the current write count seen before reading so a write
-                // after `snapshot()` still wakes `changed()`.
                 rx.borrow_and_update();
                 let output = self.snapshot();
                 if output.contains(needle) {
@@ -259,7 +256,6 @@ async fn test_stdio(use_pty: bool) {
     tokio::time::sleep(STARTUP_DELAY).await;
 
     let input = "hello world";
-    // drop stdin to close the pipe
     {
         match child.stdin_inner().unwrap() {
             ChildInput::Std(mut stdin) => stdin.write_all(input.as_bytes()).await.unwrap(),
@@ -314,7 +310,6 @@ async fn test_std_open_stdin_blocks_startup_until_eof() {
         "child should not produce output before stdin reaches EOF"
     );
 
-    // Closing the parent's stdin pipe should unblock the child immediately.
     drop(child.stdin_inner());
 
     tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut output))
@@ -374,7 +369,6 @@ async fn test_graceful_shutdown_timeout(use_pty: bool) {
     .unwrap();
 
     let mut buf = vec![0; 4];
-    // wait for the process to print "here"
     match child.outputs().unwrap() {
         ChildOutput::Std { mut stdout, .. } => {
             stdout.read_exact(&mut buf).await.unwrap();
@@ -386,7 +380,6 @@ async fn test_graceful_shutdown_timeout(use_pty: bool) {
     child.stop().await;
 
     let exit = child.wait().await;
-    // this should time out and be killed
     assert_matches!(exit, Some(ChildExit::Killed));
 }
 
@@ -794,10 +787,6 @@ while true; do sleep 0.2; done
     );
 }
 
-// Regression test: a wrapper process (simulating npm/pnpm) forwards SIGINT
-// to its child. PTY children are signaled through the direct PID only so the
-// wrapped child does not receive both a process-group signal and a forwarded
-// signal.
 #[cfg(unix)]
 #[tokio::test]
 #[traced_test]
@@ -842,9 +831,6 @@ async fn test_pty_child_receives_single_sigint() {
     );
 }
 
-// Regression test: a forwarding wrapper may keep running while its child does
-// graceful cleanup. PTY shutdown must not send a delayed process-group SIGINT,
-// or the wrapped child receives the original forwarded signal plus duplicates.
 #[cfg(unix)]
 #[tokio::test]
 #[traced_test]
@@ -889,16 +875,11 @@ async fn test_pty_child_receives_single_sigint_during_slow_cleanup() {
     );
 }
 
-// Regression test: if a PTY wrapper exits after SIGINT without forwarding the
-// signal, Turbo still owns the child process tree and must interrupt the
-// remaining descendant before completing shutdown.
 #[cfg(unix)]
 #[tokio::test]
 #[traced_test]
 async fn test_pty_remaining_descendant_receives_sigint_when_wrapper_exits() {
     let script = find_script_dir().join_component("wrapper_exit_without_forwarding_sigint.js");
-    // A private directory keeps the marker out of the shared temp directory,
-    // where another local user could have pre-created the name as a symlink.
     let marker_dir = tempfile::TempDir::new().expect("failed to create marker directory");
     let marker = marker_dir.path().join("remaining-descendant-sigint");
 
@@ -1084,7 +1065,6 @@ async fn test_wait_with_single_output(use_pty: bool) {
 
     let output = String::from_utf8(buffer).unwrap();
 
-    // There are no ordering guarantees so we just check that both logs made it
     let expected_stdout = "hello world";
     let expected_stderr = "hello moon";
     assert!(output.contains(expected_stdout), "got: {output}");
@@ -1148,8 +1128,6 @@ async fn test_kill_process_group(use_pty: bool) {
     cmd.args(["-c", "while true; do sleep 0.2; done"]);
     let mut child = Child::spawn(
         cmd,
-        // Bumping this to give ample time for the process to respond to the SIGINT to reduce
-        // flakiness inherent with sending and receiving signals.
         ShutdownStyle::Graceful(Some(Duration::from_millis(1000))),
         use_pty.then(PtySize::default),
     )
@@ -1187,7 +1165,6 @@ async fn test_orphan_process() {
     tokio::time::sleep(STARTUP_DELAY).await;
 
     let child_pid = child.pid().unwrap() as i32;
-    // We don't kill the process group to simulate what an external program might do
     unsafe {
         libc::kill(child_pid, libc::SIGKILL);
     }
@@ -1519,9 +1496,6 @@ async fn test_multistop(use_pty: bool) {
 // Additionally, an unconditional `drop(stdin)` in the PTY path of
 // wait_with_piped_outputs would kill ConPTY children on Windows because
 // closing ConPTY stdin terminates the session.
-//
-// These tests verify the fixes: PTY children start, produce output, and
-// exit normally without hanging or being killed by stdin closure.
 
 /// Verifies that a PTY-spawned short-lived process produces output and
 /// exits cleanly via wait_with_piped_outputs. Uses a timeout to catch
@@ -1568,12 +1542,8 @@ async fn test_pty_stdin_taken_before_piped_outputs(use_pty: bool) {
     cmd.open_stdin();
     let mut child = Child::spawn(cmd, ShutdownStyle::Kill, use_pty.then(PtySize::default)).unwrap();
 
-    // Take stdin before piping outputs, simulating TUI taking ownership.
-    // For PTY children, this returns Some; for non-PTY, stdin() returns None
-    // (Std variant is filtered out), but stdin_inner still removes it.
     let _stdin_guard = child.stdin();
 
-    // Verify stdin_inner is now empty (already taken).
     assert!(
         child.stdin_inner().is_none(),
         "stdin should already be taken"
@@ -1614,9 +1584,6 @@ async fn test_pty_untaken_stdin_does_not_kill_child(use_pty: bool) {
     cmd.open_stdin();
     let mut child = Child::spawn(cmd, ShutdownStyle::Kill, use_pty.then(PtySize::default)).unwrap();
 
-    // Do NOT take stdin — this simulates a non-persistent task where
-    // exec.rs skips stdin handling on Windows (closing_stdin_ends_process).
-    // wait_with_piped_outputs should still work without killing the child.
     let mut out = Vec::new();
 
     let result = tokio::time::timeout(
@@ -1653,13 +1620,10 @@ async fn test_dropping_stdin_terminates_persistent_child(use_pty: bool) {
 
     tokio::time::sleep(STARTUP_DELAY).await;
 
-    // Take stdin and immediately drop it — simulates the bug where
-    // TaskOutput::stream().set_stdin() dropped stdin in stream mode.
     {
         let _dropped = child.stdin();
     }
 
-    // The child should exit because it received EOF on stdin.
     let mut out = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1700,22 +1664,18 @@ async fn test_held_stdin_keeps_persistent_child_alive() {
 
     tokio::time::sleep(STARTUP_DELAY).await;
 
-    // Hold stdin in a guard — simulates the correct persistent task flow.
     let _stdin_guard = child.stdin();
     assert!(
         _stdin_guard.is_some(),
         "PTY child should return Some from stdin()"
     );
 
-    // The child should NOT exit while we hold stdin. Give it a moment
-    // and verify it's still alive by checking that wait times out.
     let result = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     assert!(
         result.is_err(),
         "child should still be alive while stdin is held"
     );
 
-    // Now drop the guard — child should exit.
     drop(_stdin_guard);
 
     let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -1815,7 +1775,6 @@ async fn test_process_tree_cleanup(use_pty: bool) {
 
     tokio::time::sleep(STARTUP_DELAY).await;
 
-    // Read stdout to get the grandchild PID
     let grandchild_pid = {
         let mut out = Vec::new();
         match child.outputs().unwrap() {
@@ -1847,19 +1806,15 @@ async fn test_process_tree_cleanup(use_pty: bool) {
             .unwrap()
     };
 
-    // Verify grandchild is alive before we stop
     assert!(
         is_process_alive(grandchild_pid),
         "grandchild process {grandchild_pid} should be alive before stop"
     );
 
-    // Stop the parent process
     child.stop().await;
 
-    // Give the OS a moment to clean up
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Verify grandchild is dead
     assert!(
         !is_process_alive(grandchild_pid),
         "grandchild process {grandchild_pid} should have been killed"
@@ -1923,16 +1878,6 @@ async fn test_force_kill_process_tree_cleanup(use_pty: bool) {
     );
 }
 
-// Regression tests for the pre_exec/setsid -> process_group(0) migration.
-//
-// We replaced an unsafe pre_exec callback that called setsid() with tokio's
-// safe process_group(0) API. These tests verify the critical invariants:
-//
-// 1. The child gets its own process group (PGID == child PID, not parent's)
-// 2. Grandchildren inherit the child's process group
-// 3. kill(-pgid, SIGINT) reaches both child and grandchild
-// 4. The child is NOT a session leader (regression guard against setsid)
-
 #[cfg(unix)]
 #[tokio::test]
 async fn test_child_has_own_process_group() {
@@ -1952,13 +1897,11 @@ async fn test_child_has_own_process_group() {
     let child_pgid = unsafe { libc::getpgid(child_pid) };
     let parent_pgid = unsafe { libc::getpgid(0) };
 
-    // process_group(0) should make the child's PGID equal its own PID
     assert_eq!(
         child_pgid, child_pid,
         "child PGID ({child_pgid}) should equal child PID ({child_pid})"
     );
 
-    // The child's process group must differ from the parent's
     assert_ne!(
         child_pgid, parent_pgid,
         "child PGID ({child_pgid}) must differ from parent PGID ({parent_pgid})"
@@ -1985,7 +1928,6 @@ async fn test_grandchild_inherits_child_process_group() {
 
     let child_pid = child.pid().expect("child should have a pid") as libc::pid_t;
 
-    // Read the grandchild PID from stdout
     let grandchild_pid = {
         let mut out = Vec::new();
         match child.outputs().unwrap() {
@@ -2016,20 +1958,17 @@ async fn test_grandchild_inherits_child_process_group() {
     let child_pgid = unsafe { libc::getpgid(child_pid) };
     let grandchild_pgid = unsafe { libc::getpgid(grandchild_pid) };
 
-    // Grandchild should be in the same process group as the child
     assert_eq!(
         grandchild_pgid, child_pgid,
         "grandchild PGID ({grandchild_pgid}) should match child PGID ({child_pgid})"
     );
 
-    // Both should use child_pid as the group ID
     assert_eq!(
         child_pgid, child_pid,
         "process group ID ({child_pgid}) should equal child PID ({child_pid})"
     );
 
     child.stop().await;
-    // Give OS time to clean up
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
@@ -2051,7 +1990,6 @@ async fn test_sigint_to_process_group_reaches_grandchild() {
 
     let child_pid = child.pid().expect("child should have a pid");
 
-    // Read the grandchild PID
     let grandchild_pid = {
         let mut out = Vec::new();
         match child.outputs().unwrap() {
@@ -2084,14 +2022,11 @@ async fn test_sigint_to_process_group_reaches_grandchild() {
         "grandchild should be alive before signal"
     );
 
-    // Send SIGINT to the process group (negative PID), exactly as
-    // ShutdownStyle::Graceful does in production code
     let pgid = -(child_pid as i32);
     unsafe {
         libc::kill(pgid, libc::SIGINT);
     }
 
-    // Wait for processes to die
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert!(
@@ -2099,15 +2034,9 @@ async fn test_sigint_to_process_group_reaches_grandchild() {
         "grandchild should be dead after SIGINT to process group"
     );
 
-    // Consume the exit
     child.wait().await;
 }
 
-// Guard against accidentally reverting to setsid(). With process_group(0),
-// the child calls setpgid(0, 0) which creates a new process group but does
-// NOT create a new session. If someone reintroduces setsid(), the child's
-// SID would equal its PID. With setpgid, the SID is inherited from the
-// parent.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_child_is_not_session_leader() {
@@ -2127,8 +2056,6 @@ async fn test_child_is_not_session_leader() {
     let child_sid = unsafe { libc::getsid(child_pid) };
     let parent_sid = unsafe { libc::getsid(0) };
 
-    // With process_group(0), the child inherits the parent's session.
-    // If setsid() were used instead, child_sid would equal child_pid.
     assert_ne!(
         child_sid, child_pid,
         "child SID ({child_sid}) should NOT equal child PID ({child_pid}) — that would mean \
@@ -2158,7 +2085,6 @@ fn is_process_alive(pid: u32) -> bool {
             if handle.is_null() {
                 return false;
             }
-            // Process handle opened — check if it's actually still running
             let mut exit_code: u32 = 0;
             let result =
                 windows_sys::Win32::System::Threading::GetExitCodeProcess(handle, &mut exit_code);

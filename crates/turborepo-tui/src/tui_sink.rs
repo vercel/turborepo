@@ -99,9 +99,6 @@ impl LogSink for TuiSink {
         match &mut *state {
             SinkState::Buffering { items } => items.push(Buffered::Log(event.clone())),
             SinkState::Connected(sender) => {
-                // Task-scoped events go to the task's output pane so
-                // they appear inline with the task's process output.
-                // Non-task events go to the global log panel.
                 if let Source::Task(id) = event.source() {
                     let formatted = format_task_event(event);
                     let _ = sender.output(id.to_string(), formatted.into_bytes());
@@ -118,8 +115,6 @@ impl LogSink for TuiSink {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Normalize only when the bytes are kept: in stream mode the sink
-        // is disabled and every chunk would be copied and dropped.
         match &mut *state {
             SinkState::Buffering { items } => items.push(Buffered::Output {
                 task: task.to_string(),
@@ -154,9 +149,6 @@ impl LogSink for TuiSink {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*state {
-            // No terminal UI to give the input to, or the one that connected is
-            // gone: the caller keeps the handle so the task's stdin stays
-            // open.
             SinkState::Connected(sender) => sender.offer_stdin(task.to_string(), stdin),
             SinkState::Buffering { .. } | SinkState::Disabled => Some(stdin),
         }
@@ -365,7 +357,6 @@ mod tests {
         let (sender, mut rx) = make_tui_sender();
         sink.connect(sender);
 
-        // The start reaches the TUI before the output that follows it.
         assert!(matches!(
             rx.try_recv().expect("planned"),
             Event::UpdateTasks { tasks } if tasks == ["web#build"]

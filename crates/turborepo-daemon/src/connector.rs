@@ -122,7 +122,6 @@ impl DaemonConnector {
             let conn = match self.get_connection(self.paths.sock_file.clone()).await {
                 Err(DaemonConnectorError::Watcher(_)) => continue,
                 Err(DaemonConnectorError::Socket(e)) => {
-                    // assume the server is not yet ready
                     debug!("socket error: {}", e);
                     tokio::time::sleep(DaemonConnector::SOCKET_ERROR_WAIT).await;
                     continue;
@@ -261,7 +260,6 @@ impl DaemonConnector {
 
         #[cfg(not(target_os = "windows"))]
         let make_service = move |_| {
-            // we clone the reference counter here and move it into the async closure
             let path = path.clone();
             async move {
                 let stream = tokio::net::UnixStream::connect(path.as_path()).await?;
@@ -279,8 +277,6 @@ impl DaemonConnector {
             }
         };
 
-        // note, this endpoint is just a placeholder. the actual path is passed in via
-        // make_service
         Endpoint::from_static("http://[::]:50051")
             .timeout(Self::CONNECT_TIMEOUT)
             .connect_with_connector(tower::service_fn(make_service))
@@ -325,7 +321,6 @@ impl DaemonConnector {
             .get_owner()?
             .and_then(|p| system.process(sysinfo::Pid::from(p as usize)));
 
-        // if the pidfile is owned by the same pid as the one we found, kill it
         match owner {
             Some(owner) if pid == owner.pid() => {
                 debug!("killing dead server with pid: {}", pid);
@@ -337,18 +332,12 @@ impl DaemonConnector {
                 debug!("pidfile is owned by another process, ignoring");
                 Err(DaemonConnectorError::WrongPidProcess(pid, owner.pid()))
             }
-            // pidfile has no owner and has been cleaned up so we're ok
             None => Ok(()),
         }
     }
 
     #[tracing::instrument(skip(self))]
     async fn wait_for_socket(&self) -> Result<(), DaemonConnectorError> {
-        // Note that we don't care if this is our daemon
-        // or not. We started a process, but someone else could beat
-        // use to listening. That's fine, we'll check the version
-        // later. However, we need to ensure that _some_ pid file
-        // exists to protect against stale .sock files
         timeout(
             Self::SOCKET_TIMEOUT,
             wait_for_file(&self.paths.pid_file, WaitAction::Exists),
@@ -444,8 +433,6 @@ async fn wait_for_file(
             }) =>
             {
                 futures::executor::block_on(async {
-                    // if the receiver is dropped, it is because the future has
-                    // been cancelled, so we don't need to do anything
                     tx.send(()).await.ok();
                 })
             }
@@ -471,9 +458,6 @@ async fn wait_for_file(
         _ => return Ok(()),
     };
 
-    // this can only fail if the channel has been closed, which will
-    // always happen either after this call ends, or after this future
-    // is cancelled
     let _ = rx.recv().await;
 
     Ok(())
@@ -738,7 +722,6 @@ mod test {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
-        // set up the server
         let stream = async_stream::stream! {
             loop {
                 let Some(item) = rx.recv().await else { break };
@@ -763,12 +746,9 @@ mod test {
         let mut client = Endpoint::try_from("http://[::]:50051")
             .expect("this is a valid uri")
             .connect_with_connector(tower::service_fn(move |_| {
-                // when a connection is made, create a duplex stream and send it to the server
                 let tx = tx.clone();
                 async move {
                     let (client, server) = tokio::io::duplex(1024);
-                    // Server expects tokio::io::DuplexStream (implements Connected + AsyncRead +
-                    // AsyncWrite)
                     let server: Result<_, anyhow::Error> = Ok(server);
                     let client = hyper_util::rt::TokioIo::new(client);
                     tx.send(server).await.unwrap();
@@ -779,8 +759,6 @@ mod test {
             .map(TurbodClient::new)
             .unwrap();
 
-        // spawn the future for the server so that it responds to
-        // the hello request
         let server_fut = tokio::spawn(server_fut);
 
         let hello_resp: DaemonError = client
@@ -796,7 +774,6 @@ mod test {
 
         let shutdown_fut = connector.kill_live_server(client, Pid::from(1000));
 
-        // drive the futures to completion
         select! {
             _ = shutdown_fut => {}
             _ = server_fut => panic!("server should not have shut down first"),
