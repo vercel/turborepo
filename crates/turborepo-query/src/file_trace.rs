@@ -429,10 +429,6 @@ impl Tracer {
         include_ast: bool,
         cwd: &AbsoluteSystemPath,
     ) -> Option<(Vec<AbsoluteSystemPathBuf>, SeenFile)> {
-        // Every candidate the reverse trace enumerates is read here, so the read
-        // runs off the async runtime and refuses anything the open did not land
-        // on as a regular file: a committed link to a host stream cannot hang the
-        // trace or fill memory.
         let candidate = file_path.to_owned();
         let Ok(Ok(file_content)) = tokio::task::spawn_blocking(move || {
             read_regular_file_bounded(&candidate, MAX_METADATA_FILE_BYTES)
@@ -453,9 +449,6 @@ impl Tracer {
 
         let imports = import_specifiers(file_path, &file_content, import_type);
 
-        // Every unresolved import in this file reports the file's source. Share
-        // one copy across those errors instead of copying the whole file into
-        // each of them.
         let mut shared_text: Option<Arc<str>> = None;
         let mut files = Vec::new();
         for TracedImport {
@@ -521,10 +514,6 @@ impl Tracer {
         seen: &mut HashMap<AbsoluteSystemPathBuf, SeenFile>,
         resolver_cache: &mut ResolverInferenceCache,
     ) {
-        // Files are queued once per importer, so the same file is often
-        // popped more than once. Check `seen` first: inference walks the
-        // filesystem and constructs a new resolver, which is wasted work
-        // when the file itself is skipped.
         if seen.contains_key(&file_path) {
             return;
         }
@@ -637,8 +626,6 @@ impl Tracer {
             .with_main_field("module")
             .with_main_field("types")
             .with_condition_names(&["import", "require", "node", "types", "default"])
-            // A dependency of the tree is declared in package.json, not in the
-            // machine's NODE_PATH.
             .with_node_path(false);
 
         if let Some(ts_config) = ts_config {

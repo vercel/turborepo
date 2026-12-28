@@ -36,16 +36,9 @@ pub(crate) fn with_emfile_retry<T>(
 }
 
 fn is_too_many_open_files(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(24)) // EMFILE
-        || e.to_string().contains("Too many open files")
+    matches!(e.raw_os_error(), Some(24)) || e.to_string().contains("Too many open files")
 }
 
-/// Hash a batch of files as git blob objects, applying CRLF→LF
-/// normalization when `.gitattributes` requires it.
-///
-/// `cached_attrs` reuses a pre-loaded [`crate::crlf::GitAttrs`] when
-/// available (e.g. from the `GitRepo`'s `OnceLock`). When `None`, attrs
-/// are loaded per-batch from `git_root`.
 #[tracing::instrument(skip(git_root, hashes, to_hash, cached_attrs))]
 pub(crate) fn hash_objects(
     git_root: &AbsoluteSystemPath,
@@ -107,9 +100,6 @@ fn hash_objects_inner(
     hashes.reserve(to_hash.len());
     let results: Vec<Result<Option<(RelativeUnixPathBuf, OidHash)>, Error>> = to_hash
         .into_par_iter()
-        // `map_init` creates one Outcome per rayon thread, reused across all
-        // files in that thread's partition. This avoids a per-file allocation
-        // inside `resolve_text_attr`.
         .map_init(
             || attrs.map(|a| a.new_outcome()),
             |outcome, filename| {
@@ -169,7 +159,6 @@ fn hash_objects_inner(
     Ok(())
 }
 
-/// Whether an input's logical path crosses a symlink below the trusted root.
 pub(crate) fn has_symlink(root: &AbsoluteSystemPath, path: &AbsoluteSystemPath) -> bool {
     let mut current = Some(path);
     while let Some(path) = current.filter(|path| *path != root) {
@@ -193,8 +182,6 @@ mod test {
 
     #[test]
     fn test_read_object_hashes() {
-        // Note that cwd can be different based on where the test suite is running from
-        // or if the test is launched in debug mode from VSCode
         let cwd = std::env::current_dir().unwrap();
         let cwd = AbsoluteSystemPathBuf::try_from(cwd).unwrap();
         let git_root = find_git_root(&cwd).unwrap();
@@ -208,7 +195,6 @@ mod test {
         let fixture_child_path = fixture_path.join_component("child");
         let git_root = find_git_root(&fixture_path).unwrap();
 
-        // paths for files here are relative to the package path.
         let tests: Vec<(Vec<(&str, &str)>, &AbsoluteSystemPathBuf)> = vec![
             (vec![], &fixture_path),
             (
@@ -253,8 +239,6 @@ mod test {
         let candidate = git_root.join_component("transient.lock");
         candidate.create_with_contents("lock").unwrap();
 
-        // Model a glob walk finding a transient file that disappears before
-        // the parallel blob-hashing phase starts.
         let to_hash = vec![RelativeUnixPathBuf::new("transient.lock").unwrap()];
         candidate.remove().unwrap();
 
@@ -311,25 +295,19 @@ mod test {
         assert!(hashes.is_empty());
     }
 
-    /// Verify that our blob hashing produces OIDs identical to `git
-    /// hash-object`. This is critical because changing the hash algorithm
-    /// would silently invalidate every turbo cache entry.
     #[test]
     fn test_blob_hash_matches_git_hash_object() {
         let tmp = tempfile::tempdir().unwrap();
         let tmp_path = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
-        // Initialize a git repo so hash_objects can run
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
 
-        // 128KB: spans multiple 64KB read buffers, exercising the streaming loop
         const MULTI_BUF: usize = 128 * 1024;
         let multi_buf_content = vec![b'A'; MULTI_BUF];
-        // Exactly 64KB: boundary where one read fills the buffer and the next returns 0
         const EXACT_BUF: usize = 64 * 1024;
         let exact_buf_content = vec![b'B'; EXACT_BUF];
 
@@ -340,9 +318,6 @@ mod test {
             ("large.txt", vec![b'x'; 10_000]),
             ("multi_buf.bin", multi_buf_content),
             ("exact_buf.bin", exact_buf_content),
-            // CRLF edge cases: without --filters, git hash-object hashes raw
-            // bytes. These must remain stable after CRLF normalization is added
-            // to ensure we only normalize when .gitattributes says to.
             ("lone-cr.txt", b"hello\rworld\n".to_vec()),
             ("mixed-eol.txt", b"line1\nline2\r\nline3\n".to_vec()),
             ("trailing-cr.bin", b"data\r".to_vec()),
@@ -354,7 +329,6 @@ mod test {
             std::fs::write(tmp.path().join(name), content).unwrap();
         }
 
-        // Get expected hashes from git itself
         let mut expected = GitHashes::new();
         for (name, _) in &cases {
             let output = std::process::Command::new("git")
@@ -371,7 +345,6 @@ mod test {
             );
         }
 
-        // Hash with our implementation
         let to_hash: Vec<_> = cases
             .iter()
             .map(|(name, _)| RelativeUnixPathBuf::new(*name).unwrap())

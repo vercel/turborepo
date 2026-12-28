@@ -1,5 +1,3 @@
-//! The read-only graph interface the query engine runs on.
-
 use std::borrow::Cow;
 
 use turborepo_trace_core::glob::Glob;

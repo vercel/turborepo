@@ -1,8 +1,3 @@
-//! Listing external dependencies, and asking for one identity's dependents,
-//! stays proportional to what was asked for instead of expanding every root
-//! dependency into every workspace.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -23,11 +18,8 @@ const WORKSPACES: usize = 500;
 
 const EXTERNALS: usize = 500;
 
-/// Ceiling for the state one external dependency question may retain, where a
-/// dependent set per identity costs about 30 MB at this size.
 const BUDGET: usize = 8 * 1024 * 1024;
 
-/// The live heap, and its high-water mark, so one call can be measured.
 struct Counted;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -83,7 +75,6 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (value, peak)
 }
 
-/// Resolves every `ext-<n>` the synthetic root package declares.
 #[derive(Debug)]
 struct WideLockfile;
 
@@ -130,8 +121,6 @@ impl turborepo_lockfiles::Lockfile for WideLockfile {
     }
 }
 
-/// A repository where every workspace inherits the root package's
-/// dependencies, and the root declares [`EXTERNALS`] of them.
 async fn wide_repository() -> PackageGraph {
     let root =
         AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();

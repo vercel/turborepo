@@ -66,7 +66,6 @@ fn exec_runs_authorized_managed_tools_and_never_runs_stale_ones() {
     );
     assert_eq!(&lines[2..], ["--version", "a b"]);
 
-    // A damaged cohort fails at the spawn boundary, never on host tools.
     fs::remove_file(&result).unwrap();
     let current = Installed::open(&f.owned).current().unwrap().unwrap();
     fs::remove_file(current.bin.join("pnpm")).unwrap();
@@ -75,7 +74,6 @@ fn exec_runs_authorized_managed_tools_and_never_runs_stale_ones() {
         Err(exec::Error::Stale(_))
     ));
     assert!(!result.exists());
-    // Exec never downloads or repairs; only setup contacted the upstream.
     assert_eq!(u.hits(), 3);
 }
 
@@ -128,14 +126,12 @@ fn print_env_is_the_environment_exec_gives_the_program() {
     for (key, value) in &printed {
         assert_eq!(seen.get(key), Some(value), "{key}");
     }
-    // A shell that evaluates `sh` output gets the same values.
     let script = exec::render(PrintEnv::Sh, &overrides, &bin).unwrap();
     fs::write(cwd.join("activate.sh"), &script).unwrap();
     let evaluated = child_env(&tools, &["sh", "-c", ". ./activate.sh && env"], &cwd);
     for (key, value) in &printed {
         assert_eq!(evaluated.get(key), Some(value), "{key}");
     }
-    // `bin` is the repository's stable link to the same environment.
     let bin = exec::render(PrintEnv::Bin, &overrides, &bin).unwrap();
     let bin = Path::new(bin.trim_end());
     assert!(bin.starts_with(f.owned.home()) && bin.ends_with("bin"));
@@ -160,7 +156,6 @@ fn print_env_bin_without_the_stable_link_is_the_environments_bin() {
         stable.canonicalize().unwrap(),
         env_bin.canonicalize().unwrap()
     );
-    // Windows setup skips the link when the user cannot create symlinks.
     fs::remove_file(&stable).unwrap();
 
     let (overrides, bin) = tools.activation().unwrap();
@@ -178,9 +173,7 @@ fn exec_after_lock_drift_fails_with_setup_guidance_and_runs_nothing() {
         f.run(&Upstream::new(&f, false, None), FROZEN).unwrap();
         let tools = installed_tools(&f);
         match case {
-            // Other bytes for the same tools: the record no longer matches.
             0 => fs::write(f.owned.root().join("turbo.lock"), format!("{}\n", f.lock)).unwrap(),
-            // Another resolution than the declarations ask for.
             _ => {
                 f.lock["tools"]["node"]["version"] = json!("24.0.1");
                 f.save();

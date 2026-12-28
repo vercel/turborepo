@@ -14,7 +14,6 @@
 //! `futureFlags.experimentalGoWorkspaces`.
 
 #![allow(clippy::disallowed_macros)]
-// Go resolution and contributor APIs return shared structured errors.
 #![allow(clippy::result_large_err)]
 
 mod prelude {

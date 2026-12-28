@@ -66,28 +66,16 @@ pub struct SymlinkAlias {
 
 pub struct SymlinkIndex {
     by_target: HashMap<String, Vec<String>>,
-    /// Each logical link path mapped to the target it resolves to.
     link_targets: HashMap<String, String>,
-    /// Sorted logical link paths so links under a relevant target can be
-    /// found without scanning every symlink.
     sorted_links: Vec<String>,
-    /// Sorted target paths so changes to an ancestor of a target can be
-    /// matched without scanning every symlink.
     targets: Vec<String>,
-    /// Targets resolved lexically past a missing or non-directory component.
-    /// Aliases through these targets may cover logical descendants that cannot
-    /// be enumerated from a changed path.
     lexical_targets: HashSet<String>,
-    /// Paths along a target's resolution that were intermediate symlinks, plus
-    /// their ancestor directories, mapped to logical links that traverse them.
     conservative_links: HashMap<String, Vec<String>>,
     link_paths: HashSet<String>,
     ignored_links: HashSet<String>,
     visible_targets: HashSet<String>,
     relevance_overflow: bool,
     tracked_links: OnceLock<HashSet<String>>,
-    /// Set when a link cannot be represented or read. Callers must then
-    /// select tasks conservatively rather than silently drop an alias.
     ambiguous: bool,
 }
 
@@ -272,8 +260,6 @@ impl SymlinkIndex {
                     continue;
                 };
                 let Some(link_rel) = unix_relative(relative) else {
-                    // A non-UTF-8 link path cannot be spelled as a logical change
-                    // path; stay conservative rather than drop aliases through it.
                     index.ambiguous = true;
                     continue;
                 };
@@ -326,10 +312,6 @@ impl SymlinkIndex {
             match resolved {
                 Ok(Some((target, lexical))) => {
                     let ignored = if under_node_modules {
-                        // Tracked links under node_modules participate in
-                        // default inputs, including when their target is
-                        // missing or changes type. Never follow them to
-                        // classify them.
                         !tracked
                     } else {
                         base_ignored
@@ -566,9 +548,6 @@ impl SymlinkIndex {
                     }
                 }
             }
-            // A change to an ancestor of a link target (for example, deleting
-            // an intermediary symlink the target traversed) still breaks every
-            // path reached through that link.
             let descendant_prefix = format!("{path}/");
             let start = self
                 .targets
@@ -848,25 +827,16 @@ struct ModeGlobs {
     stat_inclusions: Vec<CompiledGlob>,
     walked: Vec<CompiledGlob>,
     walk_exclusions: Vec<CompiledGlob>,
-    /// Resolved inclusion patterns, kept for deciding whether a symlink
-    /// directory's unknown descendants could match this mode.
     inclusion_patterns: Vec<String>,
-    /// Literal inclusions matched with a single stat; walk exclusions do not
-    /// remove them.
     literal_inclusions: Vec<String>,
     package_files: PackageFiles,
-    /// True when any resolved inclusion can reach outside the package
-    /// directory (e.g. from `$TURBO_ROOT$` expansion or `../` references).
     reaches_outside_package: bool,
 }
 
-/// Which package files a mode hashes regardless of its inclusions.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PackageFiles {
     #[default]
     Selected,
-    /// Every package file, minus files matching an exclusion. Set by
-    /// `$TURBO_DEFAULT$`, and by eager inputs that compile to no patterns.
     AllUnlessExcluded,
 }
 
@@ -1030,10 +1000,6 @@ impl ModeGlobs {
                     }
                     mode.reaches_outside_package |= inclusion.reaches_outside_package();
                     mode.inclusion_patterns.push(inclusion.as_str().to_string());
-                    // The walker expands a literal inclusion that names a
-                    // directory to everything inside it. Match both forms,
-                    // since the path may be a directory in only one of the
-                    // compared revisions.
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
                         mode.inclusion_patterns.push(directory.clone());
@@ -1247,9 +1213,6 @@ fn unescape_literal(pattern: &str) -> String {
     unescaped
 }
 
-/// The remaining pattern suffix after matching `prefix` against `pattern`.
-/// Returns an empty list when `pattern` cannot match any path starting with
-/// `prefix`; `"**"` means every descendant of the matched path is relevant.
 fn pattern_suffixes_after_prefix(pattern: &str, prefix: &str) -> Vec<String> {
     let normalized = globwalk::fix_glob_pattern(pattern);
     let pattern = normalized.as_ref();
@@ -1324,7 +1287,6 @@ fn pattern_suffixes_after_prefix(pattern: &str, prefix: &str) -> Vec<String> {
     suffixes
 }
 
-/// Whether a resolved inclusion glob could match some path below `dir`.
 fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
     if pattern.contains('[') || pattern.contains(']') || pattern.contains('\\') {
         return true;
@@ -1576,7 +1538,6 @@ pub fn file_matches_compiled_inputs(
         Location::OutsidePackage
     };
 
-    // Keep each mode separate so exclusions in one do not affect the others.
     compiled.startup.matches(file_unix, location)
         || compiled.jit.matches(file_unix, location)
         || compiled
@@ -1692,9 +1653,6 @@ fn resolve_symlink_target(
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         ) =>
                     {
-                        // Missing components and components below a regular
-                        // file cannot be symlinks; keep resolving lexically so
-                        // deleted target paths still map back to the link.
                         lexical = true;
                         resolved.push(part);
                     }
@@ -2033,8 +1991,6 @@ mod tests {
 
     #[test]
     fn exclusion_ordering_is_irrelevant() {
-        // Same as exclusion_overrides_explicit_inclusion but with reversed
-        // glob ordering. Result should be identical: exclusions always win.
         assert_match(
             "packages/lib-a/src/generated.ts",
             "packages/lib-a",
@@ -2085,8 +2041,6 @@ mod tests {
 
     #[test]
     fn traversal_with_exclusion() {
-        // Traversal globs with an exclusion: ../../* matches all root files,
-        // but ../../jest.setup.js is excluded.
         let inputs = TaskInputs {
             globs: vec!["../../*".to_string(), "!../../jest.setup.js".to_string()],
             default: true,
@@ -2108,8 +2062,6 @@ mod tests {
 
     #[test]
     fn explicit_empty_inputs_matches_all_in_package() {
-        // inputs: [] → { globs: [], default: false }. Intentionally matches
-        // all files to align with turbo's hashing behavior.
         let inputs = TaskInputs {
             globs: vec![],
             default: false,
@@ -2121,7 +2073,6 @@ mod tests {
             &inputs,
             true,
         );
-        // But not files outside the package.
         assert_match(
             "packages/lib-b/anything.txt",
             "packages/lib-a",
@@ -2158,17 +2109,8 @@ mod tests {
         );
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/12338
-    ///
-    /// When two tasks both use $TURBO_DEFAULT$ but have different $TURBO_ROOT$
-    /// inputs, changing a root file that only one task references should NOT
-    /// mark the other task as affected. The `default` flag from $TURBO_DEFAULT$
-    /// must not apply to files outside the package directory.
     #[test]
     fn turbo_root_default_does_not_match_unrelated_root_file() {
-        // Task "test" declares $TURBO_DEFAULT$ + $TURBO_ROOT$/test-config.txt
-        // (resolved to ../../test-config.txt for packages/lib-a).
-        // Changing build-config.txt at the root should NOT match this task.
         assert_match(
             "build-config.txt",
             "packages/lib-a",
@@ -2183,7 +2125,6 @@ mod tests {
 
     #[test]
     fn turbo_root_default_matches_declared_root_file() {
-        // Same task shape, but this time the changed file IS the declared input.
         assert_match(
             "test-config.txt",
             "packages/lib-a",
@@ -2196,8 +2137,6 @@ mod tests {
         );
     }
 
-    /// Task matching compiles input globs through the same shared policy as
-    /// the walker, so a repeated globstar is normalized instead of failing.
     #[test]
     fn repeated_globstars_follow_the_shared_pattern_policy() {
         let inputs = explicit(&["src/**/**"]);
@@ -2335,10 +2274,6 @@ mod tests {
         );
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/14340
-    ///
-    /// A package-relative `**/` glob must stay scoped to its package even
-    /// when a `$TURBO_ROOT$` input makes the task consider files outside it.
     #[test]
     fn doublestar_glob_with_turbo_root_does_not_match_other_packages() {
         let inputs = TaskInputs {
@@ -2408,8 +2343,6 @@ mod tests {
 
     #[test]
     fn prefix_sharing_sibling_package_is_outside_package() {
-        // `packages/lib-ab` shares a string prefix with `packages/lib-a` but
-        // is a different package.
         let inputs = TaskInputs {
             globs: vec!["**".to_string(), "../../tsconfig.json".to_string()],
             default: true,
@@ -2439,8 +2372,6 @@ mod tests {
         }
     }
 
-    /// The hashers add `package.json`, `turbo.json` and `turbo.jsonc` to
-    /// explicit inputs, so changing them changes the task hash.
     #[test]
     fn explicit_inputs_match_package_config_files() {
         let inputs = explicit(&["src/**"]);
@@ -2491,8 +2422,6 @@ mod tests {
         );
     }
 
-    /// With `$TURBO_DEFAULT$`, an exclusion removes `package.json` from the
-    /// hash, so it must not make the task affected either.
     #[test]
     fn default_inputs_respect_config_file_exclusions() {
         let inputs = TaskInputs {
@@ -2560,8 +2489,6 @@ mod tests {
         );
     }
 
-    /// With `$TURBO_DEFAULT$`, an exclusion removes the directory's contents
-    /// from the selection, matching the hasher.
     #[test]
     fn default_inputs_expand_exclusions() {
         let inputs = TaskInputs {
@@ -2578,7 +2505,6 @@ mod tests {
         assert_match("packages/lib-a/README.md", "packages/lib-a", &inputs, true);
     }
 
-    /// Without `$TURBO_DEFAULT$`, the walker excludes `X` and `X/**`.
     #[test]
     fn explicit_exclusions_cover_directory_contents() {
         for globs in [
@@ -2614,8 +2540,6 @@ mod tests {
         assert_match("packages/lib-a/src/gen/a.ts", "packages/lib-a", &jit, false);
     }
 
-    /// The hashers walk inclusions outside the package with `X` and `X/**`
-    /// exclusions even under `$TURBO_DEFAULT$`.
     #[test]
     fn default_inputs_expand_exclusions_for_walked_files_outside_package() {
         let inputs = TaskInputs {
@@ -2627,9 +2551,6 @@ mod tests {
         assert_match("shared/a.txt", "packages/lib-a", &inputs, true);
     }
 
-    /// Literal file inclusions are resolved with a single `stat`, so walk
-    /// exclusions never remove them. With `$TURBO_DEFAULT$`, exclusions as
-    /// written still do.
     #[test]
     fn literal_file_inclusions_ignore_walk_exclusions() {
         for exclusion in ["!src", "!src/**", "!src/index.ts"] {
@@ -2640,8 +2561,6 @@ mod tests {
                 true,
             );
         }
-        // `wax` reads `$` as a wildcard, so the walker walks this input and
-        // applies exclusions to it.
         assert_match(
             "packages/lib-a/src/$gen.ts",
             "packages/lib-a",
@@ -2667,9 +2586,6 @@ mod tests {
         );
     }
 
-    /// The walker excludes `<root>/**` for exclusions that resolve to the
-    /// repository root or everything under it. Literal file inclusions and
-    /// package configuration files bypass walk exclusions.
     #[test]
     fn exclusions_of_the_whole_repository() {
         for exclusion in ["!../../**", "!../..", "!../../"] {
@@ -2696,8 +2612,6 @@ mod tests {
         }
     }
 
-    /// With `$TURBO_DEFAULT$`, a literal inclusion outside the package still
-    /// matches its path, and an exclusion removes the tree it names.
     #[test]
     fn default_inputs_apply_exclusions_to_literal_inclusions_with_wax_syntax() {
         let inputs = TaskInputs {
@@ -2719,8 +2633,6 @@ mod tests {
         assert_match("shared/$a.txt", "packages/lib-a", &included, true);
     }
 
-    /// The walker never expands an inclusion containing a character `wax`
-    /// may treat as syntax, even when it names a directory.
     #[test]
     fn inclusions_with_glob_syntax_are_not_expanded_as_directories() {
         for raw in [
@@ -2751,8 +2663,6 @@ mod tests {
         );
     }
 
-    /// The hasher adds config files to every eager glob list without
-    /// `$TURBO_DEFAULT$`, including one made only of derived globs.
     #[test]
     fn derived_inputs_match_package_config_files() {
         let inputs = TaskInputs {
@@ -2764,9 +2674,6 @@ mod tests {
         assert_match("packages/app/README.md", "packages/app", &inputs, false);
     }
 
-    /// The exact input hasher reads `!**/` as already covering its subtree.
-    /// An in-package descendant of an authored literal directory must be
-    /// excluded. The outside inclusion is not reached by `!**/`.
     #[test]
     fn authored_override_exclusions_with_trailing_slash_compile() {
         let inputs = TaskInputs {
@@ -2921,8 +2828,6 @@ mod tests {
         assert!(!matches(&compiled, "shared/a.txt"));
     }
 
-    /// `$TURBO_DEFAULT$` exclusions remove directory contents and literal
-    /// inclusions the same way input selection does.
     #[test]
     fn default_inputs_follow_the_selected_exclusions_on_disk() {
         let fixture = fixture();

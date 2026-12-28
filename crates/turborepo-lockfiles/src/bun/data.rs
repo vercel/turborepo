@@ -3,18 +3,12 @@ use serde_json::Value;
 
 use super::{BTreeSet, Map, PackageIndex, types::split_ident};
 
-/// Represents a platform constraint that can be either inclusive or exclusive.
-/// This matches Bun's Negatable type for os/cpu/libc fields.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) enum Negatable {
-    /// No constraint - package works on all platforms
     #[default]
     None,
-    /// Single platform constraint
     Single(String),
-    /// Multiple platform constraints (all must match)
     Multiple(Vec<String>),
-    /// Negated constraints - package works on all platforms except these
     Negated(Vec<String>),
 }
 
@@ -77,7 +71,6 @@ impl<'de> Deserialize<'de> for Negatable {
                         .collect();
                     Ok(Negatable::Multiple(allowed_platforms))
                 } else if has_negated {
-                    // Strip '!' prefix to extract the blocked platforms
                     let negated_platforms: Vec<String> = platforms
                         .into_iter()
                         .filter_map(|p| p.strip_prefix('!').map(str::to_string))
@@ -96,7 +89,6 @@ impl<'de> Deserialize<'de> for Negatable {
 }
 
 impl Negatable {
-    /// Returns true if this is an empty/none constraint
     pub(crate) fn is_none(&self) -> bool {
         matches!(self, Negatable::None)
     }
@@ -122,12 +114,6 @@ pub enum Error {
 pub(crate) enum LockfileVersion {
     V0 = 0,
     V1 = 1,
-    // V2 (Bun 1.4+) adds `configVersion` as a sibling top-level key (already
-    // parsed for V1) and keeps the rest of the schema — workspaces, packages,
-    // catalogs, overrides, patched dependencies — byte-compatible with V1.
-    // No version-specific branches downstream need to fork on V2 vs V1; only
-    // `resolve_package`'s workspace-direct optimization checks
-    // `lockfile_version >= 1`, which V2 satisfies.
     V2 = 2,
     // V3 is stamped only when the `overrides` section contains nested rules,
     // i.e. object values (`"parent@range": { "child": "range", ".": "range" }`).
@@ -179,16 +165,6 @@ pub struct BunLockfileData {
     pub(super) patched_dependencies: Map<String, String>,
 }
 
-/// A value in the top-level `overrides` section.
-///
-/// Flat rules are strings (`"lodash": "4.17.21"`). A rule can also be an
-/// object scoping overrides to the dependencies of one parent package
-/// (`"webpack@^4": { "terser": "4.8.1" }`); inside such an object the special
-/// `"."` key is a flat rule for the parent itself. Bun stamps a lockfile
-/// containing object rules as version 3 but accepts them at any version.
-/// Nested rules are materialized by Bun as nested lockfile keys
-/// (`webpack/terser`), which the regular resolution path already follows, so
-/// turbo only needs to carry them through unchanged and apply the `"."` entry.
 #[derive(Debug, Deserialize, PartialEq, Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum OverrideValue {
@@ -197,8 +173,6 @@ pub(crate) enum OverrideValue {
 }
 
 impl OverrideValue {
-    /// The version to use for a dependency on the package named by this
-    /// rule's key, if the rule specifies one.
     pub(super) fn version(&self) -> Option<&str> {
         match self {
             Self::Version(version) => Some(version),
@@ -259,14 +233,10 @@ pub(crate) struct PackageInfo {
     pub(super) peer_dependencies: Map<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) optional_peers: BTreeSet<String>,
-    /// Operating system constraint for this package
     #[serde(default, skip_serializing_if = "Negatable::is_none")]
     pub(super) os: Negatable,
-    /// CPU architecture constraint for this package
     #[serde(default, skip_serializing_if = "Negatable::is_none")]
     pub(super) cpu: Negatable,
-    // We do not care about the rest here
-    // the values here should be generic
     #[serde(flatten)]
     pub(super) other: Map<String, Value>,
 }
@@ -280,7 +250,6 @@ pub(crate) struct RootInfo {
     pub(super) bin_dir: Option<String>,
 }
 impl PackageEntry {
-    // Extracts version from key
     pub(super) fn version(&self) -> &str {
         split_ident(&self.ident)
             .map(|(_, version)| version)

@@ -92,8 +92,6 @@ impl LangTraits {
     /// The traits of the language `id`.
     pub fn of(id: &str) -> LangTraits {
         match id {
-            // JavaScript and TypeScript: `require`-based modules, a test runner
-            // that rewrites them, an environment registry.
             "js" => LangTraits {
                 require_edges: true,
                 rewrites_modules: true,
@@ -711,8 +709,6 @@ impl LanguageSet {
     pub fn by_extension(&self, path: &Path) -> Option<usize> {
         use crate::os::OsStrExt;
         let name = path.file_name()?.as_bytes();
-        // Candidate suffixes after each '.', longest first. A leading dot (dotfile) is
-        // not an extension separator.
         for (i, _) in name.iter().enumerate().skip(1).filter(|(_, b)| **b == b'.') {
             let ext = &name[i + 1..];
             if ext.is_empty() {
@@ -748,8 +744,6 @@ impl LanguageSet {
 mod tests {
     use super::LangTraits;
 
-    /// Each question of the table is answered by the languages it was taken
-    /// from, and a language it does not name has none of the traits.
     #[test]
     fn traits_answer_for_their_languages() {
         let js = LangTraits::of("js");

@@ -1,41 +1,3 @@
-//! Output formats written from a [`Trace`]: `nft`, `json`, `ndjson`, `list`
-//! and `summary`.
-//!
-//! All formats are deterministic: the same trace produces byte-identical output
-//! regardless of thread count. Paths inside the trace base are written relative
-//! to it; paths outside it are written absolute in `json`/`ndjson`, and are
-//! omitted from `nft` and `list` and reported in
-//! [`OutputReport::outside_base`]. Non-UTF-8 paths are written lossily
-//! (U+FFFD).
-//!
-//! # Environment roots
-//!
-//! Files outside the base below a language's environment root
-//! ([`crate::Resolver::environment_roots`]: Python site directories, the Go
-//! module cache and `GOROOT`, the cargo registry and git checkouts) are
-//! expected: a deployment provides them from its own environment (a venv, the
-//! module cache), and builds read them from there. They are therefore not
-//! `outside_base` records:
-//!
-//! - `nft` and `list` omit them, like every path outside the base, and report
-//!   one [`OutputReport::environment_roots`] line per root with its file count
-//!   (the CLI prints it to stderr) instead of listing each file;
-//! - `json` writes them with their absolute path, `"outside_base": false`
-//!   (omitted) and `"root": "<name>"`, and lists the roots used in a top-level
-//!   `"roots"` object (`name → absolute path`, omitted when empty); `ndjson`
-//!   does the same per line;
-//! - `summary` prints one line per root under "files by reason".
-//!
-//! No [`crate::UncertaintyKind::OutsideBase`] record is produced for them.
-//!
-//! # Large traces
-//!
-//! `ndjson` streams one JSON object per line and never holds the whole document
-//! in memory. Entries reference files by id (the index in file order), so a
-//! closure costs a few bytes per file instead of its paths. `json` can do the
-//! same with [`EntryFiles::Ids`]; by default it keeps schema version 1 (paths
-//! per entry).
-
 use std::{
     collections::{BTreeMap, HashMap},
     io::{self, Write},
@@ -124,7 +86,6 @@ pub struct OutputReport {
 }
 
 impl OutputReport {
-    /// Classifies an omitted path outside the base.
     fn omit(&mut self, trace: &Trace, p: &Path) {
         let root = trace.file_id(p).and_then(|id| trace.environment_root(id));
         match root {
@@ -170,7 +131,6 @@ fn lossy(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Path for display: relative to the base when inside it, absolute otherwise.
 fn display_path(trace: &Trace, p: &Path) -> String {
     match trace.relative(p) {
         Some(rel) if rel.as_os_str().is_empty() => ".".to_string(),
@@ -185,7 +145,6 @@ struct NftOut {
     files: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     symlinks: BTreeMap<String, String>,
-    // TODO: `fileHashes`, a parallel array to `files`, when hashing is enabled.
 }
 
 /// Writes `.nft.json` (`{"version":1,"files":[...]}`), plus `symlinks` (file
@@ -261,18 +220,13 @@ struct JsonOut<'t> {
     edges: Vec<JsonEdge>,
     uncertainties: Vec<JsonUncertainty>,
     symlinks: BTreeMap<String, String>,
-    /// Untraversed third-party packages (`--externals stop|list`); omitted when
-    /// empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     externals: Vec<String>,
-    /// Environment roots used (name to absolute path); omitted when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     roots: BTreeMap<String, String>,
     stats: JsonStats,
 }
 
-/// The `entries` array, serialized lazily so closures are never materialized as
-/// strings.
 struct JsonEntries<'t> {
     trace: &'t Trace,
     ids: bool,
@@ -341,7 +295,6 @@ struct JsonFile {
     lang: Option<&'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     outside_base: bool,
-    /// The environment root of a file outside the base below one.
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<String>,
 }
@@ -404,7 +357,6 @@ struct JsonStats {
     uncertainties: usize,
 }
 
-/// Lazily built line indexes, for converting spans to line/column in reports.
 #[derive(Default)]
 struct Lines {
     cache: HashMap<FileId, Option<LineIndex>>,
@@ -616,7 +568,6 @@ enum NdLine<'a> {
     },
     Entry {
         path: String,
-        /// Indexes of the `file` lines (their `id`).
         files: EntryIds<'a>,
     },
     Stats {
@@ -693,14 +644,12 @@ pub fn write_ndjson(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
     w.flush()
 }
 
-/// Sources and line indexes for snippets.
 #[derive(Default)]
 struct Sources {
     cache: HashMap<FileId, Option<(Vec<u8>, LineIndex)>>,
 }
 
 impl Sources {
-    /// `(line, col, line text)` for `offset` in `file`.
     fn locate(&mut self, trace: &Trace, file: FileId, offset: u32) -> Option<(u32, u32, String)> {
         let entry = self.cache.entry(file).or_insert_with(|| {
             let src = std::fs::read(trace.path(file)?).ok()?;
@@ -748,7 +697,6 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
         s.entries, s.files, s.parsed_files, s.edges, s.uncertainties
     )?;
 
-    // Files by reason (a file may have several).
     let reasons = [
         ReasonKinds::INITIAL,
         ReasonKinds::DEPENDENCY,
@@ -794,7 +742,6 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
         )?;
     }
 
-    // Special-case hits: spec -> (files, first referencing file).
     let mut special: BTreeMap<&str, (std::collections::BTreeSet<FileId>, String)> = BTreeMap::new();
     let mut probes: Vec<(String, u32, u32, String)> = Vec::new();
     for e in trace.edges() {
@@ -841,7 +788,6 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
         }
     }
 
-    // Uncertainties: kind -> package -> file -> records.
     type Rec = (u32, u32, String, String, Option<String>);
     let mut grouped: BTreeMap<&'static str, BTreeMap<String, BTreeMap<String, Vec<Rec>>>> =
         BTreeMap::new();
@@ -858,7 +804,6 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
             Some((l, c, t)) => (l, c, Some(t)),
             None => (0, 0, None),
         };
-        // Flags such as `optional` (inside `try`) tell whether a failure matters.
         let spec = edge
             .map(|e| {
                 let flags: Vec<&str> = e
@@ -897,7 +842,6 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
             for (file, recs) in files {
                 writeln!(w, "    {file}")?;
                 for (line, col, spec, detail, snippet) in recs {
-                    // Skip the prefix when the detail already starts with the specifier.
                     let spec = if spec.is_empty() || detail.starts_with(&format!("{spec}: ")) {
                         String::new()
                     } else {

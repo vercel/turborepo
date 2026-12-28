@@ -45,7 +45,6 @@ pub fn is_ci_in(lookup: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 impl Vendor {
-    // Returns info about a CI vendor
     #[allow(clippy::disallowed_methods)]
     pub fn infer() -> Option<Vendor> {
         *VENDOR.get_or_init(|| Self::infer_in(|name| env::var(name).ok()))
@@ -164,9 +163,6 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_info() {
-        // This is purposefully *not* using test_case
-        // because we don't want to run these tests in parallel
-        // due to race conditions with environment variables.
         let tests = vec![
             TestCase {
                 name: "AppVeyor".to_string(),

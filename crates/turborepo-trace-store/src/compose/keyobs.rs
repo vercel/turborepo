@@ -1,27 +1,3 @@
-//! The key observations of a composed graph, for a query that compares two
-//! revisions.
-//!
-//! A key observation ([`turborepo_trace_core::record::key`],
-//! [`crate::shard::Shard::key_groups`]) is something a file's records were
-//! computed from that is no input of the file: no probe, input or membership of
-//! the composed tables names it, so no query selects through it. That is right
-//! as long as the observation only *kept* the file's records as they
-//! are (a project a `tsconfig.json` references loads and does not include the
-//! file). It is not when the observation was different at the base of an
-//! `affected` query: the file's records at the base may then have been others.
-//! A caller that can tell (it reads both revisions) asks here which files
-//! observed a changed path.
-//!
-//! The sets of the framework pass ([`crate::shard::KeyGroupRec::framework`]:
-//! what the load of a runner config accessed) are not asked about here. They
-//! say when a file is traced again; what a runner config contributed to a file
-//! at the base is not compared by any query yet, with or without them.
-//!
-//! The shards are read in place; nothing is added to the tables or their cache.
-//! A changed path that no probe or config record of any shard expands to (the
-//! tables' string table) is in no key set either, which answers most changes
-//! without looking at a shard.
-
 use std::collections::HashMap;
 
 use rayon::prelude::*;
@@ -43,8 +19,6 @@ impl Graph {
         if paths.is_empty() || !self.has_key_observations() {
             return Vec::new();
         }
-        // What a record must expand to: a path itself (a read or a probe), or a
-        // directory above one (a probe).
         let mut exact: HashMap<&str, Vec<u32>> = HashMap::new();
         let mut above: HashMap<&str, Vec<u32>> = HashMap::new();
         for (i, p) in paths.iter().enumerate() {
@@ -55,7 +29,6 @@ impl Graph {
                 above.entry(dir).or_default().push(i as u32);
             }
         }
-        // Every record of every shard is in the string table, key sets included.
         let strings = &self.tables().strings;
         if !exact
             .keys()
@@ -64,7 +37,6 @@ impl Graph {
         {
             return Vec::new();
         }
-        // Per shard and set: the paths it names.
         let sets: Vec<Vec<Vec<u32>>> = self
             .shards
             .par_iter()
@@ -77,7 +49,6 @@ impl Graph {
                     .iter()
                     .map(|g| {
                         let mut hit: Vec<u32> = Vec::new();
-                        // A set of the framework pass is no part of the question.
                         if g.framework {
                             return hit;
                         }
@@ -117,8 +88,6 @@ impl Graph {
         self.files_of_sets(&sets)
     }
 
-    /// The files that name a set with a hit, each with the hits:
-    /// `sets[shard][set]` is what the set matched.
     fn files_of_sets(&self, sets: &[Vec<Vec<u32>>]) -> Vec<(NodeId, u32)> {
         let any: Vec<bool> = sets
             .iter()
@@ -208,8 +177,6 @@ impl Graph {
         if self.tables().strings.find(path).is_none() {
             return Vec::new();
         }
-        // Per shard: the config entries that are the loader's view of the manifest, and
-        // the ones that are the manifest read any other way.
         let entries: Vec<(Vec<u32>, Vec<u32>)> = self
             .shards
             .par_iter()

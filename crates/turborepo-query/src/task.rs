@@ -355,8 +355,6 @@ impl RepositoryTask {
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
         let task_id = self.task_id();
-        // Preserve the existing query semantics: this exclusion set is the
-        // task's direct dependencies rather than its direct dependents.
         let direct_dependents: HashSet<_> = self
             .package
             .run()

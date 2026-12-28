@@ -905,7 +905,6 @@ impl InstallStep<'_> {
                     Err(_) => return,
                 };
                 let mut sink = pumped.lock().unwrap_or_else(|e| e.into_inner());
-                // Taken by `finish`: the step is over.
                 let Some(sink) = sink.as_mut() else { return };
                 sink.write(&chunk[..read]);
                 let _ = progress.send(());

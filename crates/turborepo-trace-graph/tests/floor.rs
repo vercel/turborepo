@@ -1,6 +1,3 @@
-//! The uncertainty floor report ([`Engine::floor`]).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_graph::{
@@ -14,18 +11,6 @@ fn open(b: &mut GraphBuilder, n: NodeId, kind: UncertaintyKind, line: u32, detai
     b.uncertainty(n, kind, line, detail);
 }
 
-/// A hub, two smaller sites, a site nothing reaches, and records that aren't
-/// open:
-///
-/// ```text
-/// test/t1.test.ts → src/a.ts → src/hub.ts      (two reads of row.path)
-/// test/t2.test.ts → src/a.ts
-/// test/t3.test.ts → src/b.ts → src/hub.ts, src/plugin.ts   (require(name))
-/// test/t4.test.ts → src/cwd.ts                 (a cwd-relative read)
-/// test/t5.test.ts → src/quiet.ts               (probed, ignored, scoped and membership records)
-///                 → node_modules/dep/index.js  (external: require(x))
-/// src/orphan.ts                                (require(name), reached by no test)
-/// ```
 fn hubs() -> MemGraph {
     let mut b = MemGraph::builder();
     let t: Vec<NodeId> = (1..=5)
@@ -99,7 +84,6 @@ fn hubs() -> MemGraph {
     );
     b.uncertainty_class(Effect::Load, Origin::Unknown);
 
-    // Not open by default.
     open(
         &mut b,
         quiet,
@@ -175,7 +159,6 @@ fn s(path: &str, a: usize, b: usize) -> (String, usize, usize) {
     (path.to_owned(), a, b)
 }
 
-/// The entries `affected` selects for a change that touches nothing.
 fn selected_without_a_change(
     g: &MemGraph,
     e: &Engine<'_, MemGraph>,
@@ -206,7 +189,6 @@ fn totals_classes_sites_and_greedy_order() {
     );
     assert_eq!(c.open, r.classes.iter().map(|c| c.records).sum::<usize>());
 
-    // Most entries first; then most exclusive entries.
     assert_eq!(
         classes(&r),
         [
@@ -218,7 +200,6 @@ fn totals_classes_sites_and_greedy_order() {
             ),
         ]
     );
-    // Every site, the unreached one included; ties by path.
     assert_eq!(
         sites(&g, &r),
         [
@@ -229,7 +210,6 @@ fn totals_classes_sites_and_greedy_order() {
         ]
     );
     assert_eq!(r.sites_reached(), 3);
-    // Records by line.
     let hub = &r.sites[0].records;
     assert_eq!(
         hub.iter()
@@ -240,9 +220,6 @@ fn totals_classes_sites_and_greedy_order() {
             (9, "readFileSync(other.path)")
         ]
     );
-    // The hub frees t1 and t2; then t3 only has the plugin left, and the two
-    // remaining sites tie (one entry freed, one entry reaching): the smaller
-    // path goes first. The site nothing reaches is never picked.
     assert_eq!(
         greedy(&g, &r),
         [
@@ -252,7 +229,6 @@ fn totals_classes_sites_and_greedy_order() {
         ]
     );
 
-    // `picks` only limits the greedy order.
     let one = e.floor(&tests(&g), &opts, 1);
     assert_eq!(greedy(&g, &one), [s("src/hub.ts", 2, 2)]);
     assert_eq!(one.sites, r.sites);
@@ -265,7 +241,6 @@ fn strict_options_open_more_records() {
     let g = hubs();
     let e = Engine::new(&g);
 
-    // --strict-eval: the eval in src/quiet.ts counts, and puts t5 on the floor.
     let opts = AffectedOptions::default().strict_eval(true);
     let r = e.floor(&tests(&g), &opts, 25);
     assert_eq!((r.entries, r.floor), (5, 5));
@@ -282,8 +257,6 @@ fn strict_options_open_more_records() {
         classes(&r)
     );
 
-    // --strict: probed and ignored records count too; scoped ones and memberships
-    // don't.
     let opts = AffectedOptions::default().strict(true);
     let r = e.floor(&tests(&g), &opts, 25);
     assert_eq!(r.floor, 5);
@@ -299,7 +272,6 @@ fn strict_options_open_more_records() {
         .find(|s| g.path(s.node) == "src/quiet.ts")
         .unwrap();
     assert_eq!(quiet.records.len(), 3);
-    // t5 reaches three classes, so it is exclusive to none.
     assert_eq!(
         classes(&r)
             .iter()
@@ -335,7 +307,6 @@ fn follows_the_traversal_filter() {
     let r = all.floor(&tests(&g), &opts, 25);
     assert_eq!((r.floor, r.sites[0].reached), (2, 2));
 
-    // --runtime-only: the type-only import doesn't reach the site.
     let runtime = Engine::with_options(
         &g,
         EngineOptions {
@@ -354,8 +325,6 @@ fn follows_the_traversal_filter() {
 
 #[test]
 fn runtime_entries_skip_type_only_edges() {
-    // Two tests import the site's types only; one of them runs through a
-    // type-checking runner. A third imports it as a module.
     let mut b = MemGraph::builder();
     let isolated = b.file("test/isolated.test.ts");
     let checked = b.file("test/checked.test.ts");
@@ -388,14 +357,11 @@ fn runtime_entries_skip_type_only_edges() {
     let r = run(&[]);
     assert_eq!((r.floor, r.runtime_entries), (3, 0));
     assert_eq!(r, e.floor(&entries, &opts, 25));
-    // The transpile-only tests don't follow the type-only import; the other entry
-    // does.
     let r = run(&[isolated, direct]);
     assert_eq!((r.entries, r.floor, r.runtime_entries), (3, 2, 2));
     assert_eq!(sites(&g, &r), [s("src/site.ts", 2, 2)]);
     assert_eq!(greedy(&g, &r), [s("src/site.ts", 2, 0)]);
     assert_eq!(r.to_value(&g)["runtime_only_entries"], 2);
-    // Every entry a runtime entry: the floor of `--runtime-only`.
     let r = run(&[isolated, checked, direct]);
     assert_eq!((r.floor, r.runtime_entries), (1, 3));
     let runtime_only = Engine::with_options(
@@ -406,8 +372,6 @@ fn runtime_entries_skip_type_only_edges() {
         },
     );
     assert_eq!(runtime_only.floor(&entries, &opts, 25).floor, 1);
-    // Nodes outside the entries don't matter, and the what-if baseline uses the
-    // same modes.
     let assume = FloorAssumptions {
         cut: vec!["src/site.ts".to_owned()],
         ..FloorAssumptions::default()
@@ -465,9 +429,6 @@ fn external_nodes_are_not_sites_but_are_traversed() {
 
 #[test]
 fn cycles() {
-    // t1 → a ⇄ b → s1 → a (the site is on the cycle), b → s3
-    // t2 ⇄ c → s2 → s2
-    // t3 → d → d
     let mut b = MemGraph::builder();
     let t1 = b.file("test/t1.test.ts");
     let t2 = b.file("test/t2.test.ts");
@@ -518,8 +479,6 @@ fn cycles() {
             s("src/s3.ts", 1, 0)
         ]
     );
-    // s2 frees t2 at once. s1 and s3 are both needed for t1: the first frees
-    // nothing.
     assert_eq!(
         greedy(&g, &r),
         [
@@ -529,7 +488,6 @@ fn cycles() {
         ]
     );
 
-    // Entries on a cycle, one of them a site.
     let mut entries = NodeSet::new(g.node_count());
     for n in [a, bb, s1, c] {
         entries.insert(n);
@@ -548,12 +506,10 @@ fn cycles() {
 
 #[test]
 fn greedy_ties_and_picks_that_free_nothing() {
-    // t1, t2 → x, y;  t3 → y, z;  t4 → x, z
     let mut b = MemGraph::builder();
     let t: Vec<NodeId> = (1..=4)
         .map(|i| b.file(&format!("test/t{i}.test.ts")))
         .collect();
-    // Declared out of path order: ties follow the path, not the node id.
     let z = b.file("src/z.ts");
     let y = b.file("src/y.ts");
     let x = b.file("src/x.ts");
@@ -590,9 +546,6 @@ fn greedy_ties_and_picks_that_free_nothing() {
             s("src/z.ts", 2, 0)
         ]
     );
-    // No site frees an entry alone, so the first pick is the site most entries
-    // reach: x and y tie, x has the smaller path. Then y frees t1 and t2, and z
-    // the rest.
     assert_eq!(
         greedy(&g, &r),
         [
@@ -601,7 +554,6 @@ fn greedy_ties_and_picks_that_free_nothing() {
             s("src/z.ts", 2, 0)
         ]
     );
-    // One class: every floored entry is exclusive to it.
     assert_eq!(
         classes(&r),
         [(
@@ -613,7 +565,6 @@ fn greedy_ties_and_picks_that_free_nothing() {
 
 #[test]
 fn weighted_order_ranks_sites_that_free_entries_together() {
-    // t1, t2, t3 → p, q (both must be resolved);  t4 → a-small
     let mut b = MemGraph::builder();
     let t: Vec<NodeId> = (1..=4)
         .map(|i| b.file(&format!("test/t{i}.test.ts")))
@@ -639,7 +590,6 @@ fn weighted_order_ranks_sites_that_free_entries_together() {
     let opts = AffectedOptions::default();
     let entries = tests(&g);
 
-    // Freed: at first only the small site frees an entry. p frees nothing alone.
     let freed = e.floor(&entries, &opts, 25);
     assert_eq!(
         greedy(&g, &freed),
@@ -650,8 +600,6 @@ fn weighted_order_ranks_sites_that_free_entries_together() {
         ]
     );
     assert_eq!(e.floor_with(&entries, &opts, FloorOrder::Freed, 25), freed);
-    // Weighted: p and q each hold half of three entries, more than the small site's
-    // one entry. p and q tie: the smaller path goes first.
     let weighted = e.floor_with(&entries, &opts, FloorOrder::Weighted, 25);
     assert_eq!(
         greedy(&g, &weighted),
@@ -661,7 +609,6 @@ fn weighted_order_ranks_sites_that_free_entries_together() {
             s("src/a-small.ts", 1, 0)
         ]
     );
-    // Only the order differs.
     assert_eq!(
         (weighted.floor, &weighted.sites, &weighted.classes),
         (freed.floor, &freed.sites, &freed.classes)
@@ -669,8 +616,6 @@ fn weighted_order_ranks_sites_that_free_entries_together() {
     let two = e.floor_with(&entries, &opts, FloorOrder::Weighted, 2);
     assert_eq!(two.greedy, weighted.greedy[..2]);
 
-    // An entry that one site holds counts fully in both orders: on the hub graph
-    // they agree.
     let g = hubs();
     let e = Engine::new(&g);
     let weighted = e.floor_with(&tests(&g), &opts, FloorOrder::Weighted, 25);
@@ -708,7 +653,6 @@ fn what_if_records_were_resolved() {
     let base = Engine::new(&g).floor(&tests(&g), &AffectedOptions::default(), 25);
     assert_eq!((base.floor, base.assumed.as_ref()), (4, None));
 
-    // The whole hub file: t1 and t2 leave the floor, t3 still reaches the plugin.
     let r = assuming(&g, &["src/hub.ts"], &[]);
     let a = r.assumed.clone().unwrap();
     assert_eq!((r.floor, r.records.open), (2, 3));
@@ -726,7 +670,6 @@ fn what_if_records_were_resolved() {
         greedy(&g, &r),
         [s("src/cwd.ts", 1, 1), s("src/plugin.ts", 1, 0)]
     );
-    // The other counts don't move.
     assert_eq!(
         (r.records.scoped, r.records.probed, r.records.ignored),
         (
@@ -753,14 +696,12 @@ fn what_if_records_were_resolved() {
         })
     );
 
-    // One line of it: the other record keeps the file a site.
     let r = assuming(&g, &["src/hub.ts:3"], &[]);
     let a = r.assumed.clone().unwrap();
     assert_eq!((r.floor, a.records, a.files, a.freed), (4, 1, 1, 0));
     assert_eq!(r.sites[0].records.len(), 1);
     assert_eq!(r.sites[0].records[0].line, 9);
 
-    // A class, with and without its effect and origin.
     let r = assuming(&g, &[], &["computed_specifier/read"]);
     assert_eq!((r.floor, r.assumed.as_ref().unwrap().records), (2, 2));
     let r = assuming(&g, &[], &["computed_specifier"]);
@@ -771,9 +712,6 @@ fn what_if_records_were_resolved() {
     assert_eq!((r.floor, a.records, a.files, a.freed), (0, 5, 4, 4));
     assert!(r.sites.is_empty() && r.classes.is_empty() && r.greedy.is_empty());
 
-    // Assumptions that match no open record are reported: a missing file, a file
-    // whose records aren't open, a line without a record, and a class nothing
-    // has.
     let r = assuming(
         &g,
         &[
@@ -806,7 +744,6 @@ fn what_if_records_were_resolved() {
 
 #[test]
 fn what_if_a_hub_were_cut() {
-    // t1, t2 → jest.config.ts → task:.#build → s1, s2;  t1 → own
     let mut b = MemGraph::builder();
     let t1 = b.file("test/t1.test.ts");
     let t2 = b.file("test/t2.test.ts");
@@ -846,7 +783,6 @@ fn what_if_a_hub_were_cut() {
     };
     assert_eq!(e.floor(&tests(&g), &opts, 25).floor, 2);
 
-    // Without the hub, t2 reaches no site, and t1 only its own.
     let r = cutting(&["task:.#build"]);
     let a = r.assumed.clone().unwrap();
     assert_eq!(r.floor, 1);
@@ -871,18 +807,14 @@ fn what_if_a_hub_were_cut() {
         "what if: 0 open record(s) in 0 file(s) assumed resolved and 1 node(s) not traversed; \
          without that the floor is 2 (1 more entries)\n"
     ));
-    // The node before the hub works as well; a site can be cut too.
     assert_eq!(cutting(&["jest.config.ts"]).floor, 1);
     assert_eq!(cutting(&["src/s1.ts"]).floor, 2);
     assert_eq!(cutting(&["src/s1.ts", "src/s2.ts"]).floor, 1);
-    // An entry that is named is still evaluated; only references to it are cut.
     assert_eq!(cutting(&["test/t2.test.ts"]).floor, 2);
-    // A node that isn't in the graph is reported.
     let r = cutting(&["task:nope"]);
     let a = r.assumed.unwrap();
     assert_eq!((r.floor, a.cut, a.freed), (2, 0, 0));
     assert_eq!(a.unmatched, ["task:nope"]);
-    // Globs cut every node they match.
     let r = cutting(&["task:**", "nope/**"]);
     let a = r.assumed.unwrap();
     assert_eq!((r.floor, a.cut, a.freed), (1, 1, 1));
@@ -890,7 +822,6 @@ fn what_if_a_hub_were_cut() {
     let r = cutting(&["src/s*.ts"]);
     assert_eq!((r.floor, r.assumed.unwrap().cut), (1, 2));
 
-    // `prefix**` matches across `/`: every task, whatever its package.
     let mut b = MemGraph::builder();
     let t = b.file("test/t.test.ts");
     let task = b.file("task:apps/web#build");
@@ -912,9 +843,6 @@ fn what_if_a_hub_were_cut() {
     let r = Engine::new(&g).floor_assuming(&tests(&g), &opts, FloorOrder::Freed, 25, &assume);
     assert_eq!((r.floor, r.assumed.unwrap().cut), (0, 1));
 
-    // `prefix**` is the prefix form even when a node has that very name: the
-    // membership hub of a whole repository is `members:**`, and `members:**`
-    // means every hub.
     let mut b = MemGraph::builder();
     let t1 = b.file("test/t1.test.ts");
     let t2 = b.file("test/t2.test.ts");
@@ -943,11 +871,6 @@ fn what_if_a_hub_were_cut() {
     assert_eq!((r.floor, r.assumed.unwrap().cut), (0, 2));
 }
 
-/// Uncertainty does not propagate along data edges: a task that only reads a
-/// hub's members (declared hash inputs, a type-check) is not floored by what a
-/// member would load when run, and neither are the consumers of its outputs. A
-/// change of the member still reaches them, and a task that runs the file (a
-/// plain edge) keeps its uncertainty.
 #[test]
 fn data_edges_carry_changes_not_uncertainty() {
     let mut b = MemGraph::builder();
@@ -964,7 +887,6 @@ fn data_edges_carry_changes_not_uncertainty() {
         EdgeSpec::new(Some(hub), RefKind::FsRead).flags(RefFlags::DATA),
     );
     b.edge(hub, script, RefKind::FsRead);
-    // The build runs the script.
     b.edge(build, script, RefKind::Import);
     open(
         &mut b,
@@ -993,7 +915,6 @@ fn data_edges_carry_changes_not_uncertainty() {
         [("test/runner.test.ts".to_owned(), true)]
     );
 
-    // An edit of the member selects both: the type-check reads it.
     let mut changes = ChangeSet::new();
     changes.push(
         turborepo_trace_graph::ChangeKind::Modified,
@@ -1007,7 +928,6 @@ fn data_edges_carry_changes_not_uncertainty() {
         ]
     );
 
-    // The flag has a name in outputs and in the query language.
     assert_eq!(RefFlags::DATA.names().collect::<Vec<_>>(), ["data"]);
     assert_eq!(RefFlags::parse("data"), Some(RefFlags::DATA));
 }
@@ -1033,7 +953,6 @@ fn nothing_open() {
          every change\nrecords (first-party): 0 open, 0 scoped, 0 probed, 1 ignored by \
          default\nopen sites: 0 file(s), 0 reached by entries\n"
     );
-    // No entries at all.
     let r = e.floor(&NodeSet::new(g.node_count()), &opts.strict(true), 25);
     assert_eq!((r.entries, r.floor, r.sites.len()), (0, 0, 1));
     assert_eq!(r.sites[0].reached, 0);
@@ -1088,7 +1007,6 @@ top sites, in the order to resolve them (freed: entries that leave the floor wit
             "records": 2, "files": 1, "files_reached": 1, "reached": 3, "exclusive": 2,
         })
     );
-    // Every site, whatever the number of picks.
     assert_eq!(v["sites"].as_array().unwrap().len(), 4);
     assert_eq!(
         v["sites"][0],

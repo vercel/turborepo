@@ -91,9 +91,7 @@ pub(crate) fn prune_patches<R: AsRef<RelativeUnixPath>>(
 
     if let Some(existing_patches) = &mut pruned_json.resolutions {
         existing_patches.retain(|_, resolution| {
-            // Keep any non-patch resolution entries
             !resolution.ends_with(".patch")
-                // Keep any patch resolutions if they end with a patch file path
                 || patches.iter().any(|patch| resolution.ends_with(patch))
         })
     }
@@ -218,7 +216,6 @@ mod tests {
                         "foo@1.0.0",
                         "patch:foo@npm%3A1.0.0#./.yarn/patches/foo-npm-1.0.0-time.patch"
                     ),
-                    // Should be kept as it isn't a patch, but a version override
                     ("baz", "1.0.0")
                 ]
                 .iter()

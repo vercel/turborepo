@@ -83,26 +83,11 @@ pub fn sources() -> Vec<&'static dyn TaskSource> {
 /// The tasks of turbo's native packages.
 pub struct Native;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Flags {
-    cargo: bool,
-    python: bool,
-    go: bool,
-}
-
-fn flags(model: &turborepo_trace_core::repo::Model, root: &Path) -> Flags {
-    let flags = model.get().turbo_root(root).future_flags;
-    Flags {
-        cargo: flags.cargo,
-        python: flags.python,
-        go: flags.go,
-    }
-}
-
 fn read_toml(fs: &Fsx, p: &Path) -> Option<toml::Table> {
     toml::from_str(&fs.read_to_string(p).ok()?).ok()
 }
 
+/// The crate in `dir`, if it is a native package: its name and manifest.
 fn crate_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
     if !fs.is_file(&root.join("Cargo.toml")) {
         return None;
@@ -112,6 +97,7 @@ fn crate_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)> 
     Some((name, m))
 }
 
+/// The uv project in `dir`, if it is a native package: its name and manifest.
 fn project_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
     if !fs.is_file(&root.join("pyproject.toml")) {
         return None;
@@ -121,6 +107,7 @@ fn project_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)
     Some((name, m))
 }
 
+/// The directories (repository-relative) a `go.work` uses.
 fn go_work_uses(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut block = false;
@@ -153,6 +140,9 @@ fn go_work_uses(text: &str) -> Vec<String> {
     out
 }
 
+/// The directories a `go.work` with the text `text` uses ([`go_work_uses`]),
+/// as a set. Every package of a repository asks about the same file: the last
+/// text is parsed once.
 fn go_work_members(text: &str) -> std::sync::Arc<std::collections::HashSet<String>> {
     type Parsed = (String, std::sync::Arc<std::collections::HashSet<String>>);
     static LAST: std::sync::Mutex<Option<Parsed>> = std::sync::Mutex::new(None);
@@ -167,7 +157,10 @@ fn go_work_members(text: &str) -> std::sync::Arc<std::collections::HashSet<Strin
     members
 }
 
+/// The module in `dir`, if it is a native package: its module path.
 fn module_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<String> {
+    // A directory without a `go.mod` is no module, whatever the workspace file
+    // says: it is not read for it.
     if !fs.is_file(&dir.join("go.mod")) {
         return None;
     }
@@ -184,12 +177,15 @@ fn module_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<String> {
     })
 }
 
+/// `vN` with N >= 2 and no leading zero (Go's major version element).
 fn is_version_element(e: &str) -> bool {
     e.strip_prefix('v').is_some_and(|v| {
         !v.is_empty() && v != "1" && !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit())
     })
 }
 
+/// turbo's name of a Go module's package: the last element of the module path,
+/// with a trailing major version kept (`example.com/api/v2`: `api/v2`).
 fn go_package_name(module: &str) -> String {
     let Some((prefix, last)) = module.rsplit_once('/') else {
         return module.to_owned();
@@ -213,6 +209,7 @@ fn binary_name(import: &str) -> String {
     }
 }
 
+/// The main packages of the module in `dir` (`.` or `./<rel>`), sorted.
 fn main_packages(fs: &Fsx, dir: &Path) -> Vec<String> {
     fn walk(fs: &Fsx, module: &Path, d: &Path, out: &mut Vec<String>) {
         let Some(entries) = fs.read_dir(d) else {
@@ -258,6 +255,7 @@ fn main_packages(fs: &Fsx, dir: &Path) -> Vec<String> {
     out
 }
 
+/// The package name of a Go source file's `package` clause.
 fn package_clause(src: &str) -> Option<&str> {
     let mut in_block = false;
     for line in src.lines() {
@@ -293,6 +291,7 @@ fn package_clause(src: &str) -> Option<&str> {
     None
 }
 
+/// The tasks turbo derives for the Go module `module` in `dir`.
 fn go_tasks(cx: &SourceCx<'_>, dir: &Path, module: &str) -> Vec<DiscoveredTask> {
     let manifest = dir.join("go.mod");
     let mains = main_packages(cx.fs, dir);
@@ -341,19 +340,29 @@ pub fn package_name(
     if fs.is_file(&dir.join("package.json")) {
         return None;
     }
-    let f = flags(model, root);
-    f.cargo
+    let enabled = model.get().turbo_root(root).future_flags;
+    enabled
+        .is_enabled("rust")
         .then(|| crate_at(fs, root, dir))
         .flatten()
-        .or_else(|| f.python.then(|| project_at(fs, root, dir)).flatten())
+        .or_else(|| {
+            enabled
+                .is_enabled("python")
+                .then(|| project_at(fs, root, dir))
+                .flatten()
+        })
         .map(|(name, _)| name)
         .or_else(|| {
-            f.go.then(|| module_at(fs, root, dir))
+            enabled
+                .is_enabled("go")
+                .then(|| module_at(fs, root, dir))
                 .flatten()
                 .map(|m| go_package_name(&m))
         })
 }
 
+/// Whether the crate in `dir` has a binary target (`src/main.rs`, `src/bin/`,
+/// a `[[bin]]` table).
 fn has_binary(fs: &Fsx, dir: &Path, m: &toml::Table) -> bool {
     m.get("bin")
         .and_then(|b| b.as_array())
@@ -362,6 +371,11 @@ fn has_binary(fs: &Fsx, dir: &Path, m: &toml::Table) -> bool {
         || fs.is_dir(&dir.join("src/bin"))
 }
 
+/// The normalized names of the dependencies a pyproject declares itself: its
+/// project's dependencies, `tool.uv.dev-dependencies` and every dependency
+/// group (as turbo reads tool declarations). A dependency with an environment
+/// marker (`pytest; python_version >= '3.12'`) declares no tool: turbo derives
+/// no task from it.
 fn declared(m: &toml::Table) -> Vec<String> {
     let strings = |v: Option<&toml::Value>| -> Vec<String> {
         v.and_then(|v| v.as_array())
@@ -393,6 +407,7 @@ fn declared(m: &toml::Table) -> Vec<String> {
         .collect()
 }
 
+/// One dependency's normalized name, or `None` for an environment marker.
 fn dependency_name(dependency: &str) -> Option<String> {
     if dependency.contains(';') {
         return None;
@@ -408,6 +423,7 @@ fn dependency_name(dependency: &str) -> Option<String> {
     })
 }
 
+/// The normalized names of an array of dependency declarations.
 fn dependency_names(value: Option<&toml::Value>) -> Vec<String> {
     value
         .and_then(|value| value.as_array())
@@ -418,6 +434,8 @@ fn dependency_names(value: Option<&toml::Value>) -> Vec<String> {
         .collect()
 }
 
+/// A project name as uv and turbo compare it (PEP 503): lowercase, with runs of
+/// `-`, `_` and `.` collapsed to one `-`.
 fn normalize_project_name(name: &str) -> String {
     let mut normalized = String::with_capacity(name.len());
     let mut separator = false;
@@ -435,6 +453,8 @@ fn normalize_project_name(name: &str) -> String {
     normalized
 }
 
+/// The dependency groups uv activates by default: `[tool.uv].default-groups`
+/// (`all`, or a list), else `dev`.
 fn default_groups(m: &toml::Table) -> HashSet<String> {
     match m
         .get("tool")
@@ -459,6 +479,10 @@ fn default_groups(m: &toml::Table) -> HashSet<String> {
     }
 }
 
+/// The groups that name pytest, directly or through `{ include-group = "…" }`
+/// entries. Each group is resolved once against the whole table, so a
+/// contributor-controlled include graph that reaches one subgroup by many paths
+/// costs its edges rather than one walk per path through it.
 fn pytest_groups(groups: &toml::Table) -> HashSet<&str> {
     let mut declares: HashMap<&str, bool> = HashMap::with_capacity(groups.len());
     let mut includers: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -475,6 +499,9 @@ fn pytest_groups(groups: &toml::Table) -> HashSet<&str> {
         declares.insert(name.as_str(), pytest);
     }
 
+    // A group either declares pytest or it does not, so handing each group that
+    // does to the groups including it settles every group, cycles included, in
+    // work bounded by the edges.
     let mut pending: Vec<&str> = groups.keys().map(String::as_str).collect();
     while let Some(name) = pending.pop() {
         if !declares.get(name).copied().unwrap_or(false) {
@@ -494,6 +521,9 @@ fn pytest_groups(groups: &toml::Table) -> HashSet<&str> {
         .collect()
 }
 
+/// The non-default dependency group that declares pytest, if that is where
+/// turbo takes the declaration from: a project dependency wins, then a default
+/// group, then the first non-default group.
 fn pytest_group(m: &toml::Table) -> Option<String> {
     let project = m.get("project").and_then(|p| p.get("dependencies"));
     if dependency_names(project).iter().any(|d| d == "pytest") {
@@ -528,6 +558,10 @@ impl TaskSource for Native {
         "native"
     }
 
+    /// None: discovery lists no directory. What it reads (the package's
+    /// manifest) and the paths it finds missing (`src/main.rs`, `src/bin`) are
+    /// its observations, so a change to them discovers the package's tasks
+    /// again. The root `turbo.json` is observed by the `turbo.json` source.
     fn config_file_names(&self) -> &'static [&'static str] {
         &[]
     }
@@ -537,8 +571,8 @@ impl TaskSource for Native {
         if cx.fs.is_file(&dir.join("package.json")) && dir != root {
             return Vec::new();
         }
-        let f = flags(&cx.workspace.model, root);
-        if !(f.cargo || f.python || f.go) {
+        let enabled = cx.workspace.model.get().turbo_root(root).future_flags;
+        if enabled.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -550,7 +584,7 @@ impl TaskSource for Native {
             out.push(t);
         };
         let no_package_json = !cx.fs.is_file(&dir.join("package.json"));
-        if f.cargo
+        if enabled.is_enabled("rust")
             && no_package_json
             && cx
                 .workspace
@@ -590,16 +624,17 @@ impl TaskSource for Native {
                 }
             }
         }
-        if f.go
+        if enabled.is_enabled("go")
             && no_package_json
             && let Some(module) = module_at(cx.fs, root, dir)
         {
+            // The scan's listings and reads key the tasks and are no input of them.
             let found = turborepo_trace_core::record::pause(|| {
                 super::with_decided_by(cx.fs, || go_tasks(cx, dir, &module))
             });
             go = found;
         }
-        if f.python {
+        if enabled.is_enabled("python") {
             let manifest = dir.join("pyproject.toml");
             let pytest = |m: &toml::Table| declared(m).iter().any(|d| d == "pytest");
             let root_manifest = (dir == root).then(|| read_toml(cx.fs, &manifest)).flatten();
@@ -705,6 +740,9 @@ mod tests {
         assert_eq!(pytest_group(&m), Some("base".to_string()));
     }
 
+    /// Each group includes the next one twice, so the cheapest manifest that
+    /// reaches the pytest declaration has 2^40 paths to it. Resolved per group,
+    /// this test returns; resolved per path, it never does.
     #[test]
     fn an_include_graph_resolves_each_group_once() {
         let depth = 40;

@@ -14,8 +14,6 @@ fn assert_locked_traffic(f: &Fixture, u: &Upstream, rounds: usize) {
             rounds
         );
     }
-    // Exact registry metadata verifies locked bytes; no packument, Node index
-    // or SHASUMS selection traffic may hide in the total.
     assert_eq!(requests.len(), 3 * rounds);
 }
 
@@ -40,7 +38,6 @@ fn force_reverifies_healthy_trees_without_traffic_and_restages_only_damage() {
         if !flags.contains(&"--tools-only") {
             fs::write(f.owned.root().join("turbo.json"), SKIP_DEPENDENCIES).unwrap();
         }
-        // Everything outside the ignored storage: what `git status` would see.
         let worktree = || {
             let storage = f.owned.root().join(".turbo");
             let mut state = super::publication_guards::state(f.owned.root());
@@ -52,17 +49,15 @@ fn force_reverifies_healthy_trees_without_traffic_and_restages_only_damage() {
         f.run(&u, FROZEN).unwrap();
         let before = f.manifest().unwrap();
         let current = Installed::open(&f.owned).current().unwrap().unwrap();
-        // A healthy tree is byte-equal to a fresh install: nothing to fetch.
         f.run(&u, flags).unwrap();
         assert_locked_traffic(&f, &u, 1);
         assert_eq!(f.manifest().unwrap(), before);
-        // A damaged tree is restaged from its locked artifact, alone.
         turborepo_setup::test_support::damage(&current.tree("node").join("resource"), "damaged");
         f.run(&u, flags).unwrap();
         assert_eq!(u.requests().len(), 4);
         assert_eq!(u.requests()[3], f.node_path);
         let repaired = Installed::open(&f.owned).current().unwrap().unwrap();
-        assert_eq!(repaired.tools, current.tools); // No fabricated identity.
+        assert_eq!(repaired.tools, current.tools);
         assert_eq!(repaired.bin, current.bin);
         for (id, resource, bytes) in [
             ("node", "resource", b"node resource".as_slice()),
@@ -128,7 +123,6 @@ fn force_late_failures_keep_the_previous_record() {
         f.run(&first, FROZEN).unwrap();
         let before = f.manifest().unwrap();
         let old = Installed::open(&f.owned).current().unwrap().unwrap();
-        // Both trees must be restaged, so force downloads both again.
         turborepo_setup::test_support::damage(&old.tree("node").join("resource"), "damaged");
         turborepo_setup::test_support::damage(&old.tree("pnpm").join("dist/resource"), "damaged");
         let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
@@ -145,7 +139,6 @@ fn force_late_failures_keep_the_previous_record() {
         }
         let u = Upstream::new(&corrupted, case == 1, drift);
         assert!(corrupted.run(&u, FORCE).is_err(), "case {case}");
-        // Downloads run concurrently, so a corrupt Node may race pnpm's two fetches.
         let hits = u.hits();
         assert!(
             if case == 0 {
@@ -185,11 +178,8 @@ fn force_modes_parse_but_unimplemented_combinations_never_mutate() {
         let u = Upstream::new(&f, false, None);
         let result = f.run(&u, &flags);
         if flags.contains(&"--offline") && !flags.contains(&"--tools-only") {
-            // Offline dependency setup needs the fixture's missing
-            // pnpm-lock.yaml before anything else.
             assert!(matches!(result, Err(Error::Dependencies(_))));
         } else if flags.contains(&"--offline") {
-            // Nothing is in the tool store, so offline force names it all.
             assert!(matches!(result, Err(Error::OfflineMissing(_))));
         } else {
             assert!(matches!(result, Err(Error::NotImplemented)));
@@ -247,8 +237,6 @@ fn force_keeps_authored_sha512_verification_and_binding() {
     let pin = format!("pnpm@10.0.0+sha512.{}", "0".repeat(128));
     f.declare(json!({"packageManager":pin}));
     assert!(f.run(&u, FORCE).is_err());
-    // Exact registry verification only; reject before the tarball. The
-    // healthy Node tree needs no download.
     assert_eq!(u.hits(), 4);
     assert_eq!(f.manifest().unwrap(), before);
     assert_eq!(

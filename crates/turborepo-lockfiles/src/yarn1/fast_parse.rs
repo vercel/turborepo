@@ -1,26 +1,8 @@
-//! Fast-path parser for yarn v1 lockfiles.
-//!
-//! The nom-based `de::parse_syml` builds a full `serde_json::Value` tree
-//! (cloning every entry per key in multi-key lines and regex-trimming every
-//! unquoted token) which `serde_json::from_value` then re-walks into
-//! [`Entry`] structs. This module parses the machine-generated yarn v1
-//! subset directly into the target map in a single pass.
-//!
-//! Correctness strategy mirrors the pnpm fast parsers: anything outside the
-//! modeled subset returns `None` and the caller falls back to the nom +
-//! serde path — including inputs that path would *reject*, so the fast
-//! path never fabricates a lockfile from input the parser of record treats
-//! as an error. Differential tests enforce agreement on everything the
-//! fast path accepts.
-
 use super::{
     Entry, Map,
     de::{Budget, VALUE_COST},
 };
 
-/// Attempt to parse a yarn v1 lockfile. `None` means "outside the fast
-/// subset": the caller must use the nom parser, which either parses it or
-/// reports the proper error.
 pub(super) fn parse(input: &str) -> Option<Map<String, Entry>> {
     let mut parser = Parser {
         rest: input,
@@ -32,15 +14,11 @@ pub(super) fn parse(input: &str) -> Option<Map<String, Entry>> {
 
 struct Parser<'a> {
     rest: &'a str,
-    /// One-line lookahead: (indent, content).
     line: Option<(usize, &'a str)>,
-    /// Values the entries copied for multi-key lines may spend.
     budget: Budget,
 }
 
-/// Characters that cannot begin an unquoted (pseudo)string.
 const PSEUDO_FIRST_EXCLUDED: &[u8] = b"\r\n\t ?:,][{}#&*!|>'\"%@`-";
-/// Characters that end an unquoted (pseudo)string anywhere.
 const PSEUDO_TAIL_EXCLUDED: &[u8] = b"\r\n\t,][{}:#\"'";
 
 impl<'a> Parser<'a> {
@@ -55,16 +33,12 @@ impl<'a> Parser<'a> {
         Some(entries)
     }
 
-    /// One top-level `key(, key)*:` line plus its indented body.
     fn parse_top_entry(&mut self, entries: &mut Map<String, Entry>) -> Option<()> {
         let (_, content) = self.take_line()??;
         let keys = scan_entry_keys(content)?;
 
         let (entry, bytes) = self.parse_entry_body()?;
         let (last, firsts) = keys.split_last()?;
-        // Every key past the first gets its own copy of the entry, so charge
-        // the bytes those copies take before making them. A document past the
-        // budget is left to the nom parser, which refuses it.
         if !self.budget.charge(
             firsts
                 .len()
@@ -73,21 +47,15 @@ impl<'a> Parser<'a> {
             return None;
         }
         for key in firsts {
-            // Multi-key lines assign the same entry to every key,
-            // mirroring the value clone in the nom path.
             entries.insert(key.clone(), entry.clone());
         }
         entries.insert(last.clone(), entry);
         Some(())
     }
 
-    /// Fields at indent 2 until the next top-level line, with the bytes the
-    /// general parser's tree holds for them.
     fn parse_entry_body(&mut self) -> Option<(Entry, usize)> {
         let mut entry = Entry::default();
         let mut version = None;
-        // Every field is counted, including the ones this parser drops, so both
-        // parsers charge the same budget for the same document.
         let mut bytes = VALUE_COST;
         while let Some((indent, _)) = self.peek_line()? {
             if indent == 0 {
@@ -99,8 +67,6 @@ impl<'a> Parser<'a> {
             let (_, content) = self.take_line()??;
             match parse_pair_line(content)? {
                 Pair::Nested(key) => {
-                    // Nested map (dependencies / optionalDependencies /
-                    // unknown blocks serde would ignore).
                     let map = self.parse_scalar_map(4)?;
                     bytes += map_bytes(&key, &map);
                     match key.as_str() {
@@ -119,8 +85,6 @@ impl<'a> Parser<'a> {
         Some((entry, bytes))
     }
 
-    /// A block of `key value` / `key: value` scalar pairs at the given
-    /// indent. Deeper nesting and arrays leave the fast subset.
     fn parse_scalar_map(&mut self, indent_want: usize) -> Option<Map<String, String>> {
         let mut map = Map::new();
         while let Some((indent, content)) = self.peek_line()? {
@@ -141,9 +105,6 @@ impl<'a> Parser<'a> {
         Some(map)
     }
 
-    /// Next content line as (indent, content), skipping blank lines and
-    /// comments. `None` in the outer option means "bail"; the inner `None`
-    /// is end of input.
     #[allow(clippy::option_option)]
     fn peek_line(&mut self) -> Option<Option<(usize, &'a str)>> {
         if self.line.is_some() {
@@ -159,8 +120,6 @@ impl<'a> Parser<'a> {
             };
             self.rest = rest;
             if line.contains('\r') || line.contains('\t') {
-                // CRLF input is valid for the nom parser; keep the fast
-                // subset LF-only.
                 return None;
             }
             let indent = line.len() - line.trim_start_matches(' ').len();
@@ -183,12 +142,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Bytes the general parser's tree holds for a scalar field.
 fn field_bytes(key: &str, value: &str) -> usize {
     VALUE_COST + key.len() + value.len()
 }
 
-/// Bytes the general parser's tree holds for a nested block.
 fn map_bytes(key: &str, map: &Map<String, String>) -> usize {
     VALUE_COST
         + key.len()
@@ -206,26 +163,16 @@ fn assign_field(entry: &mut Entry, version: &mut Option<String>, key: &str, valu
         "resolved" => entry.resolved = Some(value),
         "integrity" => entry.integrity = Some(value),
         "registry" => entry.registry = Some(value),
-        // Unknown scalar fields are ignored, as serde does.
         _ => {}
     }
 }
 
 enum Pair {
-    /// `key:` opening an indented block.
     Nested(String),
-    /// `key: value` or legacy `key value`.
     Scalar(String, String),
 }
 
-/// One `key`/`value` line, mirroring the nom alternation: greedy
-/// (pseudo)string key with `:` first; on failure the legacy branch —
-/// single restricted token, then either `:` or a space-separated legacy
-/// literal.
 fn parse_pair_line(content: &str) -> Option<Pair> {
-    // Branch 1: quoted or pseudostring key followed by (spaced) colon. The
-    // pseudostring is greedy across internal spaces, so `version "1"` falls
-    // through to the legacy branch just like the nom parser.
     if let Some((key, rest)) = scan_key(content) {
         let rest = rest.trim_start_matches(' ');
         if let Some(after_colon) = rest.strip_prefix(':') {
@@ -236,7 +183,6 @@ fn parse_pair_line(content: &str) -> Option<Pair> {
             return Some(Pair::Scalar(key, scan_colon_value(after_colon)?));
         }
     }
-    // Branch 2/3: legacy token key.
     let (key, rest) = scan_legacy_token(content)?;
     let rest_trimmed = rest.trim_start_matches(' ');
     if let Some(after_colon) = rest_trimmed.strip_prefix(':') {
@@ -252,8 +198,6 @@ fn parse_pair_line(content: &str) -> Option<Pair> {
     None
 }
 
-/// A key: quoted string or unquoted pseudostring (trimmed). Returns the
-/// key and the unconsumed remainder.
 fn scan_key(s: &str) -> Option<(String, &str)> {
     if s.as_bytes().first() == Some(&b'"') {
         return scan_quoted(s);
@@ -261,27 +205,18 @@ fn scan_key(s: &str) -> Option<(String, &str)> {
     scan_pseudostring(s)
 }
 
-/// The keys of a top-level entry line, which must end with `:` and no
-/// inline value. Mirrors the nom alternation: a single key may be any
-/// (pseudo)string, but the multi-key branch admits only `legacy_name`
-/// keys — so `_a@1, b@2:` is an error there (the bare `_a@1` token is not
-/// a legal legacy name) and must not parse here either.
 fn scan_entry_keys(content: &str) -> Option<Vec<String>> {
     let ends_clean = |rest: &str| -> Option<()> {
         let rest = rest.trim_start_matches(' ').strip_prefix(':')?;
-        // Inline values for whole entries don't appear in yarn v1
-        // lockfiles; leave them to the general parser.
         rest.trim_start_matches(' ').is_empty().then_some(())
     };
 
-    // Single (pseudo)string key.
     if let Some((key, rest)) = scan_key(content)
         && ends_clean(rest).is_some()
     {
         return Some(vec![key]);
     }
 
-    // Legacy key list: `legacy(, legacy)*:`.
     let mut keys = Vec::new();
     let mut rest = content;
     loop {
@@ -297,15 +232,10 @@ fn scan_entry_keys(content: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Unquoted values whose first token is `null`/`true`/`false` are typed
-/// (or hit the nom parser's commit-then-fail behavior on longer tokens
-/// with those prefixes); all of it bails to the parser of record.
 fn is_typed_literal_prefix(s: &str) -> bool {
     s.starts_with("null") || s.starts_with("true") || s.starts_with("false")
 }
 
-/// Value after `key:` — quoted string or greedy pseudostring to end of
-/// line.
 fn scan_colon_value(s: &str) -> Option<String> {
     if s.as_bytes().first() == Some(&b'"') {
         let (value, rest) = scan_quoted(s)?;
@@ -324,8 +254,6 @@ fn scan_colon_value(s: &str) -> Option<String> {
     Some(value)
 }
 
-/// Value in the legacy `key value` form — quoted string or a single
-/// legacy token that must reach end of line.
 fn scan_legacy_value(s: &str) -> Option<String> {
     if s.as_bytes().first() == Some(&b'"') {
         let (value, rest) = scan_quoted(s)?;
@@ -344,10 +272,6 @@ fn scan_legacy_value(s: &str) -> Option<String> {
     Some(value)
 }
 
-/// The nom `pseudostring_legacy`: optional `--` prefix, alphanumeric or
-/// `/` first character, then anything until `\r \n \t space : ,`.
-/// Quoted strings are also accepted (the legacy_name alternation includes
-/// them).
 fn scan_legacy_token(s: &str) -> Option<(String, &str)> {
     if s.as_bytes().first() == Some(&b'"') {
         return scan_quoted(s);
@@ -362,8 +286,6 @@ fn scan_legacy_token(s: &str) -> Option<(String, &str)> {
     while end < bytes.len() {
         let b = bytes[end];
         if !b.is_ascii() {
-            // Keep byte-wise scanning trivially correct; the parser of
-            // record accepts non-ASCII here.
             return None;
         }
         if matches!(b, b'\r' | b'\n' | b'\t' | b' ' | b':' | b',') {
@@ -374,8 +296,6 @@ fn scan_legacy_token(s: &str) -> Option<(String, &str)> {
     Some((s[..end].to_string(), &s[end..]))
 }
 
-/// Double-quoted string with the escape set the nom parser decodes
-/// (`\" \\ \/ \n \r \t`). Unknown escapes bail.
 fn scan_quoted(s: &str) -> Option<(String, &str)> {
     let inner = &s[1..];
     let bytes = inner.as_bytes();
@@ -406,15 +326,9 @@ fn scan_quoted(s: &str) -> Option<(String, &str)> {
             _ => i += 1,
         }
     }
-    // Unterminated string.
     None
 }
 
-/// Unquoted pseudostring: mirrors `pseudostring_inner` (first-char and
-/// tail exclusion sets, internal spaces allowed when followed by an
-/// allowed character) including the leading/trailing space trim. Non-ASCII
-/// input bails: the nom parser accepts it, but machine-generated lockfile
-/// tokens are ASCII and byte-wise scanning stays trivially correct.
 fn scan_pseudostring(s: &str) -> Option<(String, &str)> {
     let bytes = s.as_bytes();
     let first = *bytes.first()?;
@@ -428,8 +342,6 @@ fn scan_pseudostring(s: &str) -> Option<(String, &str)> {
             return None;
         }
         if b == b' ' {
-            // Spaces stay inside the token only when followed by another
-            // allowed character.
             let mut probe = end;
             while probe < bytes.len() && bytes[probe] == b' ' {
                 probe += 1;
@@ -456,8 +368,6 @@ mod tests {
 
     use super::*;
 
-    /// Both parsers must accept and agree, and the fast path must accept
-    /// (so mainline shapes can't silently regress onto the slow path).
     fn assert_fast_matches_nom(input: &str) {
         let fast = parse(input).expect("fast path must accept this input");
         let value = super::super::de::parse_syml(input).expect("nom accepts");
@@ -520,21 +430,15 @@ eslint-config-prettier@8.6.0:
 
     #[test]
     fn test_multikey_legacy_key_rules() {
-        // Multi-key lines admit only legacy names under the parser of
-        // record: a leading `_` (or `.`, `+`, `~`, ...) key is an error
-        // there, so the fast path must not fabricate entries for it.
         assert_falls_back("_a@1, b@1:\n  version \"1.0.0\"\n");
         assert_falls_back("a@1, .b@1:\n  version \"1.0.0\"\n");
         assert!(super::super::de::parse_syml("_a@1, b@1:\n  version \"1.0.0\"\n").is_err());
-        // ...while a single pseudostring key with those leads is legal.
         assert_fast_matches_nom("_a@1:\n  version \"1.0.0\"\n");
-        // `--`-prefixed legacy names are accepted in multi-key position.
         assert_fast_matches_nom("--flag@1, b@1:\n  version \"1.0.0\"\n");
     }
 
     #[test]
     fn test_multikey_and_duplicate_keys_differential() {
-        // Duplicate top-level keys are last-wins in both parsers.
         assert_fast_matches_nom(
             "a@^1, b@^2, c@^3:\n  version \"1.0.0\"\n\na@^1:\n  version \"2.0.0\"\n",
         );
@@ -549,8 +453,6 @@ eslint-config-prettier@8.6.0:
 
     #[test]
     fn test_colon_field_form_differential() {
-        // `key: value` fields (colon form) parse identically to the legacy
-        // space form.
         assert_fast_matches_nom("foo@^1:\n  version: \"1.0.0\"\n  resolved: \"https://x\"\n");
     }
 
@@ -569,31 +471,20 @@ eslint-config-prettier@8.6.0:
 
     #[test]
     fn test_bails_outside_subset() {
-        // Typed literals in string positions: serde rejects what nom types.
         assert_falls_back("foo@^1:\n  version null\n");
-        // Arrays leave the fast subset.
         assert_falls_back("foo@^1:\n  version \"1\"\n  os:\n    - linux\n");
-        // CRLF input is nom's problem.
         assert_falls_back("foo@^1:\r\n  version \"1.0.0\"\r\n");
-        // Unknown escape sequences.
         assert_falls_back("\"a\\qb@^1\":\n  version \"1.0.0\"\n");
-        // Deeper nesting than dependency maps.
         assert_falls_back("foo@^1:\n  version \"1\"\n  a:\n    b:\n      c \"d\"\n");
     }
 
     #[test]
     fn test_missing_version_falls_back() {
-        // The serde layer requires `version`; the fast path must let the
-        // parser of record produce that error.
         assert_falls_back("foo@^1:\n  resolved \"https://x\"\n");
     }
 
     #[test]
     fn test_multi_key_line_past_the_budget_falls_back() {
-        // Every key on a multi-key line gets its own copy of the entry, so a
-        // wide enough line over a large dependency map is a document of its own
-        // size multiplied out: it is left to the parser of record, which
-        // refuses it.
         let wide = |keys: usize, dependencies: usize| {
             let keys: Vec<String> = (0..keys).map(|key| format!("pkg{key}@^1.0.0")).collect();
             let mut lockfile = format!(
@@ -611,9 +502,6 @@ eslint-config-prettier@8.6.0:
 
     #[test]
     fn test_unknown_block_counts_towards_the_budget() {
-        // A `peerDependencies` block is dropped here and kept by the parser of
-        // record. Charging only the fields kept here would accept a document
-        // that the parser of record refuses.
         let wide = |keys: usize, block: usize| {
             let keys: Vec<String> = (0..keys).map(|key| format!("pkg{key}@^1.0.0")).collect();
             let mut lockfile = format!(

@@ -73,8 +73,6 @@ fn resolver_options(tsconfig: Option<&AbsoluteSystemPath>) -> ResolveOptions {
         .with_main_field("module")
         .with_main_field("types")
         .with_condition_names(&["import", "require", "node", "types", "default"])
-        // A dependency of the tree is declared in package.json, not in the
-        // machine's NODE_PATH.
         .with_node_path(false);
     if let Some(tsconfig) = tsconfig {
         options.tsconfig = Some(TsconfigDiscovery::Manual(TsconfigOptions {
@@ -122,9 +120,6 @@ impl<'a> PackageResolver<'a> {
     }
 }
 
-// Bound byte comparisons and hashing across all files in a package, not just
-// the number of patterns: long shared prefixes/suffixes are also attacker
-// input.
 const AMBIENT_MATCH_WORK_LIMIT: usize = 8 * 1024 * 1024;
 
 struct AmbientMatchState {
@@ -158,13 +153,8 @@ impl AmbientMatchState {
 #[derive(Default)]
 pub(crate) struct AmbientModules {
     exact: HashSet<String>,
-    // Index by the literal prefix and deduplicate suffixes, including patterns
-    // repeated across declaration files. Lookups visit only prefixes of the import.
     wildcards: HashMap<String, HashSet<String>>,
     max_prefix_len: usize,
-    // Files are checked in parallel, but the budget and positive/negative cache
-    // must be shared by the whole package. Hold the lock through a cache miss so
-    // concurrent repeated specifiers cannot multiply matching work.
     state: Mutex<AmbientMatchState>,
 }
 
@@ -248,7 +238,6 @@ impl AmbientModules {
         if let Some(&matched) = state.cache.get(import) {
             return matched;
         }
-        // Covers hashing/copying the specifier for the bounded cache as well.
         if state.exhausted || !state.charge(import.len()) {
             return false;
         }
@@ -287,7 +276,6 @@ impl AmbientModules {
 /// All the places a dependency can be declared
 #[derive(Clone, Copy)]
 pub(crate) struct DependencyLocations<'a> {
-    // The containing package's name. We allow a package to import itself per JavaScript convention
     pub(crate) package: &'a str,
     pub(crate) workspace_packages: &'a HashSet<PackageName>,
     pub(crate) ambient_modules: &'a AmbientModules,
@@ -302,8 +290,6 @@ impl<'a> DependencyLocations<'a> {
     /// it's a valid import. We don't use `oxc_resolver` because there are some
     /// cases where you can resolve a package that isn't declared properly.
     fn is_dependency(&self, package_name: &PackageNode) -> bool {
-        // The containing package's name. We allow a package to import itself per
-        // JavaScript convention
         let name = package_name.as_package_name().as_str();
         self.package == name
             || self.internal_dependencies.contains(name)
@@ -351,7 +337,6 @@ fn check_import_as_tsconfig_path_alias(
     file_content: &Arc<str>,
     import: &str,
 ) -> Result<(bool, Option<BoundariesDiagnostic>), Error> {
-    // Safety guard — relative imports are resolved as file imports elsewhere.
     if import.starts_with('.') {
         return Ok((false, None));
     }
@@ -362,10 +347,6 @@ fn check_import_as_tsconfig_path_alias(
 
     match resolver.resolve(dir, import) {
         Ok(resolution) => {
-            // If the resolved path goes through node_modules, the import
-            // resolved to a real npm package rather than a tsconfig path alias
-            // pointing to a local file.  Return false so the caller falls
-            // through to `check_package_import`.
             let path = resolution.path();
             if path.components().any(|c| c.as_os_str() == "node_modules") {
                 return Ok((false, None));
@@ -394,8 +375,6 @@ fn check_import_as_tsconfig_path_alias(
             let resolved_import_path = AbsoluteSystemPath::new(utf8_path)?;
             let canonical_root;
             let package_root = if is_declaration_file(path) {
-                // A generated declaration must produce the same dependency check
-                // before and after it appears on disk.
                 if (resolver.is_gitignored)(path) {
                     return Ok((false, None));
                 }
@@ -416,7 +395,6 @@ fn check_import_as_tsconfig_path_alias(
             )?;
             Ok((true, diag))
         }
-        // Expected resolution failures — the import isn't a tsconfig alias.
         Err(
             ResolveError::NotFound(_)
             | ResolveError::MatchedAliasNotFound(_, _)
@@ -424,8 +402,6 @@ fn check_import_as_tsconfig_path_alias(
             | ResolveError::Ignored(_)
             | ResolveError::Specifier(_),
         ) => Ok((false, None)),
-        // Unexpected errors (I/O, broken tsconfig, etc.) — log for debugging
-        // but still fall through to check_package_import.
         Err(e) => {
             debug!(
                 import = %import,
@@ -468,8 +444,6 @@ pub(crate) fn check_import(
     dependency_locations: DependencyLocations<'_>,
     resolver: &PackageResolver<'_>,
 ) -> Result<(), Error> {
-    // If the import is prefixed with `@boundaries-ignore`, we ignore it, but print
-    // a warning
     match ignored_comments.reason(*statement_span) {
         Some("") => {
             warnings.push(
@@ -491,15 +465,12 @@ pub(crate) fn check_import(
     let end = span.end as usize;
 
     let span = SourceSpan::new(start.into(), end - start);
-    // Where an `@boundaries-ignore` comment goes: the statement's own span, not
-    // the specifier's, which can sit on a later line of the statement.
     let statement = SourceSpan::new(
         (statement_span.start as usize).into(),
         (statement_span.end - statement_span.start) as usize,
     );
 
     let check_result = if import.starts_with(".") {
-        // Relative file import
         let import_path = RelativeUnixPath::new(import)?;
         let dir_path = file_path
             .parent()
@@ -516,10 +487,6 @@ pub(crate) fn check_import(
             file_content,
         )?
     } else {
-        // Non-relative import: try tsconfig alias resolution first. This
-        // handles both package-name-shaped imports (where the alias may
-        // shadow a package name) and non-package-name imports (like `!` or
-        // `@/foo`) that can only be tsconfig aliases.
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             resolver,
             package_name,
@@ -570,9 +537,6 @@ pub(crate) fn check_file_import(
     statement_span: SourceSpan,
     file_content: &Arc<str>,
 ) -> Result<Option<BoundariesDiagnostic>, Error> {
-    // We have to check for this case because `relation_to_path` returns `Parent` if
-    // the paths are equal and there's nothing wrong with importing the
-    // package you're in.
     if resolved_import_path.as_str() == package_path.as_str() {
         return Ok(None);
     }
@@ -588,8 +552,6 @@ pub(crate) fn check_file_import(
     {
         return Ok(None);
     }
-    // We use `relation_to_path` and not `contains` because `contains`
-    // panics on invalid paths with too many `..` components
     if !matches!(
         package_path.relation_to_path(resolved_import_path),
         PathRelation::Parent
@@ -638,7 +600,6 @@ fn is_vscode_module(import: &str) -> bool {
 /// For bare imports without subpaths, returns the import as-is.
 pub(crate) fn get_package_name(import: &str) -> &str {
     if import.starts_with("@") {
-        // Find the second '/' for scoped packages: @scope/name/path -> @scope/name
         match import.find('/') {
             Some(first_slash) => match import[first_slash + 1..].find('/') {
                 Some(second_slash) => &import[..first_slash + 1 + second_slash],
@@ -688,7 +649,6 @@ pub(crate) fn check_package_import(
             Err(ResolveError::Builtin { .. })
         )
     {
-        // Check the @types package
         let types_package_node =
             PackageNode::Workspace(PackageName::Other(format!("@types/{}", package_name)));
         let is_types_dependency = dependency_locations.is_dependency(&types_package_node);
@@ -703,8 +663,6 @@ pub(crate) fn check_package_import(
             });
         }
 
-        // A workspace package is declared, not an ambient one: check that first
-        // so an import of it does not spend the ambient matcher's budget.
         if !dependency_locations
             .workspace_packages
             .contains(package_node.as_package_name())
@@ -766,8 +724,6 @@ mod test {
         );
         assert!(!modules.matches("react"));
 
-        // An unexported internal namespace alias does not make a declaration
-        // file an external module.
         modules.collect_from(
             "declare namespace N { namespace Nested {} }\nimport Alias = N.Nested;\ndeclare \
              module \"virtual\";",
@@ -786,13 +742,11 @@ mod test {
         assert!(modules.matches("remote/Card"));
         assert!(!modules.matches("remote/Missing"));
         let work = modules.state.lock().unwrap().remaining_work;
-        // The original attack multiplied repeated declarations by imports.
         for _ in 0..1000 {
             assert!(modules.matches("remote/Card"));
             assert!(!modules.matches("remote/Missing"));
         }
         assert_eq!(modules.state.lock().unwrap().remaining_work, work);
-        // Collection invalidates negative cache entries.
         modules.collect_from(r#"declare module "remote/Missing*";"#);
         assert!(modules.matches("remote/Missing"));
     }
@@ -807,14 +761,12 @@ mod test {
         );
         assert!(!modules.matches("remote/missing0"));
         let work = modules.state.lock().unwrap().remaining_work;
-        // Proves the package-wide budget is shared with parallel file checks.
         std::thread::scope(|scope| {
             for i in 1..100 {
                 let modules = &modules;
                 scope.spawn(move || assert!(!modules.matches(&format!("remote/missing{i}"))));
             }
         });
-        // Exhaust the production budget with distinct imports, not cache hits.
         for i in 100..2000 {
             assert!(!modules.matches(&format!("remote/missing{i}")));
         }
@@ -829,8 +781,6 @@ mod test {
     fn ambient_matching_charges_bytes_and_fails_closed() {
         let mut modules = AmbientModules::default();
         modules.collect_from(&format!(r#"declare module "{}*suffix";"#, "a".repeat(5000)));
-        // No candidate prefix is found, but hashing progressively longer
-        // prefixes must still be bounded, not quadratic in specifier length.
         assert!(!modules.matches(&"a".repeat(5000)));
         assert!(modules.matching_limit_exceeded());
 
@@ -945,9 +895,6 @@ mod test {
         (resolver, package_name, span, file_content, result)
     }
 
-    // Package-name-shaped imports that have no matching tsconfig alias and no
-    // corresponding file on disk should still return `false` so that the caller
-    // can fall through to `check_package_import`.
     #[test_case("react" ; "bare package name")]
     #[test_case("lodash" ; "bare package name lodash")]
     #[test_case("@scope/package" ; "scoped package name")]
@@ -1023,7 +970,6 @@ mod test {
         let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
 
-        // `@types/bun` is listed as a devDependency, but `bun` itself is not
         let mut dev_deps = BTreeMap::new();
         dev_deps.insert("@types/bun".to_string(), "latest".to_string());
         let package_json = PackageJson {
@@ -1127,7 +1073,6 @@ mod test {
         let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
 
-        // Only @types/ship exists, not ship itself
         let mut dev_deps = BTreeMap::new();
         dev_deps.insert("@types/ship".to_string(), "*".to_string());
         let package_json = PackageJson {
@@ -1202,8 +1147,6 @@ mod test {
     fn package_resolver_matches_resolver_when_tsconfig_fails_to_load(specifier: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        // `extends` names a package that isn't installed, so the tsconfig
-        // never loads.
         write_alias_fixture(
             root,
             r#"{ "extends": "@repo/tsconfig/base.json", "compilerOptions": { "paths": { "@/*": ["./*"] } } }"#,
@@ -1380,7 +1323,6 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        // Create a tsconfig with a path alias
         let tsconfig = root.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
@@ -1388,11 +1330,9 @@ mod test {
         )
         .unwrap();
 
-        // Create the target file the alias should resolve to
         std::fs::create_dir_all(root.join("utils")).unwrap();
         std::fs::write(root.join("utils").join("helper.ts"), "export const x = 1;").unwrap();
 
-        // Create the source file
         let file_content: Arc<str> = "import { x } from \"@/utils/helper\";".into();
         std::fs::write(root.join("index.ts"), file_content.as_bytes()).unwrap();
 
@@ -1437,8 +1377,6 @@ mod test {
         // \\?\ prefix on Windows which breaks path comparison.
         let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Mimic a tsconfig that maps `*` to `./src/*`, turning bare specifiers
-        // like `features/feature-a` into local imports.
         let tsconfig = root.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
@@ -1446,7 +1384,6 @@ mod test {
         )
         .unwrap();
 
-        // Create the target file the alias should resolve to
         std::fs::create_dir_all(root.join("src").join("features")).unwrap();
         std::fs::write(
             root.join("src").join("features").join("feature-a.ts"),
@@ -1454,7 +1391,6 @@ mod test {
         )
         .unwrap();
 
-        // Create the source file that imports via the alias
         let file_content: Arc<str> = "import { featureA } from \"features/feature-a\";".into();
         std::fs::write(root.join("index.ts"), file_content.as_bytes()).unwrap();
 
@@ -1502,7 +1438,6 @@ mod test {
         // \\?\ prefix on Windows which breaks path comparison.
         let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Create a package.json so oxc_resolver can find it during resolution
         std::fs::write(
             root.join("package.json"),
             r#"{ "name": "test-pkg", "version": "1.0.0" }"#,
@@ -1561,7 +1496,6 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        // Wildcard alias that could match anything
         let tsconfig = root.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
@@ -1569,7 +1503,6 @@ mod test {
         )
         .unwrap();
 
-        // Create a real node_modules package so the resolver can find it
         std::fs::create_dir_all(root.join("node_modules").join("some-pkg")).unwrap();
         std::fs::write(
             root.join("node_modules").join("some-pkg").join("index.js"),
@@ -1622,12 +1555,10 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        // Shared file outside the package root
         let shared_dir = root.join("shared");
         std::fs::create_dir_all(&shared_dir).unwrap();
         std::fs::write(shared_dir.join("utils.ts"), "export const x = 1;").unwrap();
 
-        // Package directory with a tsconfig alias pointing outside
         let pkg_dir = root.join("packages").join("my-app");
         std::fs::create_dir_all(&pkg_dir).unwrap();
 
@@ -1854,8 +1785,6 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
         let package = PackageName::from("app");
-        // A contributor can repeat an ignored import as much as a file holds,
-        // so each warning has to locate its line without rescanning the file.
         let count = 2_000;
         let source: String = (0..count)
             .map(|i| format!("// @boundaries-ignore reason {i}\nimport 'pkg{i}';\n"))
@@ -1881,7 +1810,6 @@ mod test {
         let mut expected: Vec<String> = (0..count)
             .map(|i| format!("ignoring import on line {} in {source_path}", 2 * i + 1))
             .collect();
-        // Imports arrive in module record order rather than source order.
         warnings.sort();
         expected.sort();
         assert_eq!(warnings, expected);

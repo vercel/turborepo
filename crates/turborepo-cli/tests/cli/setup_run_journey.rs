@@ -50,7 +50,6 @@ const KEY: &[u8] = include_bytes!(concat!(
 ));
 const ORIGINS: [&str; 2] = ["nodejs.org:443", "registry.npmjs.org:443"];
 const TOOLS_ONLY: &[&str] = &["setup", "--tools-only"];
-// Managed pnpm reports how turbo dispatched it, then runs `node` from PATH.
 const PNPM: &str =
     "#!/bin/sh\necho \"fixture-pnpm 10.0.0 secret=${JOURNEY_SECRET:-filtered}\"\nexec node\n";
 
@@ -86,7 +85,6 @@ fn tar_gz(prefix: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> Vec<u
 
 fn node(prefix: &str, version: &str) -> Vec<u8> {
     let cli = "#!/bin/sh\nexit 97\n";
-    // Setup's pnpm launcher runs `node pnpm.cjs`; emulate a JS entrypoint.
     let node = format!(
         "#!/bin/sh\ncase \"$1\" in *.cjs) entry=$1; shift; exec /bin/sh \"$entry\" \"$@\";; \
          esac\necho \"fixture-node {version}\"\n"
@@ -176,8 +174,6 @@ fn routes() -> Vec<(String, Vec<u8>)> {
         "integrity":format!("sha512-{}", STANDARD.encode(Sha512::digest(&pnpm)))}});
     routes.push(("/pnpm/10.0.0".into(), metadata.to_string().into_bytes()));
     routes.push(("/pnpm/-/pnpm-10.0.0.tgz".into(), pnpm));
-    // The same bytes beneath the path-prefixed mirror bases the mirror
-    // journey configures.
     let mirrored: Vec<_> = routes
         .iter()
         .flat_map(|(path, body)| {
@@ -224,7 +220,6 @@ impl Upstream {
         let proxy = format!("http://{}", listener.local_addr().unwrap());
         let connects = Arc::new(Mutex::new(Vec::new()));
         let log = connects.clone();
-        // Detached: the accept loop ends with the test process.
         thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let (tls, log, address) = (tls.clone(), log.clone(), address.clone());
@@ -257,7 +252,6 @@ fn tunnel(
         .nth(1)
         .unwrap_or_default()
         .to_owned();
-    // Logged before replying, so it is visible once the CLI sees a response.
     log.lock().unwrap().push(target.clone());
     if !head.starts_with("CONNECT ") || !ORIGINS.contains(&target.as_str()) {
         return client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
@@ -577,7 +571,6 @@ fn global_setup_then_plain_run_repeat_repair_and_drift() {
         .offline();
     assert!(!j.root.join("turbo.lock").exists());
 
-    // First setup from a subdirectory creates the lock and asks for a commit.
     let first = j.turbo(&j.web, TOOLS_ONLY, &[]);
     first.succeeds();
     assert!(
@@ -592,8 +585,6 @@ fn global_setup_then_plain_run_repeat_repair_and_drift() {
         j.build(cwd, "loose", "24.0.0", &[]);
     }
 
-    // Repeat setup is a no-op without network, and until turbo.lock is
-    // committed it still says the lock was created.
     let manifest = j.record();
     let repeat = j.turbo(&j.root, TOOLS_ONLY, &[]);
     repeat.succeeds().offline();
@@ -605,7 +596,6 @@ fn global_setup_then_plain_run_repeat_repair_and_drift() {
     assert_eq!(j.read("turbo.lock"), lock);
     assert_eq!(j.record(), manifest);
 
-    // A deleted shim fails before tasks without network; setup repairs it.
     let current = common::setup::installed(&j.root, &j.store()).unwrap();
     fs::remove_file(current.bin.join("pnpm")).unwrap();
     for env in [&[][..], &ci[..]] {
@@ -613,14 +603,11 @@ fn global_setup_then_plain_run_repeat_repair_and_drift() {
             .fails("run turbo setup")
             .offline();
     }
-    // JavaScript discovery runs no tool, so it needs no managed selection.
     j.turbo(&j.web, &["ls"], &[]).succeeds().offline();
     j.turbo(&j.root, TOOLS_ONLY, &[]).succeeds();
     assert_eq!(j.read("turbo.lock"), lock);
     j.build(&j.web, "strict", "24.0.0", &[]);
 
-    // Declaration drift: run points at setup, frozen setup rejects the stale
-    // lock, and local setup updates it before the next run.
     fs::write(j.root.join(".nvmrc"), "24.1.0\n").unwrap();
     for env in [&[][..], &ci[..]] {
         j.turbo(&j.web, &["run", "build"], env)
@@ -663,7 +650,6 @@ fn setup_records_the_repository_in_the_user_tool_store() {
     assert!(!j.root.join(".turbo/cargo-home").exists());
     j.build(&j.root, "strict", "24.0.0", &[]);
 
-    // A relocated store has no record until setup writes one there.
     let store = j.temp.path().join("tool-store");
     let env = [("TURBO_TOOL_STORE", store.to_str().unwrap())];
     let build = ["run", "build"];
@@ -676,8 +662,6 @@ fn setup_records_the_repository_in_the_user_tool_store() {
     run.succeeds().offline();
     assert!(run.text.contains("fixture-node 24.0.0"), "{}", run.text);
 
-    // A relative store or one inside the repository is refused before any
-    // traffic, and nothing is created there.
     for (path, created) in [
         ("relative-store", j.root.join("relative-store")),
         (".turbo/store", j.root.join(".turbo/store")),
@@ -766,14 +750,12 @@ fn ambient_npm_configuration_does_not_affect_tool_downloads_or_installed_repeats
     let mut requests = j.upstream.origin.requests();
     requests.sort();
     assert_eq!(requests, expected_requests);
-    // The recorded installation, not just exit status.
     let installed =
         common::setup::installed(&j.root, &j.store()).expect("recorded managed installation");
     assert!(installed.bin.join("node").exists());
     assert!(installed.bin.join("pnpm").exists());
     let manifest = j.record();
 
-    // Unresolved npm interpolation is also irrelevant to tools-only reuse.
     fs::write(
         j.root.join(".npmrc"),
         "not an npm setting = ${UNSET_NPM_VALUE}\n",
@@ -829,11 +811,8 @@ fn repository_local_cli_pins_after_global_setup() {
     let j = Journey::new();
     let first = j.turbo(&j.root, TOOLS_ONLY, &[]);
     first.succeeds();
-    // No pin: the global CLI runs the guarded managed pipeline itself.
     j.build(&j.web, "strict", "24.0.0", &[]);
 
-    // An incompatible pin appearing after setup stops before tasks with
-    // upgrade guidance; nothing is substituted or fetched.
     let pin = j
         .root
         .join("node_modules")
@@ -872,12 +851,9 @@ fn repository_local_cli_pins_after_global_setup() {
             .all(|line| line == "--__internal-managed-run-capabilities"),
         "{queried}"
     );
-    // Setup stays global: it neither defers to nor runs the pin.
     j.turbo(&j.root, TOOLS_ONLY, &[]).succeeds().offline();
     assert_eq!(fs::read_to_string(&calls).unwrap(), queried);
 
-    // A compatible copied pin is preserved, and the managed contract holds
-    // through the handoff.
     fs::remove_file(&binary).unwrap();
     fs::copy(
         turborepo_testkit::turbo_binary().expect("turbo binary"),
@@ -930,7 +906,6 @@ fn watch_uses_managed_tools_and_fails_on_drift() {
     let mut watch = j.watch(&args);
     watch.running_until(&["fixture-pnpm 10.0.0 secret=filtered", "fixture-node 24.0.0"]);
     fs::write(j.root.join(".nvmrc"), "24.1.0\n").unwrap();
-    // Any package change reruns; retry in case the watcher coalesces events.
     let code = (0..3).find_map(|attempt| {
         fs::write(j.web.join("index.js"), format!("{attempt}\n")).unwrap();
         commit("change");
@@ -941,7 +916,6 @@ fn watch_uses_managed_tools_and_fails_on_drift() {
     assert!(contains(&text, "run turbo setup"), "{text}");
     assert_eq!(text.matches("fixture-node").count(), 1, "{text}");
 
-    // With the drift in place, watch fails at startup before any task.
     let mut watch = j.watch(&args);
     let code = watch.exits_within(WATCH_TIMEOUT);
     Outcome {

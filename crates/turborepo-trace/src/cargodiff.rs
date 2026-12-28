@@ -1,7 +1,3 @@
-//! A workspace dependency is a template, not a dependency of every member.
-//! Keep the changed manifest as a file: only the implicit workspace links and
-//! resolution inputs of members that do not inherit the changed keys can go.
-
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -13,8 +9,6 @@ use turborepo_trace_graph::{Change, ChangeKind, GraphView, NodeId, Patch, RefKin
 use turborepo_trace_lang_rust::manifest::{Manifest, local_dependency_changes};
 use turborepo_trace_store::Graph;
 
-/// `Patch::cut` removes every base edge between the two files. An explicit
-/// read, including `include_str!`, must survive alongside the Cargo links.
 fn implicit_reader(g: &Graph, n: NodeId, workspace: NodeId) -> Option<NodeId> {
     let mut member = None;
     let mut inherited = false;
@@ -69,7 +63,6 @@ pub(crate) fn spare(
         else {
             continue;
         };
-        // Without a Cargo plan the member edits can change unified features.
         if changed.len() > 1 && (path != "Cargo.toml" || !compared_features) {
             continue;
         }
@@ -81,7 +74,6 @@ pub(crate) fn spare(
             };
             let unaffected = members.entry(member).or_insert_with(|| {
                 let path = g.path(member);
-                // A changed member may have inherited the key at the base.
                 if changed.contains(path) {
                     return false;
                 }

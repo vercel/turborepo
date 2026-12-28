@@ -56,8 +56,6 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Turbo binary has no parent directory"))?;
     let path = turborepo_testkit::setup::prepend_to_path(bin_dir);
-    // Each check spawns turbo -> npm -> turbo, which is slow on Windows. Run
-    // them as one parallel invocation; the bound only catches real hangs.
     let timeout = std::time::Duration::from_secs(if cfg!(windows) { 120 } else { 60 });
     let version = turborepo_cli::get_version();
     let mut checks = vec![
@@ -102,7 +100,6 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     for (task, expected) in checks {
-        // Skip npm's `> script` echo lines so only the script's output counts.
         let prefix = format!("//:{task}: ");
         let ran = stdout
             .lines()
@@ -111,8 +108,6 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
             .any(|line| line.contains(expected));
         assert!(ran, "{task} did not print {expected:?}: {combined}");
     }
-    // The child would only produce a dry run if accidentally dispatched, so a
-    // broken guard cannot start an unbounded recursive process tree in CI.
     for task in ["recursive", "wrapper-script"] {
         let output = turbo_command(root)
             .env("PATH", &path)

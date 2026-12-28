@@ -374,9 +374,6 @@ pub(super) fn duplicate_argument(os_args: &[OsString], flag: &str) -> Option<Dup
     let mut snippet = String::new();
     let mut spans = Vec::new();
 
-    // The rendered snippet holds the duplicated flag names and nothing else.
-    // This error gets pasted into shared logs, so a `--token` or header value,
-    // or anything after `--`, must not appear in it.
     for arg in os_args.iter().skip(1).take_while(|arg| *arg != "--") {
         let arg = arg.to_string_lossy();
         let is_flag = arg == flag
@@ -463,9 +460,6 @@ impl ParseExit {
                 code
             }
             Self::Version => {
-                // We have to override the --version flag because we use
-                // `get_version` instead of a hard-coded version or the crate
-                // version.
                 turborepo_stdio::stdoutln!("{}", get_version());
                 0
             }
@@ -555,7 +549,6 @@ impl Args {
         let outcome: Result<Args, ParseExit> = if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
             match Args::embedded_outcome(&help_args) {
-                // `arg_required_else_help` prints help to stderr (clap parity).
                 usage::embedded::Outcome::Exit(exit) => Err(ParseExit::Help {
                     text: exit.text,
                     stderr: true,
@@ -678,12 +671,6 @@ impl Args {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
         let command = Invocation::named_command(&words);
-        // `turbo --concurrency=5 config` asks for the configuration the run
-        // would use. The word `config` is set aside before the parse so a flag
-        // that reads a value cannot take it, and a flag that only selects tasks
-        // leaves the line a run of a task named `config`. A line whose only word
-        // is the program name has nothing to ask, and a program can be named
-        // `config`.
         let flags = words
             .get(1..words.len().saturating_sub(1))
             .unwrap_or_default();
@@ -716,8 +703,6 @@ impl Args {
             words,
         } = Self::normalized_words(os_args);
         Self::reject_duplicate_scalar_flags(&words)?;
-        // Arguments after `--` belong to the tasks, or to the program under
-        // `turbo exec`, even when they look like turbo switches.
         let turbo_words = words
             .iter()
             .position(|word| word == "--")
@@ -735,8 +720,6 @@ impl Args {
         let mut args = Args::try_parse_from(&refs)
             .map_err(|error| ParseError::Usage(Args::render_failure(&refs[1..], &error)))?;
         if matches!(args.command, Some(Command::Setup { .. })) {
-            // A setup control is a switch of its own command, not a global. The
-            // line above answers the global ones, which `turbo setup` also takes.
             let setup_switches =
                 flag_names::switches(<SetupArgs as usage::spec::CommandArgs>::META);
             for word in &words[..turbo_words] {
@@ -780,9 +763,6 @@ impl Args {
                 values.retain(|value| !value.is_empty());
             }
         }
-        // --single-package is stripped before usage-rs parsing, so we need to
-        // propagate it back. Preserve the optional global execution args;
-        // creating them here conflicts with explicit run/watch arguments.
         args.single_package = is_single_package;
         if let Some(Command::Run { execution_args, .. } | Command::Watch { execution_args, .. }) =
             args.command.as_mut()
@@ -822,8 +802,6 @@ impl Args {
                         .any(|run_flag| std::ptr::eq(*run_flag, flag));
                 }
                 Ok(usage::Event::Arg { .. }) => break,
-                // A named command (including an alias) must retain its own
-                // flag scope. Leave malformed argv to the normal parser too.
                 _ => return,
             }
         }
@@ -848,9 +826,6 @@ impl Args {
     fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), ParseError> {
         use std::collections::HashSet;
 
-        // A flag that collects values is meant to be given again, one value per
-        // occurrence, so the table that declares it is what says whether a
-        // repeat is a mistake.
         let repeatable = flag_names::collecting();
         let mut seen = HashSet::new();
         for word in words.iter().skip(1).take_while(|word| *word != "--") {
@@ -874,7 +849,6 @@ impl Args {
     pub(crate) fn track(&self, tel: &GenericEventBuilder) {
         self.track_root_config_flags(tel);
 
-        // track usage only
         track_usage!(tel, self.skip_infer, |val| val);
         track_usage!(tel, self.color, |val| val);
         track_usage!(tel, self.no_color, |val| val);
@@ -882,7 +856,6 @@ impl Args {
         track_usage!(tel, &self.heap, Option::is_some);
         track_usage!(tel, &self.trace, Option::is_some);
 
-        // track values
         if self.verbosity.v > 0 {
             tel.track_arg_value(
                 "v",
@@ -985,8 +958,6 @@ impl Args {
     pub(crate) fn remove_single_package(
         args: Vec<OsString>,
     ) -> (bool, impl Iterator<Item = OsString>) {
-        // We always pass --single-package in from the shim.
-        // We need to omit it, and then add it in for run.
         let arg_separator_position = args.iter().position(|input_token| input_token == "--");
 
         let single_package_position = args
@@ -1001,8 +972,6 @@ impl Args {
             }
         };
 
-        // Clap supports arbitrary iterators as input.
-        // We can remove all instances of --single-package
         let single_package_free = args
             .into_iter()
             .enumerate()
@@ -1714,9 +1683,6 @@ pub(crate) struct RunArgs {
     /// [DEPRECATED formats: .png, .jpg, .pdf, .json -- will be removed in 3.0]
     #[usage(long, num_args = 0..=1, default_missing = "")]
     pub graph: Option<GraphOutput>,
-    // Explicit negation flags such as --daemon and --no-daemon remain separate
-    // so we need to use a group to enforce that only one of them is set.
-    // -----------------------
     /// [DEPRECATED] The daemon is no longer used for `turbo run`.
     /// This flag will be removed in version 3.0.
     #[usage(long, group = "daemon-group")]
@@ -1776,22 +1742,19 @@ impl RunArgs {
             (true, false) => Some(true),
             (false, true) => Some(false),
             (false, false) => None,
-            (true, true) => unreachable!(), // guaranteed by mutually exclusive `ArgGroup`
+            (true, true) => unreachable!(),
         }
     }
 
     pub(crate) fn track(&self, telemetry: &CommandEventBuilder) {
-        // default to true
         track_usage!(telemetry, self.no_cache, |val| val);
         track_usage!(telemetry, self.daemon, |val| val);
         track_usage!(telemetry, self.no_daemon, |val| val);
         track_usage!(telemetry, self.parallel, |val| val);
 
-        // default to None
         track_usage!(telemetry, &self.profile, Option::is_some);
         track_usage!(telemetry, &self.anon_profile, Option::is_some);
 
-        // track values
         if let Some(dry_run) = &self.dry_run {
             telemetry.track_arg_value("dry-run", dry_run, EventType::NonSensitive);
         }
@@ -1801,7 +1764,6 @@ impl RunArgs {
         }
 
         if let Some(graph) = &self.graph {
-            // track the extension used only
             let extension = Utf8Path::new(graph).extension().unwrap_or("stdout");
             telemetry.track_arg_value("graph", extension, EventType::NonSensitive);
         }

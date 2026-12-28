@@ -1,6 +1,3 @@
-//! Cargo supplies the compilation graph for the inferred workspace test task.
-//! Trace resolves files inside each unit and the inputs read at runtime.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -37,7 +34,6 @@ impl CargoTests {
                 names.extend(more.iter().cloned())
             }
             (Self::Library { doctests }, Self::Library { doctests: more }) => *doctests |= more,
-            // Never let a target flag suppress another kind of test.
             (tests, _) => *tests = Self::Package,
         }
     }
@@ -95,8 +91,6 @@ pub fn affected_cargo_packages(
                 return Ok(None);
             };
             for root in owners {
-                // Another workspace member may be the only reason Cargo
-                // enabled this target. Excluding it can invalidate --test.
                 if root.requires_features {
                     return Ok(None);
                 }
@@ -113,8 +107,6 @@ pub fn affected_cargo_packages(
             selected.insert(name, CargoTests::Package);
         }
     }
-    // Excluding a workspace member can silently remove #[cfg(feature)] tests in
-    // a package it depends on, even when the binary has no required-features.
     let features = plan
         .features
         .into_iter()
@@ -166,13 +158,7 @@ struct TestRoot {
     package: String,
     tests: CargoTests,
     requires_features: bool,
-    /// Whether `cargo test` runs tests of this root (a test harness or
-    /// doctests), as opposed to a target it only compiles, such as an example.
     tested: bool,
-    /// Whether the target root is below its owning package's directory, where
-    /// the `cargo-test` adapter discovers tests. A root outside its package is
-    /// not traced for that package even when another package's discovery
-    /// happens to cover the same file.
     in_package: bool,
 }
 
@@ -190,9 +176,6 @@ struct MetadataPackage {
 #[cfg(feature = "rust")]
 mod base;
 
-/// A single Cargo graph on Windows can mix verbatim workspace paths with
-/// ordinary dependency paths. Keep the original spelling for long paths
-/// and simplify only when the native prefix comparison fails.
 fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
     src.strip_prefix(root)
         .or_else(|_| dunce::simplified(src).strip_prefix(dunce::simplified(root)))
@@ -240,19 +223,14 @@ impl UnitGraph {
 }
 
 pub(crate) struct TestPlan {
-    // Cargo preserves the spelling of --manifest-path in its unit paths.
-    // The trace canonicalizes the checkout, adding a verbatim prefix on Windows.
     #[cfg(feature = "rust")]
     cargo_root: PathBuf,
     #[cfg(feature = "rust")]
     graph: UnitGraph,
     #[cfg(feature = "rust")]
     probe_env: ProbeEnv,
-    // Cargo can compile one source as several targets, even in different packages.
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
-    // The same source can be built in several modes. Keep ordinary and
-    // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
     excluded: Vec<String>,
 }
@@ -312,8 +290,6 @@ impl TestPlan {
                 .get(&unit.pkg_id)
                 .is_some_and(|dir| cargo_relative(&src, dir).is_some())
         };
-        // Only split library tests where that can save an integration binary.
-        // In particular, a doctest-only library must not acquire a --lib run.
         let packages_with = |kind: &str| {
             graph
                 .roots
@@ -388,13 +364,6 @@ impl TestPlan {
         })
     }
 
-    /// Replace only workspace package links. In particular an `include_str!`
-    /// of a target's source remains an input regardless of the Cargo graph.
-    ///
-    /// `inventory` is the graph's `cargo-test` test files. A test root the
-    /// inventory does not hold (a target outside its package directory, which
-    /// the adapter does not discover) has no traced inputs: the selection
-    /// cannot tell whether it is affected, so it fails and every test runs.
     pub(crate) fn apply(
         &self,
         g: &impl GraphView,
@@ -408,10 +377,6 @@ impl TestPlan {
         let mut set = NodeSet::new(g.node_count());
         for (path, owners) in &self.roots {
             let n = node(path)?;
-            // A build root (`cargo test` compiles examples) is no test: Cargo
-            // runs no test of it, so the inventory need not know it. Every
-            // owning package's test root must also be below its package
-            // directory, where the adapter discovers tests.
             for root in owners.iter().filter(|root| root.tested) {
                 ensure!(
                     root.in_package && inventory.contains(n),
@@ -423,8 +388,6 @@ impl TestPlan {
         }
         for (path, deps) in &self.deps {
             let from = node(path)?;
-            // A cut removes *all* links between two files, so never cut a
-            // package link that shares its endpoints with e.g. an embed.
             let keep: HashSet<_> = g
                 .out_edges(from)
                 .filter(|e| e.kind() != RefKind::Package)

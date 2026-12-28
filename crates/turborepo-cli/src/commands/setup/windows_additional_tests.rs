@@ -13,12 +13,10 @@ const LAUNCHER: &[u8] = b"@findstr /c:\"fixture resource\" \"%~dp0..\\share\\dat
 fn tool(resource: &str) -> Vec<u8> {
     zip(&[
         ("bin/fixture.cmd", LAUNCHER.to_vec()),
-        // A real PE image, as for node.exe.
         (
             "bin/fixture-exe.exe",
             fs::read(system32().join("cmd.exe")).unwrap(),
         ),
-        // Exits 7 only from its own tree, where `data.txt` is beside it.
         (
             "bin/fixture-in-place.exe",
             turborepo_tool_install::IN_PLACE_PROBE.to_vec(),
@@ -81,14 +79,12 @@ fn additional_tools_export_and_find_resources_then_repeat_offline_and_remove() {
     // An archive's `.exe` finds the files beside it, as Zig finds its `lib`.
     assert_eq!(exit_code(&path, "fixture-in-place"), Some(7));
 
-    // Frozen, check, and offline repeats neither download nor republish.
     let (manifest, hits) = (f.manifest(), u.hits());
     for flags in [FROZEN, CHECK, OFFLINE] {
         assert_eq!(f.run(&u, flags).unwrap(), 0, "{flags:?}");
     }
     assert_eq!((f.manifest(), u.hits()), (manifest, hits));
 
-    // Removing the declaration removes its lock entry and exports.
     declare(&f, None);
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
     assert_eq!(exports(&f), ["node.exe", "pnpm.cmd", "pnpx.cmd"]);
@@ -120,18 +116,14 @@ fn a_running_managed_executable_never_blocks_rollback_or_upgrade() {
         .spawn()
         .unwrap();
 
-    // An upgrade whose bytes fail verification keeps the selection.
     let second = tool("upgraded resource");
     declare(&f, Some(&second));
     let manifest = f.manifest();
     assert!(f.run(&u, LOCAL).is_err());
     assert_eq!(f.manifest(), manifest);
-    // turbo.lock already names the new digest, so run and exec would ask for
-    // setup, but the selected environment still runs intact.
     let previous = std::env::join_paths([bin.clone(), system32()]).unwrap();
     assert_eq!(exit_code(&previous, "fixture"), Some(5));
 
-    // A verified upgrade publishes a new environment beside the locked one.
     let v = f.upstream_with([(TOOL_ZIP.into(), second)]);
     assert_eq!(f.run(&v, LOCAL).unwrap(), 0);
     assert_ne!(f.manifest(), manifest);

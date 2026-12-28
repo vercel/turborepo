@@ -1,23 +1,3 @@
-//! Span-tracking JSON parser for package manifests.
-//!
-//! Manifest parsing sits on the critical path of every run: one parse per
-//! workspace package. The general-purpose biome CST parser this replaces
-//! spends ~27µs per manifest building a full syntax tree with error
-//! recovery; this parser scans the source once, extracting exactly what
-//! [`PackageJson`] needs, in ~1-2µs.
-//!
-//! Diagnostics keep their fidelity: `Spanned` fields carry the value
-//! token's full source range (quotes and braces included), so miette
-//! snippets in downstream errors — packageManager mismatches, devEngines
-//! validation, recursive turbo invocations — render with highlighted
-//! snippets. Parse errors point at the offending token.
-//!
-//! Acceptance rules: strict JSON syntax, a tolerated leading BOM,
-//! duplicate keys last-win, and explicit `null` is a type error in typed
-//! fields but a valid `devEngines` value (package-manager resolution
-//! reports it with this span). `serde_json` imposes a 128-level nesting
-//! limit when materializing unstructured field values.
-
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use serde::de::DeserializeOwned;
@@ -32,7 +12,6 @@ pub(crate) fn parse(contents: &str, path: &str) -> Result<PackageJson, Error> {
         .map(|manifest| manifest.finish(contents, path))
 }
 
-/// A parse or type error at a source range.
 struct Diag {
     message: String,
     span: Option<Range<usize>>,
@@ -51,15 +30,12 @@ impl Diag {
     }
 }
 
-/// Parsed manifest before file text/path metadata is attached.
 #[derive(Default)]
 struct Manifest {
     package_json: PackageJson,
 }
 
 impl Manifest {
-    /// Attach source text and path to the fields whose spans feed
-    /// diagnostics.
     fn finish(mut self, contents: &str, path: &str) -> PackageJson {
         let text: Arc<str> = contents.into();
         let path: Arc<str> = path.into();
@@ -96,7 +72,6 @@ impl<'a> Parser<'a> {
             text,
             pos: 0,
         };
-        // A leading BOM is tolerated, matching the biome parser.
         if text.as_bytes().starts_with(b"\xef\xbb\xbf") {
             parser.pos = 3;
         }
@@ -119,8 +94,6 @@ impl<'a> Parser<'a> {
         Ok(manifest)
     }
 
-    /// Parse the object starting at `self.pos` (which must be `{`), calling
-    /// `member` for each key. `member` must consume the member's value.
     fn parse_object_members(
         &mut self,
         mut member: impl FnMut(&mut Self, String, Range<usize>) -> Result<(), Diag>,
@@ -155,10 +128,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Deserialize the source slice at `range` with serde_json. The slice is
-    /// a single JSON value already validated structurally by the scanner;
-    /// serde performs content validation (escapes, number precision) and
-    /// unescaping.
     fn deserialize_slice<T: DeserializeOwned>(
         &self,
         range: Range<usize>,
@@ -177,7 +146,6 @@ impl<'a> Parser<'a> {
         Ok(Spanned::new(value).with_range(range))
     }
 
-    /// Parse an object of string values, keeping each value's span.
     fn parse_string_map_spanned(
         &mut self,
         field: &str,
@@ -199,8 +167,6 @@ impl<'a> Parser<'a> {
         Ok(map)
     }
 
-    // -- scanning ---------------------------------------------------------
-
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -219,10 +185,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Scan one JSON value, returning its full source range. Validates
-    /// syntax structurally with an explicit container stack, so nesting
-    /// depth is unbounded here (materialization of unstructured values via
-    /// serde_json is what imposes a depth limit).
     fn scan_value(&mut self) -> Result<Range<usize>, Diag> {
         let start = self.pos;
         let mut stack: Vec<u8> = Vec::new();
@@ -234,7 +196,6 @@ impl<'a> Parser<'a> {
                     self.skip_ws();
                     if self.peek() == Some(b'}') {
                         self.pos += 1;
-                        // Empty object: a complete value; unwind below.
                     } else {
                         stack.push(b'{');
                         self.scan_string()?;
@@ -265,8 +226,6 @@ impl<'a> Parser<'a> {
                 Some(b'-' | b'0'..=b'9') => self.scan_number()?,
                 _ => return Err(self.error_here("expected a JSON value")),
             }
-            // A complete value has been consumed; unwind commas and
-            // container closers until another value is expected.
             loop {
                 let Some(&container) = stack.last() else {
                     return Ok(start..self.pos);
@@ -302,9 +261,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Scan a string token (opening quote at `self.pos`), returning the
-    /// range including quotes. Validates escape structure; full escape
-    /// content validation happens in serde when the slice is deserialized.
     fn scan_string(&mut self) -> Result<Range<usize>, Diag> {
         let start = self.pos;
         if self.peek() != Some(b'"') {
@@ -398,8 +354,6 @@ impl<'a> Parser<'a> {
 }
 
 impl Manifest {
-    /// Handle one top-level manifest member. Duplicate keys last-win,
-    /// matching the biome deserializer.
     fn member(
         &mut self,
         parser: &mut Parser,
@@ -422,8 +376,6 @@ impl Manifest {
                     Some(parser.spanned(range, "`packageManager` to be a string")?);
             }
             "devEngines" => {
-                // Any JSON value is accepted here (validation happens in
-                // package-manager resolution, with this span).
                 let range = parser.scan_value()?;
                 pkg.dev_engines = Some(parser.spanned(range, "`devEngines` to be valid JSON")?);
             }
@@ -527,8 +479,6 @@ mod test {
         parse(contents, "pkg/package.json").expect("parser must accept")
     }
 
-    /// The source range of `token`'s first occurrence: the span convention
-    /// is the value token's full source text, quotes and braces included.
     fn range_of(contents: &str, token: &str) -> Range<usize> {
         let start = contents.find(token).expect("token present");
         start..start + token.len()
@@ -704,16 +654,12 @@ mod test {
         let pkg = parse_ok(contents);
         let name = pkg.name.expect("name");
         assert_eq!(name.value, "bom");
-        // Ranges index the original text, BOM included, so snippet
-        // extraction stays aligned.
         let range = name.range.expect("range");
         assert_eq!(&contents[range], "\"bom\"");
     }
 
     #[test]
     fn test_null_dev_engines_is_kept() {
-        // `devEngines: null` is a declaration; package-manager resolution
-        // reports it as invalid, pointing at this span.
         let contents = r#"{"devEngines": null}"#;
         let pkg = parse_ok(contents);
         let dev_engines = pkg.dev_engines.expect("devEngines");

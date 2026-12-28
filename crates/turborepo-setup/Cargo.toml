@@ -12,7 +12,6 @@ concept = "The `turbo.lock` model, and the per-tool adapters that resolve and pr
 workspace = true
 
 [features]
-# Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
 test-support = ["turborepo-download/test-support"]
 
 [dependencies]

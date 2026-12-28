@@ -76,8 +76,6 @@ async fn scope_inventory_reports_invalid_go_work_diagnostic_without_toolchain() 
         .create_with_contents("go 1.22\n\nunsupported ./apps/api\n")
         .unwrap();
 
-    // This path only parses the scope inventory; it never consults PATH or
-    // invokes `go work edit -json` before returning the focused diagnostic.
     let error = GoContributor::new(root.clone())
         .discover_package_scopes()
         .unwrap_err();
@@ -194,7 +192,6 @@ fn local_replacement_requires_the_actual_member_source_directory() {
     ));
     #[cfg(unix)]
     {
-        // Sharing only the manifest still leaves untracked source files.
         let manifest = root.join_components(&["copy", GO_MOD]);
         fs::remove_file(manifest.as_std_path()).unwrap();
         std::os::unix::fs::symlink(root.join_components(&["lib", GO_MOD]), &manifest).unwrap();
@@ -289,7 +286,6 @@ fn discovery_probes_members_concurrently() {
         return;
     }
     if rayon::current_num_threads() < 2 {
-        // One worker cannot overlap members, so there is no speedup to see.
         return;
     }
 
@@ -325,13 +321,8 @@ fn discovery_probes_members_concurrently() {
         })
         .collect::<Vec<_>>();
 
-    // Warm the Go caches so the comparison measures process round trips.
     discover_workspace(&root).unwrap();
 
-    // Discovery also runs workspace-level work, so charge the same commands
-    // to the baseline instead of leaving them out of one side. Best of two
-    // on each side, so neither a warm cache nor a spike from a concurrent
-    // test decides the comparison.
     let mut serial = std::time::Duration::MAX;
     let probe_env = ProbeEnv::default();
     for _ in 0..2 {
@@ -533,11 +524,9 @@ fn ignores_workspaces_go_never_reads_for_members() {
     let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
     write_workspace(&root, &[("module", "example.com/module", "")]);
 
-    // A git worktree checked out inside the repository.
     let worktree = root.join_components(&[".claude", "worktrees", "copy"]);
     write_workspace(&worktree, &[("module", "example.com/module", "")]);
 
-    // A nested module inside a member, which Go excludes from the member.
     let nested = root.join_components(&["module", "nested"]);
     write_workspace(&nested, &[("inner", "example.com/inner", "")]);
     nested
@@ -948,8 +937,6 @@ fn versioned_relationships_and_resolutions_use_derived_package_names() {
         .collect();
     let relationships =
         relationships_from_mod_graph(graph, &module_paths, &HashMap::new()).unwrap();
-    // Go graph lookup keys stay full paths; only Turborepo relationship targets
-    // shorten.
     assert_eq!(
         relationships["example.com/team/api/v2"][0].target(),
         &RelationshipTarget::Internal("lib/v10".to_string())
@@ -1186,10 +1173,6 @@ fn toolchain_fingerprint_normalizes_checkout_paths_and_ignores_local_state() {
         );
     }
 
-    // Each tuple names one excluded family and its documented members:
-    // mutable caches/temp paths; install/config/toolchain locations;
-    // credentials and network resolution policy; host-derived duplicates;
-    // telemetry and cosmetic output.
     const EXCLUDED_FAMILIES: &[(&str, &[&str])] = &[
         (
             "mutable cache and temporary paths",
@@ -1647,7 +1630,6 @@ fn executable_names_match_go_import_path_rules() {
     for (module_path, target, expected) in cases {
         let module = GoModule {
             module_path,
-            // The checkout directory must not determine the executable name.
             manifest_path: root.join_components(&["checkout", GO_MOD]),
             relationships: Vec::new(),
             runnable_target: Some(target.clone()),
@@ -1751,7 +1733,6 @@ fn automatic_inputs_exclude_own_and_transitive_binaries_without_pruning_sources(
                 .join_component("source.go")
                 .create_with_contents("package main\n")
                 .unwrap();
-            // dist is ordinary source input now, not an inferred output directory.
             module_dir.join_component("dist").create_dir_all().unwrap();
             module_dir
                 .join_components(&["dist", "data.txt"])
@@ -1794,8 +1775,6 @@ fn automatic_inputs_exclude_own_and_transitive_binaries_without_pruning_sources(
             })
             .collect::<Vec<_>>();
         let package = packages.remove(0);
-        // The caller supplies the full source dependency closure: app ->
-        // bridge (library) -> worker (sole main in a nested package).
         let dependencies = packages;
         let environment = toolchain::TaskIOEnvironment::default();
         let context = toolchain::TaskIOContext {
@@ -2255,8 +2234,6 @@ fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
         ("embed_test.go", "main", "*.exe", false),
         ("embed.go", "data", "api.exe", true),
         ("tagged.go", "main", "api.exe", false),
-        // go list omits this entirely tagged root package. Its asset must
-        // still be hashed when task-level tags activate the root library.
         ("tagged.go", "data", "api.exe", true),
     ] {
         let tempdir = tempfile::tempdir().unwrap();
@@ -2274,7 +2251,6 @@ fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
             .create_with_contents("package main\nfunc main() {}\n")
             .unwrap();
         if file == "tagged.go" && nested_main {
-            // A genuinely source-free root must retain artifact inference.
             assert_eq!(
                 module_package_inputs(&module_dir, &ProbeEnv::default())
                     .unwrap()
@@ -2310,8 +2286,6 @@ fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
             assert_eq!(module.runnable_target.as_deref(), Some("./cmd/api"));
             assert!(module.root_source_inputs.is_none());
         }
-        // On Windows the inferred output is this very source file, so
-        // restoring it would overwrite an input rather than an artifact.
         assert!(GoTaskContract::module(&module, "windows", &[]).output_overlaps_source);
         for task in ["build", "test"] {
             let ios = module_and_dependency_io(&root, &module, task);
@@ -3150,11 +3124,6 @@ fn observed_environment(root: &AbsoluteSystemPath) -> GoEnvironment {
     }
 }
 
-// Planning tests below exercise the subprocess-free half of Go support:
-// in-memory observation inputs (workspace facts plus `go env`) contributed
-// through [`contributed_packages`] and the repository graph boundary. They
-// never invoke `go` or `turbo`.
-
 /// Files whose *existence* the contribution reads (workspace definitions
 /// and module sums). Contents are irrelevant to planning facts.
 fn write_observation_file(root: &AbsoluteSystemPath, path: &str, contents: &str) {
@@ -3177,8 +3146,6 @@ fn memory_module(
             .join_component(GO_MOD),
         relationships,
         runnable_target: runnable_target.map(str::to_string),
-        // No source index was observed, so potential output names stay
-        // sources rather than becoming exclusions.
         root_source_inputs: Some(HashSet::new()),
     }
 }
@@ -3406,9 +3373,6 @@ fn contribution_reports_identity_resolution_and_prune_facts_without_a_toolchain(
     assert_eq!(workspace_roots[0].kind(), "go");
     assert_eq!(workspace_roots[0].path().as_str(), root.as_str());
 
-    // One resolution domain claims exactly the Go scopes, and its
-    // definition sources cover the workspace plus every observed module
-    // manifest and sum.
     assert_eq!(resolutions.len(), 1);
     let domain = &resolutions[0];
     assert_eq!(domain.id(), &RESOLUTION_DOMAIN);
@@ -3451,8 +3415,6 @@ fn contribution_reports_identity_resolution_and_prune_facts_without_a_toolchain(
         "the aggregate inherits every module's external closure"
     );
 
-    // Watch facts: membership files force rediscovery, sums are resolution
-    // inputs, and Go's own caches never become task inputs.
     assert_eq!(observations.len(), 1);
     let observation = &observations[0];
     assert_eq!(
@@ -3467,8 +3429,6 @@ fn contribution_reports_identity_resolution_and_prune_facts_without_a_toolchain(
             .with_ignore_prefix(".cache/go-mod")
     );
 
-    // The prune plan keeps requested modules, expands their internal
-    // dependencies, and drops unrequested workspace members.
     assert_eq!(prune_domains.len(), 1);
     let plan = prune_domains[0]
         .plan(
@@ -3547,8 +3507,6 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
         prune: None,
     };
 
-    // A pure Go repository has no root `package.json` at all, so the graph
-    // is built without a JavaScript root scope.
     let graph = turborepo_javascript::graph_builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(std::sync::Arc::new(contributor))
@@ -3580,8 +3538,6 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
     assert_eq!(api.directory().to_unix().as_str(), "apps/api");
     assert!(api.native_tasks().get("dev").is_some());
 
-    // Module relationships and the aggregate's edges are graph facts, not
-    // query-time inference.
     assert_eq!(
         graph
             .filtering_relationships()
@@ -3605,8 +3561,6 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
         turborepo_repository::package_graph::PackageTaskContextKind::Aggregate
     );
     assert!(aggregate.native_tasks().get("build").is_some());
-    // Verification and formatting are module-scoped: `go fmt` has no
-    // cross-module workspace pattern, so the aggregate must not claim them.
     assert!(aggregate.native_tasks().get("test").is_none());
     assert!(aggregate.native_tasks().get("lint").is_none());
     assert!(aggregate.native_tasks().get("format").is_none());
@@ -3636,8 +3590,6 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
         prune: None,
     };
 
-    // A major-version suffix stays part of the Go identity, so it does not
-    // collide with the unversioned JavaScript name.
     let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
     let lib_javascript = root.join_components(&["packages", "lib", "package.json"]);
     let response = StaticPackageDiscovery::from(DiscoveryResponse {
@@ -3685,7 +3637,6 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
         assert!(scopes.contains(&PackageName::from(name)), "{scopes:?}");
     }
 
-    // Co-located scopes keep distinct identities and one physical directory.
     let directory = |name: &str| {
         graph
             .package_task_context(&PackageName::from(name))

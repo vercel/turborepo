@@ -1,7 +1,3 @@
-//! Port of pnpm `next_format/read/unbound.rs`: the peers declared below a
-//! snapshot that nothing binds, which v9 `transitivePeerDependencies` lists
-//! beside the bound ones.
-
 use std::collections::{BTreeSet, HashSet};
 
 use super::{super::tarjan, Graph, Sid};
@@ -77,19 +73,11 @@ impl<'a> Graph<'_, 'a> {
     }
 }
 
-/// Every snapshot of a peer cycle lists the peers the whole cycle leaves
-/// unbound, so a document of linear size restores to a model whose unbound peer
-/// entries grow with its square. Each entry the inference appends or copies is
-/// charged against a budget that grows with the document, so a cycle wide
-/// enough to exhaust memory is refused instead.
 struct Budget {
     limit: usize,
     spent: usize,
 }
 
-/// Unbound peer entries the inference may record per snapshot, edge and
-/// declared peer of the document it reads. Every pnpm v13 lockfile in
-/// `lockfile-tests/fixtures` spends under a hundredth of it.
 const EXPANSION_BUDGET_FACTOR: usize = 32;
 
 impl Budget {

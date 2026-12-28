@@ -337,11 +337,9 @@ pub fn rest_matches(rest: &str, below: &[&str]) -> bool {
     exact[0]
 }
 
-/// A shape with a rest.
 #[derive(Clone, Debug)]
 struct Pattern {
     rest: Box<str>,
-    /// `shape/rest`, for messages.
     text: Box<str>,
     at: NameRef,
 }
@@ -349,33 +347,17 @@ struct Pattern {
 /// The names of the indexed files.
 #[derive(Clone, Debug, Default)]
 pub struct NameIndex {
-    /// Files whose computed reads are absent from this build.
     excluded_sites: HashSet<NodeId>,
     shapes: HashMap<Box<str>, Vec<NameRef>>,
-    /// Shapes whose last segment code can continue ([`NameIndex::add_prefix`]).
     prefixes: HashMap<Box<str>, Vec<NameRef>>,
-    /// Shapes with a rest, by shape.
     patterns: HashMap<Box<str>, Vec<Pattern>>,
-    /// Directory (repository relative, `""` for the root) to the files that use
-    /// their own location.
     locations: HashMap<Box<str>, Vec<NameRef>>,
-    /// Paths named exactly (a pattern in a directory built on a file's
-    /// location, matched against the changed paths by the caller).
     paths: HashMap<Box<str>, Vec<NameRef>>,
-    /// Directories built on the working directory: the relative part, what
-    /// is read there (`**`, or a file-name pattern for files directly in
-    /// it), and whether the parent steps elsewhere in the file can raise it
-    /// (not for a string that climbs: [`NameIndex::add_cwd_climb`]).
     cwd_dirs: Vec<(NameRef, Box<str>, Box<str>, bool)>,
     everything: Vec<NameRef>,
-    /// Files that use the working directory.
     cwd_users: Vec<NameRef>,
-    /// Files that use the runner's current test path.
     test_path_users: Vec<NameRef>,
-    /// Data files: their names reach a process through whatever reads them.
     data: HashSet<u32>,
-    /// Per file: how many directories above an entry-relative base it can reach
-    /// (`..` segments and `dirname` calls).
     ups: HashMap<u32, u32>,
     count: usize,
 }
@@ -651,8 +633,6 @@ impl NameIndex {
                 f(r, NamedBy::Path(path));
             }
         }
-        // Segment boundaries: `starts[i]` is the offset of segment `i`, `ends[i]` its
-        // end.
         let mut starts = vec![0usize];
         let mut ends = Vec::new();
         for (i, b) in path.bytes().enumerate() {
@@ -663,7 +643,6 @@ impl NameIndex {
         }
         ends.push(path.len());
         let n = starts.len();
-        // Locations: every ancestor directory of the path.
         if !self.locations.is_empty() {
             let mut dirs: Vec<&str> = vec![""];
             dirs.extend(ends[..n - 1].iter().map(|&e| &path[..e]));
@@ -675,7 +654,6 @@ impl NameIndex {
                 }
             }
         }
-        // Shapes with a rest: the segments after the shape have to fit it.
         if !self.patterns.is_empty() {
             let segs: Vec<&str> = (0..n).map(|i| &path[starts[i]..ends[i]]).collect();
             for end in 0..n {
@@ -690,8 +668,6 @@ impl NameIndex {
                 }
             }
         }
-        // Shapes that can be continued: every start of every suffix at a segment
-        // boundary.
         if !self.prefixes.is_empty() {
             for &s in &starts {
                 for (e, _) in path[s..].char_indices().skip(1) {
@@ -718,13 +694,11 @@ impl NameIndex {
                 }
             }
         };
-        // The path itself and each ancestor directory, by every suffix of its segments.
         for end in 0..n {
             for start in 0..=end {
                 lookup(&path[starts[start]..ends[end]], f);
             }
         }
-        // The file without its extensions, for shapes of two or more segments.
         let last = &path[starts[n - 1]..];
         for (i, b) in last.bytes().enumerate() {
             if b == b'.' && i > 0 {
@@ -736,9 +710,6 @@ impl NameIndex {
     }
 }
 
-/// Edges that load code into the process of the loading file. A type-only
-/// import is erased before the code runs, and a data edge links a file that
-/// runs in another role (a reporter a runner config names) or is only read.
 fn loads_code(a: EdgeAttr) -> bool {
     !a.flags().intersects(RefFlags::TYPE_ONLY | RefFlags::DATA)
         && !a.is_config()
@@ -755,8 +726,6 @@ fn loads_code(a: EdgeAttr) -> bool {
         )
 }
 
-/// Edges through which a file reads a data file's contents (a JSON module is
-/// one too).
 fn reads_data(a: EdgeAttr) -> bool {
     !a.flags().contains(RefFlags::TYPE_ONLY) && a.kind() != RefKind::Manifest
 }
@@ -805,17 +774,13 @@ pub struct NameReport {
     pub entries: Vec<u32>,
 }
 
-/// A file that names a changed path.
 #[derive(Clone)]
 struct Hit {
-    /// The changed path.
     path: String,
-    /// What names it, readable.
     by: String,
     line: u32,
 }
 
-/// Whether `path` is `dir` or below it (`""` is the repository root).
 fn below(path: &str, dir: &str) -> bool {
     dir.is_empty()
         || path
@@ -823,9 +788,6 @@ fn below(path: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The base of a part built on the working directory `d`
-/// ([`NameIndex::add_cwd_climb`]): the directory for a place (`../x`), `d`
-/// itself for a shape anywhere below it (`**/x`).
 fn part_base(d: &str, rel: &str) -> String {
     if rel.starts_with("**/") {
         d.to_owned()
@@ -904,7 +866,6 @@ pub fn glob_name(pattern: &str, name: &str) -> bool {
         return false;
     };
     let mut parts: Vec<&str> = parts.collect();
-    // No `*`: the whole name.
     let Some(last) = parts.pop() else {
         return rest.is_empty();
     };
@@ -917,7 +878,6 @@ pub fn glob_name(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// The `k`-th ancestor of the directory `dir` (`""` is the root).
 fn ancestor(dir: &str, k: u32) -> &str {
     let mut d = dir;
     for _ in 0..k {
@@ -929,7 +889,6 @@ fn ancestor(dir: &str, k: u32) -> &str {
     d
 }
 
-/// The entry-relative names.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum EntryBase {
     Cwd,
@@ -937,8 +896,6 @@ enum EntryBase {
 }
 
 impl<G: GraphView> Engine<'_, G> {
-    /// Per node: whether it is a file that code can be loaded from or into (not
-    /// a task, a task part or a membership hub).
     fn code_files(&self) -> Vec<bool> {
         let g = self.graph();
         (0..g.node_count())
@@ -946,11 +903,6 @@ impl<G: GraphView> Engine<'_, G> {
             .collect()
     }
 
-    /// Reverse reachability from `seeds` along code-loading edges between
-    /// files: `parent[n]` is the next node toward a seed (`n` itself for a
-    /// seed), `NONE` when `n` does not reach one. From a seed that is a
-    /// data file of `data`, the first step is any edge through which a code
-    /// file reads it.
     fn code_ancestors(
         &self,
         code: &[bool],
@@ -990,8 +942,6 @@ impl<G: GraphView> Engine<'_, G> {
         parent
     }
 
-    /// Reverse reachability from `roots` along the edges `filter` accepts, as a
-    /// parent array (see [`Engine::code_ancestors`]).
     fn up_from(&self, roots: &[NodeId], filter: EdgeFilter) -> Vec<u32> {
         let rev = self.reverse();
         let mut parent = vec![NONE; self.graph().node_count() as usize];
@@ -1016,16 +966,6 @@ impl<G: GraphView> Engine<'_, G> {
         parent
     }
 
-    /// [`Engine::up_from`] that tells apart who runs the roots. First the walk
-    /// stops at build tasks and shell scripts (`task`): what it reaches
-    /// loads a root without one in between. The tasks it stops at are the
-    /// nearest ones above a root. From those that are not `known`, and from
-    /// the shell scripts (a root that is one included: it is the
-    /// script that starts the program), it goes on without stopping, through
-    /// other tasks too: an entry above a task whose
-    /// working directory is not known is treated as if it ran the root itself.
-    /// Returns the parent array and the known nearest tasks, which are not
-    /// walked through.
     fn up_from_by_runner(
         &self,
         roots: &[NodeId],
@@ -1041,8 +981,6 @@ impl<G: GraphView> Engine<'_, G> {
             queue.push(r.0);
         }
         let every = filter.is_all();
-        // Per node, for the tasks the first walk stopped at: 1 known, 2 not known; 0
-        // for every other node, and for those once walked through.
         let mut stopped = vec![0u8; parent.len()];
         let mut at: Vec<u32> = Vec::new();
         let mut head = 0;
@@ -1089,8 +1027,6 @@ impl<G: GraphView> Engine<'_, G> {
                     parent[s as usize] = n.0;
                     queue.push(s);
                 } else if stopped[s as usize] == 1 {
-                    // A known task that is also above a task that is not known: what is
-                    // above it is reached through the latter too.
                     stopped[s as usize] = 0;
                     queue.push(s);
                 }
@@ -1166,7 +1102,6 @@ impl<G: GraphView> Engine<'_, G> {
         let all = self.options().traversal.for_uncertainty();
         let runtime = all.without_flags(RefFlags::TYPE_ONLY);
         let split = runtime_entries.filter(|_| runtime != all);
-        // Per naming file: the strings that name a changed path.
         let mut hits: HashMap<u32, (u32, Vec<String>, String)> = HashMap::new();
         for c in changes {
             index.named(&c.path, &mut |r, by| {
@@ -1355,15 +1290,12 @@ impl<G: GraphView> Engine<'_, G> {
         else {
             return Vec::new();
         };
-        // The directories and the package that `runner` (an entry, or the task that
-        // runs the process) gives a process.
         let dirs_of = |runner: NodeId| -> Vec<String> {
             match p.runners.get(&runner.0) {
                 Some(r) => r.dirs.clone(),
                 None => cwds(runner),
             }
         };
-        // ` of task:pkg#build`, for a name that a task gives.
         let of_runner = |runner: NodeId| -> String {
             if p.runners.contains_key(&runner.0) {
                 format!(" of {}", g.path(runner))
@@ -1375,8 +1307,6 @@ impl<G: GraphView> Engine<'_, G> {
         let mut out: Vec<NamedResult> = Vec::new();
         let mut done = NodeSet::new(g.node_count());
 
-        // 1. Strings and file locations. A location says where it goes; a string counts
-        // for the packages that hold the changed path (the package assumption).
         let hits = p.hits(index, changes);
         let mut add = |e: NodeId, chain: Vec<NodeId>, hit: &Hit, site: NodeId| {
             if !done.insert(e) {
@@ -1403,7 +1333,6 @@ impl<G: GraphView> Engine<'_, G> {
                 }
             }
         }
-        // The packages with the same naming files share the passes.
         let mut tasks_hit: Vec<Seed<Hit>> = Vec::new();
         for group in hits.groups() {
             let sites = p.sites_in(&group.packages);
@@ -1412,15 +1341,12 @@ impl<G: GraphView> Engine<'_, G> {
                 continue;
             }
             let to_name = p.to_names(index, group.files.iter().copied());
-            // The first name of the file `n` for a path the package at `pkg` holds.
             let hit_of = |n: NodeId, pkg: &str| {
                 hits.scoped
                     .get(pkg)
                     .and_then(|m| m.get(&n.0))
                     .or_else(|| group.packages.iter().find_map(|k| hits.scoped[k].get(&n.0)))
             };
-            // The changed path is in the package the process runs for: the package of the
-            // entry, or of the task that runs it.
             if entries {
                 let found = p.reach_by_runner(
                     &to_name,
@@ -1435,7 +1361,6 @@ impl<G: GraphView> Engine<'_, G> {
                     add(s.entry, s.chain, &s.hit, s.site);
                 }
             }
-            // It is in the package of a file with a named read.
             if !sites.is_empty() {
                 let to_site = self.code_ancestors(&p.code, sites.iter().copied(), None);
                 for (e, chain, root) in p.reach(&to_name, &to_site, None) {
@@ -1451,16 +1376,10 @@ impl<G: GraphView> Engine<'_, G> {
         }
         lap("modules that load a naming file");
 
-        // 2. Names that depend on the entry: the working directory and the test's own
-        // directory. A file with a named working-directory record uses the working
-        // directory whether or not it says so.
         let mut cwd_users: HashMap<u32, u32> = HashMap::new();
         for r in &index.cwd_users {
             cwd_users.entry(r.node.0).or_insert(r.line);
         }
-        // Files that only have a working-directory record: the reference was resolved
-        // against the repository root when the file was traced, so the root is covered
-        // by the edges, probes and memberships recorded on the file itself.
         let mut record_only: HashSet<u32> = HashSet::new();
         for &n in &p.sites {
             if let Some(u) = g.uncertainties(n).find(|u| {
@@ -1476,20 +1395,11 @@ impl<G: GraphView> Engine<'_, G> {
         for r in &index.test_path_users {
             test_users.entry(r.node.0).or_insert(r.line);
         }
-        // The rounds after the first (the packages with named reads that hold a changed
-        // path) only matter for an entry whose directory reaches such a path and no
-        // path of its own package: the changed paths by the directories above
-        // them, and the directories of the entries by package.
         let scopes = p.scopes(changes);
-        // Every changed path by the directories above it: a runner whose directories
-        // have no changed path below them names none, and most runners are in
-        // that case.
         let mut changed_below = Below::default();
         for c in changes {
             changed_below.add(&c.path);
         }
-        // The same per package that holds them (the package assumption): what a runner
-        // of that package can read in the first round.
         let mut changed_in: HashMap<&str, Below<'_>> = HashMap::new();
         if let Some(pk) = &p.packages {
             for c in changes {
@@ -1498,9 +1408,6 @@ impl<G: GraphView> Engine<'_, G> {
                 }
             }
         }
-        // Whether a runner of the package at `home` can read a changed path at or below
-        // `dir` in the round `round`: a path of its own package in the first round, of
-        // the round's packages later.
         let near_in = |home: &str, round: usize, dir: &str| -> bool {
             if round > 0 {
                 scopes.rounds[round - 1].any(dir)
@@ -1536,7 +1443,6 @@ impl<G: GraphView> Engine<'_, G> {
                     }
                 }
             }
-            // The tasks that run a process for an entry lend it their directories.
             for (&t, r) in &p.runners {
                 let pkg = p.home(NodeId(t));
                 for d in &r.dirs {
@@ -1556,11 +1462,6 @@ impl<G: GraphView> Engine<'_, G> {
             if users.is_empty() {
                 continue;
             }
-            // An entry can load several users, and each names other directories for it:
-            // as far up as its own parent steps reach, and without the repository root
-            // for a file that only has a record. One pass per kind of user, so that an
-            // entry is asked about every kind it loads (one pass over all users would ask
-            // only about the nearest).
             let mut tasks_hit: Vec<Seed<(String, String)>> = Vec::new();
             let emit =
                 |s: Selected<(String, String)>, done: &mut NodeSet, out: &mut Vec<NamedResult>| {
@@ -1606,10 +1507,6 @@ impl<G: GraphView> Engine<'_, G> {
                 seeds.sort_unstable();
                 let to_user = self.code_ancestors(&p.code, seeds.iter().map(|&n| NodeId(n)), None);
                 for (round, (scope, to_site)) in p.rounds().into_iter().enumerate() {
-                    // A later round is for the entries whose directory, raised by this kind
-                    // of user, reaches a changed path of the round's packages and none of
-                    // their own package (those were asked in the first round, and an entry
-                    // that reaches no named read there reaches none here).
                     if round > 0 {
                         let below = &scopes.rounds[round - 1];
                         let useful = |d: &str, pkg: &str| {
@@ -1628,8 +1525,6 @@ impl<G: GraphView> Engine<'_, G> {
                             continue;
                         }
                     }
-                    // The names the runner of the process gives it: the entry, or the task
-                    // that runs it for the entry.
                     let found = p.reach_by_runner(
                         &to_user,
                         to_site,
@@ -1646,7 +1541,6 @@ impl<G: GraphView> Engine<'_, G> {
                                     .filter(|d| !d.is_empty())
                                     .collect()
                             } else if base == EntryBase::Cwd || is_task {
-                                // A task has no test path: its directories stand for it.
                                 let d = dirs_of(runner);
                                 if d.is_empty() { vec![String::new()] } else { d }
                             } else {
@@ -1660,8 +1554,6 @@ impl<G: GraphView> Engine<'_, G> {
                             if !dirs.iter().any(|d| changed_below.any(ancestor(d, ups))) {
                                 return None;
                             }
-                            // As far up as the files of this kind can step, inside the
-                            // package.
                             changes
                                 .iter()
                                 .filter(|c| p.inside(pkgs, &c.path))
@@ -1684,22 +1576,13 @@ impl<G: GraphView> Engine<'_, G> {
             }
             lap("modules that load a working-directory or test-path user");
         }
-        // 3. Paths a file builds on the working directory: the directories an entry
-        //    runs
-        // in, with the file's relative part and what is read there. Files with the same
-        // parts share one pass. The directory is where the path goes, whatever package
-        // it is in; the parent steps elsewhere in the file raise it only inside
-        // the package.
         if !index.cwd_dirs.is_empty() {
-            // The changed paths in order: the place of a string that climbs names a path
-            // that continues it ([`at_place`]).
             let mut sorted: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
             sorted.sort_unstable();
             let continued = |base: &str| {
                 let i = sorted.partition_point(|p| *p < base);
                 sorted.get(i).is_some_and(|p| p.starts_with(base))
             };
-            // The relative part, the pattern, and whether the file's parent steps raise it.
             type Parts<'x> = Vec<(&'x str, &'x str, bool)>;
             let mut per_file: std::collections::BTreeMap<u32, (u32, Parts<'_>)> =
                 std::collections::BTreeMap::new();
@@ -1720,7 +1603,6 @@ impl<G: GraphView> Engine<'_, G> {
                 }
             }
             for (parts, users) in groups {
-                // As far up as a file of the group can step elsewhere.
                 let max_ups = users
                     .iter()
                     .map(|u| index.ups.get(&u.0).copied().unwrap_or(0))
@@ -1728,7 +1610,6 @@ impl<G: GraphView> Engine<'_, G> {
                     .unwrap_or(0);
                 let to_user = self.code_ancestors(&p.code, users.iter().map(|u| NodeId(u.0)), None);
                 let mut tasks_hit: Vec<Seed<(String, String)>> = Vec::new();
-                // `\u{0}` in the name stands for the runner.
                 let emit = |s: Selected<(String, String)>,
                             done: &mut NodeSet,
                             out: &mut Vec<NamedResult>| {
@@ -1751,8 +1632,6 @@ impl<G: GraphView> Engine<'_, G> {
                     });
                 };
                 for (round, (scope, to_site)) in p.rounds().into_iter().enumerate() {
-                    // A later round is for what the parent steps add: a directory of the
-                    // group, raised, that reaches a changed path of the round's packages.
                     if round > 0 {
                         let below = &scopes.rounds[round - 1];
                         let any = max_ups > 0
@@ -1793,10 +1672,7 @@ impl<G: GraphView> Engine<'_, G> {
                             };
                             let of = '\u{0}';
                             let user = chain.first().map_or(NONE, |n| n.0);
-                            // As far up as the file can step elsewhere.
                             let ups = index.ups.get(&user).copied().unwrap_or(0);
-                            // The directories the parts are built on, per directory of the
-                            // runner and part, with the directory and the part.
                             type Base<'x> = (String, &'x str, &'x str, &'x str, bool);
                             let mut bases: Vec<Base<'_>> = dirs
                                 .iter()
@@ -1806,8 +1682,6 @@ impl<G: GraphView> Engine<'_, G> {
                                     })
                                 })
                                 .collect();
-                            // The places of a climbing string nearest the working directory
-                            // first: the reason names the fewest steps that reach the path.
                             bases.sort_by_key(|b| if b.4 { 0 } else { b.3.len() });
                             let near = bases.iter().any(|(base, ..)| {
                                 changed_below.any(base)
@@ -1827,8 +1701,6 @@ impl<G: GraphView> Engine<'_, G> {
                                             } else {
                                                 format!("{d}/")
                                             };
-                                            // A string that climbs, joined onto a base below the
-                                            // working directory: its shape anywhere below it.
                                             if let Some(shape) = rel.strip_prefix("**/") {
                                                 let sub = if d.is_empty() {
                                                     Some(c.path.as_str())
@@ -1847,7 +1719,6 @@ impl<G: GraphView> Engine<'_, G> {
                                                         )
                                                     });
                                             }
-                                            // A string that climbs: where it goes, and no further.
                                             return at_place(&c.path, base).then(|| {
                                                 let d = at;
                                                 let shape = rel.trim_start_matches("../");
@@ -1933,27 +1804,16 @@ impl<G: GraphView> Engine<'_, G> {
     }
 }
 
-/// An entry reached from a naming file: the entry, the chain from the naming
-/// file to it, and the module that loads both the naming file and a named read.
 type Reached = (NodeId, Vec<NodeId>, NodeId);
 
-/// The files that name a changed path, by how far their names reach.
 #[derive(Default)]
 struct Hits<'c> {
-    /// Names that say where they go (a file's location, a path built on it),
-    /// and every name when the package assumption is off: they count for
-    /// every entry.
     free: HashMap<u32, Hit>,
-    /// By package: the files with a string that names a changed path the
-    /// package holds.
     scoped: std::collections::BTreeMap<&'c str, HashMap<u32, Hit>>,
 }
 
-/// The changed paths of one scope by the directories above them.
 #[derive(Default)]
 struct Below<'c> {
-    /// Every changed path and every directory above one (`""` when there is
-    /// any).
     dirs: HashSet<&'c str>,
 }
 
@@ -1973,16 +1833,11 @@ impl<'c> Below<'c> {
         }
     }
 
-    /// Whether a changed path is `dir` or lies below it.
     fn any(&self, dir: &str) -> bool {
         self.dirs.contains(dir)
     }
 }
 
-/// With the package assumption, the changed paths by what may read them: the
-/// ones each package holds, and the ones the packages of each round of
-/// [`Pairing::rounds`] after the first hold. Without it there is one round and
-/// nothing to tell apart.
 #[derive(Default)]
 struct Scopes<'c> {
     by_package: HashMap<&'c str, Below<'c>>,
@@ -1990,32 +1845,21 @@ struct Scopes<'c> {
 }
 
 impl<'c> Scopes<'c> {
-    /// The changed paths that a read running for the package at `package` can
-    /// read.
     fn own(&self, package: &str) -> Option<&Below<'c>> {
         self.by_package.get(package)
     }
 }
 
-/// Packages whose scoped naming files are the same: they share the reachability
-/// passes.
 struct HitGroup<'c> {
     packages: Vec<&'c str>,
     files: Vec<u32>,
 }
 
-/// Most groups of [`Hits::groups`] that get passes of their own; the packages
-/// beyond are evaluated together with the union of their naming files (which
-/// selects no less).
 const MAX_HIT_GROUPS: usize = 24;
 
-/// Most packages with named reads that get a round of their own for the names
-/// that depend on the entry ([`Pairing::rounds`]); beyond, one round stands for
-/// all of them.
 const MAX_SITE_ROUNDS: usize = 8;
 
 impl<'c> Hits<'c> {
-    /// The packages of [`Hits::scoped`] by their naming files.
     fn groups(&self) -> Vec<HitGroup<'c>> {
         let mut by_files: std::collections::BTreeMap<Vec<u32>, Vec<&'c str>> =
             std::collections::BTreeMap::new();
@@ -2029,7 +1873,6 @@ impl<'c> Hits<'c> {
             .map(|(files, packages)| HitGroup { packages, files })
             .collect();
         if groups.len() > MAX_HIT_GROUPS {
-            // The groups with the most packages keep their own passes.
             groups.sort_by_key(|g| std::cmp::Reverse(g.packages.len()));
             let mut rest = HitGroup {
                 packages: Vec::new(),
@@ -2048,56 +1891,27 @@ impl<'c> Hits<'c> {
     }
 }
 
-/// What the passes of one names query share: the modules that load a named
-/// read, the classes of the entries, and the package assumption.
 struct Pairing<'a, 'g, G: GraphView> {
     engine: &'a Engine<'g, G>,
     opts: &'a AffectedOptions,
     entries: &'a NodeSet,
     runtime: Option<&'a NodeSet>,
-    /// The files with a named record.
     sites: Vec<NodeId>,
     code: Vec<bool>,
-    /// The modules that load a file with a named record.
     to_site: Vec<u32>,
-    /// Edge filters by entry class: 0 the default edges, 1 runtime entries, 2
-    /// build tasks (`crate::taskmode`: a file that only has its bytes read
-    /// lends its named reads to nobody).
     passes: Vec<(EdgeFilter, u8)>,
-    /// The package assumption; `None`: off.
     packages: Option<Packages>,
-    /// With the assumption: the entries by the root of their package.
     by_package: HashMap<&'g str, Vec<NodeId>>,
-    /// With the assumption: the files with a named record by the root of their
-    /// package.
     sites_by_package: HashMap<&'g str, Vec<NodeId>>,
-    /// With the assumption: the packages that hold a changed path and have
-    /// files with a named record, with the modules that load one of those
-    /// files. One package each, or all of them at once when there are more
-    /// than [`MAX_SITE_ROUNDS`].
     site_scopes: Vec<(Vec<&'a str>, Vec<u32>)>,
-    /// Per node: a build task, or a shell script (it starts programs in
-    /// directories of its own choosing): where the walk from a process to
-    /// its runner stops.
     task: Vec<bool>,
-    /// The build tasks whose commands run in directories that are known
-    /// ([`AffectedOptions::named_by_runner`]; empty when it is off): a process
-    /// that an entry reaches only through such a task takes its
-    /// entry-relative names from the task.
     runners: HashMap<u32, Runner<'g>>,
-    /// Per node: the class of the runner task it is ([`Runner::class`]), else
-    /// `NONE`.
     runner_at: Vec<u32>,
-    /// One more than the largest class.
     runner_classes: u32,
-    /// The packages (by root) of the tasks of `runners`.
     runner_packages: HashSet<&'g str>,
-    /// Where the runner passes spend their time
-    /// (`TURBO_TRACE_DEBUG_NAMES_TIMING`).
     spent: std::cell::RefCell<Spent>,
 }
 
-/// Counters of [`Pairing::reach_by_runner`] and [`Pairing::above`].
 #[derive(Default)]
 struct Spent {
     calls: u32,
@@ -2111,52 +1925,33 @@ struct Spent {
     above: std::time::Duration,
 }
 
-/// A build task that runs processes: where its commands run.
 struct Runner<'g> {
-    /// Repository relative; `""` is the root.
     dirs: Vec<String>,
-    /// The root of its package ([`Pairing::home`]).
     home: &'g str,
-    /// The tasks with the same directories and package have the same number:
-    /// what a names pass finds for one of them holds for all.
     class: u32,
 }
 
-/// An entry that a names pass selects.
 struct Selected<H> {
     entry: NodeId,
-    /// From the naming file to the entry.
     chain: Vec<NodeId>,
-    /// Who runs the module that loads the naming file and the named read, for
-    /// the entry: the entry itself, or a build task.
     runner: NodeId,
-    /// The file with the named read.
     site: NodeId,
-    /// What the pass found for the runner.
     hit: H,
 }
 
-/// A build task with an answer: the entries above it are selected through it
-/// ([`Pairing::above`]).
 struct Seed<H> {
-    /// Index into [`Pairing::passes`]: the class of entries it was found for.
     pass: usize,
     task: NodeId,
-    /// From the naming file to the task.
     chain: Vec<NodeId>,
     site: NodeId,
     hit: H,
 }
 
-/// What a names pass asks about a runner: the runner, the chain from the naming
-/// file to it, and the module that loads both the naming file and a named read.
 type AskRunner<'x, H> = dyn FnMut(NodeId, &[NodeId], NodeId) -> Option<H> + 'x;
 
 const TASK: u8 = 2;
 
 impl<'g, G: GraphView> Engine<'g, G> {
-    /// What the passes of a names query share; `None` when there is nothing to
-    /// evaluate.
     fn pairing<'a>(
         &'a self,
         index: &NameIndex,
@@ -2176,8 +1971,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         }
         let code = self.code_files();
         let to_site = self.code_ancestors(&code, sites.iter().copied(), None);
-        // Like open uncertainty, a named read of a file that a task only reads
-        // (compiles, type-checks) says nothing about the task's consumers.
         let all = self.options().traversal.for_uncertainty();
         let runtime_filter = all.without_flags(RefFlags::TYPE_ONLY);
         let mut p = Pairing {
@@ -2217,9 +2010,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     p.runners.insert(i, Runner { dirs, home, class });
                 }
             }
-            // Only the tasks that can be the nearest one above a module that loads a named
-            // read are runners of anything here: the others would only widen what the
-            // passes have to consider (their directories, their packages).
             if !p.runners.is_empty() {
                 let modules: Vec<NodeId> = (0..g.node_count())
                     .filter(|&i| p.to_site[i as usize] != NONE)
@@ -2241,7 +2031,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             passes.push((runtime_filter, 1));
         }
         passes.push((crate::taskmode::filter(all), TASK));
-        // Only the passes of the classes that are present.
         passes.retain(|&(_, c)| entries.iter().any(|e| p.class(e) == c));
         p.passes = passes;
         p.runner_packages = p.runners.values().map(|r| r.home).collect();
@@ -2286,8 +2075,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         }
     }
 
-    /// The root of the package of `n` for the assumption: the outermost package
-    /// around it other than the root package ([`Packages::outermost`]).
     fn home(&self, n: NodeId) -> &'g str {
         let root = package_root(self.engine.graph(), n);
         match &self.packages {
@@ -2296,21 +2083,16 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         }
     }
 
-    /// Whether a read that runs for one of the packages at `packages` can read
-    /// `path`: always, without the package assumption.
     fn inside(&self, packages: &[&str], path: &str) -> bool {
         self.packages
             .as_ref()
             .is_none_or(|pk| packages.iter().any(|k| pk.within(k, path)))
     }
 
-    /// Whether a process can run for the package at `package`: some entry
-    /// belongs to it, or a task that runs processes.
     fn has_runners(&self, package: &str) -> bool {
         self.by_package.contains_key(package) || self.runner_packages.contains(package)
     }
 
-    /// The files with a named record in the packages at `packages`.
     fn sites_in(&self, packages: &[&str]) -> Vec<NodeId> {
         packages
             .iter()
@@ -2320,10 +2102,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             .collect()
     }
 
-    /// The rounds of an entry-relative name: first every entry, bounded by its
-    /// own package (`None`); then, for the packages that hold a changed
-    /// path and have named reads, the entries that load one of those reads,
-    /// bounded by those packages.
     fn rounds(&self) -> Vec<(Option<&[&'a str]>, &[u32])> {
         let mut out: Vec<(Option<&[&'a str]>, &[u32])> = vec![(None, self.to_site.as_slice())];
         out.extend(
@@ -2334,8 +2112,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         out
     }
 
-    /// The changed paths by what may read them; empty when there is one round
-    /// only.
     fn scopes<'c>(&self, changes: &'c [Change]) -> Scopes<'c> {
         let mut scopes = Scopes::default();
         let Some(pk) = &self.packages else {
@@ -2359,14 +2135,11 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         scopes
     }
 
-    /// The files that name one of `changes`, with their first such name.
     fn hits<'c>(&self, index: &NameIndex, changes: &'c [Change]) -> Hits<'c> {
         let mut hits = Hits::default();
         for c in changes {
             let holders = self.packages.as_ref().map(|pk| pk.holders(&c.path));
             index.named(&c.path, &mut |r, by| {
-                // A location and a path built on it say where they go; so does a string
-                // that climbs out of where it starts.
                 let located = matches!(by, NamedBy::Location(_) | NamedBy::Path(_)) || r.climbs;
                 let hit = || Hit {
                     path: c.path.clone(),
@@ -2400,7 +2173,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         hits
     }
 
-    /// The modules that load one of the naming files `files`.
     fn to_names(&self, index: &NameIndex, files: impl Iterator<Item = u32>) -> Vec<u32> {
         let mut naming: Vec<u32> = files.collect();
         naming.sort_unstable();
@@ -2408,8 +2180,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             .code_ancestors(&self.code, naming.iter().map(|&n| NodeId(n)), Some(index))
     }
 
-    /// The file with a named read that the module `root` loads (`to_site`: the
-    /// parent array `root` was found with).
     fn site_node(&self, root: NodeId, to_site: &[u32]) -> NodeId {
         let mut n = root;
         while to_site[n.index()] != n.0 {
@@ -2418,7 +2188,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         n
     }
 
-    /// The line of the first named record of the file `site`.
     fn site_line(&self, site: NodeId) -> u32 {
         self.engine
             .graph()
@@ -2427,9 +2196,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             .map_or(0, |u| u.line)
     }
 
-    /// The entries that reach a module loading both a seed of `to_user` and a
-    /// named record of `to_site`. `only`: the entries of the packages at
-    /// those roots.
     fn reach(&self, to_user: &[u32], to_site: &[u32], only: Option<&[&str]>) -> Vec<Reached> {
         let wanted: Option<Vec<NodeId>> = only.map(|ks| {
             ks.iter()
@@ -2482,30 +2248,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         found
     }
 
-    /// [`Pairing::reach`] for the names that depend on who runs the process:
-    /// the entries that reach a module loading both a seed of `to_user` and
-    /// a named record of `to_site`, with `hit` asked about the runner of
-    /// that module for the entry.
-    ///
-    /// The runner is the entry when the entry reaches the module without
-    /// crossing a build task (it loads it, however indirectly, into its own
-    /// process), and also when the nearest task on the way is one whose
-    /// working directory is not known (the answer before runners). Those
-    /// entries are returned. Otherwise the module only runs when a
-    /// task runs it, and the entry consumes what the task produces: the runner
-    /// is that task, the nearest one above the module. The tasks with an
-    /// answer are added to `tasks_hit`; [`Pairing::above`] then selects
-    /// every entry above one of them. An entry reached both ways is asked
-    /// first for itself.
-    ///
-    /// `only`: the runners of the packages at those roots; `skip(entry)`:
-    /// entries that need no answer; `near(directories, package)`: whether a
-    /// task of that package that runs in those directories can have an
-    /// answer at all (a cheap test: most tasks of a large repository run
-    /// far from a change). `hit` gets the runner, the chain from the naming
-    /// file to the runner, and the module. A task's answer depends on where
-    /// it runs, on its package and on the naming file, so it is asked once
-    /// for the tasks that share those.
     #[allow(clippy::too_many_arguments)]
     fn reach_by_runner<H: Clone>(
         &self,
@@ -2527,7 +2269,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             return found;
         }
         let mut selected = NodeSet::new(g.node_count());
-        // The entries of the packages asked for.
         let wanted: Option<NodeSet> = only.map(|ks| {
             let mut set = NodeSet::new(g.node_count());
             for e in ks.iter().filter_map(|k| self.by_package.get(*k)).flatten() {
@@ -2535,7 +2276,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             }
             set
         });
-        // The chain from the naming file to `n`, and the module.
         let chain_to = |parent: &[u32], n: NodeId| -> (Vec<NodeId>, NodeId) {
             let mut chain = vec![n];
             let mut n = n;
@@ -2553,12 +2293,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         };
         let mut spent = self.spent.borrow_mut();
         spent.calls += 1;
-        // A task is asked once per class of task and naming file, for every class of
-        // entry; the naming file of a module is looked up once.
         let mut asked: HashMap<(u32, u32), Option<H>> = HashMap::new();
         let mut naming: HashMap<u32, u32> = HashMap::new();
-        // Per class of task: 1 near (and of a package asked for), 2 not, 0 not looked
-        // at.
         let mut near_class = vec![0u8; self.runner_classes as usize];
         for (pi, &(filter, pass)) in self.passes.iter().enumerate() {
             let t0 = std::time::Instant::now();
@@ -2572,7 +2308,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             };
             let t1 = std::time::Instant::now();
             spent.walks += t1 - t0;
-            // The entries that run the module themselves.
             for e in self.entries.iter() {
                 if parent[e.index()] == NONE
                     || self.class(e) != pass
@@ -2595,7 +2330,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
                     });
                 }
             }
-            // The tasks that run it.
             let t2 = std::time::Instant::now();
             spent.entries += t2 - t1;
             spent.tasks_seen += tasks.len() as u64;
@@ -2653,10 +2387,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         found
     }
 
-    /// The entries above the tasks of `seeds` (the tasks with an answer, from
-    /// [`Pairing::reach_by_runner`]): each is selected through the first such
-    /// task below it. One walk per class of entry, whatever the number of
-    /// seeds. `skip(entry)`: entries that need no answer.
     fn above<H: Clone>(
         &self,
         seeds: &[Seed<H>],
@@ -2670,7 +2400,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         let t0 = std::time::Instant::now();
         let mut selected = NodeSet::new(g.node_count());
         for (pi, &(filter, pass)) in self.passes.iter().enumerate() {
-            // The first answer of a task stands for it.
             let mut by_task: HashMap<u32, &Seed<H>> = HashMap::new();
             let mut from: Vec<NodeId> = Vec::new();
             for s in seeds.iter().filter(|s| s.pass == pi) {
@@ -2718,7 +2447,6 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
     }
 }
 
-/// The root of the package of `n` (`""` for the root package).
 fn package_root<G: GraphView>(g: &G, n: NodeId) -> &str {
     let root = g.package_info(g.package(n)).root.trim_matches('/');
     if root == "." { "" } else { root }
@@ -2728,7 +2456,6 @@ fn package_root<G: GraphView>(g: &G, n: NodeId) -> &str {
 /// the package assumption (see the [module documentation](self)).
 #[derive(Clone, Debug, Default)]
 pub struct Packages {
-    /// The roots of the first-party packages other than the root package.
     roots: HashSet<Box<str>>,
 }
 
@@ -2876,15 +2603,12 @@ mod tests {
                 (5, "pkg/test".to_owned()),
             ]
         );
-        // A directory shape names everything below it, at any depth, and nothing beside
-        // it.
         assert_eq!(
             named(&ix, "x/fixtures/deep/er/b.bin"),
             [(2, "fixtures".to_owned())]
         );
         assert_eq!(named(&ix, "x/fixtures2/b.bin"), []);
         assert_eq!(named(&ix, "x/my-fixtures/b.bin"), []);
-        // The file itself.
         assert_eq!(named(&ix, "a.json"), [(3, "a.json".to_owned())]);
     }
 
@@ -2894,24 +2618,20 @@ mod tests {
             let segs: Vec<&str> = below.split('/').filter(|s| !s.is_empty()).collect();
             rest_matches(rest, &segs)
         };
-        // `text*`: the next segment starts with the text; anything may follow.
         assert!(fit("configuration*", "configuration.md"));
         assert!(fit("configuration*", "configuration/a/b.md"));
         assert!(fit("configuration*", "configuration-files/x"));
         assert!(!fit("configuration*", "zz-null-dir/zz.bin"));
         assert!(!fit("configuration*", ""));
-        // `*/apply`: a hole (any text, with separators or empty), then `apply`.
         assert!(fit("*/apply", "x/apply"));
         assert!(fit("*/apply", "x/y/apply/z.ts"));
         assert!(fit("*/apply", "apply"));
         assert!(fit("*/apply", "x/apply.ts"));
         assert!(!fit("*/apply", "x/apply.ts/y"));
         assert!(!fit("*/apply", "zz-null-dir/zz.bin"));
-        // `*text`: some segment ends with the text.
         assert!(fit("*.json", "a.json"));
         assert!(fit("*.json", "a/b.json"));
         assert!(!fit("*.json", "a/b.yaml"));
-        // Literal elements are whole segments.
         assert!(fit("a/b", "a/b/c"));
         assert!(!fit("a/b", "a/bc"));
         assert!(!fit("a/b", "a"));
@@ -3086,7 +2806,6 @@ mod tests {
         assert_eq!(join_rel("packages/config", "../.."), "");
         assert_eq!(join_rel("packages/config", ""), "packages/config");
         assert_eq!(join_rel("packages/config", "../data/x"), "packages/data/x");
-        // Above the repository root is the root.
         assert_eq!(join_rel("a", "../../.."), "");
         assert_eq!(join_rel("", "x/./y/../z"), "x/z");
         assert!(glob_name(".env*", ".env"));
@@ -3109,12 +2828,10 @@ mod tests {
         assert_eq!(pk.home("services/b/x.ts"), "");
         assert_eq!(pk.home("services/a.ts"), "");
         assert_eq!(pk.home("x.ts"), "");
-        // A package holds everything at or below its directory, packages inside it too.
         assert!(pk.within("services/a", "services/a/src/x.ts"));
         assert!(pk.within("services/a", "services/a/tools/x.ts"));
         assert!(!pk.within("services/a", "services/ab/x.ts"));
         assert!(!pk.within("services/a/tools", "services/a/src/x.ts"));
-        // The root package: the root without the other packages.
         assert!(pk.within("", "docs/x.md"));
         assert!(pk.within("", "services/README.md"));
         assert!(!pk.within("", "services/a/src/x.ts"));
@@ -3123,13 +2840,11 @@ mod tests {
             ["services/a/tools", "services/a"]
         );
         assert_eq!(pk.holders("services/a/x.ts"), ["services/a"]);
-        // A package inside another one is part of it.
         assert_eq!(pk.outermost("services/a/tools"), "services/a");
         assert_eq!(pk.outermost("services/a"), "services/a");
         assert_eq!(pk.outermost("services/b"), "");
         assert_eq!(pk.outermost(""), "");
         assert_eq!(pk.holders("docs/x.md"), [""]);
-        // No packages: everything is the root package's.
         let none = Packages::default();
         assert!(none.within("", "any/where.ts"));
         assert_eq!(none.holders("any/where.ts"), [""]);
@@ -3145,7 +2860,6 @@ mod tests {
             named(&ix, "services/a/.env"),
             [(4, "=services/a/.env".to_owned())]
         );
-        // Not what is below or beside it.
         assert!(named(&ix, "sub/.env.test").is_empty());
         assert!(named(&ix, "services/a/.env/x").is_empty());
     }

@@ -1,6 +1,3 @@
-//! Output formats, JSON import/export and SQLite export.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -55,7 +52,6 @@ d/1.ts
     └── d/4.ts (*)
 "
     );
-    // A pure cycle has no root; the smallest path starts it.
     assert_eq!(
         render(&g, "src/x.ts + src/y.ts", Format::Tree, false),
         "src/x.ts\n└── src/y.ts\n    └── src/x.ts (cycle)\n"
@@ -172,7 +168,6 @@ fn json_round_trip() {
     assert_eq!(v["schema"], "turbotrace-graph");
     assert_eq!(v["version"], 1);
     assert_eq!(v["packages"][1]["version"], "4.17.21");
-    // Same query answers on the reloaded graph.
     let a = Engine::new(&g).query("rdeps(src/util.ts)").unwrap().nodes;
     let b = Engine::new(&g2).query("rdeps(src/util.ts)").unwrap().nodes;
     assert_eq!(a, b);
@@ -226,7 +221,6 @@ fn json_errors() {
         e.contains("refers to package 0, but there are 0 packages"),
         "{e}"
     );
-    // A record's loading file is a file index too: a bound would index it.
     let e = msg(
         r#"{"schema": "turbotrace-graph", "version": 1, "packages": [{"name":"a","version":"workspace"}],
             "files": [{"path": "a.js", "package": 0}],
@@ -302,7 +296,6 @@ fn edge_request_survives_json_and_ndjson_round_trip() {
     assert_eq!(edge_line["request"], "foo -> bar");
 }
 
-/// The typed edge mark and read assumption survive JSON export and import.
 #[test]
 fn json_round_trip_keeps_typed_edge_mark_and_read_assumption() {
     use turborepo_trace_graph::{EdgeMark, ReadAssumption, RefKind, UncertaintyKind};

@@ -10,12 +10,7 @@ publish = false
 concept = "The language-independent reference model, the language plugin traits, and the per-file tracer."
 
 [features]
-# The `TURBO_TRACE_DEBUG_*` switches (`debug`, listed in the README): timings, dumps and
-# A/B switches for measurements and tests. Off, every switch reads as unset (its default).
 debug-knobs = []
-# File-following trace mode (`Tracer::trace`, `Trace`, its parallel traversal scheduler, and
-# the five output formats written from a `Trace`). Only tests turn this on; `turbo` builds its
-# graph through `Tracer::analyze`.
 trace-mode = ["dep:fixedbitset"]
 
 [dependencies]

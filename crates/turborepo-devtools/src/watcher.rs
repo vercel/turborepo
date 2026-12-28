@@ -60,7 +60,6 @@ const IGNORED_DIRS: &[&str] = &[".git", "node_modules", ".turbo", ".next", "dist
 pub struct DevtoolsWatcher {
     _exit_tx: oneshot::Sender<()>,
     event_rx: broadcast::Receiver<WatchEvent>,
-    // Keep the file watcher alive for the lifetime of the DevtoolsWatcher
     _file_watcher: FileSystemWatcher,
 }
 
@@ -71,17 +70,14 @@ impl DevtoolsWatcher {
         repo_root: AbsoluteSystemPathBuf,
         exact_paths: Vec<AbsoluteSystemPathBuf>,
     ) -> Result<Self, WatchError> {
-        // Create file system watcher
         let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
         let file_watcher =
             FileSystemWatcher::new_with_default_cookie_dir(&repo_root, repository_ignore)?;
         let exact_paths = exact_watch_paths(&repo_root, exact_paths);
 
-        // Set up channels
         let (exit_tx, exit_rx) = oneshot::channel();
         let (event_tx, event_rx) = broadcast::channel(16);
 
-        // Spawn watcher task
         tokio::spawn(watch_loop(
             repo_root,
             file_watcher.source(),
@@ -169,13 +165,11 @@ async fn watch_loop(
         tokio::select! {
             biased;
 
-            // Exit signal received
             _ = &mut exit_rx => {
                 debug!("Devtools watcher shutting down");
                 break;
             }
 
-            // Debounce tick - send event if pending
             _ = debounce_interval.tick() => {
                 if pending_rebuild {
                     pending_rebuild = false;
@@ -184,7 +178,6 @@ async fn watch_loop(
                 }
             }
 
-            // File event received
             result = file_events.recv() => {
                 match result {
                     Ok(Ok(event)) => {

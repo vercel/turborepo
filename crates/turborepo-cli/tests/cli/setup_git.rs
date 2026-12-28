@@ -101,7 +101,6 @@ fn missing_git_and_unusable_repositories_get_actionable_errors() {
     )
     .unwrap();
     fs::write(root.join(".nvmrc"), "24.x").unwrap();
-    // A `.git` with a HEAD makes discovery ask Git for the effective worktree.
     fs::create_dir(root.join(".git")).unwrap();
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
@@ -179,9 +178,6 @@ fn pruned_docker_output_without_git_provisions_and_checks() {
     assert_eq!(code, 0, "{text}");
     let root = out.join("full");
 
-    // Install and record the locked tools in the user's store so frozen setup
-    // reuses them without downloads; the CLI library fixtures cover actual
-    // downloads and record publication.
     let lock = Lock::parse(lock.as_bytes()).unwrap();
     let node = NodePlan::from_lock(&lock, platform).unwrap();
     let declaration = Snapshot::capture(&root)
@@ -234,8 +230,6 @@ fn pruned_docker_output_without_git_provisions_and_checks() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("node24.0.0:ready"), "{text}");
 
-    // Once the output is a repository, setup needs Git to find the worktree
-    // but no ignore rule for .turbo/.
     let bin = git_only_path();
     assert!(
         Command::new("git")

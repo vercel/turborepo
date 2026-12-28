@@ -1,10 +1,6 @@
 //! File watching utilities for Turborepo. Includes a file watcher that is
 //! designed to work across multiple platforms, with consistent behavior and
 //! consistent ordering.
-//!
-//! The watcher owns the platform backends, the subscription registry, and the
-//! cookie files that order events. Watchers that derive repository state from
-//! these events live in `turborepo-repository-watcher`.
 
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
@@ -324,8 +320,6 @@ impl WatchSource {
             );
         }
 
-        // Registration must precede readiness: on Linux the initial physical
-        // walk and readiness cookie can depend on this coverage.
         if let Some(control) = &self.registry.control {
             if let Some(interest) = &scope.physical {
                 interest.bind(control.clone());
@@ -496,10 +490,6 @@ impl From<notify::Error> for NotifyError {
 }
 
 pub struct FileSystemWatcher {
-    // _exit_ch exists to trigger a close on the receiver when an instance
-    // of this struct is dropped. The task that is receiving events will exit,
-    // dropping the other sender for the broadcast channel, causing all receivers
-    // to be notified of a close.
     _exit_ch: tokio::sync::oneshot::Sender<()>,
     cookie_dir: AbsoluteSystemPathBuf,
     source: WatchSource,
@@ -510,9 +500,6 @@ impl FileSystemWatcher {
         root: &AbsoluteSystemPath,
         repository_ignore: Arc<dyn WatchIgnore>,
     ) -> Result<Self, WatchError> {
-        // We already store logs in .turbo and recommend it be gitignore'd.
-        // Watchman uses .git, but we can't guarantee that git is present _or_
-        // that the turbo root is the same as the git root.
         Self::new(
             root,
             root.join_components(&[".turbo", "cookies"]),
@@ -792,9 +779,6 @@ mod test {
     fn explicit_watch_cleanup_tolerates_already_removed_watch() {
         use notify::Watcher;
 
-        // Exercise both backend removal and ordinary reconciliation running
-        // before the explicit watch list has been refreshed. No event timing
-        // or filesystem deletion is needed to reproduce the stale bookkeeping.
         for ordinary_cleanup in [false, true] {
             let (repo_root, _tmp) = temp_dir();
             let repo_root = repo_root.to_realpath().unwrap();
@@ -841,7 +825,6 @@ mod test {
                 watcher.unwatch(&output).unwrap();
             }
 
-            // Repeated cleanup must succeed and clear both tracking sets.
             for _ in 0..2 {
                 crate::backend::active::refresh_explicit_watches(
                     repo_root.as_std_path(),
@@ -857,7 +840,6 @@ mod test {
                 assert!(explicit_watched.is_empty());
             }
 
-            // A later subscription must install a real backend watch again.
             crate::backend::active::refresh_explicit_watches(
                 repo_root.as_std_path(),
                 cookie_dir.as_std_path(),
@@ -1309,13 +1291,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1367,13 +1342,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_subfolder_deletion() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1391,11 +1359,9 @@ mod test {
 
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete parent folder during file watching
         parent_path.remove_dir_all().unwrap();
         expect_filesystem_event!(recv, parent_path, EventKind::Remove(_));
 
-        // Ensure we get events when creating file in deleted directory
         child_path.create_dir_all().unwrap();
         expect_filesystem_event!(recv, parent_path, EventKind::Create(_));
         expect_filesystem_event!(recv, child_path, EventKind::Create(_));
@@ -1409,13 +1375,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_deletion() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1438,13 +1397,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_subfolder_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1469,13 +1421,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap();
         let repo_root = tmp_root.join_component("repo_root");
@@ -1501,13 +1446,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_create() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1524,13 +1462,10 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Create symlink during file watching
         let symlink_path = repo_root.join_component("symlink");
         symlink_path.symlink_to_dir(child_path.as_str()).unwrap();
         expect_filesystem_event!(recv, symlink_path, EventKind::Create(_));
 
-        // we expect that events in the symlinked directory will be raised with the
-        // original path
         let symlink_subfile = symlink_path.join_component("symlink_subfile");
         symlink_subfile.create_with_contents("hello").unwrap();
         let expected_subfile_path = child_path.join_component("symlink_subfile");
@@ -1539,14 +1474,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_delete() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
-        //   symlink -> parent/child
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1565,7 +1492,6 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete symlink during file watching
         // Note that on Windows, to remove a symlink to a directory
         // remove_dir is required.
         #[cfg(windows)]
@@ -1577,15 +1503,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
-        //   symlink -> parent/child
-
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1604,7 +1521,6 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete symlink during file watching
         let new_symlink_path = repo_root.join_component("new_symlink");
         symlink_path.rename(&new_symlink_path).unwrap();
         expect_filesystem_event!(
@@ -1616,21 +1532,9 @@ mod test {
 
     // Watching a directory on windows locks it, so we cannot rename it.
     // Since we are recursively watching parents, we also cannot rename parents.
-    // Note the contrast to the root of our watch, which we don't lock,
-    // but instead rely on watching the parent directory. This means we
-    // have permission to rename or delete the repo root, but not anything
-    // else in the path.
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn test_file_watching_root_parent_rename() {
-        // Directory layout:
-        // repo_parent/
-        //   repo_root/
-        //     .git/
-        //     node_modules/
-        //       some-dep/
-        //     parent/
-        //       child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap().join_component("layer");
         let repo_root = tmp_root.join_components(&["repo_parent", "repo_root"]);
@@ -1661,14 +1565,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_parent_delete() {
-        // Directory layout:
-        // repo_parent/
-        //   repo_root/
-        //     .git/
-        //     node_modules/
-        //       some-dep/
-        //     parent/
-        //       child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap();
         let repo_root = tmp_root.join_components(&["repo_parent", "repo_root"]);
@@ -1695,9 +1591,6 @@ mod test {
         );
     }
 
-    // Verify that node_modules and .git are excluded from inotify watch
-    // registration on Linux to avoid exhausting the OS watch limit in large
-    // monorepos. No .gitignore is needed — these are hardcoded exclusions.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_file_watching_hardcoded_exclusions() {
@@ -1721,8 +1614,6 @@ mod test {
 
         expect_watching(&mut recv, &[&repo_root, &src_dir]).await;
 
-        // Write to node_modules and .git — should NOT generate watch events
-        // because these subtrees are never registered with inotify.
         node_modules
             .join_components(&["some-dep", "lib", "index.js"])
             .create_with_contents("module.exports = {}")
@@ -1732,8 +1623,6 @@ mod test {
             .create_with_contents("initial commit")
             .unwrap();
 
-        // Write a sentinel to a watched directory so we can drain
-        // the event stream and confirm no node_modules/.git events arrived.
         let sentinel = src_dir.join_component("sentinel.js");
         sentinel.create_with_contents("export {}").unwrap();
 
@@ -1944,13 +1833,10 @@ mod test {
         let repo_root = repo_root.to_realpath().unwrap();
 
         let mut recv = {
-            // create and immediately drop the watcher, which should trigger the exit
-            // channel
             let watcher = fs_watcher(&repo_root);
             watcher.subscribe().await.unwrap()
         };
 
-        // There may be spurious events, but we should expect a close in short order
         tokio::time::timeout(Duration::from_millis(100), async move {
             loop {
                 if let Err(e) = recv.recv().await {

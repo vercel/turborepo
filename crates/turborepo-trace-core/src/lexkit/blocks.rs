@@ -124,7 +124,6 @@ fn masks<const N: usize>(block: &[u8; BLOCK], sets: [&ByteSet; N]) -> [u64; N] {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is part of the aarch64 baseline.
         return neon::masks(block, sets);
     }
     #[allow(unreachable_code)]
@@ -156,12 +155,10 @@ pub fn masks2_scalar(block: &[u8; BLOCK], a: &ByteSet, b: &ByteSet) -> (u64, u64
 pub fn find_any3(hay: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
-        // SSE2 is part of the x86_64 baseline.
         return x86::find_any3_sse2(hay, a, b, c);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is part of the aarch64 baseline.
         return neon::find_any3(hay, a, b, c);
     }
     #[allow(unreachable_code)]
@@ -281,7 +278,6 @@ mod neon {
             while i + 16 <= hay.len() {
                 let v = vld1q_u8(hay.as_ptr().add(i));
                 let m = vorrq_u8(vorrq_u8(vceqq_u8(v, va), vceqq_u8(v, vb)), vceqq_u8(v, vc));
-                // Four bits per byte.
                 let nib = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
                     vreinterpretq_u16_u8(m),
                 )));
@@ -302,7 +298,6 @@ mod neon {
             let lo_t = sets.map(|s| vld1q_u8(s.lo.as_ptr()));
             let hi_t = sets.map(|s| vld1q_u8(s.hi.as_ptr()));
             let nib = vdupq_n_u8(0x0f);
-            // Low and high nibbles of each of the block's four 16-byte lanes.
             let halves: [(uint8x16_t, uint8x16_t); 4] = std::array::from_fn(|i| {
                 let v = vld1q_u8(block.as_ptr().add(16 * i));
                 (vandq_u8(v, nib), vshrq_n_u8::<4>(v))
@@ -317,7 +312,6 @@ mod neon {
         }
     }
 
-    /// 64 comparison lanes (0x00 / 0xFF) to a bit mask.
     #[inline(always)]
     unsafe fn movemask64(c: [uint8x16_t; 4]) -> u64 {
         // SAFETY: plain register arithmetic on a constant table.
@@ -365,7 +359,6 @@ mod tests {
 
     #[test]
     fn too_many_patterns_is_rejected() {
-        // 9 high nibbles, each with a different single low nibble.
         assert!(ByteSet::new(|b| (b >> 4) < 9 && (b & 15) == (b >> 4)).is_none());
         assert!(ByteSet::new(|b| (b >> 4) < 8 && (b & 15) == (b >> 4)).is_some());
     }

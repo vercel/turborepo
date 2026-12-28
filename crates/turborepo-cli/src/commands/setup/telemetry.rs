@@ -74,8 +74,6 @@ fn activation_failure(error: &turborepo_setup::activation::Error) -> SetupFailur
     }
 }
 
-// Failures before the installer runs keep their tool-side categories; the
-// native install itself and its host are `Dependencies`.
 fn dependencies_failure(error: &super::dependencies::Error) -> SetupFailure {
     use super::dependencies::Error as Dependencies;
     match error {
@@ -146,8 +144,6 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
     match error {
         Error::Disabled | Error::FrozenUpdateLock => SetupFailure::Request,
         Error::NotImplemented => SetupFailure::Unsupported,
-        // #14701's --no-lock refusals: like "a native Node declaration is
-        // required", and an unsupported clone-local tool.
         Error::NoLockNode => SetupFailure::Discovery,
         Error::NoLockTool(_) => SetupFailure::Unsupported,
         Error::MuslHost | Error::UnclassifiedLibc(_) => SetupFailure::Platform,
@@ -203,7 +199,6 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         Error::Install(_) => SetupFailure::Install,
         Error::Root(_) | Error::Path(_) => SetupFailure::Discovery,
         Error::Io { .. } => SetupFailure::Io,
-        // The Windows Ctrl+C relay failed to register.
         #[cfg(windows)]
         Error::Signal(_) => SetupFailure::Io,
     }
@@ -217,8 +212,6 @@ pub(super) fn record(
     elapsed: Duration,
     color_config: ColorConfig,
 ) {
-    // Without the future flag, setup keeps its previous behavior: no notice,
-    // telemetry config, or traffic.
     if !report.gated {
         return;
     }
@@ -231,7 +224,6 @@ pub(super) fn record(
         let Some(handle) = handle else {
             return;
         };
-        // The standard root event, without argument tracking.
         let root = GenericEventBuilder::new(telemetry);
         root.track_start();
         root.track_platform(turborepo_build_info::TurboState::platform_name());

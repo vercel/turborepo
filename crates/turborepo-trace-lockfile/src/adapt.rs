@@ -1,10 +1,3 @@
-//! Adapts a `turborepo-lockfiles` parse into the engine's neutral model.
-//!
-//! The crate no longer parses JavaScript lockfiles itself: format detection
-//! stays here, parsing and resolution live in `turborepo-lockfiles`, and this
-//! module maps that crate's normalized view into the model the trace engine
-//! queries.
-
 use std::collections::BTreeMap;
 
 use turborepo_lockfiles::{
@@ -20,13 +13,10 @@ use crate::{
     },
 };
 
-/// Maps a `turborepo-lockfiles` error into the engine's parse error.
 pub(crate) fn map_error(format: LockfileFormat, error: turborepo_lockfiles::Error) -> Error {
     Error::Unsupported(format!("{format} lockfile: {error}"))
 }
 
-/// Maps a parse error, keeping the npm lockfile version the input names when
-/// the shared loader refuses it.
 pub(crate) fn map_parse_error(
     format: LockfileFormat,
     error: turborepo_lockfiles::Error,
@@ -54,7 +44,6 @@ fn npm_lockfile_version(contents: &str) -> Option<String> {
     }
 }
 
-/// Reads a parsed core lockfile into the engine's neutral model.
 pub(crate) fn from_core(format: LockfileFormat, core: &dyn CoreLockfile) -> Result<Lockfile> {
     let view = turborepo_lockfiles::view(core).map_err(|error| map_error(format, error))?;
     let version = core.format_version().unwrap_or_default();

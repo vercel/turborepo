@@ -1,9 +1,3 @@
-//! The library entry point: [`Tracer`], built with [`TracerBuilder`].
-//!
-//! Graph mode runs through [`Tracer::analyze`]. The file-following traversal
-//! (`Tracer::trace` and `Trace`) lives in `result`, behind the `trace-mode`
-//! feature.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -223,8 +217,6 @@ impl TracerBuilder {
     pub fn build(self) -> Result<Tracer, TraceError> {
         let mut options = self.options;
         if options.hashes {
-            // TODO: fileHashes. Hash parsed files inline, leaves on a
-            // low-priority pool, cache by (dev, inode, size, mtime_ns).
             return Err(TraceError::NotImplemented("file hashes (--hashes)"));
         }
         if options.base.as_os_str().is_empty() {
@@ -237,8 +229,6 @@ impl TracerBuilder {
         if options.cwd.as_os_str().is_empty() {
             options.cwd = options.base.clone();
         }
-        // Relative paths in the request are resolved against the other request
-        // value when it is absolute.
         if !options.base.is_absolute() && options.cwd.is_absolute() {
             options.base = normalize(&options.cwd.join(&options.base));
         } else {
@@ -277,7 +267,6 @@ impl TracerBuilder {
             })
             .filter(|r| !r.path.as_os_str().is_empty() && r.path != Path::new("/"))
             .collect();
-        // Deepest first, so the most specific root names a file.
         env_roots.sort_by(|a, b| {
             b.path
                 .as_os_str()
@@ -319,7 +308,6 @@ impl TracerBuilder {
     }
 }
 
-/// State shared by all traversals of one tracer.
 pub(crate) struct Shared {
     pub options: TraceOptions,
     pub langs: LanguageSet,
@@ -432,8 +420,6 @@ impl Tracer {
         }
     }
 
-    /// Resolves an entry argument to an absolute, normalized path relative to
-    /// the tracer's runtime working directory and checks that it is a file.
     fn entry_path(&self, entry: &Path) -> Result<PathBuf, TraceError> {
         let path = normalize(&self.shared.options.cwd.join(entry));
         match self.shared.fs.stat(&path) {

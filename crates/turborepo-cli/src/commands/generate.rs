@@ -233,13 +233,11 @@ fn run(
 ) -> Result<i32, Error> {
     telemetry.track_generator_tag(tag);
     let repository = repository_for_generate(repo_root);
-    // check if a subcommand was passed
     if let Some(GenerateCommand::Workspace(workspace_args)) = command {
         let raw_args = serialize_payload(workspace_args, repository.description.as_ref())?;
         telemetry.track_generator_option("workspace");
         call_turbo_gen("workspace", tag, &raw_args, &repository.package_manager)
     } else {
-        // if no subcommand was passed, run the generate command as default
         let raw_args = serialize_payload(args, repository.description.as_ref())?;
         telemetry.track_generator_option("run");
         call_turbo_gen("run", tag, &raw_args, &repository.package_manager)
@@ -452,7 +450,6 @@ mod tests {
     fn test_exit_code_signal_and_exit_statuses() {
         use std::os::unix::process::ExitStatusExt;
 
-        // Normal clean exit
         assert_eq!(exit_code(ExitStatus::from_raw(0)), 0);
         // Non-zero exit code (shifted by 8 on Unix)
         assert_eq!(exit_code(ExitStatus::from_raw(1 << 8)), 1);

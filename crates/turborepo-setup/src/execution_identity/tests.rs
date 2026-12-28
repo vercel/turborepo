@@ -200,7 +200,6 @@ fn any_payload_never_erases_execution_isolation() {
     let mut any = fixture();
     let parts = any["tools"]["javascript"]["installation"]["artifacts"]["linux-x64-gnu"].clone();
     any["tools"]["javascript"]["installation"]["artifacts"] = json!({"any":parts});
-    // An equivalent native selector does not change actual bytes or layout.
     assert_eq!(
         snapshot(&any, context()).fingerprint(),
         snapshot(&fixture(), context()).fingerprint()
@@ -441,7 +440,6 @@ fn clone_local_identity_marks_its_resolution_and_keeps_artifact_binding() {
     expected["resolution"] = json!("clone-local");
     let actual: Value = serde_json::from_slice(local.canonical_identity()).unwrap();
     assert_eq!(actual, expected);
-    // Different verified bytes still change a clone-local identity.
     let mut changed = fixture();
     changed["tools"]["npm"]["installation"]["artifacts"]["any"]["distribution"]["sha256"] =
         json!("e".repeat(64));
@@ -518,8 +516,6 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
         .unwrap()
     };
 
-    // Host node with the same version as managed has kind: "host", so its
-    // fingerprint is distinct from managed.
     let host_24_0_0 = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),
@@ -536,8 +532,6 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
         json!({"kind": "host"})
     );
 
-    // Different container paths with the exact same probed version produce the
-    // same Remote Cache fingerprint.
     let host_relocated = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),
@@ -547,7 +541,6 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
     .unwrap();
     assert_eq!(host_relocated.fingerprint(), host_24_0_0.fingerprint());
 
-    // A container runtime patch (24.0.0 -> 24.0.1) changes the fingerprint.
     let host_24_0_1 = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),

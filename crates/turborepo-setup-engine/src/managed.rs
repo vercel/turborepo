@@ -284,13 +284,11 @@ impl ManagedTools {
         env: &E,
         context: impl FnOnce() -> Result<ExecutionContext, ManagedError>,
     ) -> Result<Option<Arc<Self>>, ManagedError> {
-        // A lock alone must never change unconfigured-repository behavior.
         if !enabled {
             return Ok(None);
         }
         let clone_local = match std::fs::symlink_metadata(root.join("turbo.lock")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Lock-only leftovers and ordinary repositories stay unmanaged.
                 if !trust::records_clone_local(root, store)
                     .map_err(|error| ManagedError::ReadManagedTools(Box::new(error)))?
                 {
@@ -327,7 +325,6 @@ impl ManagedTools {
         let authorization = if clone_local {
             Authorization::inspect_clone_local(&canonical, store, context()?)
         } else {
-            // Same guidance as an invalid declaration in the captured sources.
             let ecosystems = root_ecosystems(&canonical, config, root_config)
                 .map_err(ManagedError::InvalidDeclarations)?;
             Authorization::inspect(&canonical, store, context()?, ecosystems)
@@ -336,9 +333,6 @@ impl ManagedTools {
         let inherited_path = env.path().map(OsStr::to_os_string);
         let snapshot = authorization
             .with_current(|plan, activation| {
-                // Validate that the managed PATH and runtime variables encode as
-                // UTF-8 at selection time so commands fail before initializing
-                // loggers, signals, or servers.
                 build_overrides(activation, inherited_path.as_deref())?;
                 Ok::<_, ManagedError>(plan.snapshot().clone())
             })
@@ -534,8 +528,6 @@ mod discovery_tests {
         )
         .unwrap();
 
-        // Corrupt disk after loading to prove preloaded RootConfig is reused
-        // without re-reading disk.
         config_path.create_with_contents("{broken").unwrap();
         let reused =
             super::root_ecosystems(root.as_std_path(), config_path.as_std_path(), Some(&loaded))
@@ -543,7 +535,6 @@ mod discovery_tests {
         assert!(reused.rust);
         assert!(!reused.python);
 
-        // Watch reruns pass `None` and must observe the edited file on disk.
         let reloaded_err =
             super::root_ecosystems(root.as_std_path(), config_path.as_std_path(), None)
                 .unwrap_err();
@@ -588,7 +579,6 @@ mod libc_tests {
                 abi: "1.2.5".into()
             }
         );
-        // The real host classification agrees with the execution context.
         if cfg!(target_os = "linux") {
             let context = context();
             match turborepo_platform::host_libc() {

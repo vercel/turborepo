@@ -263,7 +263,6 @@ fn effective_git_targets_and_indirection_bytes_are_immutable_after_lock_staging(
                 format!("{config}\n[core]\nworktree = {}\n", worktree.display()),
             )
             .unwrap();
-            // Git reports the configured worktree, through the link.
             f.git.set_toplevel(root, &worktree);
         }
         let config_before = fs::read(root.join("common/config")).unwrap();

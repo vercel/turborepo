@@ -138,27 +138,18 @@ impl AnchoredSystemPath {
         let mut other_components = other.components();
         loop {
             match (self_components.next(), other_components.next()) {
-                // Non-matching component, the paths diverge
                 (Some(self_component), Some(other_component))
                     if self_component != other_component =>
                 {
                     return PathRelation::Divergent;
                 }
-                // A matching component, continue iterating
                 (Some(_), Some(_)) => {}
-                // We've reached the end of a possible parent without hitting a
-                // non-matching component. Return Parent.
                 (None, _) => return PathRelation::Parent,
-                // We've hit the end of the other path without hitting the
-                // end of this path. Since we haven't hit a non-matching component,
-                // our path must be a child
                 (_, None) => return PathRelation::Child,
             }
         }
     }
 
-    // Note that this defers to Path::strip_prefix, which operates on components,
-    // and therefore enforces boundaries at path dividers.
     pub fn strip_prefix(&self, other: &Self) -> Option<AnchoredSystemPathBuf> {
         self.0
             .strip_prefix(&other.0)
