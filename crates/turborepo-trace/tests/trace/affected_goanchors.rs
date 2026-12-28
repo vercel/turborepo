@@ -1,3 +1,21 @@
+//! `affected` and the location of a Go file: a test that finds a
+//! directory from `runtime.Caller` names where that directory goes, not
+//! everything below it (`turborepo_trace_lang_go::anchors`). All under the
+//! default policy.
+//!
+//! The repository is `fixtures/go/anchors`, the shapes of real harnesses with
+//! other names. Its two Go modules are packages of their own, so a string of a
+//! test names nothing in `services/`: only the location does.
+//!
+//! | Package | Shape |
+//! |---|---|
+//! | `e2e` | a harness that takes the repository root from its own location, runs a child process there, and keeps `<root>/services/svc-a` in a struct field that another method reads with a parameter |
+//! | `tools/audit` | a function that returns `<root>/services` from its own location; the test lists it and reads a file of every service |
+//!
+//! A runtime oracle in the trace's development repository runs the same tests
+//! with `go test` under `strace` and checks that every file they open is
+//! selected.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -30,6 +48,7 @@ struct Repo {
     env: Vec<(&'static str, &'static str)>,
 }
 
+/// A copy of the fixture with its graph built under `env`.
 fn repo(env: &[(&'static str, &'static str)]) -> Repo {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
@@ -72,6 +91,7 @@ impl Repo {
         std::fs::write(p, content).unwrap();
     }
 
+    /// The Go tests a change of `path` selects, default policy, sorted.
     fn affected(&self, path: &str) -> Vec<String> {
         let mut out: Vec<String> = self
             .run(&["affected", "--tests", "gotest", "--changed", path])
@@ -86,6 +106,8 @@ impl Repo {
 #[test]
 fn a_root_joined_with_a_literal_segment_names_that_subtree() {
     let r = repo(&[]);
+    // The harness keeps `<root>/services/svc-a`: a file below it selects its tests,
+    // and the test of the function that returns `<root>/services`.
     assert_eq!(
         r.affected("services/svc-a/config.json"),
         [HARNESS, SMOKE, AUDIT]
@@ -105,7 +127,11 @@ fn a_root_joined_with_a_literal_segment_names_that_subtree() {
         SMOKE,
     ]);
     assert!(why.contains("e2e/harness_test.go:39"), "{why}");
+    // Elsewhere below the root: the harness does not go there. The root itself is
+    // only the working directory of a child process, the base of nothing that
+    // is read.
     assert_eq!(r.affected("services/web/settings.yaml"), [AUDIT]);
+    // An unrelated edit selects nothing.
     assert_eq!(r.affected("docs/notes.md"), [""; 0]);
     r.write("services.txt", "x\n");
     assert_eq!(r.affected("services.txt"), [""; 0]);
@@ -113,6 +139,8 @@ fn a_root_joined_with_a_literal_segment_names_that_subtree() {
 
 #[test]
 fn without_following_the_location_names_everything_below_the_root() {
+    // The coarse rule: each file reaches the root with its parent steps, and names
+    // everything below it.
     let r = repo(&[("TURBO_TRACE_DEBUG_ANCHORS", "0")]);
     assert_eq!(r.affected("docs/notes.md"), [HARNESS, SMOKE, AUDIT]);
     assert_eq!(

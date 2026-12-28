@@ -1,3 +1,7 @@
+//! `lint` end to end on a small jest repo: the rule
+//! `unconstrained-load`, the baseline, suppression comments, the configuration
+//! and the output formats.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -10,8 +14,11 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// Exit code, stdout and stderr of `<args>` with extra environment
+/// variables.
 fn run_env(root: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let mut c = Command::new(support::harness());
+    // The configuration file of these tests (`turbo trace lint` reads none).
     c.args(args)
         .current_dir(root)
         .env("TURBO_TRACE_DEBUG_HINTS", root.join("hints.toml"));
@@ -30,6 +37,7 @@ fn run(root: &Path, args: &[&str]) -> (i32, String, String) {
     run_env(root, args, &[])
 }
 
+/// `lint --tests jest <extra>`: exit code and stdout.
 fn lint(root: &Path, extra: &[&str]) -> (i32, String) {
     let mut args = vec!["lint", "--tests", "jest"];
     args.extend_from_slice(extra);
@@ -53,6 +61,15 @@ const FIX: &str = "give the specifier a literal prefix: `import(`./handlers/${na
                    `require(path.join(__dirname, 'handlers', name))`";
 const BASELINE: &str = "lint-baseline.json";
 
+/// Three jest tests. `src/load.js` requires a module named by a parameter
+/// (unconstrained). `src/prefix.js` loads with a literal prefix, a path
+/// anchored to the file, and a literal table (all bounded).
+///
+/// ```text
+/// test/a.test.js → src/load.js, src/prefix.js
+/// test/b.test.js → src/load.js
+/// test/c.test.js → src/plain.js
+/// ```
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -85,6 +102,7 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
+/// A second unconstrained load, reached by test c.
 fn add_other(r: &Path) {
     write(
         r,
@@ -122,10 +140,13 @@ fn an_unconstrained_load_is_a_new_finding() {
         ],
         "{out}"
     );
+    // The literal prefix, the anchored path and the literal table are not findings.
     assert!(!out.contains("src/prefix.js"), "{out}");
 
+    // Without --tests: every test framework.
     let (code, all, _) = run(r, &["lint"]);
     assert_eq!((code, all.as_str()), (1, out.as_str()));
+    // The graph as stored, with timings.
     let (code, _, err) = run(r, &["lint", "--no-refresh", "--stats"]);
     assert_eq!(code, 1);
     assert!(
@@ -152,6 +173,7 @@ fn baseline_round_trip() {
              \"file\": \"src/load.js\", \"key\": \"{KEY}\", \"count\": 1 }}\n  ]\n}}\n"
         )
     );
+    // Accepted: listed with its cost, exit 0.
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 0, "{out}");
     let row = format!("       2  src/load.js:2  unconstrained-load  {MESSAGE}");
@@ -166,8 +188,10 @@ fn baseline_round_trip() {
         ],
         "{out}"
     );
+    // --no-baseline: new again.
     assert_eq!(lint(r, &["--no-baseline"]).0, 1);
 
+    // The load moves to another line: still baselined.
     write(r, "src/load.js", &format!("// loads plugins\n\n{LOAD}"));
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 0, "{out}");
@@ -176,6 +200,7 @@ fn baseline_round_trip() {
         "{out}"
     );
 
+    // A second unconstrained load: only it is new.
     add_other(r);
     let (code, v) = lint_json(r, &[]);
     assert_eq!(code, 1, "{v}");
@@ -201,6 +226,8 @@ fn baseline_round_trip() {
         "{out}"
     );
 
+    // A copy of a baselined load in the same function has the same key: one is
+    // accepted, one is new.
     write(
         r,
         "src/load.js",
@@ -217,6 +244,8 @@ fn baseline_round_trip() {
     assert_eq!(status, [(2, "baselined"), (3, "new")], "{v}");
     write(r, "src/load.js", LOAD);
 
+    // Accept both; then the first load is fixed: its entry is stale, and that
+    // fails.
     assert_eq!(lint(r, &["--update-baseline"]).0, 0);
     assert_eq!(lint(r, &[]).0, 0);
     write(
@@ -250,6 +279,7 @@ fn baseline_round_trip() {
         }])
     );
     assert_eq!(v["summary"]["ok"], false);
+    // The remedy.
     assert_eq!(lint(r, &["--update-baseline"]).0, 0);
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 0, "{out}");
@@ -259,12 +289,14 @@ fn baseline_round_trip() {
             .contains("src/load.js")
     );
 
+    // Another file, relative to the current directory.
     assert_eq!(lint(r, &["--baseline", "elsewhere.json"]).0, 1);
     assert_eq!(
         lint(r, &["--baseline", "elsewhere.json", "--update-baseline"]).0,
         0
     );
     assert_eq!(lint(r, &["--baseline", "elsewhere.json"]).0, 0);
+    // A baseline that is not one is an error, not an empty baseline.
     write(r, "broken.json", "{\"version\": 9, \"entries\": []}\n");
     let (code, _, err) = run(r, &["lint", "--baseline", "broken.json"]);
     assert_eq!(code, 1);
@@ -278,6 +310,7 @@ fn baseline_round_trip() {
 fn suppression_comments() {
     let d = repo();
     let r = d.path();
+    // With a reason, on the line above.
     write(
         r,
         "src/load.js",
@@ -297,6 +330,7 @@ fn suppression_comments() {
     assert_eq!(f["line"], 3);
     assert_eq!(v["summary"]["suppressed"], 1);
     assert_eq!(v["summary"]["ok"], true);
+    // A suppressed finding is not written to the baseline.
     let (_, out) = lint(r, &["--update-baseline"]);
     assert_eq!(
         out,
@@ -304,6 +338,7 @@ fn suppression_comments() {
          in the baseline\n"
     );
     std::fs::remove_file(r.join(BASELINE)).unwrap();
+    // The selection is not changed by the comment: the tests stay on the floor.
     let (code, selected, _) = run(
         r,
         &[
@@ -320,6 +355,7 @@ fn suppression_comments() {
         ["test/a.test.js", "test/b.test.js"]
     );
 
+    // On the same line, as a block comment.
     write(
         r,
         "src/load.js",
@@ -328,6 +364,7 @@ fn suppression_comments() {
     );
     assert_eq!(lint(r, &[]).0, 0);
 
+    // Without a reason: an error, and the load is not suppressed.
     write(
         r,
         "src/load.js",
@@ -363,6 +400,7 @@ fn suppression_comments() {
             .contains("needs a reason"),
         "{v}"
     );
+    // It cannot be baselined or switched off.
     assert_eq!(lint(r, &["--update-baseline"]).0, 0);
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 1, "{out}");
@@ -382,6 +420,7 @@ fn suppression_comments() {
     );
     std::fs::remove_file(r.join(BASELINE)).unwrap();
 
+    // An unknown rule name.
     write(
         r,
         "src/load.js",
@@ -398,6 +437,7 @@ fn suppression_comments() {
         "{out}"
     );
 
+    // A comment that suppresses nothing: a warning, exit 0.
     write(
         r,
         "src/load.js",
@@ -424,11 +464,13 @@ fn suppression_comments() {
 fn rules_are_switched_by_flag_and_by_config() {
     let d = repo();
     let r = d.path();
+    // Off: nothing to report, and the floor is not computed.
     let (code, out) = lint(r, &["--rule", "unconstrained-load=off"]);
     assert_eq!(
         (code, out.as_str()),
         (0, "0 new, 0 baselined, 0 suppressed, 0 stale\n")
     );
+    // Warn: reported, exit 0.
     let (code, out) = lint(r, &["--rule", "unconstrained-load=warn"]);
     assert_eq!(code, 0, "{out}");
     assert!(
@@ -437,6 +479,7 @@ fn rules_are_switched_by_flag_and_by_config() {
         ),
         "{out}"
     );
+    // Unknown names and values are errors that say what is known.
     let (code, _, err) = run(r, &["lint", "--rule", "no-such-rule=error"]);
     assert_eq!(code, 1);
     assert!(
@@ -453,6 +496,7 @@ fn rules_are_switched_by_flag_and_by_config() {
     assert_eq!(code, 1);
     assert!(err.contains("expected <rule>=off|warn|error"), "{err}");
 
+    // The configuration: a warning, another baseline file, tests, excludes.
     write(
         r,
         "hints.toml",
@@ -484,8 +528,10 @@ fn rules_are_switched_by_flag_and_by_config() {
             ["cwd-path-explained", "off"]
         ]
     );
+    // The command line wins over the configuration.
     let error = ["--rule", "unconstrained-load=error"];
     assert_eq!(lint(r, &error).0, 1);
+    // The configured baseline, relative to the repository root.
     let (_, out) = lint(r, &["--update-baseline"]);
     assert!(
         out.starts_with("ci/lint-baseline.json: 1 finding(s) written"),
@@ -493,6 +539,8 @@ fn rules_are_switched_by_flag_and_by_config() {
     );
     assert!(r.join("ci/lint-baseline.json").is_file() && !r.join(BASELINE).exists());
     assert_eq!(lint(r, &error).0, 0);
+    // A stale entry of a rule that only warns does not fail; of a rule that is off,
+    // it is not judged.
     write(
         r,
         "src/load.js",
@@ -514,6 +562,7 @@ fn rules_are_switched_by_flag_and_by_config() {
     );
     write(r, "src/load.js", LOAD);
 
+    // Excluded files have no findings: from the configuration and from the flag.
     write(r, "src/legacy/old.js", "exports.old = (m) => require(m);\n");
     write(
         r,
@@ -537,6 +586,7 @@ fn rules_are_switched_by_flag_and_by_config() {
         )
     );
 
+    // The other commands accept a file with a `[lint]` table.
     let (code, selected, err) = run(
         r,
         &["affected", "--tests", "jest", "--changed", "src/plain.js"],
@@ -553,6 +603,7 @@ fn rules_are_switched_by_flag_and_by_config() {
         "{floor}"
     );
 
+    // Mistakes in the table are errors that name the file.
     write(r, "hints.toml", "[lint.rules]\nno-such-rule = \"error\"\n");
     let (code, _, err) = run(r, &["lint"]);
     assert_eq!(code, 1);
@@ -578,6 +629,9 @@ fn reads_are_a_separate_rule_that_is_off_by_default() {
         "src/plain.js",
         "const fs = require('fs');\nexports.read = (p) => fs.readFileSync(p, 'utf8');\n",
     );
+    // In JavaScript a read with a computed path is bounded by names and is not
+    // open. With that layer off it is an open record, which only
+    // `unconstrained-read` reports.
     let names_off = [("TURBO_TRACE_DEBUG_NAMES", "0")];
     let json = |extra: &[&str], env: &[(&str, &str)]| -> serde_json::Value {
         let mut args = vec!["lint", "--tests", "jest", "--format", "json"];
@@ -621,13 +675,19 @@ fn reads_are_a_separate_rule_that_is_off_by_default() {
             .unwrap()
             .starts_with("give the path a literal directory")
     );
+    // With the default layers the read is bounded: no finding even with the rule
+    // on.
     assert_eq!(rules(&json(&on, &[])), [load]);
 }
 
+/// A literal path that resolves to nothing is not a computed target: it belongs
+/// to the rule `unresolved-reference` (off by default), not to
+/// `unconstrained-load`.
 #[test]
 fn unresolved_references_are_a_rule_of_their_own() {
     let d = repo();
     let r = d.path();
+    // A script a test runs, which sources a file that is not there.
     write(
         r,
         "scripts/run.sh",
@@ -655,6 +715,8 @@ fn unresolved_references_are_a_rule_of_their_own() {
     let (code, v) = lint_json(r, &["--rule", "unresolved-reference=error"]);
     assert_eq!(code, 1);
     assert_eq!(of(&v, "unconstrained-load"), ["src/load.js"], "{v}");
+    // The rule reports whatever unresolved references are open; none of them is a
+    // load of `src/load.js`, and every one says what it is.
     for f in v["findings"].as_array().unwrap() {
         if f["rule"] == "unresolved-reference" {
             assert!(
@@ -711,6 +773,7 @@ fn json_and_github_formats() {
     );
     assert_eq!(v["findings"].as_array().unwrap().len(), 2);
 
+    // GitHub: one annotation per new finding, then the summary.
     let (code, out) = lint(r, &["--format", "github"]);
     assert_eq!(code, 1);
     let (first, second) = (
@@ -733,6 +796,7 @@ fn json_and_github_formats() {
         ],
         "{out}"
     );
+    // Baselined findings are not annotated; a stale entry and a warning are.
     assert_eq!(lint(r, &["--update-baseline"]).0, 0);
     write(
         r,
@@ -764,10 +828,14 @@ fn json_and_github_formats() {
     );
 }
 
+/// The fix the findings recommend, checked: a test in front of the load bounds
+/// it (no finding); a test whose prefix names more modules than a pattern is
+/// expanded to stays a finding that says so.
 #[test]
 fn a_check_before_the_load_is_no_finding_unless_its_prefix_names_too_much() {
     let d = repo();
     let r = d.path();
+    // The same loader as `src/load.js`, with the check.
     write(
         r,
         "src/load.js",
@@ -779,6 +847,9 @@ fn a_check_before_the_load_is_no_finding_unless_its_prefix_names_too_much() {
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("src/load.js"), "{out}");
 
+    // A table of module names indexed by a key, and a value checked against a list:
+    // the load is one of modules that all exist, so nothing about it is
+    // unknown.
     write(
         r,
         "src/load.js",
@@ -789,6 +860,8 @@ fn a_check_before_the_load_is_no_finding_unless_its_prefix_names_too_much() {
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("src/load.js"), "{out}");
+    // A member that names no module (yet) is no finding either: the paths its
+    // resolution probed stand for it, so the file appearing selects the tests.
     write(
         r,
         "src/load.js",
@@ -805,6 +878,7 @@ fn a_check_before_the_load_is_no_finding_unless_its_prefix_names_too_much() {
          require(name);\n};\n",
     );
 
+    // A prefix that names three modules, with a cap of two.
     write(r, "src/handlers/b.js", "module.exports = 2;\n");
     write(r, "src/handlers/c.js", "module.exports = 3;\n");
     let (code, _, err) = run(r, &["graph", "build", "--max-glob", "2"]);
@@ -832,6 +906,17 @@ fn a_check_before_the_load_is_no_finding_unless_its_prefix_names_too_much() {
     );
 }
 
+/// A pnpm workspace (a package resolves only what it declares) with a shared
+/// loader:
+///
+/// ```text
+/// packages/h/src/load.js      load(name): require(name)   declares nothing
+/// packages/h/src/only.js      the same, used by services/c only
+/// packages/dep/index.js                                    services/d declares it
+/// packages/far/index.js                                    nobody declares it
+/// services/c/test/c.test.js   → load.js, only.js           declares h
+/// services/d/test/d.test.js   → load.js                    declares h, dep
+/// ```
 #[cfg(unix)]
 fn workspace() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
@@ -863,6 +948,7 @@ fn workspace() -> tempfile::TempDir {
             ),
         );
         for dep in deps {
+            // One link per declared dependency, as pnpm installs them.
             let target = packages.iter().find(|p| p.1 == *dep).unwrap().0;
             let link = r.join(dir).join("node_modules").join(dep);
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -892,11 +978,23 @@ fn workspace() -> tempfile::TempDir {
     d
 }
 
+/// `lint` and `uncertainty` report on what `affected` evaluates. Under every
+/// switch that changes what a record is taken to be, the three agree: the
+/// lint's floor is the floor `uncertainty` reports, and both are the tests a
+/// change of nothing selects (plus, for a switch that makes a file name every
+/// path, the tests that name then selects).
+///
+/// The switches of rules that work while a file is traced or the graph is built
+/// (`TURBO_TRACE_DEBUG_ANCHORS_OFF`, `TURBO_TRACE_DEBUG_FW_LOADS`,
+/// `TURBO_TRACE_DEBUG_LOCATED_PACKAGE`, `TURBO_TRACE_DEBUG_TSCONFIG_PROBED`)
+/// are not options of the evaluation: they change the graph the three commands
+/// read, so each setting has a graph of its own here.
 #[cfg(unix)]
 #[test]
 fn lint_uncertainty_and_affected_agree_under_every_switch() {
     let d = workspace();
     let r = d.path();
+    // A read with a computed path (bounded by names) next to the loads.
     write(
         r,
         "packages/h/src/read.js",
@@ -909,12 +1007,14 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         "require('@x/h/src/load.js');\nconst { read } = require('@x/h/src/read.js');\ntest('d', \
          () => { read(process.env.DATA); });\n",
     );
+    // One test for each rule that a switch of its own turns off.
     let service = |s: &str, manifest: &str, config: &str, test: &str| {
         write(r, &format!("services/{s}/package.json"), manifest);
         write(r, &format!("services/{s}/jest.config.js"), config);
         write(r, &format!("services/{s}/test/{s}.test.js"), test);
     };
     let plain = |s: &str| format!(r#"{{"name":"svc-{s}","version":"1.0.0"}}"#);
+    // What the runner may load in place of a module: a resolver of its own.
     service(
         "e",
         &plain("e"),
@@ -926,6 +1026,7 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         "services/e/resolver.js",
         "module.exports = (request, options) => options.defaultResolver(request, options);\n",
     );
+    // A config that extends a config that is not there.
     service(
         "f",
         &plain("f"),
@@ -938,6 +1039,7 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         r#"{"extends": "./.generated/tsconfig.json"}"#,
     );
     write(r, "services/f/app/main.js", "module.exports = 1;\n");
+    // A load next to a registry package that is not installed.
     service(
         "g",
         r#"{"name":"svc-g","version":"1.0.0","dependencies":{"left-pad":"^1"}}"#,
@@ -950,6 +1052,9 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         "pnpm-lock.yaml",
         "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  services/g:\n    dependencies:\n      left-pad:\n        specifier: ^1\n        version: 1.3.0\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-pad}\nsnapshots:\n  left-pad@1.3.0: {}\n",
     );
+    // A located root that is only the working directory of a child process, in a
+    // file that hands a path below its own directory to a reader (a read with a
+    // computed path, bounded by names).
     service(
         "k",
         &plain("k"),
@@ -970,6 +1075,7 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         "exports.read = (p) => require('fs').readFileSync(p, 'utf8');\n",
     );
     write(r, "services/k/data/x.txt", "x\n");
+    // An import of a third-party Python module below a dependency declaration.
     let mut frameworks = vec!["--tests", "jest"];
     if false {
         frameworks.extend(["--tests", "pytest"]);
@@ -999,15 +1105,26 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         (words.next().unwrap().parse().unwrap(), total)
     };
     let python = usize::from(false);
+    // Each switch with the value that turns its rule off, the floor that leaves,
+    // and the tests a change of nothing selects beyond the floor (through a
+    // name of every path).
     let switches: [(&str, &str, usize, usize); 11] = [
         ("", "", 0, 0),
+        // The computed reads of `read.js` and of the reader of `tools.js` are open.
         ("TURBO_TRACE_DEBUG_NAMES", "0", 2, 0),
         ("TURBO_TRACE_DEBUG_NAMES_PACKAGE", "0", 0, 0),
         ("TURBO_TRACE_DEBUG_NAMES_TASK_RUNNER", "0", 0, 0),
+        // The loads of `load.js` and `only.js`, and what the resolver of `e` may load.
         ("TURBO_TRACE_DEBUG_LOADS_PACKAGE", "0", 3, 0),
         ("TURBO_TRACE_DEBUG_LOADS_STEP", "0", 0, 0),
+        // The root of `tools.js` escapes: the file names every path, which is no floor.
+        // (A rule switch, not the switch of an assumption: what the child reads is outside
+        // the model with the rule on and off, `affected_anchors.rs`.)
         ("TURBO_TRACE_DEBUG_ANCHORS_OFF", "child", 0, 1),
+        // The resolver's record is a file read again.
         ("TURBO_TRACE_DEBUG_FW_LOADS", "0", 1, 0),
+        // The load next to `left-pad` has an unknown target: the declared packages bound
+        // it here, so it is not on the floor either.
         ("TURBO_TRACE_DEBUG_LOCATED_PACKAGE", "0", 0, 0),
         ("TURBO_TRACE_DEBUG_TSCONFIG_PROBED", "0", 1, 0),
         ("TURBO_TRACE_DEBUG_PY_DECLARED", "0", python, 0),
@@ -1044,12 +1161,18 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
         assert!(out.lines().count() >= lint.0, "{switch}: {out}");
         seen.push((lint.0, out.lines().count() - lint.0));
     }
+    // The switches do move the floor here: each rule's record is open without the
+    // rule.
     let expected: Vec<(usize, usize)> = switches.iter().map(|s| (s.2, s.3)).collect();
     assert_eq!(
         seen, expected,
         "(floor, selected by a change of nothing beyond it) per switch"
     );
+    // The load next to the package that is not installed: one more record that the
+    // declared packages bound.
     assert_eq!(declared[8], declared[0] + 1, "{declared:?}");
+    // Who runs a process decides what a changed path selects, not what is open: the
+    // findings are the same with the switch off.
     let json = |env: &[(&str, &str)]| {
         let args = ["lint", "--tests", "jest", "--format", "json", "--rule"];
         let mut args = args.to_vec();
@@ -1071,6 +1194,10 @@ fn lint_uncertainty_and_affected_agree_under_every_switch() {
     );
 }
 
+/// Where the declared packages bound a load with an unknown target, the load is
+/// not on the floor, and it is still an unconstrained load: the site is what an
+/// edit would tighten. The finding says what bounds it, its cost is the tests
+/// that reach it, and its key is the one it has without the bound.
 #[cfg(unix)]
 #[test]
 fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
@@ -1106,6 +1233,9 @@ fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
         ),
         "{out}"
     );
+    // With the declared closure (TURBO_TRACE_DEBUG_LOADS_STEP=0) the bound is what
+    // the packages of the tests depend on; the loader that the tests of one
+    // package reach names that package.
     let (code, closure, err) = run_env(
         r,
         &["lint", "--tests", "jest"],
@@ -1123,6 +1253,7 @@ fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
         closure.contains("; bounded to the packages services/c/ depends on (2 of 6)\n"),
         "{closure}"
     );
+    // Neither is on the floor.
     assert_eq!(
         lines.last().copied(),
         Some("2 new, 0 baselined, 0 suppressed, 0 stale; 0 of 2 tests on the floor"),
@@ -1136,6 +1267,8 @@ fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
     assert_eq!(v["findings"][0]["key"], KEY);
     assert_eq!(v["summary"]["floor"], 0);
 
+    // Without the bound the same two findings are open records with the same keys:
+    // a baseline written either way accepts both.
     const OPEN: &[(&str, &str)] = &[("TURBO_TRACE_DEBUG_LOADS_PACKAGE", "0")];
     let (code, open, err) = run_env(r, &["lint", "--tests", "jest"], OPEN);
     assert_eq!(code, 1, "{open}{err}");
@@ -1158,6 +1291,7 @@ fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
         out.ends_with("0 new, 2 baselined, 0 suppressed, 0 stale; 0 of 2 tests on the floor\n"),
         "{out}"
     );
+    // A suppression comment applies to it like to an open one.
     std::fs::remove_file(r.join(BASELINE)).unwrap();
     write(
         r,
@@ -1173,11 +1307,16 @@ fn a_load_bounded_by_the_declared_packages_is_still_an_unconstrained_load() {
     );
 }
 
+/// `undeclared-dependency`: a file that loads, reads or imports the types of a
+/// file of a package its own package does not declare. Off by default; its
+/// findings group in the baseline by file, target package and kind of
+/// reference.
 #[cfg(unix)]
 #[test]
 fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
     let d = workspace();
     let r = d.path();
+    // No unconstrained load in this test.
     for f in ["load", "only"] {
         write(
             r,
@@ -1187,6 +1326,7 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
     }
     write(r, "packages/far/data.json", "{}\n");
     write(r, "packages/far/types.ts", "export type T = number;\n");
+    // services/c: two loads and a read of a package nothing it depends on declares.
     write(
         r,
         "services/c/src/reach.js",
@@ -1200,6 +1340,9 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         "services/c/src/types.ts",
         "import type { T } from '../../../packages/far/types';\nexport type U = T;\n",
     );
+    // packages/h declares nothing; services/d declares h and dep: fine. services/c
+    // reaches dep, which only services/d declares: nothing services/c depends
+    // on does.
     write(
         r,
         "services/d/src/ok.js",
@@ -1211,6 +1354,7 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         "require('@x/h/src/load.js');\nrequire('../src/reach');\ntest('c', () => {});\n",
     );
 
+    // Off by default.
     let (code, out) = lint(r, &[]);
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("undeclared-dependency"), "{out}");
@@ -1262,12 +1406,14 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         ),
         "{out}"
     );
+    // A declared package is no finding, however it is written.
     assert!(!out.contains("services/d/"), "{out}");
     assert!(
         out.contains("\n4 new, 0 baselined, 0 suppressed, 0 stale; 0 of 2 tests on the floor\n"),
         "{out}"
     );
 
+    // The baseline: one entry per file, target package and kind, with a count.
     let (code, out) = lint(r, &[ON[0], ON[1], "--update-baseline"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("4 finding(s) written as 3 entr(ies)"), "{out}");
@@ -1281,6 +1427,8 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         "{baseline}"
     );
     assert_eq!(lint(r, ON).0, 0);
+    // A third load of the same package from the same file is one new finding; a
+    // line that moves is none.
     write(
         r,
         "services/c/src/reach.js",
@@ -1296,6 +1444,8 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         out.contains("\n1 new, 4 baselined, 0 suppressed, 0 stale; 0 of 2 tests on the floor\n"),
         "{out}"
     );
+    // Declaring the package: nothing is left, and the baseline is stale until
+    // updated.
     write(
         r,
         "services/c/package.json",
@@ -1307,14 +1457,24 @@ fn undeclared_dependencies_are_a_rule_that_is_off_by_default() {
         out.contains("\n0 new, 0 baselined, 0 suppressed, 3 stale; 0 of 2 tests on the floor\n"),
         "{out}"
     );
+    // As a warning it never fails the check, and a rule that is off is not judged.
     let (code, _) = lint(r, &["--rule", "undeclared-dependency=warn"]);
     assert_eq!(code, 0);
     assert_eq!(lint(r, &[]).0, 0);
 }
 
+/// jest matches its test patterns against the absolute path of a file. A
+/// pattern that matches through the directories the checkout lies below gives
+/// other tests at another place: the rule `test-pattern-above-root` reports it
+/// (a warning by default), with the directories it matches through and how many
+/// files are tests here and none at a neutral place (or the other way round),
+/// whether or not the pattern also finds tests the ordinary way. A pattern that
+/// cannot see above the root is not reported, and neither are jest's defaults
+/// at an ordinary place.
 #[test]
 fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() {
     let d = tempfile::tempdir().unwrap();
+    // The checkout lies below directories called `src` and `elsewhere`.
     let r = &d.path().canonicalize().unwrap().join("elsewhere/src/repo");
     write(
         r,
@@ -1322,10 +1482,14 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
         r#"{"name":"root","private":true,"version":"1.0.0","workspaces":["*"]}"#,
     );
     for (dir, config) in [
+        // Every file of a checkout below `elsewhere`.
         ("only", "{ testMatch: ['**/elsewhere/**'] }"),
         ("regex", "{ testRegex: 'elsewhere.*[.]js$' }"),
+        // Finds `src/a.js` the ordinary way, and `checks/one.js` through `src` above.
         ("inside", "{ testMatch: ['**/src/**/*.js'] }"),
+        // Leaves every file out through `src` above.
         ("ignored", "{ testPathIgnorePatterns: ['/src/'] }"),
+        // Cannot see above the root.
         ("rooted", "{ testMatch: ['<rootDir>/src/**/*.js'] }"),
         ("plain", "{}"),
     ] {
@@ -1384,6 +1548,8 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
             .unwrap()
             .to_owned()
     };
+    // The pattern finds `inside/src/a.js` wherever the checkout is: reported all
+    // the same.
     assert_eq!(
         message("inside/jest.config.js"),
         "the test pattern `**/src/**/*.js` matches through `src` above the checkout: which files \
@@ -1405,6 +1571,7 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
         "{}",
         message("only/jest.config.js")
     );
+    // The rule can be switched off like the others.
     let (_, v) = lint_json(r, &["--rule", "test-pattern-above-root=off"]);
     assert!(
         !v["findings"]
@@ -1414,6 +1581,8 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
             .any(|f| f["rule"] == "test-pattern-above-root"),
         "{v}"
     );
+    // The files are tests here, as for jest, and `--explain` says what the place
+    // decides.
     let (code, out, err) = run(
         r,
         &[
@@ -1437,6 +1606,7 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
         "{out}"
     );
     assert!(out.contains("affected inside/checks/one.js"), "{out}");
+    // And for a file that is no test here and one elsewhere.
     let (code, out, err) = run(
         r,
         &[
@@ -1458,12 +1628,17 @@ fn a_test_pattern_that_matches_through_a_directory_above_the_root_is_reported() 
         ),
         "{out}"
     );
+    // The selection lists it as an unknown test, and `--explain` says so.
     assert!(
         out.contains("affected ignored/checks/b.test.js: an unknown test"),
         "{out}"
     );
 }
 
+/// A pattern written from the project root (`<rootDir>/src/`) that still
+/// answers otherwise here (the checkout's path has characters the pattern reads
+/// as syntax: `c++`, `[x]`): if `test-pattern-above-root` reports it, the
+/// advice is not to write it from the root.
 #[test]
 fn a_pattern_written_from_the_root_is_not_told_to_be_written_from_the_root() {
     let d = tempfile::tempdir().unwrap();

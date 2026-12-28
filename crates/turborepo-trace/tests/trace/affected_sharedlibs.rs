@@ -1,3 +1,7 @@
+//! `affected` for the shared libraries of a native package: every file that
+//! loads the package's addon depends on the libraries below the package, also
+//! when they are added after the graph was built.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -37,6 +41,16 @@ fn affected(root: &Path, args: &[&str]) -> Vec<String> {
     ok(root, &a).lines().map(str::to_owned).collect()
 }
 
+/// A native package whose entry is its addon, linked through `node_modules`,
+/// and two packages whose tests load it:
+///
+/// ```text
+/// packages/native/package.json  {"main":"build/Release/addon.node"}
+/// packages/native/build/Release/addon.node
+/// packages/native/lib/libold.so
+/// packages/{a,b}/test/{a,b}.test.js   require('native-addon')
+/// node_modules/native-addon → ../packages/native
+/// ```
 fn native_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -78,10 +92,16 @@ fn native_repo() -> tempfile::TempDir {
     d
 }
 
+/// A library added below the package's `lib/` directory is an input of every
+/// importer: a graph refreshed from the baseline and one built from scratch
+/// select the same tests.
 #[test]
 fn added_shared_library_selects_every_importer() {
     let d = native_repo();
     let r = d.path();
+    // One thread traces the importers one after the other: whether the later
+    // one meets the shared-library scan of the earlier one is not a matter of
+    // timing.
     ok(r, &["graph", "build", "--threads", "1"]);
     write(r, "packages/native/lib/libnew.so", "lib\n");
     let want = ["packages/a/test/a.test.js", "packages/b/test/b.test.js"];

@@ -1,3 +1,9 @@
+//! `affected` on tests that work in a temporary directory. The
+//! value-flow engine knows that a path below the temporary directory is outside
+//! the repository, so reads there are no references. What the test puts there
+//! must then be a dependency by itself: the source of a copy, and a module that
+//! is generated there and loaded.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -10,6 +16,7 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// The jest tests affected by `changed`, sorted.
 fn affected(root: &Path, changed: &[&str]) -> Vec<String> {
     affected_env(root, changed, &[])
 }
@@ -55,6 +62,10 @@ fn repo() -> tempfile::TempDir {
 const HEAD: &str = "const fs = require('node:fs');\nconst os = require('node:os');\nconst path = \
                     require('node:path');\n";
 
+/// The test copies a fixture directory into a temporary directory and reads the
+/// copy. The source is a path relative to the working directory, so only the
+/// copy call names it (an expression anchored at `__dirname` is a reference
+/// wherever it stands).
 #[test]
 fn a_fixture_directory_copied_with_cp_sync() {
     let d = repo();
@@ -84,6 +95,8 @@ fn a_fixture_directory_copied_with_cp_sync() {
     );
 }
 
+/// The asynchronous forms: `fs.promises.cp`, `copyFile`, and `fs-extra`'s
+/// `copy`.
 #[test]
 fn fixtures_copied_with_the_promise_apis_and_fs_extra() {
     let d = repo();
@@ -124,6 +137,10 @@ fn fixtures_copied_with_the_promise_apis_and_fs_extra() {
     );
 }
 
+/// The source of the copy is not known in the file (a parameter of an exported
+/// helper): the copy keeps a record. The read is then bounded by names
+/// (tests/affected_names.rs); without that layer the tests that reach the
+/// helper stay selected.
 #[test]
 fn a_copy_from_an_unknown_source_keeps_a_record() {
     let d = repo();
@@ -151,6 +168,9 @@ fn a_copy_from_an_unknown_source_keeps_a_record() {
     assert_eq!(affected(r, &["unrelated.txt"]), Vec::<String>::new());
 }
 
+/// A module is generated into the temporary directory by a script and then
+/// loaded: the load cannot name what the module was generated from, so the test
+/// stays selected.
 #[test]
 fn a_module_generated_in_the_temp_dir_and_loaded() {
     let d = repo();
@@ -170,6 +190,7 @@ fn a_module_generated_in_the_temp_dir_and_loaded() {
              [path.join(__dirname, 'build.js'), out]);\n  expect(require(out)).toBe(1);\n}});\n"
         ),
     );
+    // A test that only reads data it wrote itself is not on the floor.
     write(
         r,
         "src/scratch.test.js",
@@ -184,6 +205,8 @@ fn a_module_generated_in_the_temp_dir_and_loaded() {
     assert_eq!(affected(r, &["src/build.js"]), ["src/generated.test.js"]);
 }
 
+/// A dynamic import with a cache-busting query: the query is not part of the
+/// file name, so the pattern must match the files without it.
 #[test]
 fn a_dynamic_import_with_a_query() {
     let d = repo();
@@ -212,6 +235,7 @@ fn a_dynamic_import_with_a_query() {
         affected(r, &["src/plugins/b/hook.js"]),
         ["src/hooks.test.js"]
     );
+    // The hooks are loaded as modules: what they import is a dependency too.
     assert_eq!(affected(r, &["src/lib/dep.js"]), ["src/hooks.test.js"]);
     assert_eq!(affected(r, &["src/lib/unused.js"]), Vec::<String>::new());
 }

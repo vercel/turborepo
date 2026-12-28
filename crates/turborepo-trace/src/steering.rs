@@ -1,3 +1,38 @@
+//! Repo steering files: files that steer the repository's process (review
+//! ownership, CI definitions, bots, editor and git settings) and can never
+//! change what an application does.
+//!
+//! Such a file sits inside almost every "whole directory" input: a task's
+//! fallback membership (`members:<pkg>/**`), turbo's default inputs, the scope
+//! of a computed read (`<dir>/**`). Treated as an ordinary change, an edit to
+//! `packages/a/.vercel.approvers` reaches the package's tasks and, through
+//! their outputs, tests. So a changed steering file is taken out of the change
+//! set and affects an entry only in these ways ([`seed_plan`]):
+//!
+//! - **explicit references to the file**: every node with a resolved edge to it
+//!   (an import, a `require`, a read or asset edge, a manifest edge), and
+//!   transitively the nodes that reference those, through ordinary file-to-file
+//!   edges. A CI-tooling test that imports `.github/scripts/x.mjs` or reads a
+//!   workflow file by a resolved path is selected;
+//! - **implicit references that name steering paths**: a probe, a directory
+//!   membership or a covered-uncertainty scope recorded on a file counts when
+//!   the file is itself a steering file, or when the probed path or listed
+//!   directory is a steering path (a tooling test that globs
+//!   `.github/workflows/*.yml`, the importer of a deleted
+//!   `.github/scripts/x.mjs`). A config input (a file whose contents a
+//!   resolution read) always names the file. Whole-package memberships and
+//!   scopes of application directories never count;
+//! - A task reading the file explicitly propagates to its dependents and
+//!   consumers of its outputs. Whole-directory membership hubs stay excluded.
+//!
+//! When every change is a steering file, the uncertainty floor
+//! (`--on-uncertain`) applies only to entries that reach an open uncertainty
+//! located in a steering file: an unknown reference in application code cannot
+//! be about a file that no application reads.
+//!
+//! `--steering <GLOB>` adds globs (relative to the graph root); `--no-steering`
+//! turns the treatment off.
+
 use std::collections::{HashMap, VecDeque};
 
 use turborepo_trace_core::glob::Glob;
@@ -7,8 +42,13 @@ use turborepo_trace_graph::{
 };
 use turborepo_trace_store::Graph;
 
+/// The graph the engine runs on: the store's graph with its derived layer
+/// (per-test working directories, hints). Node ids are those of the base graph.
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
+/// The default steering globs, relative to the graph root. Deliberately tight:
+/// nothing a build or a test can read (no documentation, no `.gitignore`, no
+/// lockfiles).
 pub(crate) const DEFAULT_GLOBS: &[&str] = &[
     ".github/**",
     "CODEOWNERS",
@@ -22,11 +62,13 @@ pub(crate) const DEFAULT_GLOBS: &[&str] = &[
     ".renovaterc*",
 ];
 
+/// The steering globs of one run.
 pub(crate) struct Steering {
     globs: Vec<Glob>,
 }
 
 impl Steering {
+    /// The defaults plus `extra`; no globs at all when not `enabled`.
     pub(crate) fn new(extra: &[String], enabled: bool) -> anyhow::Result<Steering> {
         let mut globs = Vec::new();
         if enabled {
@@ -42,14 +84,18 @@ impl Steering {
         Ok(Steering { globs })
     }
 
+    /// Whether root-relative `path` is a steering file.
     pub(crate) fn is_steering(&self, path: &str) -> bool {
         self.globs.iter().any(|g| g.matches(path))
     }
 
+    /// Whether the directory `dir` holds only steering files
+    /// (`.github/workflows`).
     pub(crate) fn is_steering_dir(&self, dir: &str) -> bool {
         !dir.is_empty() && (self.is_steering(dir) || self.is_steering(&format!("{dir}/_")))
     }
 
+    /// The steering files among `changes`.
     pub(crate) fn of(&self, changes: &[Change]) -> Vec<Change> {
         if self.globs.is_empty() {
             return Vec::new();
@@ -62,10 +108,14 @@ impl Steering {
     }
 }
 
+/// The directory a membership or scope `(dir, pattern)` names: `dir` plus the
+/// leading literal directories of `pattern` (`("", ".github/workflows/*.yml")`
+/// → `.github/workflows`).
 pub(crate) fn named_dir(dir: &str, pattern: &str) -> String {
     let mut out = dir.trim_end_matches('/').to_owned();
     let mut segs = pattern.split('/').peekable();
     while let Some(s) = segs.next() {
+        // The last segment names files, not a directory.
         if segs.peek().is_none() || turborepo_trace_core::glob::is_glob(s) || s == ".." {
             break;
         }
@@ -80,6 +130,8 @@ pub(crate) fn named_dir(dir: &str, pattern: &str) -> String {
     out
 }
 
+/// How a changed steering file is applied: the nodes it seeds and what the
+/// propagation from them may follow ([`seed_plan`]).
 pub(crate) struct SeedPlan {
     /// The nodes the change seeds, each with its cause. A hub is seeded only
     /// when [`Follow::through_hubs`] is set.
@@ -88,6 +140,7 @@ pub(crate) struct SeedPlan {
     pub follow: Follow,
 }
 
+/// What the propagation from a steering change's seeds may follow.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Follow {
     /// The edges it may cross (in addition to the run's own traversal filter,
@@ -103,6 +156,7 @@ pub(crate) struct Follow {
 }
 
 impl Follow {
+    /// File-to-file edges only: tasks are terminal, hubs are not entered.
     pub(crate) const FILES: Follow = Follow {
         edges: EdgeFilter::ALL,
         through_tasks: false,
@@ -110,6 +164,10 @@ impl Follow {
     };
 }
 
+/// Whether `path` defines CI jobs: a workflow (`.github/workflows/**`) or a
+/// local action (`action.yml` / `action.yaml` below `.github/`). [`seed_plan`]
+/// treats these separately so that a field-level reading of workflows can
+/// replace the rule for them.
 pub(crate) fn is_workflow_definition(path: &str) -> bool {
     let Some(rest) = path.strip_prefix(".github/") else {
         return false;
@@ -118,6 +176,13 @@ pub(crate) fn is_workflow_definition(path: &str) -> bool {
         || matches!(rest.rsplit('/').next(), Some("action.yml" | "action.yaml"))
 }
 
+/// The decision for one changed steering file: which nodes it seeds and which
+/// edges the propagation from them may follow (see the module docs).
+///
+/// This is the single place that decides it. Workflow and action definitions
+/// ([`is_workflow_definition`]) go through [`workflow_seed_plan`]: which jobs
+/// such a file changes, and which tests those jobs run, is decided field by
+/// field in [`crate::workflows`], not by the file as a whole.
 pub(crate) fn seed_plan(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
@@ -130,6 +195,12 @@ pub(crate) fn seed_plan(
     default_seed_plan(g, engine, st, change)
 }
 
+/// [`seed_plan`] for workflow and local action definitions: the explicit
+/// references to the file, as for every steering file, but no task is seeded
+/// through its config input. Every job of a workflow reads the whole file, and
+/// so does every task of the root package (through task discovery); the jobs
+/// whose *definition* changed, and the tests they run,
+/// come from [`crate::workflows::effects`].
 pub(crate) fn workflow_seed_plan(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
@@ -142,6 +213,7 @@ pub(crate) fn workflow_seed_plan(
     plan
 }
 
+/// [`seed_plan`] for every other steering file.
 pub(crate) fn default_seed_plan(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
@@ -157,11 +229,16 @@ pub(crate) fn default_seed_plan(
         },
     };
     let mut seeds: Vec<(NodeId, Cause)> = Vec::new();
+    // The file itself: its node is the start of the explicit references to it (and
+    // a steering file can be an entry, such as a test of CI tooling).
     if let Some(n) = g.node_by_path(&c.path) {
         seeds.push((n, own()));
     }
+    // Config inputs name the file.
     engine.match_inputs(&c.path, &mut |n| seeds.push((n, own())));
     if matches!(c.kind, ChangeKind::Added | ChangeKind::Deleted) {
+        // A probe counts on a task or a steering file, or when the probed path is a
+        // steering path.
         engine.match_probes(&c.path, &mut |n, probe| {
             if g.is_task(n) || st.is_steering(g.path(n)) || st.is_steering(probe) {
                 seeds.push((
@@ -176,6 +253,8 @@ pub(crate) fn default_seed_plan(
                 ));
             }
         });
+        // A membership counts on a steering file, or when it lists a steering
+        // directory.
         engine.match_memberships(&c.path, &mut |n, dir, pattern| {
             if st.is_steering(g.path(n)) || st.is_steering_dir(&named_dir(dir, pattern)) {
                 seeds.push((
@@ -190,6 +269,7 @@ pub(crate) fn default_seed_plan(
             }
         });
     }
+    // So does the scope of a covered uncertainty.
     engine.match_scopes(&c.path, &mut |n, dir, pattern| {
         if st.is_steering(g.path(n)) || st.is_steering_dir(&named_dir(dir, pattern)) {
             seeds.push((
@@ -212,17 +292,22 @@ pub(crate) fn default_seed_plan(
     }
 }
 
+/// What the steering changes reach.
 #[derive(Default)]
 pub(crate) struct Reach {
+    /// Reached nodes: node → the node it was reached from (itself for a seed).
     parent: HashMap<u32, u32>,
+    /// Seeds with their cause.
     cause: HashMap<u32, Cause>,
 }
 
 impl Reach {
+    /// Number of nodes reached.
     pub(crate) fn len(&self) -> usize {
         self.parent.len()
     }
 
+    /// Whether nothing was reached.
     pub(crate) fn is_empty(&self) -> bool {
         self.parent.is_empty()
     }
@@ -241,6 +326,9 @@ impl Reach {
         out
     }
 
+    /// Adds a walk's nodes. A node reached before keeps its chain; a new node's
+    /// chain may continue into an earlier one (every step is still an
+    /// edge).
     fn absorb(&mut self, parent: HashMap<u32, u32>, causes: Vec<(NodeId, Cause)>) {
         for (&n, &p) in &parent {
             self.parent.entry(n).or_insert(p);
@@ -281,16 +369,20 @@ impl<'a, 'g> Walk<'a, 'g> {
             return false;
         }
         self.parent.insert(n.0, from);
+        // A task is reported; whether anything flows on from it is the plan's choice.
         if self.follow.through_tasks || !self.g.is_task(n) {
             self.queue.push_back(n.0);
         }
         true
     }
 
+    /// Seeds `n`; `false` if it is a hub the plan does not enter, or already
+    /// reached.
     fn seed(&mut self, n: NodeId) -> bool {
         self.enter(n, n.0)
     }
 
+    /// The reverse closure of the seeds through the edges the plan follows.
     fn run(&mut self) {
         let rev = self.engine.reverse();
         let filter = self.engine.options().traversal;
@@ -305,6 +397,8 @@ impl<'a, 'g> Walk<'a, 'g> {
     }
 }
 
+/// The nodes the steering `changes` affect: per change, the reverse closure of
+/// its [`seed_plan`].
 pub(crate) fn reach(engine: &Engine<'_, View<'_>>, st: &Steering, changes: &[Change]) -> Reach {
     let g = engine.graph();
     let mut out = Reach::default();
@@ -326,6 +420,9 @@ pub(crate) fn reach(engine: &Engine<'_, View<'_>>, st: &Steering, changes: &[Cha
     out
 }
 
+/// Adds the entries `reach` contains to `report` as affected, with their
+/// witness chains. Entries the engine already reports as affected by another
+/// change keep that result.
 pub(crate) fn merge(g: &Graph, reach: &Reach, entries: &NodeSet, report: &mut AffectedReport) {
     if reach.is_empty() {
         return;
@@ -353,6 +450,7 @@ pub(crate) fn merge(g: &Graph, reach: &Reach, entries: &NodeSet, report: &mut Af
             uncertain: None,
         };
         match at.get(&n) {
+            // Affected by another change already.
             Some(&i) if report.entries[i].cause.is_some() => {}
             Some(&i) => report.entries[i] = result,
             None => {
@@ -368,6 +466,9 @@ pub(crate) fn merge(g: &Graph, reach: &Reach, entries: &NodeSet, report: &mut Af
         .sort_by(|a, b| g.path(a.entry).cmp(g.path(b.entry)));
 }
 
+/// The uncertainty floor of a run whose changes are all steering files: entries
+/// that reach (through file-to-file edges) an open uncertainty recorded on a
+/// steering file get the policy's verdict, unless they are affected already.
 pub(crate) fn floor(
     engine: &Engine<'_, View<'_>>,
     st: &Steering,

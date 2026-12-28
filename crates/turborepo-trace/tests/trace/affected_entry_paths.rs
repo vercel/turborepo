@@ -1,3 +1,12 @@
+//! Entry specs that name a file whose path has glob metacharacters.
+//!
+//! Next.js route directories can be called `[org]`, `(shop)` and `~`, and
+//! tests can live next to the components below them. `[org]` is a character
+//! class to the glob matcher, so the
+//! path of such a test, taken as a pattern, matched no file: `affected
+//! --explain <path>` without `--tests` then printed `unaffected` for a test
+//! that a changed file reaches through two plain imports.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -41,6 +50,7 @@ fn repo() -> tempfile::TempDir {
         "import { NewCoupon } from './new-coupon';\n\ntest('renders', () => {\n  \
          expect(NewCoupon).toBeDefined();\n});\n",
     );
+    // An unrelated module and its test in the same directory.
     write(r, &format!("{DIR}/other.ts"), "export const other = 1;\n");
     write(
         r,
@@ -48,6 +58,7 @@ fn repo() -> tempfile::TempDir {
         "import { other } from './other';\n\ntest('other', () => {\n  \
          expect(other).toBe(1);\n});\n",
     );
+    // Directories a character class does match.
     write(r, "apps/site/lib/a/x.ts", "export const x = 1;\n");
     write(r, "apps/site/lib/b/x.ts", "export const x = 2;\n");
     d
@@ -73,6 +84,7 @@ fn explain_takes_a_path_with_brackets_as_the_file() {
     let d = repo();
     let test = format!("{DIR}/new-coupon.test.tsx");
     let changed = format!("{DIR}/discount-input.tsx");
+    // Without `--tests` (the explained file is an entry by itself) and with it.
     for tests in [&[][..], &["--tests", "jest"][..]] {
         for policy in [&[][..], &["--on-uncertain", "ignore"][..]] {
             let mut args = vec!["--changed", changed.as_str(), "--explain", test.as_str()];
@@ -136,6 +148,8 @@ fn a_positional_entry_with_brackets_is_the_file() {
 #[test]
 fn patterns_stay_patterns() {
     let d = repo();
+    // A class that names no file is a pattern: it selects the directories it
+    // matches.
     let out = run(
         d.path(),
         &[
@@ -153,6 +167,7 @@ fn patterns_stay_patterns() {
         ["apps/site/lib/a/x.ts"],
         "{out}"
     );
+    // `**` over the route directories still finds the test.
     let changed = format!("{DIR}/discount-input.tsx");
     let out = run(
         d.path(),
@@ -176,6 +191,8 @@ fn patterns_stay_patterns() {
 #[test]
 fn a_pattern_that_matches_nothing_has_no_verdict() {
     let d = repo();
+    // The path of a file that does not exist, with a class: a pattern without
+    // matches. It is reported as no entry, never as `unaffected`.
     let spec = format!("{DIR}/[missing]/gone.test.tsx");
     let changed = format!("{DIR}/discount-input.tsx");
     let out = run(

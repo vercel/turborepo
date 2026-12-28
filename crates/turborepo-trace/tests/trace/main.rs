@@ -1,3 +1,11 @@
+//! Integration tests for `turborepo-trace`, compiled as one program.
+//!
+//! `crates/turborepo-trace/Cargo.toml` sets `autotests = false` and registers
+//! this file as the `trace` target: a `.rs` file beside it is a module of this
+//! program, not a program of its own, and `support` compiles the helpers once
+//! for every module that spawns the harness. A platform gate stays on the
+//! tests it covers, so a module compiles the same way it did alone.
+
 mod support;
 
 mod affected;

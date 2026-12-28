@@ -1,3 +1,6 @@
+//! One trace operation's session: the repository facts and the graph's cache
+//! transport, with the restore, select, save, and evict sequence in one place.
+
 use std::{
     collections::HashMap,
     io::Write,

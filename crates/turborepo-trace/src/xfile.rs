@@ -1,3 +1,55 @@
+//! Cross-file binding of JS / TS values in the derived layer of the graph
+//! (`turborepo_trace_lang_js::xfile`,
+//! `turborepo_trace_store::Graph::bound_patch`).
+//!
+//! The binder needs the facts of the files involved and the graph's
+//! module-loading edges. [`GraphWorld`] provides both: edges from the composed
+//! graph, facts extracted on demand from the working tree (the revision the
+//! graph was refreshed from). A file whose contents no longer match the graph's
+//! content hash has no facts, which the binder treats as a file that may do
+//! anything with what it imports.
+//!
+//! Facts are cached in `<cache dir>/xfile-facts` by content hash and file
+//! name: a query after a small change extracts the changed files only.
+//!
+//! `TURBO_TRACE_DEBUG_BIND_DEBUG=<part of a path>` prints the facts, the module
+//! edges and the bound result of the matching site files to stderr (`summary`:
+//! one line per site file).
+//!
+//! `TURBO_TRACE_DEBUG_BIND=1` binds module loads, `TURBO_TRACE_DEBUG_BIND=all`
+//! file reads too, and `TURBO_TRACE_DEBUG_BIND=0` nothing.
+//!
+//! By default, bind module loads and file reads through a direct parameter;
+//! `TURBO_TRACE_DEBUG_BIND=0` turns it off.
+//!
+//! The result is a function of the composed graph (which covers the contents of
+//! every file) and of the module-loading edges of the derived layers before it,
+//! so it is kept with the graph's other derived layers
+//! (`turborepo_trace_store::Graph::cached_patch`, `<cache dir>/
+//! derived-bound`): a query on an unchanged graph loads the patch instead of
+//! binding again. `TURBO_TRACE_DEBUG_DERIVED_CACHE=0` turns that cache off.
+//!
+//! After an edit the patch of the graph before it is this graph's when the
+//! store kept the composed graph across the edit (nothing composition reads
+//! changed) and no file whose contents changed is one the run consulted
+//! ([`carries_over`]): the patch is taken as it is, and nothing is scanned,
+//! replayed or built. Most edits are of that kind.
+//!
+//! A changed graph is not bound again either when the binder would get the
+//! answers it got last time: the questions of the last run are kept with
+//! digests of their answers (`<cache dir>/xfile-trace`,
+//! `turborepo_trace_lang_js::xfile::trace`) and asked again of the new graph.
+//! An edit that changes no fact the binder looked at (most edits: the
+//! facts of the files it consulted, their imports and importers, what a
+//! specifier resolves to) reuses the recorded result; any other is bound from
+//! nothing, with the whole graph as its input.
+//! `TURBO_TRACE_DEBUG_DERIVED_CACHE=0` turns this off too.
+//!
+//! The string scan ([`crate::names`]) asks for the lookup tables that binding
+//! closed ([`closed_spans`] of the tables [`patch`] returns): their strings are
+//! not names of the file (`TURBO_TRACE_DEBUG_BIND_NAMES=0` keeps them, for
+//! measurements).
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -18,7 +70,14 @@ use turborepo_trace_lang_js::xfile::{
 };
 use turborepo_trace_store::{BoundDep, BoundTarget, ClosedSite, ClosedTable, Graph, Kept};
 
+/// The closed tables as regions whose strings are not names
+/// ([`crate::names::ClosedSpan`]): a string that only occurs inside the table's
+/// literal can reach nothing but the module loads the table is read for, and
+/// those are bound to the files that pass the keys. Each table keeps its node
+/// and span, in the order binding returned them.
 pub(crate) fn closed_spans(tables: &[ClosedTable]) -> Vec<crate::names::ClosedSpan> {
+    // `TURBO_TRACE_DEBUG_BIND_NAMES=0` keeps the names (an A/B switch for
+    // measurements).
     if turborepo_trace_core::debug::var_os("BIND_NAMES").is_some_and(|v| v == "0") {
         return Vec::new();
     }
@@ -32,6 +91,7 @@ pub(crate) fn closed_spans(tables: &[ClosedTable]) -> Vec<crate::names::ClosedSp
         .collect()
 }
 
+/// Edges that read their target's contents: they cannot call into it.
 fn reads_only(k: RefKind) -> bool {
     matches!(
         k,
@@ -45,10 +105,14 @@ fn reads_only(k: RefKind) -> bool {
     )
 }
 
+/// Facts by content hash and file name, from earlier runs (`<graph
+/// dir>/cache/xfile-facts`). An empty entry is a file without facts.
 struct FactsCache {
     path: Option<PathBuf>,
     old: HashMap<u128, Vec<u8>>,
+    /// Entries extracted in this run.
     new: Mutex<HashMap<u128, Vec<u8>>>,
+    /// Entries of `old` used in this run.
     used: Mutex<HashSet<u128>>,
 }
 
@@ -81,6 +145,8 @@ impl FactsCache {
         }
     }
 
+    /// Magic, format version and the build identity: facts extracted by another
+    /// build are not reused.
     fn header() -> Vec<u8> {
         let mut h = CACHE_MAGIC.to_vec();
         h.push(codec::VERSION);
@@ -97,6 +163,7 @@ impl FactsCache {
         xxhash_rust::xxh3::xxh3_128(&b)
     }
 
+    /// `Some(facts)` when the entry exists.
     fn get(&self, key: u128) -> Option<Option<Arc<FileFacts>>> {
         let body = self.old.get(&key)?;
         let facts = if body.is_empty() {
@@ -116,6 +183,8 @@ impl FactsCache {
         }
     }
 
+    /// The digest of the facts of an entry ([`trace::facts_digest`]), from
+    /// their encoded form.
     fn digest(&self, key: u128) -> Option<u64> {
         let of = |body: &Vec<u8>| match body.is_empty() {
             true => 0,
@@ -129,6 +198,8 @@ impl FactsCache {
         self.old.get(&key).map(of)
     }
 
+    /// Writes the entries of this run when something was extracted or an old
+    /// entry is no longer used.
     fn save(&self) {
         let (Some(path), Ok(new), Ok(used)) = (&self.path, self.new.lock(), self.used.lock())
         else {
@@ -152,6 +223,7 @@ impl FactsCache {
             buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
             buf.extend_from_slice(v);
         }
+        // Best effort: a cache that cannot be written is rebuilt next time.
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -165,28 +237,51 @@ impl FactsCache {
 struct GraphWorld<'g> {
     g: &'g Graph,
     root: PathBuf,
+    /// The reverse of the graph's adjacency, built when the importers of a file
+    /// are first asked for.
     rev: OnceLock<Adjacency>,
     facts: Mutex<HashMap<u32, Option<Arc<FileFacts>>>>,
     parsed: AtomicUsize,
+    /// The facts cache, read when the facts of a file are first asked for: a
+    /// replayed run ([`trace`]) does not need it.
     cache: OnceLock<FactsCache>,
+    /// Files without facts for a reason that is not in the graph: the file
+    /// could not be read, or its contents are not the ones the graph was
+    /// built from. What their facts are a function of cannot be named
+    /// ([`World::facts_source`]).
     transient: Mutex<HashSet<u32>>,
+    /// Working directories of the tests.
     cwds: Vec<String>,
+    /// Module-loading edges that earlier derived layers add (per-test working
+    /// directories, hints), by target: their sources hold the module too.
     derived: HashMap<u32, Vec<u32>>,
+    /// Answers given so far ([`World::importers`], [`World::module_at`],
+    /// [`World::resolve`]). Each is a function of the graph alone, and the
+    /// binder asks the same question many times: for the importers of a
+    /// helper once per export, per module it follows and per load it finds,
+    /// each time a scan of every edge of every importer.
     memo: Memo,
 }
 
+/// The edges of a file that make it an importer ([`GraphWorld::loads_of`]): the
+/// target, and the offset of a static declaration.
 type Loads = Arc<[(u32, Option<u32>)]>;
 
+/// A list of files.
 type Files = Arc<[u32]>;
 
+/// The answers of a [`GraphWorld`] that are kept.
 #[derive(Default)]
 struct Memo {
     importers: Mutex<HashMap<u32, Arc<[Importer]>>>,
+    /// [`GraphWorld::loads_of`] by source.
     loads: Mutex<HashMap<u32, Loads>>,
     module_at: Mutex<HashMap<String, Files>>,
+    /// By file and specifier.
     resolve: Mutex<HashMap<u32, HashMap<String, Files>>>,
 }
 
+/// `compute()`, once per key of `memo`.
 fn memoized<K, Q, V>(
     memo: &Mutex<HashMap<K, Arc<[V]>>>,
     key: &Q,
@@ -225,12 +320,17 @@ impl GraphWorld<'_> {
         })
     }
 
+    /// The key of the facts of a file in the facts cache: what they are a
+    /// function of.
     fn facts_key(&self, n: NodeId) -> Option<u128> {
         self.g
             .file_hash(n)
             .map(|h| FactsCache::key(h, self.g.path(n)))
     }
 
+    /// The facts of a source file from its text in the working tree. `None`:
+    /// the file cannot be read, or its contents are not the ones the graph
+    /// was built from (the facts must describe those).
     fn extract(&self, n: NodeId) -> Option<Option<FileFacts>> {
         let path = self.g.path(n);
         let src = std::fs::read(self.root.join(path)).ok().filter(|src| {
@@ -248,6 +348,11 @@ impl GraphWorld<'_> {
         Some(file_facts(&src, Path::new(path)))
     }
 
+    /// The edges of `source` that make it an importer of their target, in the
+    /// order of the file's edges: the target, and the offset of the
+    /// declaration for a static `import` / `export … from` of a source
+    /// file. A test file imports several of the helpers the binder asks
+    /// about, so its edges are read once, not once per helper.
     fn loads_of(&self, source: u32) -> Loads {
         if let Ok(m) = self.memo.loads.lock()
             && let Some(v) = m.get(&source)
@@ -259,6 +364,9 @@ impl GraphWorld<'_> {
         for e in self.g.out_edges(NodeId(source)) {
             let Some(to) = e.to else { continue };
             let (kind, flags) = (e.attr.kind(), e.attr.flags());
+            // A source file that reads the module's text cannot call into it. A task or
+            // another pseudo-file that takes it as an input may run a copy of it (a
+            // compiler's output), unless the edge says it only reads it.
             if flags.intersects(RefFlags::TYPE_ONLY | RefFlags::DATA) || (js && reads_only(kind)) {
                 continue;
             }
@@ -275,6 +383,7 @@ impl GraphWorld<'_> {
         out
     }
 
+    /// [`World::importers`], computed.
     fn importers_of(&self, file: u32) -> Vec<Importer> {
         let mut sources: Vec<u32> = self.rev().neighbors(NodeId(file)).0.to_vec();
         sources.sort_unstable();
@@ -282,8 +391,13 @@ impl GraphWorld<'_> {
         self.importers_from(file, sources)
     }
 
+    /// The importers of `file` among `sources`: the nodes with an edge to it,
+    /// in the order of their ids, each once.
     fn importers_from(&self, file: u32, sources: Vec<u32>) -> Vec<Importer> {
         let mut out: Vec<Importer> = Vec::new();
+        // A file may declare the same module many times, each declaration an
+        // importer of its own: a set, so that each answer costs one lookup
+        // whatever the file's size.
         let mut seen: HashSet<Importer> = HashSet::new();
         for s in sources {
             for &(to, at) in self.loads_of(s).iter() {
@@ -302,7 +416,10 @@ impl GraphWorld<'_> {
         out
     }
 
+    /// [`World::resolve`], computed.
     fn resolve_in(&self, file: u32, spec: &str) -> Vec<u32> {
+        // What one of the file's own references with that specifier resolves to (also
+        // through a test runner's alias: `<runner>:<source> <spec> -> <request>`).
         let aliased = |label: &str| {
             let (left, rewritten) = label.split_once(" -> ")?;
             if rewritten.contains(" -> ") {
@@ -329,10 +446,14 @@ impl GraphWorld<'_> {
         out
     }
 
+    /// [`World::module_at`], computed.
     fn modules_at(&self, path: &str) -> Vec<u32> {
         const EXTS: &[&str] = &[
             "", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".mts", ".cts",
         ];
+        // Every candidate that exists: which one a runner takes depends on its
+        // extension order. An index file is only a candidate when the path
+        // itself is no file.
         let mut out: Vec<u32> = Vec::new();
         let mut candidate = String::with_capacity(path.len() + 12);
         for prefix in ["", "/index"] {
@@ -418,6 +539,10 @@ impl World for GraphWorld<'_> {
     }
 
     fn expect_importers(&self, files: &[u32]) {
+        // With the reverse adjacency at hand each answer is a lookup. Without it, one
+        // pass over the edges finds the sources of all these files, which is
+        // much less than reversing every edge (a replayed run asks about a few
+        // hundred modules).
         if self.rev.get().is_some() {
             return;
         }
@@ -448,6 +573,9 @@ impl World for GraphWorld<'_> {
                 }
             }
         }
+        // The edges of every source, read once each and on several threads (most of the
+        // work of a replayed run: thousands of test files import the helpers asked
+        // about).
         let mut todo: Vec<u32> = sources.values().flatten().copied().collect();
         todo.sort_unstable();
         todo.dedup();
@@ -506,6 +634,8 @@ impl World for GraphWorld<'_> {
 
     fn facts_source(&self, file: u32) -> Option<u128> {
         let n = NodeId(file);
+        // A file that is no source code has no facts whatever it contains; that is
+        // cheap to say again ([`World::facts_digest`]).
         if !self.is_js(n) || self.transient.lock().is_ok_and(|t| t.contains(&file)) {
             return None;
         }
@@ -517,6 +647,7 @@ impl World for GraphWorld<'_> {
         if !self.is_js(n) {
             return 0;
         }
+        // Facts this run has loaded: the digest of their cache entry.
         let loaded = self.facts.lock().ok().and_then(|m| m.get(&file).cloned());
         if let Some(facts) = loaded {
             return match (&facts, self.cache.get(), self.facts_key(n)) {
@@ -527,6 +658,8 @@ impl World for GraphWorld<'_> {
                     .unwrap_or_else(|| trace::facts_digest(Some(f))),
             };
         }
+        // Not loaded: a recorded run is being replayed, and this file is not the one it
+        // saw. Its facts come from its text; the facts cache is not read for it.
         trace::facts_digest(self.extract(n).flatten().as_ref())
     }
 
@@ -560,21 +693,37 @@ impl World for GraphWorld<'_> {
     }
 }
 
+/// What binding computes for a graph: the patch, the closed tables (for
+/// [`closed_spans`]) and the numbers of its `--stats` line ([`STATS`] of them).
 struct Bound {
     patch: Patch,
     tables: Vec<ClosedTable>,
     stats: [u64; STATS],
+    /// The files whose contents the result is a function of, when the run can
+    /// name them all (sorted node ids): every file of a question, of an
+    /// answer or of the result ([`trace::Trace::paths`]). Kept with the
+    /// patch for [`carries_over`].
     consulted: Option<Vec<u32>>,
 }
 
+/// Number of statistics of a binding run: site files, files with facts, files
+/// extracted, dependencies on suppliers, sites closed, records dropped, edges
+/// cut, records opened on suppliers, whether the budget ran out, and whether
+/// the result is a recorded run's that was replayed ([`trace`]).
 const STATS: usize = 10;
 
+/// The recorded run of the last binding in a graph directory (`<graph
+/// dir>/cache/xfile-trace`, [`trace::Trace`]), behind a header that names what
+/// else the run was a function of.
 struct TraceFile {
     path: PathBuf,
     head: Vec<u8>,
 }
 
 impl TraceFile {
+    /// `None`: the graph has no directory, or the derived caches are switched
+    /// off (`TURBO_TRACE_DEBUG_DERIVED_CACHE=0`), or the binder is asked
+    /// for debug output, which a replayed run cannot give.
     fn of(g: &Graph, mode: &str) -> Option<TraceFile> {
         let set =
             |name: &str| turborepo_trace_core::debug::var_os(name).is_some_and(|v| !v.is_empty());
@@ -585,6 +734,7 @@ impl TraceFile {
         {
             return None;
         }
+        // The facts format, the binary, what is bound and the step budget.
         let mut head = b"DTXTRACE".to_vec();
         head.push(codec::VERSION);
         let id = turborepo_trace_store::build::build_id().as_bytes();
@@ -606,6 +756,7 @@ impl TraceFile {
         trace::Trace::from_bytes(bytes.strip_prefix(self.head.as_slice())?)
     }
 
+    /// Best effort: without the file the next changed graph is bound again.
     fn write(&self, t: &trace::Trace) {
         let mut buf = self.head.clone();
         buf.extend_from_slice(&t.to_bytes());
@@ -621,6 +772,10 @@ impl TraceFile {
     }
 }
 
+/// The files of `g` with a site worth binding: a parameter-origin record of a
+/// selected effect, or a dynamic module load with several stored targets (a
+/// table read by key). In the order of their ids. Every record and edge of the
+/// graph is looked at, on several threads.
 fn site_files(g: &Graph, select: Select) -> Vec<u32> {
     let is_site = |i: u32| -> bool {
         let n = NodeId(i);
@@ -673,8 +828,15 @@ fn site_files(g: &Graph, select: Select) -> Vec<u32> {
     })
 }
 
+/// Whether cross-file binding runs when `TURBO_TRACE_DEBUG_BIND` is not set.
+/// Bind loads and direct read parameters. `TURBO_TRACE_DEBUG_BIND=0` turns it
+/// off, `TURBO_TRACE_DEBUG_BIND=1` on (`all`: file reads too), whatever the
+/// default.
 pub(crate) const BIND_BY_DEFAULT: bool = true;
 
+/// What is bound, from `TURBO_TRACE_DEBUG_BIND`: `None` when binding is off,
+/// else `loads` (module loads), `direct` (also direct file parameters), or
+/// `all`.
 fn mode() -> Option<&'static str> {
     match turborepo_trace_core::debug::var("BIND").ok().as_deref() {
         None | Some("") => BIND_BY_DEFAULT.then_some("direct"),
@@ -684,6 +846,17 @@ fn mode() -> Option<&'static str> {
     }
 }
 
+/// The inputs of the bound patch besides the composed graph (which
+/// [`Graph::cached_patch`] adds): what is bound, the facts format, and the
+/// module-loading edges of the derived layers before it (per-test working
+/// directories, hints).
+///
+/// Every query computes this key, so it must cost next to nothing: the earlier
+/// layers' edges enter as a digest of the edges as they are ([`derived_loads`]
+/// reads them: which file holds which module follows from an edge's ends, kind
+/// and label), not as the holders derived from them, which takes a lookup of
+/// every site path. The digest is a sum over the edges, so the order a layer
+/// adds them in does not matter.
 fn bound_key(mode: &str, earlier: &Patch) -> u128 {
     use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
     let mut labels: Vec<Option<u64>> = vec![None; earlier.string_count()];
@@ -704,6 +877,8 @@ fn bound_key(mode: &str, earlier: &Patch) -> u128 {
         edges = edges.wrapping_add(xxh3_128(&b));
     }
     let mut h = xxhash_rust::xxh3::Xxh3::new();
+    // The layout of what is kept with the patch (the statistics, the closed tables,
+    // the consulted files).
     h.update(&[STATS as u8, 2]);
     h.update(&[codec::VERSION]);
     h.update(mode.as_bytes());
@@ -713,6 +888,9 @@ fn bound_key(mode: &str, earlier: &Patch) -> u128 {
     h.digest128()
 }
 
+/// Whether an edge of an earlier derived layer loads its target as a module
+/// (its source, or the site its label names, then holds that module): not an
+/// edge that only reads the target's contents or its types.
 fn loads_a_module(attr: turborepo_trace_graph::EdgeAttr) -> bool {
     !reads_only(attr.kind())
         && !attr
@@ -720,6 +898,9 @@ fn loads_a_module(attr: turborepo_trace_graph::EdgeAttr) -> bool {
             .intersects(RefFlags::TYPE_ONLY | RefFlags::DATA)
 }
 
+/// The closed tables as numbers, for the cache of the derived layer (which
+/// keeps a list of numbers next to the patch): per table its node, span and
+/// strings, a string as its length and its bytes in words of eight.
 fn pack_tables(tables: &[ClosedTable], out: &mut Vec<u64>) {
     out.push(tables.len() as u64);
     for t in tables {
@@ -740,6 +921,8 @@ fn pack_tables(tables: &[ClosedTable], out: &mut Vec<u64>) {
     }
 }
 
+/// The consulted files of a run after its tables ([`Bound::consulted`]): a
+/// flag, then the number of files and their node ids.
 fn pack_consulted(consulted: Option<&[u32]>, out: &mut Vec<u64>) {
     match consulted {
         None => out.push(0),
@@ -750,6 +933,8 @@ fn pack_consulted(consulted: Option<&[u32]>, out: &mut Vec<u64>) {
     }
 }
 
+/// The tables and the consulted files that [`pack_tables`] and
+/// [`pack_consulted`] wrote; `None` for anything else.
 fn unpack_kept(m: &[u64]) -> Option<(Vec<ClosedTable>, Option<Vec<u32>>)> {
     let (tables, rest) = unpack_tables(m)?;
     let consulted = match rest.split_first()? {
@@ -773,6 +958,19 @@ fn unpack_kept(m: &[u64]) -> Option<(Vec<ClosedTable>, Option<Vec<u32>>)> {
     Some((tables, consulted))
 }
 
+/// Whether the bound layer kept for the snapshot before an edit is this graph's
+/// too ([`Graph::carried_patch`]): `meta` are the numbers kept with it,
+/// `changed` the files whose contents changed since.
+///
+/// The layer is a function of what composition reads (the site files, the
+/// tests' working directories, every edge and record without its position: the
+/// same in both graphs), of the earlier layers' module-loading edges and the
+/// switches (in the key, which is the same), and of the contents of the files
+/// the run consulted: their facts, and the lines and spans of their references
+/// and records, which the answers of the graph and the patch are made of. A run
+/// that was recorded names all of them, the files of its result included. When
+/// none of them changed, binding this graph would ask the same questions,
+/// get the same answers and build the same patch.
 fn carries_over(meta: &[u64], changed: &[NodeId]) -> bool {
     let Some((_, rest)) = meta.split_at_checked(STATS) else {
         return false;
@@ -785,6 +983,8 @@ fn carries_over(meta: &[u64], changed: &[NodeId]) -> bool {
         .all(|n| consulted.binary_search(&n.0).is_err())
 }
 
+/// The tables [`pack_tables`] wrote and what follows them; `None` for anything
+/// else.
 fn unpack_tables(mut m: &[u64]) -> Option<(Vec<ClosedTable>, &[u64])> {
     let mut next = || -> Option<u64> {
         let (v, rest) = m.split_first()?;
@@ -811,6 +1011,14 @@ fn unpack_tables(mut m: &[u64]) -> Option<(Vec<ClosedTable>, &[u64])> {
     Some((tables, m))
 }
 
+/// The module-loading edges of `earlier` (the derived layers before binding),
+/// by target: the files that hold each module without a stored edge.
+///
+/// An edge of the per-test working-directory layer runs from a test to what a
+/// site loads in that test's working directory. The code that holds the loaded
+/// module is the site's (the label names it), not the test's: the test is not a
+/// second holder of exports that the site's own facts describe. Any other edge
+/// (a hint) is held by its source.
 fn derived_loads(g: &Graph, earlier: &Patch) -> HashMap<u32, Vec<u32>> {
     let mut m: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut by_path: Option<HashMap<&str, u32>> = None;
@@ -838,11 +1046,23 @@ fn derived_loads(g: &Graph, earlier: &Patch) -> HashMap<u32, Vec<u32>> {
     m
 }
 
+/// The result of cross-file binding: its patch and the closed tables the
+/// string scan must not read as names.
 pub(crate) struct BoundPatch {
     pub(crate) patch: Patch,
     pub(crate) tables: Vec<ClosedTable>,
 }
 
+/// The patch that binds module loads and file reads of `g` to the files that
+/// supply their values, and its closed tables. `None` when binding is off
+/// ([`BIND_BY_DEFAULT`], `TURBO_TRACE_DEBUG_BIND`). `earlier` is the patch of
+/// the derived layers before it: a file that loads a module through one of its
+/// edges holds that module too.
+///
+/// The result is cached with the graph's other derived layers
+/// ([`Graph::cached_patch`], `cache/derived-bound`;
+/// `TURBO_TRACE_DEBUG_DERIVED_CACHE=0` always computes), except when the debug
+/// output is asked for, which needs the facts.
 pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<BoundPatch> {
     let mode = mode()?;
     let t = Instant::now();
@@ -860,6 +1080,8 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<BoundPatc
         let (patch, meta) = run();
         (patch, meta, Kept::Computed)
     } else {
+        // Stored for this graph; or stored for the graph before an edit that changed no
+        // file the run consulted, which makes it this graph's; or bound (replayed) now.
         g.carried_patch(
             turborepo_trace_store::cache_file::DERIVED_BOUND,
             key,
@@ -870,6 +1092,8 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<BoundPatc
     if kept == Kept::Carried {
         turborepo_trace_core::timing::mark("bound: kept across the edit");
     }
+    // A cache entry that does not hold the tables keeps their strings as names:
+    // more is selected, never less.
     let (s, tables) = match meta.split_at_checked(STATS) {
         Some((s, rest)) => (
             s.to_vec(),
@@ -907,6 +1131,7 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<BoundPatc
     Some(BoundPatch { patch, tables })
 }
 
+/// Binds the sites of `g` (see [`patch`]).
 fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
     let select = Select {
         loads: true,
@@ -916,12 +1141,16 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
             _ => Reads::Off,
         },
     };
+    // (Whether there is a site at all follows from what composition reads: no
+    // file's contents were consulted.)
     let nothing = || Bound {
         patch: Patch::new(),
         tables: Vec::new(),
         stats: [0; STATS],
         consulted: Some(Vec::new()),
     };
+    // The site files and the tests' working directories each take a pass over the
+    // graph: both at the same time.
     let (roots, cwds) = std::thread::scope(|s| {
         let cwds = s.spawn(|| g.test_cwds());
         (site_files(g, select), cwds.join())
@@ -946,8 +1175,12 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
         derived,
         memo: Memo::default(),
     };
+    // The run recorded when a graph in this directory was last bound: when it would
+    // ask the same questions of this graph and get the same answers, its result
+    // is this graph's ([`trace`]), and nothing is bound.
     let kept = TraceFile::of(g, mode);
     let mut replayed = None;
+    // The files the run saw, when it was recorded.
     let mut consulted: Option<Vec<u32>> = None;
     if let Some(file) = &kept
         && let Some(mut t) = file.read()
@@ -1039,10 +1272,13 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
             specs: t.specs.clone(),
         })
         .collect();
+    // Debug aid: `TURBO_TRACE_DEBUG_BIND_DEBUG=<part of a path>` prints the facts
+    // of the matching site files and what was bound for them.
     if let Ok(part) = turborepo_trace_core::debug::var("BIND_DEBUG")
         && !part.is_empty()
     {
         use turborepo_trace_lang_js::xfile::show;
+        // `sinks`: every bound site with what was bound for it, grouped by supplier.
         if part == "sinks" {
             for &r in &roots {
                 let Some(f) = world.facts(r) else { continue };
@@ -1099,6 +1335,8 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                                 .or_default() += 1;
                         }
                     }
+                    // Membership hubs (tasks that take the file as an input) are listed
+                    // as one line.
                     let hubs = groups
                         .keys()
                         .filter(|k| k.0.starts_with("members:"))
@@ -1122,6 +1360,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 }
             }
         }
+        // `summary`: one line per site file.
         if part == "summary" {
             let mut by: std::collections::BTreeMap<&str, [usize; 4]> = Default::default();
             for d in &bound.deps {
@@ -1173,6 +1412,9 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 turborepo_stdio::stderrln!("closed table {:?}", t.at);
             }
         }
+        // `TURBO_TRACE_DEBUG_BIND_FACTS=<part of a path>`: the facts of every file the
+        // binder consulted whose path matches (suppliers, modules that were
+        // followed).
         if let Ok(which) = turborepo_trace_core::debug::var("BIND_FACTS")
             && !which.is_empty()
         {
@@ -1220,12 +1462,17 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
     ];
     Bound {
         patch,
+        // Only tables whose literal references the patch replaces: a closed site of the
+        // same file.
         tables: tables
             .iter()
             .filter(|t| closed.iter().any(|c| c.node == t.node && !c.open))
             .cloned()
             .collect(),
         stats,
+        // A file that had no facts for a reason outside the graph (it could not be read,
+        // or its contents were not the graph's) may have them next time: the result is
+        // then not a function of contents the graph knows.
         consulted: consulted.filter(|_| world.transient.lock().is_ok_and(|t| t.is_empty())),
     }
 }

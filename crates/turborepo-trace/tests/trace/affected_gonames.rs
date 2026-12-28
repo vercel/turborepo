@@ -1,3 +1,17 @@
+//! `affected` and Go reads with a computed path: `os.ReadFile(path)`
+//! on a parameter, a struct field or the result of a helper is bounded by the
+//! path-like strings of the test's code, like the same reads in JS, instead of
+//! selecting the test on every change. All under the default policy.
+//!
+//! The repository is `fixtures/go/names`, small made-up packages:
+//!
+//! | Package | Shape |
+//! |---|---|
+//! | `config` | a loader that reads its `path` parameter; its test writes the file below `t.TempDir()` and loads it |
+//! | `extract` | a test that reads back, below `t.TempDir()`, what the code under test wrote |
+//! | `tools/spec` | a test that reads a file found from `runtime.Caller`, through two helpers |
+//! | `data/loader` | a struct field joined with a parameter; the test passes `"../fixtures"` |
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -30,6 +44,7 @@ struct Repo {
     root: PathBuf,
 }
 
+/// A copy of the fixture with its graph built.
 fn repo() -> Repo {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
@@ -67,6 +82,7 @@ impl Repo {
         std::fs::write(p, content).unwrap();
     }
 
+    /// The Go tests a change of `path` selects, default policy.
     fn affected(&self, path: &str) -> Vec<String> {
         self.run(&["affected", "--tests", "gotest", "--changed", path], &[])
             .lines()
@@ -83,6 +99,8 @@ fn computed_reads_in_go_leave_no_floor() {
         floor.starts_with("uncertainty floor: 0 of 4 entries"),
         "{floor}"
     );
+    // Without the names the reads are open and every test that reaches one is on
+    // the floor.
     let open = r.run(
         &["floor", "--tests", "gotest"],
         &[("TURBO_TRACE_DEBUG_NAMES", "0")],
@@ -91,13 +109,17 @@ fn computed_reads_in_go_leave_no_floor() {
         open.starts_with("uncertainty floor: 4 of 4 entries"),
         "{open}"
     );
+    // An unrelated edit selects nothing.
     assert_eq!(r.affected("docs/notes.md"), [""; 0]);
+    // Code still selects by import.
     assert_eq!(r.affected("config/config.go"), [CONFIG]);
 }
 
 #[test]
 fn a_file_the_strings_of_a_test_name_selects_it() {
     let r = repo();
+    // A directory given as a relative path and a file name given to a method: the
+    // read is a struct field joined with a parameter, in another file.
     let golden = "data/fixtures/golden.json";
     assert_eq!(r.affected(golden), [LOADER]);
     let why = r.run(
@@ -120,10 +142,17 @@ fn a_file_the_strings_of_a_test_name_selects_it() {
 #[test]
 fn a_literal_path_from_the_location_of_a_file_is_a_reference() {
     let r = repo();
+    // `filepath.Join(filepath.Dir(self), "specs", "order.json")`,
+    // returned by a helper and read through another: an edge to exactly that
+    // file.
     let schema = "tools/spec/specs/order.json";
     assert_eq!(r.affected(schema), [SPEC]);
     let deps = r.run(&["deps", SPEC], &[]);
     assert!(deps.lines().any(|l| l == schema), "{deps}");
+    // The file does not use its location for anything else: a sibling of the schema
+    // that no string names is not a dependency through the location. (It still
+    // is one through the working directory, see below, so look outside the
+    // package directory.)
     r.write("tools/other/notes.txt", "x\n");
     assert_eq!(r.affected("tools/other/notes.txt"), [""; 0]);
 }
@@ -131,7 +160,11 @@ fn a_literal_path_from_the_location_of_a_file_is_a_reference() {
 #[test]
 fn a_file_written_below_a_temp_dir_names_no_repository_file() {
     let r = repo();
+    // `config_test.go` writes `settings.yaml` below `t.TempDir()` and loads it: the
+    // repository's own `defaults/settings.yaml` is not what it reads. The failure
+    // message that mentions the name is no path either.
     assert_eq!(r.affected("defaults/settings.yaml"), [""; 0]);
+    // The same for a file that a test only looks for below a temporary directory.
     r.write("docs/stray.txt", "x\n");
     assert_eq!(r.affected("docs/stray.txt"), [""; 0]);
 }
@@ -139,10 +172,15 @@ fn a_file_written_below_a_temp_dir_names_no_repository_file() {
 #[test]
 fn a_test_with_a_computed_read_reads_below_its_package_directory() {
     let r = repo();
+    // `go test` runs in the package directory, and a relative path needs no string
+    // to name what is there. A file below the directory of a test with a read
+    // that can't be evaluated selects that test, and no other.
     r.write("config/nested/extra.txt", "x\n");
     assert_eq!(r.affected("config/nested/extra.txt"), [CONFIG]);
     r.write("extract/nested/extra.txt", "x\n");
     assert_eq!(r.affected("extract/nested/extra.txt"), [EXTRACT]);
+    // A test file with a parent step (`"../fixtures"`) reaches one directory
+    // further up.
     r.write("data/other/extra.txt", "x\n");
     assert_eq!(r.affected("data/other/extra.txt"), [LOADER]);
     r.write("tools/spec/extra/notes.txt", "x\n");

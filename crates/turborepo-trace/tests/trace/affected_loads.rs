@@ -1,3 +1,9 @@
+//! `affected` end to end for module loads whose specifier is known
+//! in part or as a set of values: a pattern that is not expanded keeps an open
+//! record, and a module mapper of the test runner applies to every value of a
+//! reference. Both cases come from the multi-file runtime oracle (shapes `bare`
+//! and `alias`).
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -14,6 +20,8 @@ fn affected(root: &Path, changed: &str) -> Vec<String> {
     affected_env(root, changed, &[])
 }
 
+/// Without cross-file binding: every value of a reference counts for whoever
+/// loads the file of the reference.
 fn affected_unbound(root: &Path, changed: &str) -> Vec<String> {
     affected_env(root, changed, &[("TURBO_TRACE_DEBUG_BIND", "0")])
 }
@@ -37,6 +45,7 @@ fn affected_env(root: &Path, changed: &str, env: &[(&str, &str)]) -> Vec<String>
         .collect()
 }
 
+/// A workspace of two packages, linked into `node_modules` the way npm does it.
 fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -69,6 +78,9 @@ fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     d
 }
 
+/// A workspace JSX provider publishes production and development runtimes as
+/// different files. A test that compiles with `@jsxImportSource` depends on
+/// both, so a change that touches only the development file still selects it.
 #[test]
 fn a_development_jsx_runtime_change_selects_the_test() {
     let d = tempfile::tempdir().unwrap();
@@ -137,6 +149,11 @@ fn a_development_jsx_runtime_change_selects_the_test() {
     assert!(affected(r, "packages/jsx-provider/other.js").is_empty());
 }
 
+/// `require('p' + name)`: the start of a package name is in the helper, the
+/// rest comes from the caller, and the module is a workspace package. The
+/// pattern is not expanded (it would span `node_modules`), so the site keeps an
+/// open record: every test that reaches the helper is selected, and a test that
+/// does not is not.
 #[test]
 fn a_package_name_known_in_part_keeps_an_open_record() {
     let d = workspace(&[
@@ -163,9 +180,12 @@ fn a_package_name_known_in_part_keeps_an_open_record() {
     const USERS: [&str; 2] = ["pkgs/p1/test/a.test.js", "pkgs/p1/test/b.test.js"];
     assert_eq!(affected(r, "pkgs/p2/index.js"), USERS);
     assert_eq!(affected(r, "pkgs/p2/lib/x.js"), USERS);
+    // The record is open: an unrelated edit selects the tests that reach the helper
+    // too, and nothing else.
     assert_eq!(affected(r, "README.md"), USERS);
 }
 
+/// The same inside `try`: an optional load of a pattern is no less open.
 #[test]
 fn an_optional_load_of_a_partial_package_name_is_open_too() {
     let d = workspace(&[
@@ -192,6 +212,11 @@ const MAPPER: &str = "module.exports = {\n  moduleNameMapper: { '^@shared/(.*)$'
                       '<rootDir>/../../shared/$1' },\n};\n";
 const TABLE: &str = "const T = {\n  a: '@shared/routes/a',\n  b: '@shared/routes/b',\n};\n";
 
+/// A table whose values are aliases of the jest configuration
+/// (`moduleNameMapper`). The value-flow engine turns each load into one
+/// reference with both values; the mapper applies to each of them, whether the
+/// values leave the table by key, through `Object.entries`, `Object.values` or
+/// a `for…in` loop.
 #[test]
 fn a_module_mapper_applies_to_every_value_of_a_reference() {
     let by_key = format!("{TABLE}export function load(key) {{\n  return require(T[key]);\n}}\n");
@@ -245,8 +270,13 @@ fn a_module_mapper_applies_to_every_value_of_a_reference() {
     ];
     assert_eq!(affected_unbound(r, "shared/routes/a.js"), USERS);
     assert_eq!(affected_unbound(r, "shared/routes/b.js"), USERS);
+    // With cross-file binding (the default) the test that passes the key `a` loads
+    // that value alone; the mapper still applies to it and to every value of
+    // the others.
     assert_eq!(affected(r, "shared/routes/a.js"), USERS);
     assert_eq!(affected(r, "shared/routes/b.js"), USERS[1..]);
+    // Every value is mapped, so nothing is open: a file the table does not name and
+    // an unrelated edit select nothing.
     assert_eq!(affected(r, "shared/routes/c.js"), [""; 0]);
     assert_eq!(affected(r, "README.md"), [""; 0]);
 }
@@ -260,6 +290,9 @@ const USER: (&str, &str) = (
     "import { load } from '../lib/helper';\ntest('t', () => {\n  load('a');\n});\n",
 );
 
+/// A pattern whose literal start is an alias of the governing tsconfig
+/// (`paths`): it is expanded below the mapped directory, like a relative
+/// pattern.
 #[test]
 fn a_pattern_with_a_tsconfig_paths_prefix_is_expanded() {
     let d = workspace(&[
@@ -284,6 +317,8 @@ fn a_pattern_with_a_tsconfig_paths_prefix_is_expanded() {
     assert_eq!(affected(r, "README.md"), [""; 0]);
 }
 
+/// A more specific `paths` key that applies only to some of the names the
+/// pattern stands for: the pattern is not expanded, and its record is open.
 #[test]
 fn a_pattern_that_a_longer_paths_key_may_match_is_open() {
     let d = workspace(&[
@@ -305,6 +340,10 @@ fn a_pattern_that_a_longer_paths_key_may_match_is_open() {
     assert_eq!(affected(r, "README.md"), [USER.0]);
 }
 
+/// A pattern whose literal start is an alias of the jest configuration. Mappers
+/// are not applied to patterns, so nothing is expanded and the load is open:
+/// the test that reaches it is selected by the mapped files and by everything
+/// else.
 #[test]
 fn a_pattern_in_a_project_with_module_mappers_is_open() {
     let d = workspace(&[
@@ -325,6 +364,9 @@ fn a_pattern_in_a_project_with_module_mappers_is_open() {
     assert_eq!(affected(r, "README.md"), [USER.0]);
 }
 
+/// A literal specifier with a `*` in it (a glob string that a plugin of the
+/// runner expands) is not a pattern: it stays what it was, an unresolved
+/// specifier.
 #[test]
 fn a_literal_with_a_star_is_not_a_pattern() {
     let d = workspace(&[
@@ -339,6 +381,8 @@ fn a_literal_with_a_star_is_not_a_pattern() {
     assert_eq!(affected(d.path(), "README.md"), [""; 0]);
 }
 
+/// A mapper that does not match the pattern's text but may match what the
+/// pattern stands for: nothing is expanded, so the load is open.
 #[test]
 fn a_pattern_that_a_module_mapper_may_match_is_open() {
     let d = workspace(&[
@@ -360,6 +404,10 @@ fn a_pattern_that_a_module_mapper_may_match_is_open() {
     assert_eq!(affected(r, "README.md"), [USER.0]);
 }
 
+/// A change of only the dependency keeps the unchanged test that loads it, in
+/// the enforced selection document. The load is written so a naive scan would
+/// hide it (a comment ended by U+2028/U+2029, an escaped `require`, division
+/// after a contextual word used as a binding).
 #[test]
 fn a_dependency_edit_keeps_the_unchanged_consuming_test() {
     let cases = [

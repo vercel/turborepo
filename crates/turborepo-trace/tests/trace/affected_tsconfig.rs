@@ -1,3 +1,20 @@
+//! `affected --since`: a `tsconfig.json` whose project references
+//! changed (`crates/turborepo-trace/src/tsconfigdiff.rs`).
+//!
+//! `references` orders builds and guides editors. A test runner that only
+//! transpiles does not read it, with two exceptions the rule excludes: Vite
+//! parses every referenced config and uses one for a file the referencing
+//! config does not include, and a Vite plugin may read the list. So a reference
+//! to a project elsewhere in the repository that keeps to its own directory is
+//! no input change for jest tests of a transpile-only transform and for
+//! vitest tests, unless a project that uses `vite-tsconfig-paths` can load a
+//! file below the config; type-check tasks see it as before.
+//!
+//! The setup: a package config that extends a shared
+//! config package (linked in `node_modules`), has `compilerOptions.types` and a
+//! list of references to sibling packages, and gains one more reference. Argued
+//! from the tools' sources, not from a runtime oracle.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 use std::{
@@ -39,6 +56,8 @@ fn git(root: &Path, args: &[&str]) {
 
 const LEDGER_TSCONFIG: &str = "packages/ledger/tsconfig.json";
 
+/// The config of `packages/ledger` with the given references and compiler
+/// options.
 fn ledger_tsconfig(references: &[&str], options: &str) -> String {
     let refs: Vec<String> = references
         .iter()
@@ -51,6 +70,8 @@ fn ledger_tsconfig(references: &[&str], options: &str) -> String {
     )
 }
 
+/// Commits the working tree as the new base, with the config of
+/// `packages/ledger` as it was.
 fn commit(r: &Path, message: &str) {
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&BASE_REFS, TYPES));
     git(r, &["add", "-A"]);
@@ -69,6 +90,7 @@ fn package(r: &Path, dir: &str, name: &str, scripts: &str) {
              devDependencies\":{{\"@acme/tsconfig\":\"workspace:*\"}}}}"
         ),
     );
+    // The workspace link of the shared config package, as an install leaves it.
     let link = r.join(dir).join("node_modules/@acme/tsconfig");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     let up = "../".repeat(dir.split('/').count() + 2);
@@ -101,6 +123,8 @@ fn repo() -> tempfile::TempDir {
         "{\n  // shared options\n  \"compilerOptions\": { \"strict\": true, \"module\": \
          \"esnext\", \"moduleResolution\": \"bundler\" }\n}\n",
     );
+    // The package whose config changes: vitest tests with a plain config, one jest
+    // test.
     package(
         r,
         "packages/ledger",
@@ -140,6 +164,7 @@ fn repo() -> tempfile::TempDir {
         "packages/ledger/jest/c.test.js",
         "const c = require('./c');\n\ntest('c', () => {\n  expect(c).toBe(1);\n});\n",
     );
+    // The projects it references.
     for name in ["cookies", "roles", "metrics"] {
         let dir = format!("packages/{name}");
         package(r, &dir, &format!("@acme/{name}"), "");
@@ -163,6 +188,7 @@ fn repo() -> tempfile::TempDir {
          \"scripts/emit.ts\"],\n  \"exclude\": [\"dist\"],\n  \"references\": [{ \"path\": \
          \"../cookies\" }]\n}\n",
     );
+    // A vitest project whose config loads a plugin that reads tsconfig files.
     package(r, "packages/plug", "@acme/plug", "\"test\":\"vitest run\"");
     write(
         r,
@@ -240,6 +266,7 @@ fn stats(r: &Path) -> String {
     String::from_utf8_lossy(&run_env(r, &args, &[]).stderr).into_owned()
 }
 
+/// The rule off.
 const OFF: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_TSCONFIG_FIELDS", "0")];
 
 const WITH_METRICS: [&str; 3] = ["../metrics", "../cookies", "../roles"];
@@ -248,7 +275,11 @@ const WITH_METRICS: [&str; 3] = ["../metrics", "../cookies", "../roles"];
 fn a_reference_to_a_project_elsewhere_is_not_an_input_of_transpile_only_tests() {
     let d = repo();
     let r = d.path();
+    // The real change: one more referenced project, a sibling package with its own
+    // `include`.
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&WITH_METRICS, TYPES));
+    // Without the rule every test below the config is selected, through the config
+    // only.
     assert_eq!(tests_env(r, &OFF), [J_C, V_A, V_B]);
     assert!(tests(r).is_empty());
     let err = stats(r);
@@ -260,6 +291,7 @@ fn a_reference_to_a_project_elsewhere_is_not_an_input_of_transpile_only_tests() 
         ),
         "{err}"
     );
+    // `--explain` says why a test below the config is not selected.
     let args = [&TESTS[..], &["--explain", V_A]].concat();
     let explained = String::from_utf8(run_env(r, &args, &[]).stdout).unwrap();
     assert!(
@@ -269,11 +301,13 @@ fn a_reference_to_a_project_elsewhere_is_not_an_input_of_transpile_only_tests() 
             ),
         "{explained}"
     );
+    // The type check reads the whole file.
     assert!(
         tasks(r).contains(&"task:packages/ledger#typecheck".to_owned()),
         "{:?}",
         tasks(r)
     );
+    // A reference that goes away, and comments.
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&["../roles"], TYPES));
     assert_eq!(tests_env(r, &OFF), [J_C, V_A, V_B]);
     assert!(tests(r).is_empty());
@@ -291,6 +325,7 @@ fn a_reference_to_a_project_elsewhere_is_not_an_input_of_transpile_only_tests() 
 fn a_project_with_a_plugin_that_reads_references_keeps_the_whole_file() {
     let d = repo();
     let r = d.path();
+    // `vite-tsconfig-paths` builds its projects from the references.
     write(
         r,
         "packages/plug/tsconfig.json",
@@ -322,6 +357,7 @@ fn everything_else_is_a_whole_file_change() {
             "{why}: {err}"
         );
     };
+    // A compiler option, alone or with a reference.
     write(
         r,
         LEDGER_TSCONFIG,
@@ -331,12 +367,14 @@ fn everything_else_is_a_whole_file_change() {
         ),
     );
     whole(r, "`compilerOptions` changed");
+    // The same projects in another order: the first one that includes a file wins.
     write(
         r,
         LEDGER_TSCONFIG,
         &ledger_tsconfig(&["../roles", "../cookies"], TYPES),
     );
     whole(r, "the order of the referenced projects changed");
+    // A project below the config's directory can include its files.
     write(
         r,
         "packages/ledger/sub/tsconfig.lib.json",
@@ -351,6 +389,7 @@ fn everything_else_is_a_whole_file_change() {
         ),
     );
     whole(r, "is in, above or below the config's directory");
+    // A project elsewhere whose `include` climbs out of its directory.
     std::fs::remove_dir_all(r.join("packages/ledger/sub")).unwrap();
     write(
         r,
@@ -364,6 +403,7 @@ fn everything_else_is_a_whole_file_change() {
         "packages/metrics includes files from packages/ledger/src, which holds or is held by the \
          directory of the config",
     );
+    // A referenced project that does not exist: Vite fails on it.
     write(
         r,
         LEDGER_TSCONFIG,
@@ -374,6 +414,8 @@ fn everything_else_is_a_whole_file_change() {
         "the referenced project packages/missing does not load: Tsconfig not found \
          packages/missing",
     );
+    // A reference to a project that did not exist at the base goes away: Vite
+    // failed on it before.
     commit(r, "base again");
     write(
         r,
@@ -385,6 +427,7 @@ fn everything_else_is_a_whole_file_change() {
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&BASE_REFS, TYPES));
     whole(r, "the referenced project packages/missing does not load");
     commit(r, "base again");
+    // A referenced project that changes in the same diff.
     write(
         r,
         "packages/metrics/tsconfig.json",
@@ -392,6 +435,7 @@ fn everything_else_is_a_whole_file_change() {
     );
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&WITH_METRICS, TYPES));
     whole(r, "packages/metrics/tsconfig.json changes in the same diff");
+    // A list TypeScript reports.
     write(
         r,
         LEDGER_TSCONFIG,
@@ -404,8 +448,12 @@ fn everything_else_is_a_whole_file_change() {
 fn a_project_that_inherits_what_it_includes() {
     let d = repo();
     let r = d.path();
+    // `cookies` has no `include` of its own and extends a config that has none:
+    // `**/*` below its own directory.
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&["../roles"], TYPES));
     assert!(tests(r).is_empty());
+    // An extended config that defines `include` relative to the repository root
+    // reaches every package.
     write(
         r,
         "tsconfig.base.json",
@@ -420,6 +468,8 @@ fn a_project_that_inherits_what_it_includes() {
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&["../roles"], TYPES));
     assert_eq!(tests(r), [J_C, V_A, V_B]);
     assert!(stats(r).contains("includes files from the repository root"));
+    // An `extends` whose package is not installed: the tracer's loader goes on
+    // without that base, and what the base would add is not known.
     write(
         r,
         "packages/cookies/tsconfig.json",
@@ -431,6 +481,7 @@ fn a_project_that_inherits_what_it_includes() {
     assert!(stats(r).contains("`extends` names a package that is not installed here"));
 }
 
+/// The tests on the uncertainty floor, on the graph in `graph`.
 fn floor(r: &Path, graph: &Path, env: &[(&str, &str)]) -> u64 {
     let graph = graph.to_str().unwrap();
     let args = [
@@ -446,11 +497,31 @@ fn floor(r: &Path, graph: &Path, env: &[(&str, &str)]) -> u64 {
     v["floor"].as_u64().unwrap_or_else(|| panic!("{v}"))
 }
 
+/// A config that names a config that is not there (the target of an `extends`,
+/// a project reference) is covered by the places its resolution looked at, not
+/// open (`TURBO_TRACE_DEBUG_TSCONFIG_PROBED`). Next to the rule for
+/// `references`:
+///
+/// - the rule changes what is open, never what a change reaches: every diff
+///   here selects the same tests with the rule and without it (`--on-uncertain
+///   ignore` leaves the floor out);
+/// - a referenced project whose `extends` is missing: the files below the
+///   referencing configs are not on the floor; an edit of the project that
+///   names the missing config selects their tests; a reference to that project
+///   that goes is a whole-file change (the project does not parse with its
+///   chain);
+/// - a referenced project that is not there: the files below the referencing
+///   config are not on the floor, and the reference going is a whole-file
+///   change;
+/// - a config whose own `extends` is missing and whose `references` change: the
+///   missing config appearing in the same diff selects.
 #[test]
 fn a_config_that_is_not_there_next_to_changed_references() {
     let all = [J_C, V_A, V_B];
     let scratch = tempfile::tempdir().unwrap();
     let off = [("TURBO_TRACE_DEBUG_TSCONFIG_PROBED", "0")];
+    // What the diff selects: with the rule, and without it on a graph of its own
+    // (the switch works while a file is traced).
     let both = |r: &Path, graph: &str, what: &str| -> Vec<String> {
         let with = tests(r);
         let graph = scratch.path().join(graph);
@@ -461,6 +532,8 @@ fn a_config_that_is_not_there_next_to_changed_references() {
         with
     };
 
+    // `cookies`, which the configs of `ledger` and `plug` reference, extends a
+    // generated config that is not there.
     let d = repo();
     let r = d.path();
     let cookies = "packages/cookies/tsconfig.json";
@@ -469,10 +542,13 @@ fn a_config_that_is_not_there_next_to_changed_references() {
     let before = floor(r, &scratch.path().join("base"), &[]);
     write(r, cookies, names_generated);
     commit(r, "cookies extends a generated config");
+    // Covered, not open: without the rule the tests below the two referencing
+    // configs are on the floor.
     let referencing = [J_C, V_A, V_B, P_T];
     assert_eq!(floor(r, &scratch.path().join("on"), &[]), before);
     assert_eq!(floor(r, &scratch.path().join("off"), &off), before + 4);
     assert!(both(r, "t1", "nothing changed").is_empty());
+    // The project that names the missing config changes.
     write(
         r,
         cookies,
@@ -480,6 +556,8 @@ fn a_config_that_is_not_there_next_to_changed_references() {
     );
     assert_eq!(both(r, "t1", "the naming project changes"), referencing);
     write(r, cookies, names_generated);
+    // The reference to it goes: the project does not parse with its chain, so
+    // nothing says that Vite could not have used it.
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&["../roles"], TYPES));
     assert_eq!(both(r, "t1", "the reference goes"), all);
     let err = stats(r);
@@ -492,9 +570,14 @@ fn a_config_that_is_not_there_next_to_changed_references() {
         "{err}"
     );
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&BASE_REFS, TYPES));
+    // The generated config appears: the project loads and includes no file below
+    // the referencing configs, as before `cookies` named it. Whatever that
+    // selects, the rule is no part of it. (A project that loads and comes to be
+    // broken: `a_referenced_project_that_comes_to_be_broken`.)
     write(r, generated, "{}\n");
     both(r, "t1", "the generated config appears");
 
+    // A referenced project that is not there, at both revisions.
     let d = repo();
     let r = d.path();
     let dangling = ledger_tsconfig(&["../missing", "../cookies", "../roles"], TYPES);
@@ -503,12 +586,18 @@ fn a_config_that_is_not_there_next_to_changed_references() {
     git(r, &["commit", "-q", "-m", "a dangling reference"]);
     assert_eq!(floor(r, &scratch.path().join("dangling"), &[]), before);
     assert!(both(r, "t2", "nothing changed").is_empty());
+    // It appears, and includes no file below `ledger`: as for the generated config
+    // above.
     write(r, "packages/missing/tsconfig.json", "{}\n");
     both(r, "t2", "the referenced project appears");
+    // The dangling reference goes (the project is not there): Vite failed on it
+    // before.
     std::fs::remove_dir_all(r.join("packages/missing")).unwrap();
     write(r, LEDGER_TSCONFIG, &ledger_tsconfig(&BASE_REFS, TYPES));
     assert_eq!(both(r, "t2", "the dangling reference goes"), all);
 
+    // The config of `ledger` itself extends a generated config, and its references
+    // change.
     let d = repo();
     let r = d.path();
     let broken = |refs: &[&str]| {
@@ -523,6 +612,7 @@ fn a_config_that_is_not_there_next_to_changed_references() {
     );
     assert_eq!(floor(r, &scratch.path().join("own"), &[]), before);
     assert!(both(r, "t3", "nothing changed").is_empty());
+    // Only the references: no transform reads them, and the config loads no better.
     write(r, LEDGER_TSCONFIG, &broken(&WITH_METRICS));
     let only_references = both(r, "t3", "only the references change");
     assert!(
@@ -530,18 +620,31 @@ fn a_config_that_is_not_there_next_to_changed_references() {
         "{only_references:?}\n{}",
         stats(r)
     );
+    // With the generated config appearing in the same diff the config loads:
+    // selected, whatever the references are.
     write(r, "packages/ledger/.generated/tsconfig.json", "{}\n");
     assert_eq!(both(r, "t3", "references and the generated config"), all);
     write(r, LEDGER_TSCONFIG, &broken(&BASE_REFS));
     assert_eq!(both(r, "t3", "the generated config appears"), all);
 }
 
+/// A referenced project that loads and does not include the files below the
+/// referencing config is no input of them, and still decides their records: a
+/// project that does not load is reported on every file that consults it, and
+/// one that includes a file governs it. So what the project's load read is a
+/// key observation of those files (`turborepo_trace_core::record::key`): when
+/// the project comes to be broken, or to include them, a refresh traces them
+/// again and the graph is the one a cold build writes. The same diff selects
+/// the same tests on the refreshed graph of the repository and on a new
+/// graph, and the record that an open policy counts is there after a refresh.
 #[test]
 fn a_referenced_project_that_comes_to_be_broken() {
     let scratch = tempfile::tempdir().unwrap();
     let off = [("TURBO_TRACE_DEBUG_TSCONFIG_PROBED", "0")];
     let referencing = [J_C, V_A, V_B, P_T];
     let cold = std::cell::Cell::new(0);
+    // The tests the diff selects on the repository's graph (built at the base,
+    // refreshed now) and on a graph built now.
     let check = |r: &Path, what: &str| -> Vec<String> {
         let refreshed = tests(r);
         cold.set(cold.get() + 1);
@@ -553,6 +656,8 @@ fn a_referenced_project_that_comes_to_be_broken() {
         refreshed
     };
 
+    // `cookies`, which the configs of `ledger` and `plug` reference, extends a
+    // generated config that is there.
     let d = repo();
     let r = d.path();
     let cookies = "packages/cookies/tsconfig.json";
@@ -564,9 +669,12 @@ fn a_referenced_project_that_comes_to_be_broken() {
     );
     write(r, generated, "{}\n");
     commit(r, "cookies extends a generated config");
+    // A graph traced with a missing config as an open record, for the floor.
     let open = scratch.path().join("open");
     let before = floor(r, &open, &off);
     assert!(check(r, "nothing changed").is_empty());
+    // The generated config goes: the project does not load. The files below the two
+    // referencing configs looked for it now, and their tests are selected.
     std::fs::remove_file(r.join(generated)).unwrap();
     assert_eq!(check(r, "the generated config is deleted"), referencing);
     assert_eq!(
@@ -578,10 +686,12 @@ fn a_referenced_project_that_comes_to_be_broken() {
         floor(r, &scratch.path().join("open-cold"), &off),
         before + 4
     );
+    // It comes back: the project loads again and is no input, as at the base.
     write(r, generated, "{}\n");
     assert!(check(r, "the generated config is back").is_empty());
     assert_eq!(floor(r, &open, &off), before);
 
+    // The project's own config goes.
     let d = repo();
     let r = d.path();
     let open = scratch.path().join("open-2");
@@ -595,6 +705,7 @@ fn a_referenced_project_that_comes_to_be_broken() {
         before + 4
     );
 
+    // The project comes to be a config that does not parse.
     let d = repo();
     let r = d.path();
     assert!(check(r, "nothing changed").is_empty());
@@ -604,6 +715,8 @@ fn a_referenced_project_that_comes_to_be_broken() {
         referencing
     );
 
+    // The project comes to include the sources of `ledger`: it governs them now,
+    // and its config is their input.
     let d = repo();
     let r = d.path();
     assert!(check(r, "nothing changed").is_empty());
@@ -618,6 +731,8 @@ fn a_referenced_project_that_comes_to_be_broken() {
         [V_A, V_B]
     );
 
+    // An edit of the project that changes neither: nothing below the referencing
+    // configs is selected, on either graph.
     let d = repo();
     let r = d.path();
     assert!(check(r, "nothing changed").is_empty());
@@ -630,17 +745,29 @@ fn a_referenced_project_that_comes_to_be_broken() {
     assert!(check(r, "an option of the referenced project").is_empty());
 }
 
+// ---------------------------------------------------------------------------------------
+// A referenced project that stops governing a file
+// (`crates/turborepo-trace/src/tsgovern.rs`).
+// ---------------------------------------------------------------------------------------
+
 const G_A: &str = "packages/app/tests/a.test.ts";
 const G_B: &str = "packages/app/tests/b.test.ts";
 const G_APP: &str = "packages/app/tsconfig.json";
 const G_LIB: &str = "packages/app/tsconfig.lib.json";
 
+/// The project config of the fixture: `@lib/*` names `v2`, with the given other
+/// fields.
 fn lib_config(fields: &str) -> String {
     format!(
         "{{ \"compilerOptions\": {{ \"paths\": {{ \"@lib/*\": [\"./v2/*\"] }} }}, {fields} }}\n"
     )
 }
 
+/// `packages/app`: a config whose `paths` send `@lib/*` to `v1` and that
+/// references the project `tsconfig.lib.json`, whose `paths` send it to `v2`
+/// and which includes `src`. `src/helper.ts` imports `@lib/dep`. The tests are
+/// in `tests`, which the project never includes: `a` imports the helper, `b` a
+/// file of `other`.
 fn governed() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -682,6 +809,8 @@ fn governed() -> tempfile::TempDir {
         "import { dep } from '@lib/dep';\n\nexport const helper = dep;\n",
     );
     write(r, "packages/app/other/o.ts", "export const o = 1;\n");
+    // The runner, as an install leaves it: nothing of the fixture is open, also
+    // under `--strict`.
     write(
         r,
         "node_modules/vitest/package.json",
@@ -715,11 +844,15 @@ fn governed() -> tempfile::TempDir {
     d
 }
 
+/// Commits the working tree as the new base.
 fn rebase(r: &Path, message: &str) {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-q", "--allow-empty", "-m", message]);
 }
 
+/// What the diff against `HEAD` selects under `--on-uncertain ignore`, the
+/// default policy and `--strict`, each on the repository's graph (built at an
+/// earlier state, refreshed now) and on a new graph, which must agree.
 fn selections(r: &Path, scratch: &Path, what: &str) -> Vec<(String, Vec<String>)> {
     static COLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut out = Vec::new();
@@ -746,8 +879,12 @@ fn selections(r: &Path, scratch: &Path, what: &str) -> Vec<(String, Vec<String>)
     out
 }
 
+/// The rule of `crates/turborepo-trace/src/tsgovern.rs` off: the selection
+/// before it.
 const GOVERNED_OFF: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_TSCONFIG_GOVERNED", "0")];
 
+/// The graph of the working tree: per file its edges and uncertainty records as
+/// text, and the edges as pairs of paths.
 #[derive(Default)]
 struct Records {
     by_file: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -758,6 +895,8 @@ fn records(r: &Path) -> Records {
     records_with(r, &[])
 }
 
+/// As [`records`], with more arguments (`--graph <dir>`: a graph built from
+/// nothing).
 fn records_with(r: &Path, extra: &[&str]) -> Records {
     let args = [&["graph", "export", "--format", "ndjson"][..], extra].concat();
     let rows: Vec<serde_json::Value> = lines(run_env(r, &args, &[]), &args)
@@ -803,6 +942,10 @@ fn records_with(r: &Path, extra: &[&str]) -> Records {
     out
 }
 
+/// The tests that load, in one of the two graphs, a file whose edges or
+/// uncertainty records differ between them. The two graphs are builds of the
+/// base and of the working tree: a selection that lacks one of these tests is
+/// unsound, whatever rule made it.
 fn must_select(before: &Records, after: &Records, tests: &[&str]) -> Vec<String> {
     let differ: std::collections::BTreeSet<&str> = before
         .by_file
@@ -834,6 +977,14 @@ fn must_select(before: &Records, after: &Records, tests: &[&str]) -> Vec<String>
         .collect()
 }
 
+/// One diff of the fixture. `before`: the graph at the base. With the rule the
+/// diff selects `want` under every policy, on the refreshed graph and on a new
+/// one, and `want` has every test that a build at the base and a build now say
+/// it must have. Without the rule it selects `without`.
+///
+/// "A build now" is a graph made from nothing, and the repository's graph,
+/// refreshed, must hold the same records: a refresh that keeps a stale
+/// resolution would otherwise hide the very difference the oracle looks for.
 fn governed_diff(
     r: &Path,
     scratch: &Path,
@@ -875,6 +1026,12 @@ fn app_config(rest: &str) -> String {
 
 const LIB_REFERENCE: &str = ",\n  \"references\": [{ \"path\": \"./tsconfig.lib.json\" }]";
 
+/// The defect: at the base the project includes `src`, so `src/helper.ts`
+/// resolves `@lib/dep` through the project's `paths`; then the project stops
+/// including it and the config above governs the file. The project is no input
+/// of the file in the graph of the working tree, and nothing was selected. The
+/// test that loads the helper is selected now, and only that one; `--explain`
+/// says why.
 #[test]
 fn a_referenced_project_that_stops_including_a_file() {
     let scratch = tempfile::tempdir().unwrap();
@@ -883,6 +1040,7 @@ fn a_referenced_project_that_stops_including_a_file() {
     let r = d.path();
     let before = records(r);
     governed_diff(r, s, "nothing changed", &before, &[], &[]);
+    // `include` names another directory.
     write(r, G_LIB, &lib_config("\"include\": [\"lib\"]"));
     governed_diff(r, s, "include goes elsewhere", &before, &[G_A], &[]);
     let args = [&TESTS[..], &["--explain", G_A, "--explain", G_B]].concat();
@@ -901,6 +1059,7 @@ fn a_referenced_project_that_stops_including_a_file() {
             )),
         "{explained}"
     );
+    // The base is the merge base of the revision and HEAD, or the revision itself.
     git(r, &["branch", "other"]);
     git(r, &["stash", "-q"]);
     git(r, &["checkout", "-q", "other"]);
@@ -915,11 +1074,14 @@ fn a_referenced_project_that_stops_including_a_file() {
         }
         assert_eq!(lines(run_env(r, &args, &[]), &args), want, "exact {exact}");
     }
+    // The mirror: the project comes to include the file. It governs it now, an
+    // input.
     rebase(r, "the project includes lib");
     let before = records(r);
     write(r, G_LIB, &lib_config("\"include\": [\"src\"]"));
     governed_diff(r, s, "include comes back", &before, &[G_A], &[G_A]);
 
+    // `exclude` gains the file; `files` loses it.
     let d = governed();
     let r = d.path();
     let before = records(r);
@@ -935,6 +1097,7 @@ fn a_referenced_project_that_stops_including_a_file() {
     write(r, G_LIB, &lib_config("\"files\": [\"src/none.ts\"]"));
     governed_diff(r, s, "files loses the file", &before, &[G_A], &[]);
 
+    // `allowJs` goes: the project no longer includes a JavaScript file.
     let d = governed();
     let r = d.path();
     let with_js = |allow: &str| {
@@ -956,10 +1119,15 @@ fn a_referenced_project_that_stops_including_a_file() {
     governed_diff(r, s, "allowJs goes", &before, &[G_A], &[]);
 }
 
+/// What an edit of a referenced project's config does not select: the project's
+/// `paths` and other options only matter to the files it governs (their input),
+/// and an edit that leaves its `extends`, `files`, `include`, `exclude` and
+/// `allowJs` alone moves no file.
 #[test]
 fn an_option_of_a_referenced_project_moves_no_file() {
     let scratch = tempfile::tempdir().unwrap();
     let s = scratch.path();
+    // The project governs the helper: its `paths` are the helper's input.
     let d = governed();
     let r = d.path();
     let before = records(r);
@@ -977,6 +1145,8 @@ fn an_option_of_a_referenced_project_moves_no_file() {
         &[G_A],
         &[G_A],
     );
+    // The project governs nothing below the config: nothing is selected, and the
+    // note says why.
     write(r, G_LIB, &lib_config("\"include\": [\"lib\"]"));
     rebase(r, "the project governs nothing below");
     let before = records(r);
@@ -1004,6 +1174,8 @@ fn an_option_of_a_referenced_project_moves_no_file() {
             ),
         "{err}"
     );
+    // An `include` edit that moves no file of the graph: compared, and nothing
+    // selected.
     write(r, G_LIB, &lib_config("\"include\": [\"lib\", \"gen\"]"));
     governed_diff(
         r,
@@ -1020,6 +1192,9 @@ fn an_option_of_a_referenced_project_moves_no_file() {
     );
 }
 
+/// The project inherits what it includes: from a config next to it, and from a
+/// config of a workspace package linked in `node_modules` (`${configDir}` is
+/// the project's directory).
 #[test]
 fn a_referenced_project_whose_extended_config_changes_what_it_includes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1051,6 +1226,7 @@ fn a_referenced_project_whose_extended_config_changes_what_it_includes() {
         &[G_A],
         &[G_A],
     );
+    // An option of the extended config: nothing.
     rebase(r, "the extended config includes src");
     let before = records(r);
     write(
@@ -1066,6 +1242,7 @@ fn a_referenced_project_whose_extended_config_changes_what_it_includes() {
         &[G_A],
         &[G_A],
     );
+    // The extended config goes: the project does not load.
     std::fs::remove_file(r.join(base)).unwrap();
     governed_diff(
         r,
@@ -1076,6 +1253,7 @@ fn a_referenced_project_whose_extended_config_changes_what_it_includes() {
         &[G_A, G_B],
     );
 
+    // Through a workspace package.
     let d = governed();
     let r = d.path();
     let shared = "tooling/tsconfig/lib.json";
@@ -1119,6 +1297,12 @@ fn a_referenced_project_whose_extended_config_changes_what_it_includes() {
     );
 }
 
+/// A referenced project that loads at one revision only. A project that does
+/// not load is reported on every file that consults it (a transpiler that
+/// parses every referenced config fails on it), so its coming to load changes
+/// those files' records also when it includes none of them. The other direction
+/// was selected before: a project that does not load is an input of the files
+/// that consult it.
 #[test]
 fn a_referenced_project_that_loads_at_one_revision_only() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1150,6 +1334,7 @@ fn a_referenced_project_that_loads_at_one_revision_only() {
         "{err}"
     );
 
+    // The project's config goes, and appears.
     let d = governed();
     let r = d.path();
     let before = records(r);
@@ -1161,6 +1346,9 @@ fn a_referenced_project_that_loads_at_one_revision_only() {
     governed_diff(r, s, "the project's config appears", &before, &all, &[]);
 }
 
+/// What the graph of the working tree answered already: the config that lists
+/// the project and the nearest config are inputs of every file that consults
+/// them.
 #[test]
 fn the_listing_config_is_an_input_of_the_files_below_it() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1192,11 +1380,15 @@ fn the_listing_config_is_an_input_of_the_files_below_it() {
     );
 }
 
+/// Where the base revision cannot be read, every file that consulted the
+/// changed project is seeded: without `--since` there is no base, and what a
+/// third-party package held before a lockfile bumped it is not in the tree.
 #[test]
 fn without_the_base_contents_every_file_that_consulted_the_project_is_seeded() {
     let scratch = tempfile::tempdir().unwrap();
     let s = scratch.path();
     let all = [G_A, G_B];
+    // No base revision: the change is named.
     let d = governed();
     let r = d.path();
     selections(r, s, "nothing changed");
@@ -1211,6 +1403,8 @@ fn without_the_base_contents_every_file_that_consulted_the_project_is_seeded() {
         "{err}"
     );
 
+    // A third-party package the project extends, bumped in the lockfile: its config
+    // includes another directory now.
     let d = governed();
     let r = d.path();
     let lock = |v: &str| {
@@ -1253,6 +1447,10 @@ fn without_the_base_contents_every_file_that_consulted_the_project_is_seeded() {
     let before = records(r);
     governed_diff(r, s, "nothing changed", &before, &[], &[]);
     install("1.1.0", "lib");
+    // (Without the rule the files are selected all the same: the places the
+    // project's load looked for the package at are probes of the files that
+    // consult the project, and the lockfile says that the name leads elsewhere
+    // now.)
     governed_diff(r, s, "the package is bumped", &before, &all, &all);
     assert!(
         stats(r).contains(
@@ -1264,9 +1462,28 @@ fn without_the_base_contents_every_file_that_consulted_the_project_is_seeded() {
     );
 }
 
+// ---------------------------------------------------------------------------------------
+// Review probes: diffs of the `governed` fixture checked against the
+// two-build oracle (`must_select`), whose second build is a graph made from
+// nothing. Each prints what must be selected and what is.
+//
+// Before their fix eight of them failed (a test that must be selected is not):
+// `s1`, `s1c`, `s1d` (a config behind a tracked symlink), `s13`, `s13b` (an
+// `extends` that a package's `exports` map to another file), `s14` (`extends:
+// "#import"`), `s15`, `s15b` (`extends: "./name.base"` without `.json`). The
+// `b` and `d` cases involve no project reference: the config that an `extends`
+// names is not what `record_tsconfig`
+// (`crates/turborepo-trace-lang-js/src/resolve/mod.rs`) records, so it is
+// neither an input nor a key observation. `s4`, `s4r`, `s5`, `s7`, `s16` pass.
+// ---------------------------------------------------------------------------------------
+
 const G_HELPER: &str = "packages/app/src/helper.ts";
 
+/// Fails when a test that a build at the base and a build now say must be
+/// selected is not.
 fn review_probe(r: &Path, s: &Path, what: &str, before: &Records) {
+    // The oracle's second build is a graph made from nothing, not the refreshed
+    // one.
     let cold_dir = s.join(format!("g-oracle-{}", what.replace(' ', "-")));
     let after = records_with(r, &["--graph", cold_dir.to_str().unwrap()]);
     let refreshed = records(r);
@@ -1302,6 +1519,8 @@ fn review_probe(r: &Path, s: &Path, what: &str, before: &Records) {
     }
 }
 
+/// The referenced project extends a config through a tracked symlink; the
+/// link's target stops including the file.
 #[test]
 fn review_s1_extended_config_behind_a_tracked_symlink() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1329,6 +1548,7 @@ fn review_s1_extended_config_behind_a_tracked_symlink() {
     review_probe(r, s, "s1 symlinked extended config", &before);
 }
 
+/// The referenced project's config file is itself a tracked symlink.
 #[test]
 fn review_s1c_project_config_is_a_tracked_symlink() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1350,6 +1570,8 @@ fn review_s1c_project_config_is_a_tracked_symlink() {
     review_probe(r, s, "s1c symlinked project config", &before);
 }
 
+/// No reference involved: the governing config extends a config through a
+/// tracked symlink, and the target's `paths` change.
 #[test]
 fn review_s1d_governing_config_extends_behind_a_tracked_symlink() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1375,6 +1597,8 @@ fn review_s1d_governing_config_extends_behind_a_tracked_symlink() {
     review_probe(r, s, "s1d governing extends a symlinked config", &before);
 }
 
+/// The project stops including the file and a nearer config appears in the same
+/// diff.
 #[test]
 fn review_s4_a_nearer_config_appears_too() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1391,6 +1615,8 @@ fn review_s4_a_nearer_config_appears_too() {
     review_probe(r, s, "s4 nearer config appears", &before);
 }
 
+/// A nearer config governed the file at the base and is deleted: the project
+/// governs now.
 #[test]
 fn review_s4r_a_nearer_config_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1408,6 +1634,8 @@ fn review_s4r_a_nearer_config_goes() {
     review_probe(r, s, "s4r nearer config goes", &before);
 }
 
+/// The project's own edit passes the field test (`paths`), and the config it
+/// extends stops including the file in the same diff.
 #[test]
 fn review_s5_an_inert_edit_with_an_extended_config_that_moves() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1429,6 +1657,8 @@ fn review_s5_an_inert_edit_with_an_extended_config_that_moves() {
     review_probe(r, s, "s5 inert edit and extended config moves", &before);
 }
 
+/// The graph root is a subdirectory of the git repository (a path prefix at the
+/// base).
 #[test]
 fn review_s7_root_below_the_git_toplevel() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1460,6 +1690,8 @@ fn link_tooling(r: &Path, manifest: &str) {
     turborepo_trace_core::os::symlink("../../../../tooling/tsconfig", link).unwrap();
 }
 
+/// The referenced project extends a config of a workspace package that the
+/// package's `exports` map to another file; that file stops including the file.
 #[test]
 fn review_s13_extended_config_behind_an_exports_map() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1479,6 +1711,8 @@ fn review_s13_extended_config_behind_an_exports_map() {
     review_probe(r, s, "s13 extends through exports", &before);
 }
 
+/// The same for the governing config itself (no reference involved): its
+/// `paths` come from a config behind an `exports` map.
 #[test]
 fn review_s13b_governing_config_extends_behind_an_exports_map() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1504,6 +1738,8 @@ fn review_s13b_governing_config_extends_behind_an_exports_map() {
     review_probe(r, s, "s13b governing extends through exports", &before);
 }
 
+/// The referenced project extends `./lib.base` (no `.json`): the resolver loads
+/// `lib.base.json`.
 #[test]
 fn review_s15_extends_without_extension_of_a_dotted_name() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1519,6 +1755,8 @@ fn review_s15_extends_without_extension_of_a_dotted_name() {
     review_probe(r, s, "s15 extends without extension", &before);
 }
 
+/// The same for the governing config itself: `extends: "./app.base"`, whose
+/// `paths` change.
 #[test]
 fn review_s15b_governing_config_extends_without_extension() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1537,6 +1775,9 @@ fn review_s15b_governing_config_extends_without_extension() {
     review_probe(r, s, "s15b governing extends without extension", &before);
 }
 
+/// The referenced project extends a config of a linked workspace package; the
+/// config is deleted (the project stops loading), and comes back (it loads
+/// again).
 #[test]
 fn review_s16_extended_config_of_a_workspace_package_goes_and_comes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1561,6 +1802,8 @@ fn review_s16_extended_config_of_a_workspace_package_goes_and_comes() {
     review_probe(r, s, "s16r package config comes", &before);
 }
 
+/// The referenced project extends `#lib-config`, a subpath import of the
+/// package.
 #[test]
 fn review_s14_extends_a_subpath_import() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1581,10 +1824,24 @@ fn review_s14_extends_a_subpath_import() {
     review_probe(r, s, "s14 extends a subpath import", &before);
 }
 
+// ---------------------------------------------------------------------------------------
+// What a config's load read is what the file records (m-tsrec): the cases the
+// review did not probe, against the same oracle. The record is what the loader
+// asked of the file system
+// (`crates/turborepo-trace-lang-js/src/resolve/tsconfig.rs`), so none
+// of these has a rule of its own.
+// ---------------------------------------------------------------------------------------
+
+/// A config whose only content is a `paths` entry sending `@lib/*` to `target`.
+/// As the app's own config (without the reference of the fixture) it governs
+/// every file of the package, the tests included: an edit of what it loads
+/// selects both tests, and the oracle says which of them must be.
 fn paths_to(target: &str) -> String {
     format!("{{ \"compilerOptions\": {{ \"paths\": {{ \"@lib/*\": [\"{target}/*\"] }} }} }}\n")
 }
 
+/// The governing config extends a config of its own package by the package's
+/// name: the package's `exports` name the file.
 #[test]
 fn loaded_extends_by_the_packages_own_name() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1613,6 +1870,10 @@ fn loaded_extends_by_the_packages_own_name() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// `"extends": "../../tsconfig.base"` names `tsconfig.base.json`. The
+/// `tsconfig.json` next to it (what the name with its "extension" replaced
+/// would be) is nothing the load reads: an edit of it selects nothing, an edit
+/// of the base does.
 #[test]
 fn loaded_extends_without_extension_next_to_a_tsconfig_json() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1634,6 +1895,8 @@ fn loaded_extends_without_extension_next_to_a_tsconfig_json() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// An `extends` array: every entry is loaded, a relative one without extension
+/// and one that a package's `exports` map.
 #[test]
 fn loaded_extends_array() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1660,11 +1923,13 @@ fn loaded_extends_array() {
     assert_eq!(tests(r), [G_A, G_B]);
     rebase(r, "the first changed");
     let before = records(r);
+    // The later entry wins.
     write(r, second, &paths_to("${configDir}/v1"));
     review_probe(r, s, "second of an extends array", &before);
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// The extended config names its paths by `${configDir}`.
 #[test]
 fn loaded_extends_with_config_dir() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1680,6 +1945,9 @@ fn loaded_extends_with_config_dir() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// A reference `./lib` that names `lib.json` at the base and the directory
+/// `lib` (its `tsconfig.json`) now: the project that included the file is no
+/// longer the one loaded.
 #[test]
 fn loaded_reference_that_becomes_a_directory() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1715,6 +1983,9 @@ fn loaded_reference_that_becomes_a_directory() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// The extended config is behind a tracked link that the diff makes lead to
+/// another file with the same contents: the config's own paths are relative to
+/// where it really lies.
 #[test]
 fn loaded_link_that_leads_elsewhere() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1747,6 +2018,7 @@ fn loaded_link_that_leads_elsewhere() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// The extended config lies in a directory that is a tracked link.
 #[test]
 fn loaded_extends_through_a_linked_directory() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1764,6 +2036,9 @@ fn loaded_extends_through_a_linked_directory() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// How the engine treats a tracked link that an import goes through (the rule
+/// the config records follow: the real file, and the link): the link comes to
+/// lead elsewhere, as a linked directory and as a linked file.
 #[test]
 fn an_import_through_a_link_that_leads_elsewhere() {
     for file_link in [false, true] {
@@ -1808,6 +2083,10 @@ fn an_import_through_a_link_that_leads_elsewhere() {
     }
 }
 
+/// The cost of a diff that edits many referenced projects (not a check: it
+/// prints the time of the query's config rules, `TURBO_TRACE_DEBUG_TIMING`).
+/// The base's contents of the changed configs are read with one `git` process,
+/// not one per config.
 #[test]
 #[ignore = "a measurement: cargo test -p turborepo-trace --test affected_tsconfig cost_ -- \
             --ignored --nocapture"]
@@ -1844,6 +2123,7 @@ fn cost_of_a_diff_that_edits_many_referenced_projects() {
         let o = run_env(r, &TESTS, &[("TURBO_TRACE_DEBUG_TIMING", "1")]);
         let all = start.elapsed().as_secs_f64() * 1e3;
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        // `timing <since start> ms (+<since the mark before>) <label>`
         let since = |label: &str| -> f64 {
             err.lines()
                 .find(|l| l.ends_with(label))
@@ -1863,6 +2143,15 @@ fn cost_of_a_diff_that_edits_many_referenced_projects() {
     );
 }
 
+// ---------------------------------------------------------------------------------------
+// Review probes: each is one diff
+// against the oracle of `review_probe` (a build at the base and a build now say
+// what must be selected; the refreshed graph holds the records of a new one).
+// ---------------------------------------------------------------------------------------
+
+/// The fixture with the project's `include` in a shared config that the project
+/// reaches as `spec`: at `x` the project does not include `src` (the app's
+/// config governs the helper: `v1`), at `y` it does (`v2`).
 fn shared_includes(r: &Path, spec: &str) {
     write(
         r,
@@ -1883,6 +2172,9 @@ fn helper_resolves_to(rec: &Records, v: &str) -> bool {
         .any(|e| e.ends_with(&format!("packages/app/{v}/dep.ts")))
 }
 
+/// T1: the referenced project (which does not govern the helper: a key
+/// observation) extends a config behind a tracked link to a file; the diff
+/// makes the link lead to a config that includes the helper.
 #[test]
 fn t1_project_extends_a_linked_file_that_leads_elsewhere() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1904,6 +2196,7 @@ fn t1_project_extends_a_linked_file_that_leads_elsewhere() {
     review_probe(r, s, "t1 linked file leads elsewhere", &before);
 }
 
+/// T2: the same through a tracked link to a directory.
 #[test]
 fn t2_project_extends_through_a_linked_directory_that_leads_elsewhere() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1925,6 +2218,8 @@ fn t2_project_extends_through_a_linked_directory_that_leads_elsewhere() {
     review_probe(r, s, "t2 linked directory leads elsewhere", &before);
 }
 
+/// T2r: the other direction (the project governs the helper at the base: an
+/// input).
 #[test]
 fn t2r_project_extends_through_a_linked_directory_that_leads_back() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1946,6 +2241,9 @@ fn t2r_project_extends_through_a_linked_directory_that_leads_back() {
     review_probe(r, s, "t2r linked directory leads back", &before);
 }
 
+/// T2a: the linked directory is not there at the base (the project does not
+/// load, and every file below the referencing config carries that); the diff
+/// adds the link, and the project loads without including the helper.
 #[test]
 fn t2a_the_linked_directory_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1959,10 +2257,12 @@ fn t2a_the_linked_directory_appears() {
     );
     let before = records(r);
     turborepo_trace_core::os::symlink("../../shared/x", r.join("packages/app/configs")).unwrap();
+    // Staged, as a commit would name it (`A packages/app/configs`).
     git(r, &["add", "-A"]);
     review_probe(r, s, "t2a linked directory appears", &before);
 }
 
+/// T2u: T2a with the link left untracked (a working tree before `git add`).
 #[test]
 fn t2u_the_linked_directory_appears_untracked() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1979,6 +2279,8 @@ fn t2u_the_linked_directory_appears_untracked() {
     review_probe(r, s, "t2u linked directory appears untracked", &before);
 }
 
+/// T2d: the project governs the helper through the linked directory at the
+/// base; the diff deletes the link (the project does not load now).
 #[test]
 fn t2d_the_linked_directory_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1999,6 +2301,7 @@ fn t2d_the_linked_directory_goes() {
     review_probe(r, s, "t2d linked directory goes", &before);
 }
 
+/// T2f: T2a and T2d with a link to a file: it appears, and it goes.
 #[test]
 fn t2f_the_linked_file_appears_and_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2018,6 +2321,9 @@ fn t2f_the_linked_file_appears_and_goes() {
     review_probe(r, s, "t2f linked file goes", &before);
 }
 
+/// T3: `extends: "./base"` where `base` is a directory without a
+/// `tsconfig.json` (the config does not load) next to `base.json`; the
+/// directory goes, and `base.json` loads.
 #[test]
 fn t3_extends_a_directory_that_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2034,6 +2340,9 @@ fn t3_extends_a_directory_that_goes() {
     assert!(helper_resolves_to(&records(r), "v2"));
 }
 
+/// T4: the governing config extends through a tracked link into a workspace
+/// package's `node_modules` link (a link behind a link); the package's config
+/// changes.
 #[test]
 fn t4_extends_a_link_into_a_package_link() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2057,6 +2366,9 @@ fn t4_extends_a_link_into_a_package_link() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// T3b: a reference to a directory without a config (the project does not
+/// load); the directory goes (first diff), then `<path>.json` appears and
+/// includes the helper.
 #[test]
 fn t3b_reference_to_a_directory_that_goes_then_a_json_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2073,6 +2385,9 @@ fn t3b_reference_to_a_directory_that_goes_then_a_json_appears() {
     rebase(r, "the reference names a directory without a config");
     let before = records(r);
     std::fs::remove_dir_all(r.join("packages/app/proj")).unwrap();
+    // Not asserted here (step 1 alone:
+    // `t3c_reference_to_a_directory_that_goes`): the repository's graph is
+    // refreshed.
     let _ = (records(r), &before);
     rebase(r, "the directory is gone");
     let before = records(r);
@@ -2085,6 +2400,9 @@ fn t3b_reference_to_a_directory_that_goes_then_a_json_appears() {
     assert!(helper_resolves_to(&records(r), "v2"));
 }
 
+/// T3c: step 1 of T3b alone: the directory a reference names goes. The records
+/// of a new graph and of the refreshed one are the same, their selections must
+/// be too.
 #[test]
 fn t3c_reference_to_a_directory_that_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2104,6 +2422,10 @@ fn t3c_reference_to_a_directory_that_goes() {
     review_probe(r, s, "t3c directory goes", &before);
 }
 
+/// T8: the governing config extends `@acme/tsconfig/app.json`, which a
+/// `node_modules` link answers; then the package's own manifest takes that name
+/// and maps the request to a local config (a self-reference wins over
+/// `node_modules`).
 #[test]
 fn t8_a_self_reference_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2133,6 +2455,9 @@ fn t8_a_self_reference_appears() {
     );
 }
 
+/// T9: an ordinary import through a tracked link to a directory; a file that
+/// takes precedence appears in the directory the link leads to (the diff names
+/// its real path).
 #[test]
 fn t9_a_file_appears_behind_a_link_an_import_goes_through() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2160,6 +2485,11 @@ fn t9_a_file_appears_behind_a_link_an_import_goes_through() {
     review_probe(r, s, "t9 a file appears behind a link", &before);
 }
 
+/// T12: a `references`-only edit adds a project whose `extends` is `./base`,
+/// where both `base.json` (its `include` stays inside the project) and the
+/// directory `base` with a `tsconfig.json` (its `include` reaches the app's
+/// `src`) exist. The loader takes the directory; the project includes the
+/// helper and governs it now.
 #[test]
 fn t12_a_reference_whose_extends_names_a_directory_next_to_a_json() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2178,6 +2508,7 @@ fn t12_a_reference_whose_extends_names_a_directory_next_to_a_json() {
     write(
         r,
         "packages/libx/base/tsconfig.json",
+        // (The loader reads an inherited `include` relative to the project.)
         "{ \"include\": [\"../app/src\"] }\n",
     );
     rebase(r, "a project that nothing references yet");
@@ -2195,6 +2526,8 @@ fn t12_a_reference_whose_extends_names_a_directory_next_to_a_json() {
     review_probe(r, s, "t12 reference added", &before);
 }
 
+/// T13: an ordinary import through a tracked link to a directory; the link is
+/// deleted (the import no longer resolves), and in a second diff it comes back.
 #[test]
 fn t13_a_link_an_import_goes_through_goes_and_comes() {
     for file_link in [false, true] {
@@ -2238,6 +2571,9 @@ fn t13_a_link_an_import_goes_through_goes_and_comes() {
     }
 }
 
+/// T7: an import that goes through a workspace package's `node_modules` link
+/// and then through a tracked link inside the package; the tracked link comes
+/// to lead elsewhere.
 #[test]
 fn t7_an_import_through_a_package_link_and_a_tracked_link() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2278,6 +2614,16 @@ fn t7_an_import_through_a_package_link_and_a_tracked_link() {
     review_probe(r, s, "t7 package link then tracked link", &before);
 }
 
+// ---------------------------------------------------------------------------------------
+// The other direction of the review's directory probes: a directory
+// that the diff makes at a place a config load looked at. No file of the diff
+// is at a path that was looked for or above one: the directory is what changed,
+// and the loader looks inside it instead of next to it.
+// ---------------------------------------------------------------------------------------
+
+/// `extends: "./base"` loads `base.json`; the diff adds a file to a new
+/// directory `base`, which holds no config: the loader asks for
+/// `base/tsconfig.json` and the config no longer loads.
 #[test]
 fn fix51_extends_a_directory_that_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2296,11 +2642,16 @@ fn fix51_extends_a_directory_that_appears() {
     write(r, "packages/app/base/readme.md", "nothing\n");
     review_probe(r, s, "fix51 directory appears", &before);
     assert_eq!(tests(r), [G_A, G_B]);
+    // A second file in the directory, which was there at the base now: nothing
+    // looked for it, and the directory is no change.
     rebase(r, "the directory is there");
     write(r, "packages/app/base/more.md", "nothing\n");
     assert_eq!(tests(r), [] as [&str; 0]);
 }
 
+/// The same for a project reference: `./proj` names `proj.json` (which includes
+/// the helper); the diff makes a directory `proj` without a config, and the
+/// project does not load.
 #[test]
 fn fix51_reference_to_a_directory_that_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2330,6 +2681,9 @@ fn fix51_reference_to_a_directory_that_appears() {
     assert_eq!(tests(r), [G_A, G_B]);
 }
 
+/// The directory is made by an untracked file, and the change is given as paths
+/// (`--changed`, no base revision to ask): a directory in which everything is a
+/// changed path is taken to be new.
 #[test]
 fn fix51_extends_a_directory_that_appears_without_a_base() {
     let d = governed();
@@ -2351,6 +2705,15 @@ fn fix51_extends_a_directory_that_appears_without_a_base() {
     assert_eq!(lines(run_env(r, &args, &[]), &args), [G_A, G_B]);
 }
 
+// ---------------------------------------------------------------------------------------
+// Review probes (directories and links at
+// looked-at places). Each fails when a test that a build at the base and a
+// build now say must be selected is not, or when the refreshed graph is not the
+// cold one.
+// ---------------------------------------------------------------------------------------
+
+/// The governing config extends a config of a workspace package through the
+/// package's `node_modules` link; that config extends `./base` (`base.json`).
 fn package_chain(r: &Path) {
     link_tooling(r, r#"{"name":"@acme/tsconfig","version":"1.0.0"}"#);
     write(
@@ -2366,6 +2729,10 @@ fn package_chain(r: &Path) {
     write(r, G_APP, "{ \"extends\": \"@acme/tsconfig/chain.json\" }\n");
 }
 
+/// N1: a directory `base` (without a config) appears next to `base.json` in the
+/// workspace package: the loader asks for `base/tsconfig.json`, and the app's
+/// config no longer loads. The loader asked about the directory by its
+/// `node_modules` path.
 #[test]
 fn n1_a_directory_appears_next_to_the_base_of_a_package_config() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2387,6 +2754,7 @@ fn n1_a_directory_appears_next_to_the_base_of_a_package_config() {
     review_probe(r, s, "n1 package directory appears", &before);
 }
 
+/// N1r: the same directory goes.
 #[test]
 fn n1r_a_directory_goes_next_to_the_base_of_a_package_config() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2402,6 +2770,8 @@ fn n1r_a_directory_goes_next_to_the_base_of_a_package_config() {
     assert!(helper_resolves_to(&records(r), "v2"));
 }
 
+/// N2: the directory an `extends` names comes with a first file three levels
+/// down, and goes with it (git names the file, not the three directories).
 #[test]
 fn n2_a_directory_comes_and_goes_with_a_file_three_levels_down() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2422,6 +2792,9 @@ fn n2_a_directory_comes_and_goes_with_a_file_three_levels_down() {
     assert!(helper_resolves_to(&records(r), "v2"));
 }
 
+/// N6: the governing config extends `./configs/base` through a tracked link to
+/// a directory (`base.json` behind it); a directory `base` appears at the real
+/// place.
 #[test]
 fn n6_a_directory_appears_behind_a_linked_directory() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2451,6 +2824,9 @@ fn n6_a_directory_appears_behind_a_linked_directory() {
     review_probe(r, s, "n6 directory behind a link goes", &before);
 }
 
+/// N8: the referenced project extends through a tracked link to a directory;
+/// the diff puts a real directory in the link's place, whose config includes
+/// the helper (git: the link deleted, a file added below its path).
 #[test]
 fn n8_a_real_directory_takes_the_place_of_a_linked_one() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2474,6 +2850,7 @@ fn n8_a_real_directory_takes_the_place_of_a_linked_one() {
         "{ \"include\": [\"${configDir}/src\"] }\n",
     );
     review_probe(r, s, "n8 real directory for a link", &before);
+    // And back: the link takes the directory's place.
     rebase(r, "a real directory");
     let before = records(r);
     std::fs::remove_dir_all(&link).unwrap();
@@ -2483,6 +2860,8 @@ fn n8_a_real_directory_takes_the_place_of_a_linked_one() {
 
 const G_C: &str = "packages/zed/tests/c.test.ts";
 
+/// A test of another package (no tsconfig above it) that imports the helper: it
+/// consults none of the configs of `packages/app` itself.
 fn outside_test(r: &Path) {
     write(
         r,
@@ -2503,6 +2882,7 @@ fn outside_test(r: &Path) {
     );
 }
 
+/// As [`review_probe`], for the tests `of`.
 fn review_probe_of(r: &Path, s: &Path, what: &str, before: &Records, of: &[&str]) {
     let cold_dir = s.join(format!("g-oracle-{}", what.replace(' ', "-")));
     let after = records_with(r, &["--graph", cold_dir.to_str().unwrap()]);
@@ -2529,6 +2909,10 @@ fn review_probe_of(r: &Path, s: &Path, what: &str, before: &Records, of: &[&str]
     }
 }
 
+/// N9: the reference after the governing one (`./late`: `late.json`) comes to
+/// be broken by a directory `late` that appears: the helper, which the first
+/// reference governs, reports the reference that does not load. A test outside
+/// the package imports the helper.
 #[test]
 fn n9_a_later_reference_is_broken_by_a_directory_that_appears() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2566,6 +2950,8 @@ fn n9_a_later_reference_is_broken_by_a_directory_that_appears() {
     );
 }
 
+/// N9b: the same reference comes to be broken because the config it extends
+/// goes.
 #[test]
 fn n9b_a_later_reference_is_broken_by_a_base_that_goes() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2608,6 +2994,9 @@ fn n9b_a_later_reference_is_broken_by_a_base_that_goes() {
     );
 }
 
+/// N5: the change is given as paths (`--changed`), and the file that makes the
+/// directory is a source file (a node of the refreshed graph: `--changed` takes
+/// it for modified).
 #[test]
 fn n5_a_directory_made_by_a_source_file_given_as_a_path() {
     let d = governed();
@@ -2629,6 +3018,13 @@ fn n5_a_directory_made_by_a_source_file_given_as_a_path() {
     assert_eq!(lines(run_env(r, &args, &[]), &args), [G_A, G_B]);
 }
 
+// ---------------------------------------------------------------------------------------
+// What the review probes above left open.
+// ---------------------------------------------------------------------------------------
+
+/// The memberships that a graph of `r` built from nothing holds, as the key
+/// dump names them (`member <directory> :: <pattern>`, the directory relative
+/// to its package).
 fn fix55_memberships(r: &Path, s: &Path, what: &str) -> Vec<String> {
     let dump = s.join(format!("dump-{what}"));
     let graph = s.join(format!("g-dump-{what}"));
@@ -2665,10 +3061,17 @@ fn fix55_memberships(r: &Path, s: &Path, what: &str) -> Vec<String> {
     found
 }
 
+/// F1, both sides of the rule. A config of a workspace package that was reached
+/// through the package's `node_modules` link asks about a directory next to its
+/// base by the `node_modules` path: the answer is recorded at the real
+/// directory, a path of the repository. The same question inside a package that
+/// is really installed (a directory in `node_modules`) is recorded nowhere: the
+/// package's identity covers what is in it.
 #[test]
 fn fix55_a_directory_answer_inside_a_package_is_recorded_where_the_package_is() {
     let scratch = tempfile::tempdir().unwrap();
     let s = scratch.path();
+    // A workspace package behind a link.
     let d = governed();
     let r = d.path();
     package_chain(r);
@@ -2685,6 +3088,7 @@ fn fix55_a_directory_answer_inside_a_package_is_recorded_where_the_package_is() 
         !linked.iter().any(|m| m.contains("node_modules")),
         "{linked:#?}"
     );
+    // The same package, installed: a real directory.
     let d = governed();
     let r = d.path();
     let pkg = "packages/app/node_modules/@acme/tsconfig";
@@ -2711,6 +3115,7 @@ fn fix55_a_directory_answer_inside_a_package_is_recorded_where_the_package_is() 
     );
 }
 
+/// The app config extends `./base` (`base.json`), committed; nothing else.
 fn fix55_extends_base(r: &Path) {
     write(r, "packages/app/base.json", &paths_to("./v2"));
     write(r, G_APP, "{ \"extends\": \"./base\" }\n");
@@ -2718,6 +3123,8 @@ fn fix55_extends_base(r: &Path) {
     let _ = records(r);
 }
 
+/// `affected` with the change given by `change` (no `--since` unless it is
+/// among them).
 fn fix55_given(r: &Path, change: &[&str]) -> Vec<String> {
     let args = [
         &["affected"][..],
@@ -2728,6 +3135,10 @@ fn fix55_given(r: &Path, change: &[&str]) -> Vec<String> {
     lines(run_env(r, &args, &[]), &args)
 }
 
+/// F2, paths without a status and no base revision. What such a path was before
+/// is not known, whether it has a node in the graph or not: its directory may
+/// be new, unless something in the directory is no path of the change (the
+/// change is what was given: the rest was there).
 #[test]
 fn fix55_a_path_without_a_status_may_have_made_its_directory() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2737,16 +3148,21 @@ fn fix55_a_path_without_a_status_may_have_made_its_directory() {
     let none: [&str; 0] = [];
     let x = "packages/app/base/x.ts";
     write(r, x, "export const x = 1;\n");
+    // A plain line of `--changed-from` is a path without a status too.
     let list = scratch.path().join("changed.txt");
     std::fs::write(&list, format!("{x}\n")).unwrap();
     let from = ["--changed-from", list.to_str().unwrap()];
     assert_eq!(fix55_given(r, &from), [G_A, G_B]);
+    // A line with a status states it: modified, so the directory was there.
     std::fs::write(&list, format!("M\t{x}\n")).unwrap();
     assert_eq!(fix55_given(r, &from), none);
     std::fs::write(&list, format!("A\t{x}\n")).unwrap();
     assert_eq!(fix55_given(r, &from), [G_A, G_B]);
+    // A second file in the directory that is no path of the change: it was there,
+    // and so was the directory.
     write(r, "packages/app/base/old.ts", "export const old = 1;\n");
     assert_eq!(fix55_given(r, &["--changed", x]), none);
+    // Both given: everything in the directory is a path of the change.
     assert_eq!(
         fix55_given(
             r,
@@ -2754,25 +3170,35 @@ fn fix55_a_path_without_a_status_may_have_made_its_directory() {
         ),
         [G_A, G_B]
     );
+    // With a base revision next to the paths, the base's tree answers: the
+    // directory is not in it,
     assert_eq!(
         fix55_given(r, &["--changed", x, "--since", "HEAD"]),
         [G_A, G_B]
     );
+    // and after a commit it is (the config does not load at either revision).
     rebase(r, "the directory is there");
     write(r, x, "export const x = 2;\n");
     assert_eq!(fix55_given(r, &["--changed", x, "--since", "HEAD"]), none);
 }
 
+/// F2, several merge bases: the changes are the union of the diffs against each
+/// base, so a file that one base has and another lacks is both modified and
+/// added. Its directory was made since the base that lacks it. A directory that
+/// every base has is not made.
 #[test]
 fn fix55_a_directory_that_one_of_two_merge_bases_lacks_is_made() {
     for (everywhere, expected) in [(false, &[G_A, G_B][..]), (true, &[][..])] {
         let d = governed();
         let r = d.path();
         if everywhere {
+            // The directory is in the first commit, and so in both bases.
             write(r, "packages/app/base/first.md", "nothing\n");
         }
         fix55_extends_base(r);
         git(r, &["branch", "-M", "main"]);
+        // Two lines that each merge the other: `main` and `feature` have two merge
+        // bases.
         git(r, &["checkout", "-q", "-b", "feature"]);
         write(r, "packages/app/base/x.md", "one\n");
         rebase(r, "feature: a file in the directory");
@@ -2790,6 +3216,7 @@ fn fix55_a_directory_that_one_of_two_merge_bases_lacks_is_made() {
             r,
             &["merge", "-q", "--no-ff", "-m", "feature merges main", "m1"],
         );
+        // Against `f1` the file is modified, against `m1` it is added.
         write(r, "packages/app/base/x.md", "two\n");
         rebase(r, "feature: the file again");
         let args = [
@@ -2810,6 +3237,9 @@ fn fix55_a_directory_that_one_of_two_merge_bases_lacks_is_made() {
 
 const FIX55_LIB: &str = "packages/zed/lib/thing.ts";
 
+/// A package without a config of its own (`packages/zed`), whose test imports
+/// `@zed/thing`: the config at the root governs it. `root_config` is that
+/// config.
 fn fix55_below_the_root_config(r: &Path, root_config: &str) {
     outside_test(r);
     write(r, FIX55_LIB, "export const thing = 1;\n");
@@ -2827,6 +3257,12 @@ fn fix55_below_the_root_config(r: &Path, root_config: &str) {
     write(r, "tsconfig.json", root_config);
 }
 
+/// Item 5. A config at the root that extends a package has the root manifest as
+/// its nearest one: the loader asks it whether the package is its own. A field
+/// of the root manifest that no config load can read (`packageManager`,
+/// `pnpm.overrides`, `engines`: everything but `name`, `exports`, `imports`,
+/// `main`, `tsconfig`, `typesVersions`) is no change for the files that
+/// have the manifest only because that load read it.
 #[test]
 fn fix55_a_manifest_field_that_no_config_load_reads() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2859,16 +3295,25 @@ fn fix55_a_manifest_field_that_no_config_load_reads() {
             &[G_A, G_B, G_C],
         );
         assert_eq!(tests(r), none, "{manifest}");
+        // Without the rule every reader of the manifest is selected: the test that the
+        // root config governs.
         assert_eq!(
             tests_env(r, &[("TURBO_TRACE_DEBUG_LOADER_VIEW", "0")]),
             [G_C],
             "{manifest}"
         );
     }
+    // The name is a field of the loader's view (the package would be the root's
+    // own): the same readers are selected for it.
     write(r, "package.json", r#"{"name":"other","private":true}"#);
     assert_eq!(tests(r), [G_C]);
 }
 
+/// Item 5, the other side: a field of the loader's view that changes is a
+/// change for every file below a config whose load read the manifest, also
+/// where the fields say "entry by entry, for the importers" (`exports`). The
+/// root config extends the root package itself by name, and the manifest's
+/// `exports` name the config.
 #[test]
 fn fix55_the_exports_that_a_config_load_went_through_change() {
     let scratch = tempfile::tempdir().unwrap();
@@ -2908,11 +3353,16 @@ fn fix55_the_exports_that_a_config_load_went_through_change() {
         &[G_A, G_B, G_C],
     );
     assert_eq!(tests(r), [G_C]);
+    // Without the rule the entry of `exports` is applied for the importers of the
+    // package, which the test is not: nothing was selected (before the
+    // fix).
     let none: [&str; 0] = [];
     assert_eq!(
         tests_env(r, &[("TURBO_TRACE_DEBUG_LOADER_VIEW", "0")]),
         none
     );
+    // Here the loader itself read the manifest (a self-reference), through its
+    // view: a field outside the view is no change for the test.
     rebase(r, "the exports name the other config");
     let before = records(r);
     write(
@@ -2937,6 +3387,12 @@ fn fix55_the_exports_that_a_config_load_went_through_change() {
     );
 }
 
+/// Item 3: a directory whose name reads as a pattern. `[id]` is a dynamic route
+/// segment of Next.js, `[[...all]]` an optional catch-all; the others are names
+/// a file system takes. The governing config extends `./routes/<name>`
+/// (`<name>.json`); the diff adds a first file to a directory of that name (the
+/// loader now asks for `<name>/tsconfig.json`, and the config does not load),
+/// and a second diff removes it.
 #[test]
 fn fix55_a_directory_named_like_a_pattern_comes_and_goes() {
     for name in ["[id]", "[[...all]]", "{slug}", "a*b", "what?", "a]b}!"] {
@@ -2968,6 +3424,9 @@ fn fix55_a_directory_named_like_a_pattern_comes_and_goes() {
         );
         review_probe(r, s, &format!("fix55 directory {name} appears"), &before);
         assert_eq!(tests(r), [G_A, G_B], "{name}");
+        // The directory is there now. A file that comes next to it is no answer to
+        // "is `<name>` a directory?": the record names the directory, not every entry
+        // of `routes` (and `i` is not what the pattern `[id]` would match).
         rebase(r, "the directory is there");
         let before = records(r);
         write(r, "packages/app/routes/other.md", "nothing\n");
@@ -2981,6 +3440,15 @@ fn fix55_a_directory_named_like_a_pattern_comes_and_goes() {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Review probes of those fixes. Each prints
+// what the branch selects with the rule under test and without it.
+// ---------------------------------------------------------------------------------------
+
+/// P1. TypeScript resolves an `extends` that names a package through the
+/// package's `tsconfig` field (never `main`); so does get-tsconfig. The field
+/// is in the loader's view, so a change of it is a change for the files that
+/// have the manifest through the load.
 #[test]
 fn p1_the_tsconfig_field_of_a_package_that_a_config_extends() {
     let d = governed();
@@ -3009,6 +3477,7 @@ fn p1_the_tsconfig_field_of_a_package_that_a_config_extends() {
         "{:?}",
         before.by_file[G_HELPER]
     );
+    // tsc now loads `loose.json` for the app config.
     write(r, "tooling/tsconfig/package.json", &manifest("loose"));
     let off = tests_env(r, &[("TURBO_TRACE_DEBUG_LOADER_VIEW", "0")]);
     let got = tests(r);
@@ -3020,6 +3489,11 @@ fn p1_the_tsconfig_field_of_a_package_that_a_config_extends() {
     );
 }
 
+/// P2. A package whose own config extends a package: the loader reads the
+/// package's own manifest (is the extended package its own?). A test without a
+/// bare import reads the manifest no other way. Fields of that manifest that
+/// decide how the test's files load (`type`) or run (`jest`, `sideEffects`)
+/// must still select it.
 #[test]
 fn p2_a_field_of_the_own_manifest_that_the_load_does_not_read() {
     let d = governed();
@@ -3068,6 +3542,9 @@ fn p2_a_field_of_the_own_manifest_that_the_load_does_not_read() {
     );
 }
 
+/// P3. A jest configuration in the root manifest (`jest` key) for a test of a
+/// package below a root config that extends a package: the config load is one
+/// reader of the root manifest, jest is another.
 #[test]
 fn p3_a_jest_key_in_a_root_manifest_that_a_config_load_reads() {
     let d = governed();
@@ -3106,6 +3583,7 @@ fn p3_a_jest_key_in_a_root_manifest_that_a_config_load_reads() {
     );
     rebase(r, "a jest config in the root manifest");
     let _ = records(r);
+    // Nothing changed: is the test an entry at all?
     write(
         r,
         e,
@@ -3132,6 +3610,10 @@ fn p3_a_jest_key_in_a_root_manifest_that_a_config_load_reads() {
     );
 }
 
+/// P4. The files of a directory without a manifest of its own have the root
+/// manifest as their nearest one: a test there reads it through the root
+/// config's load and through its own resolution. A field outside the loader's
+/// view (`type`) must select it.
 #[test]
 fn p4_a_root_manifest_that_a_file_reads_through_a_load_and_by_itself() {
     let d = governed();
@@ -3175,6 +3657,9 @@ fn p4_a_root_manifest_that_a_file_reads_through_a_load_and_by_itself() {
     assert!(got.contains(&G_C.to_owned()), "{got:?} (without {off:?})");
 }
 
+/// P5. A test that reads the root manifest as data, below a root config whose
+/// load reads it too: a field outside the loader's view is a change for the
+/// test.
 #[test]
 fn p5_a_root_manifest_that_a_test_imports() {
     let d = governed();
@@ -3207,6 +3692,10 @@ fn p5_a_root_manifest_that_a_test_imports() {
     assert!(!got.contains(&G_C.to_owned()), "{got:?}");
 }
 
+/// C2b. `--since` with one base: the change set also holds the sections of a
+/// changed turbo config as "modified" pseudo-paths (`<dir>/turbo.json#global`),
+/// also for a config that the diff adds. Such a path below a directory is taken
+/// as evidence that the directory was there.
 #[test]
 #[ignore = "review finding (fails): a section of an added turbo config counts as a modification \
             below its directory"]
@@ -3227,6 +3716,9 @@ fn c2b_a_new_directory_that_holds_a_turbo_config() {
     assert_eq!(with, [G_A, G_B], "a new directory with a turbo config");
 }
 
+/// C2a. Paths without a status and no base: a directory that the change made
+/// and that also holds a file that is no path of the change (build output that
+/// git ignores, a `.DS_Store`) is taken to have been there.
 #[test]
 #[ignore = "review finding (fails): without a base, a file that is no path of the change makes a \
             new directory old"]
@@ -3242,7 +3734,9 @@ fn c2a_a_new_directory_that_holds_an_ignored_file() {
     fix55_extends_base(r);
     let x = "packages/app/base/x.ts";
     write(r, x, "export const x = 1;\n");
+    // The directory is new and so is everything in it: selected.
     assert_eq!(fix55_given(r, &["--changed", x]), [G_A, G_B]);
+    // The same change after a build left an ignored file in the new directory.
     write(r, "packages/app/base/x.tsbuildinfo", "{}\n");
     let bare = fix55_given(r, &["--changed", x]);
     let list = scratch.path().join("changed.txt");

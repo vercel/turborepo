@@ -1,3 +1,8 @@
+//! `affected` end to end for who runs a process
+//! (`turborepo_trace_graph::names`): a build script that a test reaches only
+//! through the output of a build task is named by the task (its working
+//! directory, its package), not by the test.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -27,6 +32,7 @@ fn run(root: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
+/// The tests a change of `changed` selects.
 fn affected(root: &Path, changed: &str, env: &[(&str, &str)]) -> Vec<String> {
     run(root, &["--changed", changed], env)
         .lines()
@@ -36,6 +42,18 @@ fn affected(root: &Path, changed: &str, env: &[(&str, &str)]) -> Vec<String> {
 
 const OFF: &[(&str, &str)] = &[("TURBO_TRACE_DEBUG_NAMES_TASK_RUNNER", "0")];
 
+/// ```text
+/// packages/reader/index.js      readText(p): fs.readFileSync(p)             p is a parameter
+/// packages/built/build.js       readText('fixtures/' + name), relative to the working
+///                               directory; writes dist/index.js. Run by the package's
+///                               `build` script: `node build.js`
+/// packages/moved/build.js       the same; its script is `cd scripts && node ../build.js`
+/// apps/web/test/web.test.js     loads packages/built/dist/index.js      (the task's output)
+/// apps/web/test/moved.test.js   loads packages/moved/dist/index.js
+/// apps/web/test/script.test.js  loads packages/built/build.js           (the script itself)
+/// ```
+///
+/// Every package has a `fixtures/a.json`.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -130,8 +148,17 @@ fn a_build_script_reads_where_its_task_runs() {
     assert_eq!(
         got,
         (
+            // A file the script reads when the task runs it, in the task's package: the
+            // tests above the task (the one that loads the script is above it too, through
+            // the package's manifest).
             v(&[SCRIPT, WEB]),
+            // Named as if the test ran the script, nobody was selected: the string counted
+            // for the test's package and for the reader's.
             v(&[]),
+            // The same path in the test's package: the script does not run there. The
+            // test that loads the script itself runs it in its own directory, and the
+            // test above a task whose command changes directory keeps the answer from
+            // before.
             v(&[MOVED, SCRIPT]),
             v(&[MOVED, SCRIPT, WEB]),
         )

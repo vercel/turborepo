@@ -1,3 +1,8 @@
+//! A task script whose shell expansion budget runs out must not lose a known
+//! sibling-package input. The fixture is the budget exhaustion: a generator
+//! copies a sibling fixture through stdin to a static output, and a jest test
+//! consumes that output. Changing only the fixture must still select the test.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -61,6 +66,8 @@ fn an_exhausted_expansion_budget_keeps_a_sibling_fixture_input() {
     );
     write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
     let mut script = format!("A={}", "x".repeat(4096));
+    // The first 16 expansions fill the 64 KiB argument budget; the 17th
+    // exhausts it. The generated output redirect must stay known.
     for _ in 0..17 {
         script.push_str("; echo $A");
     }
@@ -136,6 +143,9 @@ fn an_exhausted_nested_script_budget_keeps_a_sibling_fixture_input() {
         .unwrap(),
     );
     let mut script = format!("A={}\n", "x".repeat(4096));
+    // The first 16 expansions fill the 64 KiB argument budget; the 17th
+    // exhausts it. The command reads a sibling fixture through a dynamic
+    // argument, so the nested parse must widen its fallback to the repository.
     script.push_str(&format!("echo {}\n", "$A ".repeat(17)));
     script.push_str("F=../fixtures/data.json\nD=dist\nO=$D/out.js\ncat $F > $O\n");
     write(r, "packages/app/gen.sh", &script);
@@ -179,6 +189,8 @@ fn an_exhausted_recovery_budget_keeps_output_arguments() {
     );
     write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
     let mut script = format!("A={}", "x".repeat(4096));
+    // Exhaust the main argument budget, then the recovery budget, while the
+    // output path variable remains short enough to resolve.
     for _ in 0..17 {
         script.push_str("; echo $A");
     }

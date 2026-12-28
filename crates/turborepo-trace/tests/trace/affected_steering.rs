@@ -1,3 +1,9 @@
+//! `affected`: repo steering files (`.github/**`, `CODEOWNERS`,
+//! `.vercel.approvers`, ...) can't change what an application does. A changed
+//! one affects only the entries that reference it explicitly; it does not flow
+//! through whole-directory task inputs or the uncertainty floor of
+//! application code.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -54,6 +60,11 @@ const TOOL_DYN_TEST: &str = ".github/scripts/dyn.test.js";
 const ENTRIES: [&str; 5] = [APP_TEST, DYN_TEST, X_TEST, READ_TEST, TOOL_DYN_TEST];
 const CHAIN_TEST: &str = ".github/scripts/chain.test.js";
 
+/// A workspace with one package whose `build` script is a command the trace
+/// doesn't know (so the task's input is the whole package directory, approvers
+/// file included) and whose output `dist/**` a test loads; an application test
+/// behind an open uncertainty; and CI tooling below `.github/` with its own
+/// tests. Everything is committed.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -126,6 +137,7 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
+/// The affected entries among [`ENTRIES`] for the working tree against `HEAD`.
 fn since(r: &Path, extra: &[&str]) -> Vec<String> {
     let mut args = vec!["affected", "--since", "HEAD"];
     args.extend(ENTRIES);
@@ -142,11 +154,15 @@ fn reset(r: &Path) {
 fn approvers_edit_selects_nothing() {
     let d = repo();
     let r = d.path();
+    // The fixture works as described: a source edit reaches the test through the
+    // task.
     write(r, "packages/a/src/index.js", "module.exports = { a: 2 };\n");
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [APP_TEST]);
     reset(r);
 
     write(r, "packages/a/.vercel.approvers", "@acme/core\n@acme/web\n");
+    // Without the treatment, the approvers file is a member of the task's
+    // whole-package input, and the open uncertainty selects more.
     assert_eq!(
         since(r, &["--no-steering", "--on-uncertain", "ignore"]),
         [APP_TEST]
@@ -155,8 +171,11 @@ fn approvers_edit_selects_nothing() {
         since(r, &["--no-steering"]),
         [TOOL_DYN_TEST, APP_TEST, DYN_TEST]
     );
+    // With it: nothing, under either policy (only a steering file changed, so the
+    // uncertainty of application code does not count; the tooling test's does).
     assert!(since(r, &["--on-uncertain", "ignore"]).is_empty());
     assert_eq!(since(r, &[]), [TOOL_DYN_TEST]);
+    // The same without a base revision.
     let mut args = vec![
         "affected",
         "--changed",
@@ -166,6 +185,7 @@ fn approvers_edit_selects_nothing() {
     ];
     args.extend(ENTRIES);
     assert_eq!(ok(r, &args), "");
+    // The task itself is not affected either.
     let tasks = ok(
         r,
         &[
@@ -212,6 +232,8 @@ fn added_and_deleted_approvers_select_nothing() {
         [APP_TEST]
     );
     assert!(since(r, &["--on-uncertain", "ignore"]).is_empty());
+    // A mixed change: the other file counts as always, and so does the uncertainty
+    // floor.
     write(r, "packages/a/src/index.js", "module.exports = { a: 3 };\n");
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [APP_TEST]);
     assert_eq!(since(r, &[]), [TOOL_DYN_TEST, APP_TEST, DYN_TEST]);
@@ -221,6 +243,7 @@ fn added_and_deleted_approvers_select_nothing() {
 fn workflow_and_tooling_edits_select_their_explicit_readers() {
     let d = repo();
     let r = d.path();
+    // A workflow edit: only the test that reads the file by a resolved path.
     write(
         r,
         ".github/workflows/ci.yml",
@@ -228,6 +251,9 @@ fn workflow_and_tooling_edits_select_their_explicit_readers() {
          steps:\n      - run: node .github/scripts/x.mjs\n",
     );
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [READ_TEST]);
+    // Only the trigger changed: no job's definition did, so no task reports
+    // (crates/turborepo-trace/src/workflows.rs; tests/affected_workflows.rs covers
+    // the job side).
     let tasks = ok(
         r,
         &[
@@ -271,12 +297,15 @@ fn workflow_and_tooling_edits_select_their_explicit_readers() {
     );
     reset(r);
 
+    // A tooling script edit: its test, through the import.
     write(r, ".github/scripts/x.mjs", "export const x = 2;\n");
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [X_TEST]);
+    // A tooling test is an entry like any other.
     write(r, READ_TEST, "require('node:test')('wf', () => {});\n");
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [READ_TEST, X_TEST]);
     reset(r);
 
+    // A deleted tooling script: the importer that now fails to resolve it.
     std::fs::remove_file(r.join(".github/scripts/x.mjs")).unwrap();
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [X_TEST]);
 }
@@ -285,6 +314,8 @@ fn workflow_and_tooling_edits_select_their_explicit_readers() {
 fn a_workflow_read_through_a_chain_of_files_witnesses_every_hop() {
     let d = repo();
     let r = d.path();
+    // A workflow read, and the file that reads it required through `HOPS` files of
+    // their own: an import chain, not a direct reference.
     const HOPS: usize = 32;
     write(
         r,
@@ -311,6 +342,8 @@ fn a_workflow_read_through_a_chain_of_files_witnesses_every_hop() {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "chain"]);
 
+    // The workflow modified, with the chain reading it: the entry at the end
+    // witnesses every file in between.
     write(
         r,
         ".github/workflows/ci.yml",
@@ -339,6 +372,8 @@ fn a_workflow_read_through_a_chain_of_files_witnesses_every_hop() {
         )),
         "{explain}"
     );
+    // Only the entries that read the workflow are selected: the files the chain
+    // passes through are not entries of their own.
     let mut args = vec![
         "affected",
         "--since",
@@ -357,6 +392,7 @@ fn a_workflow_read_through_a_chain_of_files_witnesses_every_hop() {
 fn steering_globs_and_reporting() {
     let d = repo();
     let r = d.path();
+    // Not a steering file by default: a member of the package like any other.
     write(r, "packages/a/OWNERS", "core\nweb\n");
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [APP_TEST]);
     assert!(since(r, &["--on-uncertain", "ignore", "--steering", "**/OWNERS"]).is_empty());

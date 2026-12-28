@@ -1,3 +1,13 @@
+//! `affected` on file reads and module loads whose path comes from
+//! an environment variable (`turborepo_trace_store::compose::env`): the values
+//! the repository assigns are dependencies of the reader, a value that is only
+//! ever set outside the repository can still name a file inside it, and an
+//! assignment that cannot be evaluated keeps the reader open.
+//!
+//! `--strict`
+//! counts every uncertainty record, so "nothing selected under `--strict`"
+//! means the record is gone.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -10,6 +20,7 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// The jest tests affected by `changed`, sorted.
 fn affected_with(root: &Path, changed: &[&str], extra: &[&str]) -> Vec<String> {
     let mut args = vec!["affected", "--tests", "jest"];
     args.extend_from_slice(extra);
@@ -18,6 +29,7 @@ fn affected_with(root: &Path, changed: &[&str], extra: &[&str]) -> Vec<String> {
         args.push(c);
     }
     let o = Command::new(support::harness())
+        // The hints file of these tests (`turbo trace` reads none).
         .env("TURBO_TRACE_DEBUG_HINTS", root.join("hints.toml"))
         .args(&args)
         .current_dir(root)
@@ -59,12 +71,15 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
+/// A reader of a fixture path from the environment, through
+/// a const and a guard, at module level.
 const CLIENT: &str = "const { readFileSync } = require('node:fs');\nconst pricesPath = \
                       process.env.PRICES_FIXTURE;\nmodule.exports.prices = pricesPath\n  ? \
                       JSON.parse(readFileSync(pricesPath, 'utf8'))\n  : [];\n";
 
 const CLIENT_TEST: &str = "require('./client');\ntest('c', () => {});\n";
 
+/// An environment helper family, in a file of its own.
 const HELPERS: &str = "export function firstSet(...keys: string[]): string {\n  for (const key of \
                        keys) {\n    const found = process.env[key];\n    if (found) {\n      \
                        return found;\n    }\n  }\n  throw new Error('unset: ' + \
@@ -224,6 +239,8 @@ fn one_assignment_does_not_cover_a_different_variable() {
     assert_eq!(affected(r, &["unrelated.txt"]), none());
 }
 
+/// A setup file assigns the variable to a fixture in the repository: the
+/// fixture is a dependency of the reader, and so is the assignment.
 #[test]
 fn fixture_assigned_in_a_setup_file() {
     let d = repo();
@@ -246,9 +263,12 @@ fn fixture_assigned_in_a_setup_file() {
         ["src/client.test.js"]
     );
     assert_eq!(affected(r, &["test/fixtures/unused.json"]), none());
+    // Editing the assignment re-runs the readers.
     assert_eq!(affected(r, &["test/setup.js"]), ["src/client.test.js"]);
 }
 
+/// An external fallback is only one alternative: the variable can still
+/// select a repository file through a helper in another module.
 #[test]
 fn helper_with_an_external_fallback() {
     let d = repo();
@@ -274,9 +294,12 @@ fn helper_with_an_external_fallback() {
     );
     assert_eq!(strict(r, &["unrelated.txt"]), none());
     assert_eq!(affected(r, &["src/token.ts"]), ["src/token.test.ts"]);
+    // The helper is a dependency like any import.
     assert_eq!(affected(r, &["lib/env.ts"]), ["src/token.test.ts"]);
 }
 
+/// The same reader when a test assigns the variable: to a temporary file
+/// (outside the repository), and to a fixture next to it.
 #[test]
 fn helper_with_assignments_in_tests() {
     let d = repo();
@@ -305,12 +328,17 @@ fn helper_with_assignments_in_tests() {
     );
     assert_eq!(affected(r, &["unrelated.txt"]), none());
     assert_eq!(strict(r, &["unrelated.txt"]), none());
+    // The join is global: both tests reach the reader, so both depend on the
+    // fixture.
     assert_eq!(
         affected(r, &["src/__fixtures__/token.txt"]),
         ["src/fixture.test.ts", "src/token.test.ts"]
     );
 }
 
+/// An assignment that cannot be evaluated keeps the reader's record, as an
+/// environment read with the reason (whatever the extractor called it: here a
+/// call of a helper): the env registry owns it, not the name scan.
 #[test]
 fn unevaluable_assignment_keeps_the_record() {
     let d = repo();
@@ -341,10 +369,14 @@ fn unevaluable_assignment_keeps_the_record() {
         why.contains("uncertain (env_dependent) src/token.ts"),
         "{why}"
     );
+    // Without an assignment the variable can still name a repository file.
     write(r, "scripts/run.ts", "export {};\n");
     assert_eq!(affected(r, &["unrelated.txt"]), ["src/token.test.ts"]);
 }
 
+/// A helper that is not a template (it transforms the value) stays an unknown
+/// call: the record is not the registry's, and the name scan bounds it like any
+/// computed read.
 #[test]
 fn helper_that_is_not_a_template_stays_a_computed_read() {
     let d = repo();
@@ -369,6 +401,11 @@ fn helper_that_is_not_a_template_stays_a_computed_read() {
     assert_eq!(strict(r, &["unrelated.txt"]), ["src/token.test.ts"]);
 }
 
+/// A test server hands a variable to the
+/// processes it starts, from a constructor parameter whose default is a
+/// temporary file made by a helper of another file; a test constructs the
+/// server with its own temporary path. The file alone cannot evaluate the
+/// assignment.
 #[test]
 fn assignment_from_a_constructor_parameter_needs_a_cross_file_evaluator() {
     let d = repo();
@@ -402,6 +439,8 @@ fn assignment_from_a_constructor_parameter_needs_a_cross_file_evaluator() {
          'catalog.json');\n  const book = new PriceBook(catalogPath);\n  \
          expect(book.childEnv().PRICES_FIXTURE).toBe(catalogPath);\n});\n",
     );
+    // The temporary directory is itself a variable; a test points it at a directory
+    // it makes.
     write(
         r,
         "server/tmp.test.ts",
@@ -410,10 +449,18 @@ fn assignment_from_a_constructor_parameter_needs_a_cross_file_evaluator() {
          't-'));\ntest('t', () => {});\n",
     );
     let client = "src/client.test.js".to_owned();
+    // The file's own facts cannot evaluate the assignment (the constructor's
+    // argument is bound by callers in other files), so the reader keeps its
+    // record: `--strict` counts it. A cross-file evaluator behind
+    // `Graph::env_patch_with` closes it
+    // (`crates/turborepo-trace-store/tests/store/env_registry.rs`).
     assert!(strict(r, &["unrelated.txt"]).contains(&client));
+    // The assigning file is an input of the reader either way.
     assert!(affected(r, &["server/prices.ts"]).contains(&client));
 }
 
+/// A variable as the directory of a path: whatever sets it, the file read ends
+/// with the literal part, so every such file in the repository is a dependency.
 #[test]
 fn variable_directory_with_a_literal_path() {
     let d = repo();
@@ -434,8 +481,12 @@ fn variable_directory_with_a_literal_path() {
     assert_eq!(strict(r, &["unrelated.txt"]), none());
     assert_eq!(affected(r, &["data/seed/a.json"]), ["src/seed.test.js"]);
     assert_eq!(affected(r, &["data/seed/b.json"]), none());
+    // A new file that the path can name.
     write(r, "other/seed/a.json", "{}\n");
     assert_eq!(affected(r, &["other/seed/a.json"]), ["src/seed.test.js"]);
+    // An assignment nobody can evaluate changes nothing: whatever the directory is,
+    // the literal part bounds the path. The assigning file is an input of the
+    // reader.
     write(
         r,
         "scripts/run.js",
@@ -445,6 +496,8 @@ fn variable_directory_with_a_literal_path() {
     assert_eq!(affected(r, &["scripts/run.js"]), ["src/seed.test.js"]);
 }
 
+/// A relative value is relative to the working directory of whoever runs the
+/// reader.
 #[test]
 fn relative_value() {
     let d = repo();
@@ -465,6 +518,8 @@ fn relative_value() {
     );
 }
 
+/// A module load from the environment: with every assignment evaluated it loads
+/// those modules.
 #[test]
 fn module_load_from_the_environment() {
     let d = repo();
@@ -485,10 +540,13 @@ fn module_load_from_the_environment() {
     write(r, "plugins/b.js", "module.exports = 2;\n");
     assert_eq!(affected(r, &["unrelated.txt"]), none());
     assert_eq!(affected(r, &["plugins/a.js"]), ["src/plugins.test.js"]);
+    // The loaded module's own imports are dependencies too.
     assert_eq!(affected(r, &["plugins/shared.js"]), ["src/plugins.test.js"]);
     assert_eq!(affected(r, &["plugins/b.js"]), none());
 }
 
+/// What something outside the repository's code sets a variable to is declared
+/// in the hints file.
 #[test]
 fn declared_value() {
     let d = repo();
@@ -507,6 +565,8 @@ fn declared_value() {
     assert_eq!(strict(r, &["unrelated.txt"]), none());
 }
 
+/// `TURBO_TRACE_DEBUG_ENV=0` at query time leaves the records as the extractor
+/// wrote them.
 #[test]
 fn switch_off() {
     let d = repo();
@@ -520,6 +580,7 @@ fn switch_off() {
     );
     assert_eq!(strict(r, &["unrelated.txt"]), none());
     let o = Command::new(support::harness())
+        // The hints file of these tests (`turbo trace` reads none).
         .env("TURBO_TRACE_DEBUG_HINTS", r.join("hints.toml"))
         .args([
             "affected",
@@ -540,6 +601,8 @@ fn switch_off() {
     );
 }
 
+/// A module load whose variable the repository never assigns names code from
+/// outside: nothing bounds it, so it stays open until it is declared.
 #[test]
 fn module_load_nobody_assigns_stays_open() {
     let d = repo();
@@ -563,6 +626,8 @@ fn module_load_nobody_assigns_stays_open() {
     assert_eq!(affected(r, &["unrelated.txt"]), none());
 }
 
+/// The registry's patch is kept in the store between queries and recomputed
+/// when the graph changes.
 #[test]
 fn patch_is_cached_by_the_manifest() {
     let d = repo();
@@ -579,6 +644,7 @@ fn patch_is_cached_by_the_manifest() {
     );
     let stats = |changed: &str| -> (String, Vec<String>) {
         let o = Command::new(support::harness())
+            // The hints file of these tests (`turbo trace` reads none).
             .env("TURBO_TRACE_DEBUG_HINTS", r.join("hints.toml"))
             .args([
                 "affected",
@@ -614,6 +680,8 @@ fn patch_is_cached_by_the_manifest() {
     assert!(second.contains("(cached)"), "{second}");
     assert_eq!(sel, ["src/client.test.js"]);
     assert_eq!(first, second.replace(" (cached)", ""));
+    // The assignment now names another fixture: the graph changed, the patch is
+    // recomputed.
     write(
         r,
         "test/setup.js",
@@ -627,6 +695,9 @@ fn patch_is_cached_by_the_manifest() {
     assert!(sel.is_empty(), "{sel:?}");
 }
 
+/// A package script sets the variable on its command line (`X=path cmd`): the
+/// path is relative to the package, and the module the reader loads from it is
+/// a dependency.
 #[test]
 fn assignment_on_a_package_script_command_line() {
     let d = repo();
@@ -680,10 +751,15 @@ fn assignment_on_a_package_script_command_line() {
     );
     let test = ["packages/seeder/src/seed.test.ts"];
     assert_eq!(affected(r, &["unrelated.txt"]), none());
+    // The module the script names, and what it imports.
     assert_eq!(affected(r, &["packages/events/seed.config.ts"]), test);
     assert_eq!(affected(r, &["packages/events/collections.ts"]), test);
 }
 
+/// A launcher passes the variable to the process it starts, as a literal path
+/// relative to its working directory, which is not known: the module is found
+/// in the repository directory that holds it, and a module created at the same
+/// path elsewhere counts too.
 #[test]
 fn module_path_relative_to_an_unknown_working_directory() {
     let d = repo();
@@ -737,10 +813,14 @@ fn module_path_relative_to_an_unknown_working_directory() {
         "export const collections = [];\n",
     );
     let test = ["packages/seeder/src/seed.test.ts"];
+    // The record is closed: an unrelated change selects nothing.
     assert_eq!(affected(r, &["unrelated.txt"]), none());
     assert_eq!(affected(r, &["packages/events/seed.config.ts"]), test);
     assert_eq!(affected(r, &["packages/events/collections.ts"]), test);
+    // The launcher that assigns the variable is an input of the reader.
     assert_eq!(affected(r, &["packages/seeder/scripts/launch.mjs"]), test);
+    // The same path below another directory: a module the launcher could name from
+    // there.
     write(
         r,
         "examples/packages/events/seed.config.ts",

@@ -1,3 +1,25 @@
+//! `affected --since`: a changed dependency that a tool's config
+//! names (`crates/turborepo-trace/src/confignames.rs`).
+//!
+//! The field that names the package decides who consumes it. A list of packages
+//! that the tool treats specially when a module loads them
+//! (`transpilePackages`, `transformIgnorePatterns`, `server.deps.inline`) adds
+//! no consumer: the importers of the package are the consumers. A field through
+//! which the tool loads the package itself (a compiler plugin, a test
+//! environment), and every position that is not a decided field, is consumed by
+//! whatever reads the config, as for an edit of the config.
+//!
+//! The Next.js config is built in steps: an object literal in a variable,
+//! handed to wrappers from several packages before it is exported, so the
+//! exported value cannot be evaluated. One pin per field of the module's
+//! tables; the rules are argued from the tools' documentation, and
+//! a runtime oracle (outside this repository) runs one field of each kind for
+//! real.
+//!
+//! The repository has no `node_modules`, like a fresh clone: packages are
+//! linked through the lockfile, and every edit changes the manifest and the
+//! lockfile together.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -37,6 +59,7 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+/// The three packages and their dependencies at the base revision.
 const SITE: &str = "apps/site";
 const JESTAPP: &str = "apps/jestapp";
 const VITEAPP: &str = "apps/viteapp";
@@ -114,6 +137,8 @@ fn lock(importers: &[(&str, Vec<(&str, String)>)]) -> String {
     s
 }
 
+/// Writes the manifests and the lockfile with `bumped` at version 1.1.0 and
+/// everything else at 1.0.0.
 fn set(r: &Path, bumped: &str) {
     let deps = |names: &[&'static str]| -> Vec<(&'static str, String)> {
         names
@@ -149,6 +174,9 @@ const NEXT_JEST_CONFIG: &str =
      async (): Promise<Config> => {\n  const wrapped = (await nextJest({ dir: __dirname \
      })(own)()) as Config;\n  return wrapped;\n};\n";
 
+/// An application's config: the object is a variable, a later statement extends
+/// it, and wrappers of four packages (one under a condition, loaded with
+/// `require`) stand between it and the export.
 const NEXT_CONFIG: &str = r#"import path from 'node:path';
 import { withPlugin } from 'plugin-pkg/next';
 import { withOther } from '@acme/other';
@@ -204,6 +232,7 @@ const J_PLAIN: &str = "apps/jestapp/src/plain.test.js";
 const V_INLINED: &str = "apps/viteapp/src/inlined.test.ts";
 const V_PLAIN: &str = "apps/viteapp/src/plain.test.ts";
 
+/// A module that imports `package` and its test, and the path of the test.
 fn importer(r: &Path, dir: &str, stem: &str, ext: &str, package: Option<&str>) {
     let (module, test) = match (package, ext) {
         (Some(p), "js") => (
@@ -246,6 +275,7 @@ fn repo() -> tempfile::TempDir {
     write(r, "pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n");
     write(r, ".gitignore", ".turbo/trace/\n");
     set(r, "");
+    // A Next.js application tested through next/jest.
     write(r, "apps/site/jest.config.ts", NEXT_JEST_CONFIG);
     write(r, "apps/site/next.config.mjs", NEXT_CONFIG);
     importer(r, SITE, "flow", "ts", Some("@acme/shared-ui"));
@@ -255,6 +285,7 @@ fn repo() -> tempfile::TempDir {
     importer(r, SITE, "date", "ts", Some("date-lib"));
     importer(r, SITE, "plain", "ts", None);
     importer(r, SITE, "prod", "ts", Some("prod-lib"));
+    // A plain jest project.
     write(
         r,
         "apps/jestapp/jest.config.js",
@@ -264,6 +295,7 @@ fn repo() -> tempfile::TempDir {
     );
     importer(r, JESTAPP, "esm", "js", Some("esm-lib"));
     importer(r, JESTAPP, "plain", "js", None);
+    // A vitest project.
     write(
         r,
         "apps/viteapp/vitest.config.ts",
@@ -307,6 +339,7 @@ fn since_with(r: &Path, extra: &[&str], env: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// The tests selected when `package` is bumped.
 fn bump(r: &Path, package: &str) -> Vec<String> {
     set(r, package);
     since_with(r, &[], &[])
@@ -318,12 +351,14 @@ fn stats(r: &Path) -> String {
     String::from_utf8_lossy(&run_env(r, &args, &[]).stderr).into_owned()
 }
 
+/// The rule off: a package a config names has unknown consumers.
 const OFF: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_CONFIG_NAMES", "0")];
 
 #[test]
 fn a_package_next_transpiles_is_consumed_by_its_importers() {
     let d = repo();
     let r = d.path();
+    // The fixture's site: named in `transpilePackages`, imported by one module.
     assert_eq!(bump(r, "@acme/shared-ui"), [FLOW]);
     let err = stats(r);
     assert!(
@@ -337,6 +372,7 @@ fn a_package_next_transpiles_is_consumed_by_its_importers() {
         err.contains("every changed dependency has known consumers in the package"),
         "{err}"
     );
+    // Without the rule the consumers are not known and the manifest counts whole.
     assert_eq!(since_with(r, &[], &OFF), SITE_TESTS);
     let o = run_env(r, &[&ARGS[..], &["--stats"]].concat(), &OFF);
     let err = String::from_utf8_lossy(&o.stderr);
@@ -347,8 +383,12 @@ fn a_package_next_transpiles_is_consumed_by_its_importers() {
         ),
         "{err}"
     );
+    // The list is put together with `concat` under a condition, as in the real
+    // config.
     assert_eq!(bump(r, "prod-lib"), [PROD]);
     assert!(stats(r).contains("names prod-lib in transpilePackages[]"));
+    // Named there and imported by nothing: the lockfile diff says what the install
+    // changes, nothing in the package can observe the version.
     assert!(bump(r, "unimported-lib").is_empty());
     assert_eq!(since_with(r, &[], &OFF), SITE_TESTS);
 }
@@ -371,6 +411,8 @@ fn the_other_next_fields_that_only_importers_consume() {
 fn a_package_the_tool_loads_is_consumed_by_the_readers_of_the_config() {
     let d = repo();
     let r = d.path();
+    // A compiler plugin runs on every file: the jest tests of the next/jest project
+    // read the config, the other projects do not.
     assert_eq!(bump(r, "swc-plugin-x"), SITE_TESTS);
     let err = stats(r);
     assert!(
@@ -380,7 +422,10 @@ fn a_package_the_tool_loads_is_consumed_by_the_readers_of_the_config() {
         ),
         "{err}"
     );
+    // A field this rule does not decide.
     assert_eq!(bump(r, "loader-pkg"), SITE_TESTS);
+    // The decided key in a position that is not the config's own nesting (the
+    // argument of `Object.assign`).
     assert_eq!(bump(r, "date-lib"), SITE_TESTS);
     assert!(stats(r).contains("names date-lib (optimizePackageImports[])"));
 }
@@ -389,6 +434,10 @@ fn a_package_the_tool_loads_is_consumed_by_the_readers_of_the_config() {
 fn a_package_the_config_imports() {
     let d = repo();
     let r = d.path();
+    // A wrapper runs when the config loads, and next/jest loads the config: it
+    // returns the object whose fields the transform of every test gets. The
+    // config counts as changed for the tests that read it, as for an edit of
+    // the config.
     assert_eq!(bump(r, "plugin-pkg"), SITE_TESTS);
     let err = stats(r);
     assert!(
@@ -398,6 +447,7 @@ fn a_package_the_config_imports() {
         ),
         "{err}"
     );
+    // `--explain` carries the sentence.
     let args = [&ARGS[..], &["--explain", PLAIN]].concat();
     let explained = String::from_utf8(run_env(r, &args, &[]).stdout).unwrap();
     assert!(
@@ -406,6 +456,9 @@ fn a_package_the_config_imports() {
         ),
         "{explained}"
     );
+    // The A/B switch assumes that the package leaves those values alone: then only
+    // what loads the config is seeded (nothing here), and the notes say what
+    // was assumed.
     let assume = [("TURBO_TRACE_DEBUG_CONFIG_IMPORTS", "0")];
     assert!(since_with(r, &[], &assume).is_empty());
     let o = run_env(r, &[&ARGS[..], &["--stats"]].concat(), &assume);
@@ -417,7 +470,10 @@ fn a_package_the_config_imports() {
         ),
         "{err}"
     );
+    // `--strict` never assumes it.
     assert_eq!(since_with(r, &["--strict"], &assume), SITE_TESTS);
+    // A package that only a jest config imports reaches the tests through their
+    // config edge either way.
     assert_eq!(bump(r, "next"), SITE_TESTS);
     assert_eq!(since_with(r, &[], &assume), SITE_TESTS);
 }
@@ -426,13 +482,16 @@ fn a_package_the_config_imports() {
 fn jest_and_vitest_fields() {
     let d = repo();
     let r = d.path();
+    // jest: a pattern that lets a package through the transform.
     assert_eq!(bump(r, "esm-lib"), [J_ESM]);
     assert!(
         stats(r).contains("apps/jestapp/jest.config.js names esm-lib in transformIgnorePatterns[]")
     );
     assert_eq!(since_with(r, &[], &OFF), [J_ESM, J_PLAIN]);
+    // jest: an environment and a mapper target are loaded for every test.
     assert_eq!(bump(r, "custom-env"), [J_ESM, J_PLAIN]);
     assert_eq!(bump(r, "mapped-lib"), [J_ESM, J_PLAIN]);
+    // vitest: an inlined dependency.
     assert_eq!(bump(r, "inlined-lib"), [V_INLINED]);
     assert!(
         stats(r).contains(
@@ -440,6 +499,8 @@ fn jest_and_vitest_fields() {
         )
     );
     assert_eq!(since_with(r, &[], &OFF), [V_INLINED, V_PLAIN]);
+    // vitest: an environment, and `resolve.dedupe`, which redirects imports
+    // everywhere.
     assert_eq!(bump(r, "vitest-env-pkg"), [V_INLINED, V_PLAIN]);
     assert_eq!(bump(r, "deduped-lib"), [V_INLINED, V_PLAIN]);
 }

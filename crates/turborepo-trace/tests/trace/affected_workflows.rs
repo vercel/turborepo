@@ -1,3 +1,9 @@
+//! Workflow changes in `affected`
+//! (`crates/turborepo-trace/src/workflows.rs`), end to end over
+//! `fixtures/tasks/gha-runs` in a temporary git repository: a changed job
+//! selects the tests it runs and nothing else; edits that only steer a workflow
+//! select nothing.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -35,6 +41,7 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+/// The fixture as a committed git repository with a built graph.
 fn repo() -> tempfile::TempDir {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/tasks/gha-runs");
@@ -65,6 +72,7 @@ fn run(root: &Path, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Replaces `from` by `to` in `rel` (which must contain it).
 fn edit(root: &Path, rel: &str, from: &str, to: &str) {
     let p = root.join(rel);
     let s = std::fs::read_to_string(&p).unwrap();
@@ -72,6 +80,10 @@ fn edit(root: &Path, rel: &str, from: &str, to: &str) {
     std::fs::write(p, s.replacen(from, to, 1)).unwrap();
 }
 
+/// Tests and workflow jobs affected since the base commit. Jobs are listed
+/// without the uncertainty verdicts (several jobs reach a script with a
+/// computed read, which makes them affected by every change under the default
+/// policy).
 fn since(root: &Path) -> (Vec<String>, Vec<String>) {
     let tests = run(root, &["affected", "--tests", "jest", "--since", "HEAD"]);
     let jobs = run(
@@ -111,6 +123,7 @@ fn a_deploy_job_edit_selects_no_tests() {
     );
     let (tests, jobs) = since(r);
     assert_eq!(tests, Vec::<String>::new());
+    // The job, and the job that needs it.
     assert_eq!(jobs, ["deploy.yml#deploy", "deploy.yml#notify"]);
 }
 
@@ -118,6 +131,7 @@ fn a_deploy_job_edit_selects_no_tests() {
 fn steering_edits_select_nothing() {
     let d = repo();
     let r = d.path();
+    // A comment, the path filter, the display names, a job-level `if`, concurrency.
     edit(
         r,
         REVIEW,
@@ -152,6 +166,7 @@ fn steering_edits_select_nothing() {
 fn the_test_job_selects_the_tests_it_runs() {
     let d = repo();
     let r = d.path();
+    // The runner image of the e2e job: only the e2e tests.
     edit(
         r,
         REVIEW,
@@ -172,8 +187,10 @@ fn the_test_job_selects_the_tests_it_runs() {
 fn a_reusable_workflow_reaches_its_callers() {
     let d = repo();
     let r = d.path();
+    // The default Node version of the reusable test workflow.
     edit(r, BATCH, "default: '22'", "default: '24'");
     let (tests, jobs) = since(r);
+    // `turbo ci:verify $SCOPE` has a computed word: every test.
     assert_eq!(tests, [A, B, E2E]);
     assert_eq!(
         jobs,
@@ -189,6 +206,7 @@ fn a_reusable_workflow_reaches_its_callers() {
 fn the_call_site_and_its_inputs_count() {
     let d = repo();
     let r = d.path();
+    // The caller passes another input: the called jobs run differently.
     edit(
         r,
         REVIEW,
@@ -226,6 +244,7 @@ fn a_nested_local_action_selects_the_tests_of_the_jobs_that_use_it() {
             "scoring.yml#score",
         ]
     );
+    // Its description is not part of any job.
     git(r, &["checkout", "-q", "."]);
     edit(
         r,
@@ -354,6 +373,7 @@ fn an_onbuild_docker_action_copy_selects_the_dependent_job() {
 fn a_job_with_mapped_tests_only() {
     let d = repo();
     let r = d.path();
+    // Remove the computed word: the turbo pipeline maps to the package tests.
     edit(
         r,
         BATCH,
@@ -363,7 +383,9 @@ fn a_job_with_mapped_tests_only() {
     git(r, &["commit", "-qam", "static filters"]);
     edit(r, BATCH, "timeout-minutes: 30", "timeout-minutes: 45");
     let (tests, _) = since(r);
+    // Every package with a `test` script, through the pipeline's dependsOn.
     assert_eq!(tests, [A, B, E2E]);
+    // With a filter, only that package.
     git(r, &["checkout", "-q", "."]);
     edit(
         r,
@@ -381,6 +403,8 @@ fn a_job_with_mapped_tests_only() {
 fn scripts_and_files_a_job_runs_count() {
     let d = repo();
     let r = d.path();
+    // A module imported by the script of the `plan` job, which the test job
+    // needs.
     edit(r, ".github/scripts/weights.mjs", "a: 2", "a: 3");
     let (tests, jobs) = since(r);
     assert_eq!(tests, [A, B, E2E]);
@@ -391,6 +415,7 @@ fn scripts_and_files_a_job_runs_count() {
     ] {
         assert!(jobs.iter().any(|x| x == j), "{j} in {jobs:?}");
     }
+    // The deploy script: jobs, no tests.
     git(r, &["checkout", "-q", "."]);
     edit(
         r,
@@ -403,6 +428,7 @@ fn scripts_and_files_a_job_runs_count() {
     for j in ["deploy.yml#deploy", "deploy.yml#notify"] {
         assert!(jobs.iter().any(|x| x == j), "{j} in {jobs:?}");
     }
+    // The Node version file named by `node-version-file`: every job that installs.
     git(r, &["checkout", "-q", "."]);
     edit(r, ".nvmrc", "22", "24");
     let (tests, _) = since(r);
@@ -435,6 +461,7 @@ fn an_unmappable_launch_selects_every_test() {
 fn without_a_base_revision_every_job_of_a_changed_file_counts() {
     let d = repo();
     let r = d.path();
+    // Only a comment changed, but there is no old version to compare with.
     edit(r, DEPLOY, "name: Deploy", "# deploys\nname: Deploy");
     let tests = run(r, &["affected", "--tests", "jest", "--changed", DEPLOY]);
     assert_eq!(tests, Vec::<String>::new());
@@ -463,6 +490,7 @@ fn without_a_base_revision_every_job_of_a_changed_file_counts() {
         [A, B, E2E],
         "the file defines the job that calls the tests"
     );
+    // With the base revision the same change is a comment.
     assert_eq!(since(r), (vec![], vec![]));
 }
 
@@ -471,6 +499,9 @@ fn source_changes_are_unchanged() {
     let d = repo();
     let r = d.path();
     edit(r, "packages/a/src/a.js", "1", "3");
+    // No job runs or reads the source file: only its own test. (Jobs are still
+    // reported as tasks through their `paths:` filter and whole-package
+    // fallbacks, as before.)
     let (tests, _) = since(r);
     assert_eq!(tests, [A]);
 }
@@ -479,10 +510,15 @@ fn source_changes_are_unchanged() {
 fn application_code_a_job_script_imports_is_an_input_not_a_definition() {
     let d = repo();
     let r = d.path();
+    // `packages/b/src/b.js` is imported by `.github/scripts/run-smoke.mjs`, the
+    // script of a job whose test launch can't be mapped. The edit changes what
+    // that job reads, not how it runs tests: only the test the import graph
+    // selects, and the job as a task.
     edit(r, "packages/b/src/b.js", "2", "4");
     let (tests, jobs) = since(r);
     assert_eq!(tests, [B]);
     assert!(jobs.iter().any(|j| j == "nightly.yml#smoke"), "{jobs:?}");
+    // The same for a repository script outside `.github/` that imports a package.
     git(r, &["checkout", "-q", "."]);
     edit(r, "packages/a/src/a.js", "1", "3");
     let (tests, jobs) = since(r);
@@ -494,15 +530,19 @@ fn application_code_a_job_script_imports_is_an_input_not_a_definition() {
 fn a_job_that_only_builds_selects_no_tests_when_its_script_changes() {
     let d = repo();
     let r = d.path();
+    // The script names `turbo run build`, and the job runs a computed task: neither
+    // is evidence of a test launch.
     edit(r, "scripts/scoring/index.mjs", "* 10", "* 20");
     let (tests, jobs) = since(r);
     assert_eq!(tests, Vec::<String>::new());
     assert!(jobs.iter().any(|j| j == "scoring.yml#score"), "{jobs:?}");
+    // A helper next to the script is CI tooling of that job too.
     git(r, &["checkout", "-q", "."]);
     edit(r, "scripts/scoring/threshold.mjs", "5", "6");
     let (tests, jobs) = since(r);
     assert_eq!(tests, Vec::<String>::new());
     assert!(jobs.iter().any(|j| j == "scoring.yml#score"), "{jobs:?}");
+    // The job's own definition: still no tests.
     git(r, &["checkout", "-q", "."]);
     edit(
         r,
@@ -519,11 +559,16 @@ fn a_job_that_only_builds_selects_no_tests_when_its_script_changes() {
 fn a_test_runner_config_named_by_a_script_selects_that_script_s_tests() {
     let d = repo();
     let r = d.path();
+    // `"test": "jest -c jest.ci.config.js"`: the tests' own discovery finds
+    // jest.config.js, so only the script knows this file.
     edit(r, "packages/b/jest.ci.config.js", "ci: true", "ci: false");
     let (tests, _) = since(r);
     assert_eq!(tests, [B]);
 }
 
+/// A job whose only test launch is a runtime-selected npm script with a
+/// literal `jest:` prefix still selects the Jest tests when the job's runner
+/// changes.
 #[test]
 fn a_computed_jest_script_selects_its_tests() {
     let d = tempfile::tempdir().unwrap();
@@ -559,6 +604,9 @@ fn a_computed_jest_script_selects_its_tests() {
 
 #[test]
 fn the_first_workflow_of_a_repository_reports_its_job() {
+    // A repository without any task: no package script, no workflow. The graph
+    // exists before the workflow is added, so `affected` sees it through a
+    // refresh.
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     let write = |rel: &str, s: &str| {
@@ -591,12 +639,17 @@ fn the_first_workflow_of_a_repository_reports_its_job() {
         ["src/a.test.js"],
         "and it runs the repository's jest tests"
     );
+    // The same answer from a graph built after the change.
     std::fs::remove_dir_all(r.join(".turbo/trace")).unwrap();
     assert_eq!(since(r), refreshed);
+    // The last workflow goes away again: no job, no test.
     std::fs::remove_dir_all(r.join(".github")).unwrap();
     assert_eq!(since(r), (vec![], vec![]));
 }
 
+/// A monorepo whose package tests run through a first-party jest wrapper, and
+/// whose storage package provisions a database first (`dependsOn` in its own
+/// turbo config). The provisioning script names jest in a comment only.
 fn provisioned(r: &Path) {
     let write = |rel: &str, s: &str| {
         let p = r.join(rel);
@@ -613,6 +666,7 @@ fn provisioned(r: &Path) {
         "jest.config.js",
         "module.exports = { testMatch: ['**/*.test.js'] };\n",
     );
+    // The wrapper every package runs its tests with.
     write(
         "tools/ci-runners/package.json",
         r#"{"name":"@acme/ci-runners","version":"1.0.0","bin":{"jest-ci":"./bin/jest-ci.js"}}"#,
@@ -629,6 +683,7 @@ fn provisioned(r: &Path) {
          ['exec', tool, ...process.argv.slice(2)], { env, stdio: 'inherit' }).on('exit', (status) \
          => process.exit(status === null ? 1 : status));\n}\n\nmodule.exports = { launch };\n",
     );
+    // The provisioning script: starts a database container and waits for it.
     write(
         "scripts/provision/package.json",
         r#"{"name":"@acme/provision","version":"1.0.0","scripts":{"db:up":"tsx ./services/postgres.ts"}}"#,
@@ -639,6 +694,7 @@ fn provisioned(r: &Path) {
          // Only the container; each jest suite migrates its own schema.\n  \
          execFileSync('docker', ['compose', 'up', '-d', 'postgres']);\n}\n\nstart();\n",
     );
+    // The storage package: its tests need the database.
     write(
         "packages/store/package.json",
         r#"{"name":"@acme/store","version":"1.0.0","scripts":{"test":"jest-ci"}}"#,
@@ -652,6 +708,7 @@ fn provisioned(r: &Path) {
         "packages/store/src/store.test.js",
         "const { get } = require('./store');\ntest('get', () => expect(get()).toBe(1));\n",
     );
+    // A package without that dependency.
     write(
         "packages/other/package.json",
         r#"{"name":"@acme/other","version":"1.0.0","scripts":{"test":"jest-ci"}}"#,
@@ -673,6 +730,7 @@ fn provisioned(r: &Path) {
 
 const STORE: &str = "packages/store/src/store.test.js";
 const OTHER: &str = "packages/other/src/other.test.js";
+/// A package's own jest config, as added to the storage package.
 const SPREAD_CONFIG: &str = "const rootConfig = \
                              require('../../jest.config.js');\n\nmodule.exports = {\n  \
                              ...rootConfig,\n};\n";
@@ -683,9 +741,13 @@ fn a_changed_script_selects_its_own_tests_not_those_of_its_dependencies() {
     let r = d.path();
     provisioned(r);
     run(r, &["graph", "build"]);
+    // The package gets a jest config of its own (it spreads the root one): the
+    // definition of its test script changed. The script depends on the
+    // provisioning task; what that task runs is not what the script runs.
     std::fs::write(r.join("packages/store/jest.config.js"), SPREAD_CONFIG).unwrap();
     let (tests, _) = since(r);
     assert_eq!(tests, [STORE]);
+    // The same change in a package without the dependency.
     std::fs::remove_file(r.join("packages/store/jest.config.js")).unwrap();
     std::fs::write(r.join("packages/other/jest.config.js"), SPREAD_CONFIG).unwrap();
     let (tests, _) = since(r);
@@ -697,6 +759,8 @@ fn a_comment_that_names_a_test_runner_starts_no_tests() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     provisioned(r);
+    // The provisioning script is the definition of its task; its text names jest in
+    // a comment, which is not a launch.
     edit(
         r,
         "scripts/provision/services/postgres.ts",
@@ -705,6 +769,8 @@ fn a_comment_that_names_a_test_runner_starts_no_tests() {
     );
     let (tests, _) = since(r);
     assert_eq!(tests, Vec::<String>::new());
+    // With the launch in code, the script starts jest and its edit selects the
+    // tests.
     git(r, &["checkout", "-q", "."]);
     edit(
         r,
@@ -728,6 +794,8 @@ fn a_changed_job_still_selects_what_its_tasks_depend_on() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     provisioned(r);
+    // The storage tests also wait for another package's tests (a contrived
+    // dependency, to have a dependency task that runs tests).
     edit(
         r,
         "packages/store/turbo.json",
@@ -735,6 +803,7 @@ fn a_changed_job_still_selects_what_its_tasks_depend_on() {
         r#""@acme/provision#db:up", "@acme/other#test""#,
     );
     git(r, &["commit", "-qam", "store tests depend on other tests"]);
+    // The job's environment is that of everything turbo starts for it.
     edit(
         r,
         ".github/workflows/ci.yml",
@@ -744,6 +813,7 @@ fn a_changed_job_still_selects_what_its_tasks_depend_on() {
     let (tests, jobs) = since(r);
     assert_eq!(tests, [OTHER, STORE]);
     assert_eq!(jobs, ["ci.yml#store"]);
+    // The script's own definition: its tests only.
     git(r, &["checkout", "-q", "."]);
     std::fs::write(r.join("packages/store/jest.config.js"), SPREAD_CONFIG).unwrap();
     let (tests, _) = since(r);

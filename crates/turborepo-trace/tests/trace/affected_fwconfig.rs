@@ -1,3 +1,9 @@
+//! `affected` end to end over test-runner configs whose values need
+//! evaluation: one small repository per config shape that used to raise an
+//! uncertainty on every test of its project (which selects them all on every
+//! change). For each: an unrelated edit selects no test, and an edit of
+//! something the config value names selects the tests it reaches.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -10,6 +16,7 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// A minimal installed package.
 fn package(root: &Path, name: &str, files: &[(&str, &str)]) {
     write(
         root,
@@ -32,6 +39,9 @@ fn affected(root: &Path, framework: &str, changed: &[&str]) -> Vec<String> {
         args.push("--changed");
         args.push(c);
     }
+    // These tests are about how open uncertainty travels; their fixtures use a read
+    // with a computed path as the uncertain site. Such reads are bounded by
+    // names by default (tests/affected_names.rs), so that layer is off here.
     let o = Command::new(support::harness())
         .args(&args)
         .env("TURBO_TRACE_DEBUG_NAMES", "0")
@@ -50,6 +60,10 @@ fn affected(root: &Path, framework: &str, changed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// A vite alias list whose first `find` is `new RegExp(...)` over a template
+/// string with a negative lookahead built from a list (`.map(x =>
+/// x.replace(/\./g, '\\.')).join('|')`), and whose replacement is
+/// `${projectRoot}$1`.
 #[test]
 fn vitest_alias_built_with_new_regexp() {
     let d = tempfile::tempdir().unwrap();
@@ -128,6 +142,8 @@ export default defineConfig({
     ];
     assert_eq!(affected(r, "vitest", &["vitest.config.ts"]), all);
     assert_eq!(affected(r, "vitest", &["vitest-setup.ts"]), all);
+    // Files reached through the regex alias select the tests whose imports it
+    // rewrites (nothing else resolves `#/lib/util` here: there is no tsconfig).
     assert_eq!(
         affected(r, "vitest", &["lib/util.ts"]),
         ["lib/util.test.ts"]
@@ -136,6 +152,8 @@ export default defineConfig({
         affected(r, "vitest", &["lib/fonts.ts"]),
         ["lib/fonts.test.ts"]
     );
+    // The stubs the other aliases name select the tests that import the aliased
+    // module, not every test of the config.
     assert_eq!(
         affected(r, "vitest", &["test/stubs/server-only.ts"]),
         ["lib/util.test.ts"]
@@ -144,6 +162,7 @@ export default defineConfig({
         affected(r, "vitest", &["test/font-stub.ts"]),
         ["lib/fonts.test.ts"]
     );
+    // Unrelated edits select nothing: no test of the project is uncertain.
     assert!(affected(r, "vitest", &["lib/other.ts"]).is_empty());
     assert!(affected(r, "vitest", &["README.md"]).is_empty());
 }
@@ -151,6 +170,9 @@ export default defineConfig({
 const A_TEST: &str = "import { a } from './a';\ntest('a', () => expect(a).toBe(1));\n";
 const B_TEST: &str = "test('b', () => expect(1).toBe(1));\n";
 
+/// An alias target is a resolution rule, not a file the config reads. With
+/// `alias: { '@': path.resolve(__dirname, 'src') }` every test used to depend
+/// on every file below `src` through its config.
 #[test]
 fn vitest_alias_target_directory_is_not_a_dependency_of_every_test() {
     let d = tempfile::tempdir().unwrap();
@@ -174,6 +196,7 @@ fn vitest_alias_target_directory_is_not_a_dependency_of_every_test() {
         "import { c } from '@/c';\ntest('c', () => expect(c).toBe(1));\n",
     );
     assert_eq!(affected(r, "vitest", &["src/a.ts"]), ["src/a.test.ts"]);
+    // Through the alias.
     assert_eq!(affected(r, "vitest", &["src/c.ts"]), ["src/c.test.ts"]);
     assert_eq!(affected(r, "vitest", &["src/b.test.ts"]), ["src/b.test.ts"]);
     assert!(affected(r, "vitest", &["README.md"]).is_empty());
@@ -183,6 +206,11 @@ fn vitest_alias_target_directory_is_not_a_dependency_of_every_test() {
     );
 }
 
+/// The same for an app config with `new URL('./lib',
+/// import.meta.url)`, alias files, `require.resolve(x, { paths: [dir] })` and
+/// an alias `customResolver` that is `require.resolve` of its argument. An
+/// uncertain file below an alias directory does not make the tests that never
+/// load it uncertain.
 #[test]
 fn vitest_config_path_values_of_an_app() {
     let d = tempfile::tempdir().unwrap();
@@ -248,6 +276,7 @@ export default defineConfig({
         "src/fonts.ts",
         "import { Inter } from 'next/font/google';\nexport const inter = Inter();\n",
     );
+    // An uncertain file below the alias directory: a computed read.
     write(
         r,
         "src/report.ts",
@@ -267,6 +296,7 @@ export default defineConfig({
         "src/report.test.ts",
         "import { read } from './report';\ntest('r', () => expect(read).toBeDefined());\n",
     );
+    // A null change selects only the test that loads the uncertain file.
     assert_eq!(
         affected(r, "vitest", &["README.md"]),
         ["src/report.test.ts"]
@@ -275,6 +305,7 @@ export default defineConfig({
         affected(r, "vitest", &["src/a.ts"]),
         ["src/a.test.ts", "src/report.test.ts"]
     );
+    // Alias targets select the tests that import through the alias.
     assert_eq!(
         affected(r, "vitest", &["test/mocks/font.ts"]),
         ["src/fonts.test.ts", "src/report.test.ts"]
@@ -283,10 +314,12 @@ export default defineConfig({
         affected(r, "vitest", &["lib/util.ts"]),
         ["src/fonts.test.ts", "src/report.test.ts"]
     );
+    // The directory `require.resolve` searches from is not read either.
     assert_eq!(
         affected(r, "vitest", &["packages/content/posts.ts"]),
         ["src/report.test.ts"]
     );
+    // Setup files stay inputs of every test.
     assert_eq!(
         affected(r, "vitest", &["test/setup.ts"]),
         [
@@ -298,6 +331,9 @@ export default defineConfig({
     );
 }
 
+/// What keeps the dependency: a path that also reaches code the evaluator
+/// cannot follow (an untracked helper, a plugin's options), a path in a field
+/// the adapter does not model, and a real read of the directory.
 #[test]
 fn vitest_config_paths_with_other_uses_stay_dependencies() {
     for (name, config) in [
@@ -347,6 +383,9 @@ fn vitest_config_paths_with_other_uses_stay_dependencies() {
     }
 }
 
+/// The same for jest: `rootDir`, `roots` and `moduleNameMapper` targets. A
+/// `modulePaths` directory stays a dependency of every test: the graph does not
+/// resolve imports through it, so the directory as a whole is what covers them.
 #[test]
 fn jest_config_path_values_are_not_dependencies_of_every_test() {
     let d = tempfile::tempdir().unwrap();
@@ -381,6 +420,9 @@ fn jest_config_path_values_are_not_dependencies_of_every_test() {
     assert_eq!(affected(r, "jest", &["src/a.js"]), ["src/a.test.js"]);
     assert_eq!(affected(r, "jest", &["src/c.js"]), ["src/c.test.js"]);
     assert_eq!(affected(r, "jest", &["mocks/config.js"]), ["src/c.test.js"]);
+    // A mapper target directory written as `${path.resolve(__dirname, 'lib')}/$1`:
+    // the file an import maps to selects its importer, another file of the
+    // directory selects nothing.
     assert_eq!(affected(r, "jest", &["lib/x.js"]), ["src/c.test.js"]);
     assert!(affected(r, "jest", &["lib/y.js"]).is_empty());
     let all = ["src/a.test.js", "src/b.test.js", "src/c.test.js"];
@@ -388,6 +430,12 @@ fn jest_config_path_values_are_not_dependencies_of_every_test() {
     assert_eq!(affected(r, "jest", &["jest.config.js"]), all);
 }
 
+/// Vite plugins: `react()` redirects no import, and a loader plugin for `.wgsl`
+/// modules makes nothing uncertain by itself: a shader's import lines are read
+/// (`affected_shaders.rs`). A shader that includes another one with a
+/// preprocessor line, which is not read, makes what loads it uncertain, with or
+/// without the plugin. A plugin the adapter does not know keeps every test of
+/// the project uncertain.
 #[test]
 fn vitest_plugins_known_loader_and_unknown() {
     let repo = |plugins: &str, shader: &str| {
@@ -424,10 +472,12 @@ fn vitest_plugins_known_loader_and_unknown() {
     };
     const PLAIN: &str = "struct U { t: f32 }\n";
     const INCLUDES: &str = "#import \"./common.wgsl\"\nstruct U { t: f32 }\n";
+    // Only `react()`: nothing is uncertain.
     let d = repo("react()", PLAIN);
     let r = d.path();
     assert!(affected(r, "vitest", &["README.md"]).is_empty());
     assert_eq!(affected(r, "vitest", &["src/a.ts"]), ["src/a.test.ts"]);
+    // With the shader loader, the same.
     let d = repo("react(), wgsl()", PLAIN);
     let r = d.path();
     assert!(affected(r, "vitest", &["README.md"]).is_empty());
@@ -435,6 +485,8 @@ fn vitest_plugins_known_loader_and_unknown() {
         affected(r, "vitest", &["src/main.wgsl"]),
         ["src/render.test.ts"]
     );
+    // A shader with an `#import` line: the test that loads it is uncertain (what
+    // that line includes is not traced), the others are not.
     let d = repo("react(), wgsl()", INCLUDES);
     let r = d.path();
     assert_eq!(
@@ -449,12 +501,14 @@ fn vitest_plugins_known_loader_and_unknown() {
         affected(r, "vitest", &["src/common.wgsl"]),
         ["src/render.test.ts"]
     );
+    // Without the loader plugin too: the line is in the file whoever compiles it.
     let d = repo("react()", INCLUDES);
     let r = d.path();
     assert_eq!(
         affected(r, "vitest", &["README.md"]),
         ["src/render.test.ts"]
     );
+    // An unknown plugin: every test of the project.
     let d = repo("react(), custom()", PLAIN);
     let r = d.path();
     assert_eq!(
@@ -463,6 +517,10 @@ fn vitest_plugins_known_loader_and_unknown() {
     );
 }
 
+/// A jest `moduleNameMapper` target computed with `fs.realpathSync`: the real
+/// path of a dependency's link in `node_modules`, then a sibling package in the
+/// store. The mapper used to be unknown, which made every test of the package
+/// uncertain.
 #[cfg(unix)]
 #[test]
 fn jest_mapper_target_through_realpath() {
@@ -517,11 +575,14 @@ module.exports = {
         "packages/chat/src/chat.test.js",
         "require('@scope/shared');\ntest('chat', () => {});\n",
     );
+    // No test is uncertain.
     assert!(affected(r, "jest", &["README.md"]).is_empty());
     assert_eq!(
         affected(r, "jest", &["packages/chat/src/a.js"]),
         ["packages/chat/src/a.test.js"]
     );
+    // (The mapped module is a file of an installed package: its changes arrive as
+    // lockfile changes, not as path changes.)
     assert_eq!(
         affected(r, "jest", &["packages/chat/jest.config.js"]),
         [
@@ -531,6 +592,10 @@ module.exports = {
     );
 }
 
+/// A reporter runs in the runner and observes results: an uncertain read below
+/// it does not make the tests uncertain, while an edit of the reporter still
+/// selects them. The same uncertain helper imported for a config value keeps
+/// the tests uncertain.
 #[test]
 fn reporter_uncertainty_does_not_make_tests_uncertain() {
     let repo = |config: &str| {
@@ -555,6 +620,7 @@ fn reporter_uncertainty_does_not_make_tests_uncertain() {
             "import { load } from './store';\nexport const timeout = Number(load('.', \
              'timeout'));\n",
         );
+        // An open computed read.
         write(
             r,
             "tools/store.ts",
@@ -582,6 +648,7 @@ fn reporter_uncertainty_does_not_make_tests_uncertain() {
         let r = d.path();
         assert!(affected(r, "vitest", &["README.md"]).is_empty(), "{name}");
         assert_eq!(affected(r, "vitest", &["src/a.ts"]), test, "{name}");
+        // The reporter is still an input of the run.
         assert_eq!(
             affected(r, "vitest", &["tools/metrics-reporter.ts"]),
             test,
@@ -589,11 +656,13 @@ fn reporter_uncertainty_does_not_make_tests_uncertain() {
         );
         assert_eq!(affected(r, "vitest", &["tools/store.ts"]), test, "{name}");
     }
+    // Not a reporter: the helper computes a config value.
     let d = repo(
         "import { timeout } from './tools/settings';\n\nexport default defineConfig({ test: { \
          testTimeout: timeout } });\n",
     );
     assert_eq!(affected(d.path(), "vitest", &["README.md"]), test);
+    // A binding that is a reporter and something else.
     let d = repo(
         "import MetricsReporter from './tools/metrics-reporter';\n\nexport default \
          defineConfig({\n  test: { reporters: [new MetricsReporter()], sequence: { sequencer: \
@@ -602,6 +671,11 @@ fn reporter_uncertainty_does_not_make_tests_uncertain() {
     assert_eq!(affected(d.path(), "vitest", &["README.md"]), test);
 }
 
+/// A jest config whose `testMatch` is read exactly and matches no file has no
+/// tests. The Playwright specs next to it are not jest tests (discovery used to
+/// fall back to jest's default patterns, which match `*.spec.ts`, with an
+/// uncertainty on each). A file the pattern matches becomes a test when it
+/// appears.
 #[test]
 fn jest_exact_test_match_that_finds_nothing() {
     let d = tempfile::tempdir().unwrap();
@@ -632,6 +706,7 @@ fn jest_exact_test_match_that_finds_nothing() {
     assert!(affected(r, "jest", &["README.md"]).is_empty());
     assert!(affected(r, "jest", &["playwright/support/locators.ts"]).is_empty());
     assert!(affected(r, "jest", &["playwright/e2e/login.spec.ts"]).is_empty());
+    // A unit test of the helpers appears: it is a jest test of that config.
     write(
         r,
         "playwright/support/locators.test.ts",
@@ -644,6 +719,9 @@ fn jest_exact_test_match_that_finds_nothing() {
     );
 }
 
+/// `testMatch` with plain groups (`*.(test|spec).[jt]s?(x)`) and a negated
+/// pattern: the tests are discovered as jest discovers them, and none is
+/// uncertain.
 #[test]
 fn jest_test_match_with_plain_groups() {
     let d = tempfile::tempdir().unwrap();
@@ -667,6 +745,10 @@ fn jest_test_match_with_plain_groups() {
     );
 }
 
+/// A jest `resolver` module that is the default resolver with another export
+/// condition for one request: no test is uncertain because of it, unless it
+/// imports that request and the request resolves into the repository. Another
+/// kind of resolver keeps every test uncertain.
 #[test]
 fn jest_resolver_that_only_changes_conditions() {
     let repo = |resolver: &str| {
@@ -680,6 +762,7 @@ fn jest_resolver_that_only_changes_conditions() {
         );
         write(r, "jest.resolver.cjs", resolver);
         package(r, "esm-only-pkg", &[]);
+        // A workspace package, linked into node_modules.
         write(
             r,
             "packages/shared/package.json",
@@ -715,11 +798,14 @@ fn jest_resolver_that_only_changes_conditions() {
         )
     };
     let all = ["src/a.test.js", "src/b.test.js", "src/c.test.js"];
+    // Only an installed package: nothing is uncertain.
     let d = repo(&conditions("id === 'esm-only-pkg'"));
     let r = d.path();
     assert!(affected(r, "jest", &["README.md"]).is_empty());
     assert_eq!(affected(r, "jest", &["src/a.js"]), ["src/a.test.js"]);
+    // The resolver is an input of every test.
     assert_eq!(affected(r, "jest", &["jest.resolver.cjs"]), all);
+    // A request that resolves into the repository: its importers are uncertain.
     #[cfg(unix)]
     {
         let d = repo(&conditions(
@@ -730,6 +816,7 @@ fn jest_resolver_that_only_changes_conditions() {
             ["src/c.test.js"]
         );
     }
+    // A resolver that does its own lookup: every test.
     let d = repo("module.exports = (request, options) => require('./lookup')(request, options);\n");
     assert_eq!(affected(d.path(), "jest", &["README.md"]), all);
 }

@@ -1,3 +1,47 @@
+//! Two alternatives of one reference: a value from the environment, which the
+//! environment layer resolves, and a value nothing in the file knows (a
+//! parameter, an imported binding, the result of a call, the command line).
+//! Resolving the first must not close the second.
+//!
+//! The property is differential. A *control* repository has the site with the
+//! unknown alternative alone (`require(other)`), a *variant* has it next to the
+//! environment alternative (`require(c ? getEnv('X', F) : other)`). Whatever
+//! the control selects for a change that neither alternative names, the variant
+//! must select too: what the environment names is one more set of dependencies,
+//! never a reason to know the other alternative. The matrix crosses
+//!
+//! - the kind of the site: `require`, `import()`, `readFileSync`;
+//! - the form of the environment alternative: a helper call (origin `call`, the
+//!   same record kind as a parameter's), `process.env.X ?? other`, `c ?
+//!   process.env.X : other`, `process.env.X || other` (origin `env`, a record
+//!   kind of its own), and the helper call with an assignment nothing can
+//!   evaluate (the layer keeps the record as an environment read instead of
+//!   resolving it);
+//! - where the other alternative comes from, and with it whether cross-file
+//!   binding moves its record to another file;
+//! - binding on and off (`TURBO_TRACE_DEBUG_BIND=0`), the default policy and
+//!   `--strict`;
+//! - two changes: a file nothing names (`unrelated.txt`), and one that a string
+//!   of the package names (`fixtures/data.txt`: under the default policy a read
+//!   with a computed path is bounded by the names, so only such a change shows
+//!   whether its record is still there).
+//!
+//! A patch names a record by node, kind, line and span, so two records of one
+//! kind at one site are one key: a layer that resolves one of them and drops
+//! the key closes the other. The environment layer leaves a key alone that a
+//! record of another origin has
+//! (`crates/turborepo-trace-store/src/compose/env.rs`, "shared");
+//! and one record of origin `call` that stands for a helper's value and for
+//! another function's is not relabelled as an environment read, which the
+//! default policy ignores for a file read.
+//!
+//! Before that, on a plain `require` / `import()` / `readFileSync` (the helper
+//! form only): an imported binding, a value of the file itself and
+//! `process.argv` next to the helper lost their record with and without
+//! binding; a parameter lost it with `TURBO_TRACE_DEBUG_BIND=0` and when its
+//! callers cannot be enumerated (binding leaves the record at the site then),
+//! and for a file read always.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 use std::{fmt::Write as _, path::Path, process::Command};
@@ -10,6 +54,7 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
+/// Whether the test is selected for `changed`.
 fn selects(root: &Path, changed: &str, bind: bool, extra: &[&str]) -> bool {
     let mut c = Command::new(support::harness());
     c.args(["affected", "--tests", "jest", "--changed", changed])
@@ -35,14 +80,18 @@ fn selects(root: &Path, changed: &str, bind: bool, extra: &[&str]) -> bool {
 
 const TEST: &str = "src/plugins.test.ts";
 
+/// A file that a string of the package names.
 const NAMED: &str = "fixtures/data.txt";
 
+/// The changes a cell is asked about: a file nothing names, and one a string
+/// names.
 const CHANGES: [&str; 2] = ["unrelated.txt", NAMED];
 
 const HELPER: &str = "export function getEnv(name: string, fallback: string): string {\n  const \
                       value = process.env[name];\n  if (!value) {\n    return fallback;\n  }\n  \
                       return value;\n}\n";
 
+/// A value no file can say.
 const UNKNOWN: &str = "(globalThis as any).plugin";
 
 const CONF: &str = "export const other: string = (globalThis as any).plugin;\nexport function \
@@ -64,6 +113,7 @@ impl Kind {
         }
     }
 
+    /// The extension of the files the alternatives name.
     fn ext(self) -> &'static str {
         match self {
             Kind::Require | Kind::Import => "js",
@@ -72,12 +122,22 @@ impl Kind {
     }
 }
 
+/// The environment alternative; `None` is the control.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Env {
+    /// `c ? getEnv('WIDGET_PLUGIN', FALLBACK) : other`: a helper of another
+    /// file.
     Helper,
+    /// `process.env.WIDGET_PLUGIN ?? other`
     Nullish,
+    /// `c ? process.env.WIDGET_PLUGIN! : other`
     Cond,
+    /// `process.env.WIDGET_PLUGIN || other`
     Or,
+    /// The helper call again, with an assignment of the variable that nothing
+    /// can evaluate: the environment layer keeps the helper's record as an
+    /// environment read (it drops the key and adds a record), and the other
+    /// alternative's record with it.
     HelperKept,
 }
 
@@ -94,17 +154,32 @@ impl Env {
     }
 }
 
+/// Where the other alternative comes from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Other {
+    /// A parameter; the test passes a value nothing knows.
     ParamFromTest,
+    /// A parameter; the test passes `process.argv[2]`.
     ParamArgv,
+    /// A parameter; a source file passes a value nothing knows.
     ParamFromSource,
+    /// A parameter of an exported function that nothing in the repository
+    /// calls.
     ParamUncalled,
+    /// A parameter; the test passes a path it can say (binding closes the
+    /// site).
     ParamKnown,
+    /// A parameter of a function that leaves the file as a value (a global
+    /// hook): its callers cannot be enumerated, and binding leaves the
+    /// record where it is.
     ParamEscapes,
+    /// A binding imported from another file.
     Imported,
+    /// What a function of another file returns (no environment helper).
     CallResult,
+    /// A value of the file itself that nothing knows.
     Local,
+    /// `process.argv[2]` in the file itself.
     LocalArgv,
 }
 
@@ -128,6 +203,9 @@ const OTHERS: [Other; 10] = [
     Other::LocalArgv,
 ];
 
+/// One package. `src/plugins.ts` has the site; the test assigns the variable
+/// the path of `plugins/a.<ext>` (or, for [`Env::HelperKept`], a value nothing
+/// knows); `plugins/b.<ext>` is what a caller that knows its value passes.
 fn repo(kind: Kind, env: Option<Env>, other: Other) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -226,6 +304,8 @@ fn repo(kind: Kind, env: Option<Env>, other: Other) -> tempfile::TempDir {
     d
 }
 
+/// The four columns of a cell: binding on and off, the default policy and
+/// `--strict`.
 const COLUMNS: [(bool, &[&str], &str); 4] = [
     (true, &[], "bind"),
     (true, &["--strict"], "bind strict"),
@@ -233,6 +313,7 @@ const COLUMNS: [(bool, &[&str], &str); 4] = [
     (false, &["--strict"], "no-bind strict"),
 ];
 
+/// Which of [`CHANGES`] select the test, per column.
 type Selected = [[bool; 2]; 4];
 
 fn selected(r: &Path) -> Selected {
@@ -241,6 +322,9 @@ fn selected(r: &Path) -> Selected {
 
 struct Cell {
     selected: Selected,
+    /// The file the variable names is a dependency by an edge (binding on and
+    /// off): the environment alternative was resolved, the cell is not
+    /// vacuous.
     resolved: [bool; 2],
 }
 
@@ -254,8 +338,12 @@ fn variant(kind: Kind, env: Env, other: Other) -> Cell {
     }
 }
 
+/// One row of the matrix: where the other alternative comes from, what the
+/// control selects, and the cell of each form of the environment alternative.
 type Row = (Other, Selected, Vec<(Env, Cell)>);
 
+/// Runs the matrix for `kind`; returns the table and the cells that lose a
+/// selection.
 fn matrix(kind: Kind) -> (String, Vec<String>) {
     let rows: Vec<Row> = std::thread::scope(|s| {
         let hs: Vec<_> = OTHERS
@@ -274,6 +362,8 @@ fn matrix(kind: Kind) -> (String, Vec<String>) {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    // `u`: the change of the file nothing names selects the test; `n`: the named
+    // one.
     let mark = |b: [bool; 2]| {
         format!(
             "{}{}",
@@ -313,6 +403,8 @@ fn matrix(kind: Kind) -> (String, Vec<String>) {
             if !lost.is_empty() {
                 holes.push(format!("{what}: {}", lost.join(", ")));
             }
+            // Every cell is about what it says: the alternative was resolved (the file the
+            // variable names is a dependency), or, for the kept record, was not.
             if cell.resolved != [*env != Env::HelperKept; 2] {
                 vacuous.push(what);
             }

@@ -1,3 +1,9 @@
+//! A relative path on the command line (`--changed`, `--explain`, an entry) is
+//! relative to the working directory when that is inside the repository, and to
+//! `--root` when the command runs somewhere else: a CI step that names the
+//! repository with `--root` from another directory used to get "not in the
+//! graph" for `--changed src/lib.js`.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -41,6 +47,7 @@ fn a_relative_path_is_relative_to_the_root_when_the_command_runs_elsewhere() {
     );
     let root = repo.to_str().unwrap();
     run(&repo, &["graph", "build"]);
+    // From another directory: the paths are the repository's.
     let out = run(
         &elsewhere,
         &[
@@ -82,6 +89,7 @@ fn a_relative_path_is_relative_to_the_root_when_the_command_runs_elsewhere() {
         ],
     );
     assert_eq!(out.trim(), "src/a.test.js");
+    // From a directory of the repository: relative to that directory, as before.
     let out = run(
         &repo.join("src"),
         &[

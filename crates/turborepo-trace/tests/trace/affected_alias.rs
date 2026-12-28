@@ -1,3 +1,7 @@
+//! `affected --since`: an alias entry of a vitest config selects the
+//! tests that can load a file with a request the alias changes, not every test
+//! of the config (`crates/turborepo-trace/src/aliasdiff.rs`).
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -25,6 +29,7 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+/// The vitest tests affected by the working tree against `HEAD`.
 fn since(root: &Path, env: &[(&str, &str)]) -> Vec<String> {
     let args = [
         "affected",
@@ -53,6 +58,7 @@ fn since(root: &Path, env: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// A config with an alias table.
 fn with_aliases(entries: &str, environment: &str) -> String {
     format!(
         "import {{ fileURLToPath }} from 'node:url';\nimport {{ defineConfig }} from \
@@ -62,10 +68,13 @@ fn with_aliases(entries: &str, environment: &str) -> String {
     )
 }
 
+/// A config without one.
 const NO_ALIASES: &str = "import { defineConfig } from 'vitest/config';\n\nexport default \
                           defineConfig({\n  test: {\n    globals: true,\n    environment: \
                           'node',\n  },\n});\n";
 
+/// The same config with a `resolve.alias` block for the stub (and the import
+/// its value needs).
 const STUB_BLOCK: &str = "import { fileURLToPath } from 'node:url';\nimport { defineConfig } from \
                           'vitest/config';\n\nexport default defineConfig({\n  resolve: {\n    \
                           alias: {\n      'server-only': fileURLToPath(\n        new \
@@ -76,6 +85,9 @@ const STUB_BLOCK: &str = "import { fileURLToPath } from 'node:url';\nimport { de
 const STUB_ENTRY: &str = "      'server-only': fileURLToPath(\n        new \
                           URL('./test/stubs/server-only.ts', import.meta.url),\n      ),\n";
 
+/// Two packages, each with a module that imports `server-only` (not installed),
+/// a module that does not, and a test of each. Their test scripts run vitest; a
+/// CI job runs the scripts.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -141,6 +153,9 @@ const B_PLAIN: &str = "packages/b/test/plain.test.ts";
 fn an_alias_entry_selects_the_tests_that_load_an_importer_of_its_request() {
     let d = repo();
     let r = d.path();
+    // One more entry in an alias table: `server-only` now loads a stub. The test
+    // that loads the module importing it can tell; the other test of the
+    // package cannot.
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -148,9 +163,11 @@ fn an_alias_entry_selects_the_tests_that_load_an_importer_of_its_request() {
     );
     assert_eq!(since(r, &OFF), [A_PLAIN, A_SERVER]);
     assert_eq!(since(r, &[]), [A_SERVER]);
+    // The entry goes away again (the base revision has it now).
     git(r, &["commit", "-qam", "stub server-only in a"]);
     write(r, "packages/a/vitest.config.ts", &with_aliases("", "node"));
     assert_eq!(since(r, &[]), [A_SERVER]);
+    // An alias for a request no module makes.
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -169,6 +186,8 @@ fn an_alias_entry_selects_the_tests_that_load_an_importer_of_its_request() {
 fn a_first_alias_block_is_an_alias_entry() {
     let d = repo();
     let r = d.path();
+    // The config had no `resolve` at all: the edit adds the block and the import of
+    // `node:url` its value needs.
     write(r, "packages/b/vitest.config.ts", STUB_BLOCK);
     assert_eq!(since(r, &OFF), [B_PLAIN, B_SERVER]);
     assert_eq!(since(r, &[]), [B_SERVER]);
@@ -178,14 +197,17 @@ fn a_first_alias_block_is_an_alias_entry() {
 fn other_edits_of_the_config_select_its_tests() {
     let d = repo();
     let r = d.path();
+    // Another field.
     write(r, "packages/a/vitest.config.ts", &with_aliases("", "jsdom"));
     assert_eq!(since(r, &[]), [A_PLAIN, A_SERVER]);
+    // An alias entry and another field.
     write(
         r,
         "packages/a/vitest.config.ts",
         &with_aliases(STUB_ENTRY, "jsdom"),
     );
     assert_eq!(since(r, &[]), [A_PLAIN, A_SERVER]);
+    // Code next to the config object.
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -195,12 +217,15 @@ fn other_edits_of_the_config_select_its_tests() {
         ),
     );
     assert_eq!(since(r, &[]), [A_PLAIN, A_SERVER]);
+    // A value the adapter cannot read.
     write(
         r,
         "packages/a/vitest.config.ts",
         &with_aliases("      ...loadAliases(),\n", "node"),
     );
     assert_eq!(since(r, &[]), [A_PLAIN, A_SERVER]);
+    // Dependencies run through vite make requests the graph does not record: an
+    // alias entry of such a config is a change for every test.
     git(r, &["checkout", "-q", "."]);
     let inlined = |config: &str| {
         config.replace(
@@ -293,6 +318,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "add arrow alias specifiers"]);
 
+    // Changing only the replacement of `'foo -> bar'` must select its importing
+    // test, not drop it by truncating at ` -> `.
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -307,6 +334,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [arrow_test]);
 
+    // Changing only the replacement of a colon-prefixed arrow specifier must
+    // select its importing test (not strip `virtual:ns ` as a framework label).
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -321,6 +350,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [label_test]);
 
+    // Changing only the replacement of a whitespace-padded arrow specifier must
+    // select its importing test (no trimming before matching).
     write(
         r,
         "packages/a/vitest.config.ts",
@@ -335,6 +366,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [padded_test]);
 
+    // Editing the aliased target file itself must also select every test whose
+    // arrow-containing import resolves to it.
     git(r, &["checkout", "-q", "."]);
     write(
         r,
@@ -343,6 +376,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [arrow_test, label_test, padded_test]);
 
+    // Adding an alias whose target filename also contains ` -> ` and then
+    // removing it selects only the importing test.
     git(r, &["checkout", "-q", "."]);
     write(
         r,
@@ -378,6 +413,8 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [arrow_test]);
 
+    // A literal specifier containing ` | ` is matched verbatim and not split
+    // into unrelated alternatives.
     git(r, &["checkout", "-q", "."]);
     let pipe_test = "packages/a/test/pipe.test.ts";
     write(
@@ -478,6 +515,8 @@ fn removing_an_alias_for_one_branch_of_a_conditional_import_selects_its_tests() 
         &["commit", "-qm", "alias one branch of conditional import"],
     );
 
+    // Removing the alias leaves both default targets resolving normally and no
+    // alias edge in the head graph; the importing test must still be selected.
     write(r, "packages/a/vitest.config.ts", &with_aliases("", "node"));
     assert_eq!(since(r, &[]), [alt_test]);
 }
@@ -522,6 +561,7 @@ fn extracted_requests_honor_no_types() {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "add type-only alias"]);
 
+    // Build the graph with --no-types, then change only the type-only alias.
     let build = Command::new(support::harness())
         .args(["graph", "build", "--no-types"])
         .current_dir(r)

@@ -51,8 +51,10 @@ use crate::{
 /// First-parent ancestors of the merge base a fetch tries.
 pub const MAX_ANCESTORS: usize = 20;
 
+/// The packed graph's name in the graph directory, while it is fetched or put.
 const FILE: &str = "transport.graph";
 
+/// The graph directory of the repository at `root`.
 fn graph_dir(root: &Path) -> PathBuf {
     root.join(turborepo_trace_store::DEFAULT_GRAPH_PATH)
 }
@@ -154,6 +156,9 @@ impl std::fmt::Display for Restored {
     }
 }
 
+/// Installs the packed graph `file` into `out` for the repository at `root`:
+/// only when it was built by this binary with the options this host computes
+/// the same digest for (otherwise no shard of it could be reused).
 fn install(
     file: &Path,
     root: &Path,
@@ -175,6 +180,8 @@ fn install(
     artifact::unpack_with_cache(file, out, cache, root, &expect, &[LangArgs::FILE], false)
 }
 
+/// The first symbolic link among the directories from `root` (not itself) down
+/// to `dir`.
 fn link_on_the_way(root: &Path, dir: &Path) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     for part in dir.strip_prefix(root).ok()?.components() {
@@ -195,6 +202,8 @@ pub async fn restore(
     cache: &AsyncCache,
     candidates: &[String],
 ) -> Result<Option<Restored>, String> {
+    // The caches of an installed graph go where every command keeps them: the
+    // per-machine directory, not below the graph directory of the checkout.
     let out = graph_dir(root.as_std_path());
     let cache_dir = turborepo_trace_store::cache_dir(&out, Some(&crate::api::machine_cache_dir()));
     if candidates.is_empty() || Manifest::read(&out).is_some() {
@@ -207,6 +216,8 @@ pub async fn restore(
         return Ok(None);
     };
     let t1 = Instant::now();
+    // The cache writes below the graph directory: never through a symbolic link of
+    // the checkout, which may lead out of it.
     if let Some(link) = link_on_the_way(root.as_std_path(), &out) {
         return Err(format!(
             "the graph is not fetched: {} is a symbolic link",
@@ -297,6 +308,8 @@ pub async fn save(
         .map_err(|e| format!("cannot pack the graph: {e}"))?;
     let anchor = AbsoluteSystemPathBuf::try_from(out.as_path()).map_err(|e| e.to_string())?;
     let files = vec![AnchoredSystemPathBuf::try_from(FILE).map_err(|e| e.to_string())?];
+    // `turbo trace` runs without capturing Git state, so the graph entry
+    // records none.
     let put = cache.put(anchor, key, files, duration_ms, None, None).await;
     let written = match put {
         Ok(()) => cache.wait().await,

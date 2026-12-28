@@ -1,3 +1,9 @@
+//! `affected --since`: a changed `package.json` is applied field by
+//! field. Fields that no resolution reads (`version`, `description`, ...) and
+//! scripts select only the readers of the file and the tasks of the changed
+//! scripts; resolution fields (`exports`, `main`, `type`, `imports`, `browser`)
+//! select the package's files and its importers, as a whole-file change does.
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -53,6 +59,7 @@ const NAME_TEST: &str = "packages/a/test/name.test.js";
 const B_TEST: &str = "packages/b/test/b.test.js";
 const DIST_TEST: &str = "packages/b/test/dist.test.js";
 const ENTRIES: [&str; 5] = [A_TEST, VER_TEST, NAME_TEST, B_TEST, DIST_TEST];
+/// Every entry, in output order.
 const ALL: [&str; 5] = [A_TEST, NAME_TEST, VER_TEST, B_TEST, DIST_TEST];
 
 const A_MANIFEST: &str = r#"{
@@ -75,6 +82,11 @@ const B_MANIFEST: &str = r#"{
 }
 "#;
 
+/// A workspace: `@acme/a` (`src/index.js` requires `./util`; `src/ver.js`
+/// requires the manifest, `src/name.js` reads it through `fs`; one test for
+/// each) and `@acme/b`, which requires `@acme/a` through its `node_modules`
+/// link and whose `build` task (a command the trace doesn't know, outputs
+/// `dist/**`) produces the file `dist.test.js` loads.
 fn repo(a_manifest: &str) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -149,6 +161,8 @@ fn repo(a_manifest: &str) -> tempfile::TempDir {
     d
 }
 
+/// The affected entries among [`ENTRIES`] for the working tree against `HEAD`,
+/// ignoring uncertainty.
 fn since_env(r: &Path, env: &[(&str, &str)]) -> Vec<String> {
     let mut args = vec!["affected", "--since", "HEAD", "--on-uncertain", "ignore"];
     args.extend(ENTRIES);
@@ -189,14 +203,23 @@ const OFF: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_CONFIG_FIELDS", "0")];
 fn inert_fields_select_only_readers_of_the_file() {
     let d = repo(A_MANIFEST);
     let r = d.path();
+    // As a whole-file change, the manifest selects every test of the package and of
+    // its importer (and, through the importer, what the importer's build
+    // produces).
     edit_a(r, r#""version": "1.0.0""#, r#""version": "1.0.1""#);
     assert_eq!(since_env(r, &OFF), ALL);
+    // Field by field: `version` selects the tests that load or read the file
+    // itself.
     assert_eq!(since(r), [NAME_TEST, VER_TEST]);
+    // The package's tasks read its whole directory, the two readers of the manifest
+    // included, so they are affected; the importer's tasks are not.
     let t = tasks(r);
     assert!(
         !t.is_empty() && t.iter().all(|t| t.starts_with("task:packages/a#")),
         "{t:?}"
     );
+    // `description`, `files`, `license`, a formatting-only change: the same
+    // readers.
     edit_a(
         r,
         r#""description": "a""#,
@@ -210,6 +233,7 @@ fn inert_fields_select_only_readers_of_the_file() {
     );
     assert_eq!(since(r), [NAME_TEST, VER_TEST]);
 
+    // Reported with the changed fields.
     edit_a(r, r#""version": "1.0.0""#, r#""version": "2.0.0""#);
     let mut args = vec![
         "affected",
@@ -262,6 +286,7 @@ fn inert_fields_select_only_readers_of_the_file() {
         "{explain}"
     );
 
+    // Without a base revision there is no old version: a whole-file change.
     let mut args = vec![
         "affected",
         "--changed",
@@ -274,6 +299,8 @@ fn inert_fields_select_only_readers_of_the_file() {
     assert_eq!(all, ALL);
     git(r, &["checkout", "-q", "--", "."]);
 
+    // A package without readers of its manifest: a `version` bump selects no test,
+    // and only the task whose script names `$npm_package_version`.
     write(
         r,
         "packages/b/package.json",
@@ -302,6 +329,7 @@ fn other_fields_select_the_package_and_its_importers() {
             r#""description": "a""#,
             r#""description": "a", "somethingNew": true"#,
         ),
+        // Mixed with an inert field.
         (
             r#""version": "1.0.0",
   "description": "a""#,
@@ -312,6 +340,8 @@ fn other_fields_select_the_package_and_its_importers() {
         edit_a(r, from, to);
         assert_eq!(since(r), ALL, "{to}");
     }
+    // Resolution fields are applied entry by entry (tests/affected_exports.rs): an
+    // added subpath that nobody requests selects only the readers of the file.
     edit_a(
         r,
         r#""./util": "./src/util.js""#,
@@ -320,6 +350,7 @@ fn other_fields_select_the_package_and_its_importers() {
     assert_eq!(since(r), [NAME_TEST, VER_TEST]);
 }
 
+/// The affected entries among `entries`, ignoring uncertainty.
 fn since_of(r: &Path, entries: &[&str], env: &[(&str, &str)]) -> Vec<String> {
     let mut args = vec!["affected", "--since", "HEAD", "--on-uncertain", "ignore"];
     args.extend(entries);
@@ -340,6 +371,9 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
 "#;
     let d = repo(A_MANIFEST);
     let r = d.path();
+    // `@acme/c`: one file requires the installed third-party `dep-x`, one the
+    // workspace package `@acme/a`, one neither; `preset-y` is a dependency no
+    // file names.
     write(r, "packages/c/package.json", C_MANIFEST);
     write(
         r,
@@ -376,18 +410,23 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
         write(r, "packages/c/package.json", &C_MANIFEST.replace(from, to));
     };
 
+    // A third-party range edit: the file that links the package, not the others.
     edit_c(r#""dep-x": "^1.0.0""#, r#""dep-x": "^1.1.0""#);
     assert_eq!(since_of(r, &C_TESTS, &OFF), [OTHER, USES_A, USES_X]);
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_X]);
+    // Removed while still required (and still installed here).
     edit_c(r#", "dep-x": "^1.0.0""#, "");
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_X]);
+    // Moved to another map.
     edit_c(
         r#""dep-x": "^1.0.0", "preset-y": "^1.0.0" }"#,
         r#""preset-y": "^1.0.0" }, "devDependencies": { "dep-x": "^1.0.0" }"#,
     );
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_X]);
+    // A workspace dependency: the file that links the workspace package.
     edit_c(r#""@acme/a": "workspace:*""#, r#""@acme/a": "workspace:^""#);
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_A]);
+    // Both, and an inert field.
     edit_c(
         r#""version": "1.0.0",
   "dependencies": { "@acme/a": "workspace:*", "dep-x": "^1.0.0""#,
@@ -395,6 +434,7 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
   "dependencies": { "@acme/a": "workspace:^", "dep-x": "^2.0.0""#,
     );
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_A, USES_X]);
+    // Kept as a whole-file change on request.
     assert_eq!(
         since_of(
             r,
@@ -404,6 +444,10 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
         [OTHER, USES_A, USES_X]
     );
 
+    // A dependency that nothing in the package links or names, edited without a
+    // lockfile change: nothing says what an install would do, so the whole file
+    // counts. The same for an added one. (With a lockfile diff:
+    // tests/affected_deps.rs.)
     edit_c(r#""preset-y": "^1.0.0""#, r#""preset-y": "^1.2.0""#);
     assert_eq!(since_of(r, &C_TESTS, &[]), [OTHER, USES_A, USES_X]);
     edit_c(
@@ -433,6 +477,8 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
         "{err}"
     );
 
+    // A dependency that was required but not installed, now removed from the
+    // manifest: the file that fails to resolve it probed its location.
     write(
         r,
         "packages/c/src/x.js",
@@ -451,6 +497,7 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
     write(r, "packages/c/package.json", C_MANIFEST);
     assert_eq!(since_of(r, &C_TESTS, &[]), [USES_X]);
 
+    // The first package of the fixture: `left-pad` is named by no file.
     git(r, &["checkout", "-q", "--", "."]);
     edit_a(r, r#""left-pad": "^1.0.0""#, r#""left-pad": "^1.3.0""#);
     let got = since(r);
@@ -463,6 +510,7 @@ fn dependency_edits_select_the_nodes_that_link_the_dependency() {
 fn script_edits_select_their_tasks() {
     let d = repo(A_MANIFEST);
     let r = d.path();
+    // An edited script: its task, and no test.
     write(
         r,
         "packages/b/package.json",
@@ -470,10 +518,15 @@ fn script_edits_select_their_tasks() {
     );
     assert_eq!(tasks(r), ["task:packages/b#lint"]);
     assert!(since(r).is_empty());
+    // In a package with readers of the manifest, those tests too.
     edit_a(r, r#""gen": "acme-gen""#, r#""gen": "acme-gen --all""#);
     assert_eq!(since(r), [NAME_TEST, VER_TEST]);
     git(r, &["checkout", "-q", "--", "."]);
 
+    // The script of a task whose output a test loads: the task and that test, not
+    // the tests that import the package's sources. (The package's other tasks
+    // read its whole directory, the build output included, so they follow the
+    // build task.)
     write(
         r,
         "packages/b/package.json",
@@ -482,6 +535,7 @@ fn script_edits_select_their_tasks() {
     assert!(tasks(r).iter().any(|t| t == "task:packages/b#build"));
     assert_eq!(since(r), [DIST_TEST]);
     assert_eq!(since_env(r, &OFF), [B_TEST, DIST_TEST]);
+    // An added script: its new task.
     write(
         r,
         "packages/b/package.json",
@@ -492,6 +546,8 @@ fn script_edits_select_their_tasks() {
     );
     assert_eq!(tasks(r), ["task:packages/b#fmt"]);
     assert!(since(r).is_empty());
+    // A removed script: every task that read the manifest (what ran it no longer
+    // finds it).
     write(
         r,
         "packages/b/package.json",
@@ -507,6 +563,8 @@ fn version_reaches_code_that_reads_it_from_the_environment() {
     const ENV_TEST: &str = "packages/b/test/env.test.js";
     let d = repo(A_MANIFEST);
     let r = d.path();
+    // A package manager exports the package's version to its scripts as
+    // `npm_package_version`: code that names the variable reads the field.
     write(
         r,
         "packages/b/src/env.js",
@@ -525,6 +583,7 @@ fn version_reaches_code_that_reads_it_from_the_environment() {
         &B_MANIFEST.replace(r#""version": "1.0.0""#, r#""version": "1.1.0""#),
     );
     assert_eq!(since_of(r, &[ENV_TEST, B_TEST], &[]), [ENV_TEST]);
+    // Another inert field does not.
     write(
         r,
         "packages/b/package.json",
@@ -550,6 +609,9 @@ fn imports_a_module_mapper_rewrites_do_not_read_the_manifest() {
   "devDependencies": { "identity-obj-proxy": "^3.0.0", "jest": "^29.0.0" }
 }
 "#;
+    // An app whose jest config maps `#/x` to `<rootDir>/x` and CSS modules to a
+    // package. Nothing is installed: `dep-x` and `identity-obj-proxy` do not
+    // resolve.
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(
@@ -598,16 +660,25 @@ fn imports_a_module_mapper_rewrites_do_not_read_the_manifest() {
         write(r, "apps/site/package.json", &MANIFEST.replace(from, to));
     };
 
+    // One dependency changes. Every test reaches the manifest through its mapped
+    // imports (their resolution asks it for the package's module type); only
+    // the file that uses the dependency consumes it. The file that loads the
+    // manifest through the mapper reads it.
     edit(r#""dep-x": "^1.0.0""#, r#""dep-x": "^1.1.0""#);
     assert_eq!(since_of(r, &TESTS, &OFF), [A, NAME, STYLED, X]);
     assert_eq!(since_of(r, &TESTS, &[]), [NAME, X]);
+    // The package the jest config rewrites CSS modules to: the config names it, so
+    // every test of the config may use it.
     edit(
         r#""identity-obj-proxy": "^3.0.0""#,
         r#""identity-obj-proxy": "^3.0.1""#,
     );
     assert_eq!(since_of(r, &TESTS, &[]), [A, NAME, STYLED, X]);
+    // A field nothing resolves with: the reader of the file.
     edit(r#""version": "1.0.0""#, r#""version": "1.0.1""#);
     assert_eq!(since_of(r, &TESTS, &[]), [NAME]);
+    // The module type is what the mapped imports asked the manifest for:
+    // everything.
     edit(
         r#""version": "1.0.0","#,
         r#""version": "1.0.0", "type": "module","#,
@@ -617,6 +688,7 @@ fn imports_a_module_mapper_rewrites_do_not_read_the_manifest() {
 
 #[test]
 fn unparsable_manifests_are_whole_file_changes() {
+    // The new side does not parse.
     let d = repo(A_MANIFEST);
     let r = d.path();
     write(
@@ -628,6 +700,7 @@ fn unparsable_manifests_are_whole_file_changes() {
     for t in [A_TEST, NAME_TEST, VER_TEST] {
         assert!(got.iter().any(|g| g == t), "{t} in {got:?}");
     }
+    // The old side does not parse.
     let d = repo(&A_MANIFEST.replace("\"version\": \"1.0.0\",", "\"version\": "));
     let r = d.path();
     write(r, "packages/a/package.json", A_MANIFEST);
@@ -657,6 +730,9 @@ fn unparsable_manifests_are_whole_file_changes() {
     );
 }
 
+/// A build task whose Node preload is a workspace package
+/// (`node -r @acme/preload`): a resolution change of the preload's manifest
+/// selects the task and the tests that load what it generates.
 #[cfg(unix)]
 #[test]
 fn resolution_fields_reach_a_task_that_preloads_a_package() {
@@ -720,12 +796,15 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
     };
     let build = "task:packages/app#build";
 
+    // `main` changed: the preload's runtime entry point changed.
     edit(r#""main": "./src/a.js""#, r#""main": "./src/b.js""#);
+    // As a whole-file change, the manifest selects the task and the test.
     assert_eq!(selection(&[START], &OFF), [START]);
     assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
     assert_eq!(selection(&[START], &[]), [START]);
     assert_eq!(selection(&["--strict", START], &[]), [START]);
 
+    // A subpath of `exports`: the task names the package, not the entry it loads.
     edit(
         r#""./register": "./src/a.js""#,
         r#""./register": "./src/b.js""#,
@@ -733,10 +812,12 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
     assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
     assert_eq!(selection(&[START], &[]), [START]);
 
+    // The root `exports` entry.
     edit(r#""default": "./src/a.js""#, r#""default": "./src/b.js""#);
     assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
     assert_eq!(selection(&[START], &[]), [START]);
 
+    // A type-only field reaches neither the task nor a transpiling test.
     edit(
         r#""main": "./src/a.js","#,
         r#""main": "./src/a.js", "types": "./src/a.d.ts","#,
@@ -744,6 +825,8 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
     assert!(selection(&["--tasks", "**"], &[]).is_empty());
     assert!(selection(&[START], &[]).is_empty());
 
+    // A `types` condition nested inside an export entry is type-only too: the
+    // runtime target is unchanged.
     edit(r#""types": "./src/a.d.ts""#, r#""types": "./src/b.d.ts""#);
     assert!(selection(&["--tasks", "**"], &[]).is_empty());
     assert!(selection(&[START], &[]).is_empty());
