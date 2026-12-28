@@ -120,6 +120,7 @@ pub(crate) fn resolution_domain(
         return Ok(unavailable_resolution_domain(
             &members,
             definition_source,
+            None,
             "lockfile-unavailable",
             "JavaScript lockfile could not be read or parsed".to_string(),
         ));
@@ -146,6 +147,7 @@ pub(crate) fn resolution_domain(
             return Ok(unavailable_resolution_domain(
                 &members,
                 definition_source,
+                Some(lockfile),
                 "closure-unavailable",
                 message,
             ));
@@ -178,9 +180,21 @@ pub(crate) fn resolution_domain(
 fn unavailable_resolution_domain(
     members: &[(&str, &AnchoredSystemPath)],
     definition_source: AnchoredSystemPathBuf,
+    lockfile: Option<&dyn Lockfile>,
     code: &str,
     message: String,
 ) -> ExternalResolutionDomain {
+    let mut fallback_inputs = vec![
+        AnchoredSystemPathBuf::try_from("package.json").expect("static path is valid"),
+        definition_source.clone(),
+    ];
+    if let Some(lockfile) = lockfile
+        && let Ok(patches) = lockfile.patches()
+    {
+        for patch in patches {
+            fallback_inputs.push(patch.to_anchored_system_path_buf());
+        }
+    }
     ExternalResolutionDomain::new(
         RESOLUTION_DOMAIN.clone(),
         ToolchainId::JAVASCRIPT,
@@ -189,9 +203,7 @@ fn unavailable_resolution_domain(
         [definition_source],
         ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(code, message)),
     )
-    .with_fallback_inputs([
-        AnchoredSystemPathBuf::try_from("package.json").expect("static path is valid")
-    ])
+    .with_fallback_inputs(fallback_inputs)
 }
 
 fn package_resolutions(

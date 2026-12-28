@@ -414,7 +414,7 @@ fn utf8_len(first: u8) -> usize {
 pub fn view(lockfile: &dyn Lockfile) -> Result<LockfileView, Error> {
     let any = lockfile as &dyn Any;
     if let Some(lockfile) = any.downcast_ref::<PnpmLockfile>() {
-        return Ok(lockfile.diff_view());
+        return lockfile.diff_view();
     }
     if let Some(lockfile) = any.downcast_ref::<NpmLockfile>() {
         return Ok(lockfile.diff_view());

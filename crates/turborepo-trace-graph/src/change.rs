@@ -1,5 +1,7 @@
 //! The change model and `affected` report types.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use turborepo_trace_core::LangTraits;
 
@@ -150,7 +152,7 @@ pub struct ScopedPackage {
     /// The changed package.
     pub package: PackageId,
     /// The importers (first-party packages) for which it changed.
-    pub importers: Vec<PackageId>,
+    pub importers: Arc<[PackageId]>,
 }
 
 impl ChangeSet {
@@ -173,6 +175,19 @@ impl ChangeSet {
 
     /// Adds a package changed for `importers` only.
     pub fn push_scoped(&mut self, package: PackageId, importers: Vec<PackageId>) -> &mut Self {
+        self.scoped.push(ScopedPackage {
+            package,
+            importers: importers.into(),
+        });
+        self
+    }
+
+    /// Adds a package changed for a shared `importers` set.
+    pub fn push_scoped_shared(
+        &mut self,
+        package: PackageId,
+        importers: Arc<[PackageId]>,
+    ) -> &mut Self {
         self.scoped.push(ScopedPackage { package, importers });
         self
     }

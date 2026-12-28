@@ -41,7 +41,9 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
-use turborepo_lockfiles::diff::{LockDiff as JsLockDiff, LockfileView as JsLockfileView};
+use turborepo_lockfiles::diff::{
+    LockDiff as JsLockDiff, LockfileView as JsLockfileView, ViewTarget,
+};
 use turborepo_scm::{
     GitBase,
     git::{ChangedFile, ChangedFileStatus},
@@ -85,23 +87,69 @@ pub(crate) fn scm_changes(files: Vec<ChangedFile>) -> Vec<Change> {
         .collect()
 }
 
-/// A package changed for some importers, with the reason.
-#[derive(Clone, Debug)]
+/// A set of packages changed together for one scope by one file.
+#[derive(Debug)]
 pub(crate) struct PackageChange {
-    /// The graph package.
-    pub package: PackageId,
-    /// Importers it changed for.
-    pub importers: Vec<PackageId>,
+    /// Graph packages that changed together.
+    pub packages: Vec<PackageId>,
+    /// Importers the change applies to.
+    pub scope: ChangeScope,
     /// The file that caused it.
     pub source: String,
     /// `lockfile diff`, `lockfile changed, no base`, `package.json range`.
     pub reason: &'static str,
 }
 
+/// Importers a [`PackageChange`] applies to.
+#[derive(Clone, Debug)]
+pub(crate) enum ChangeScope {
+    /// Every first-party importer.
+    All,
+    /// Only these first-party packages.
+    Only(Vec<PackageId>),
+}
+
+impl PackageChange {
+    /// Importers the change applies to, given every first-party package.
+    pub(crate) fn importers<'a>(&'a self, all: &'a [PackageId]) -> &'a [PackageId] {
+        match &self.scope {
+            ChangeScope::All => all,
+            ChangeScope::Only(importers) => importers,
+        }
+    }
+}
+
+/// Records one lockfile or manifest change. A scope that covers every importer
+/// is kept as [`ChangeScope::All`] so a lockfile with many packages does not
+/// clone the importer list per package.
+fn push_package_change(
+    fx: &mut Effects,
+    packages: Vec<PackageId>,
+    importers: &[PackageId],
+    all_first: &[PackageId],
+    source: &str,
+    reason: &'static str,
+) {
+    if packages.is_empty() {
+        return;
+    }
+    let scope = if importers.len() == all_first.len() {
+        ChangeScope::All
+    } else {
+        ChangeScope::Only(importers.to_vec())
+    };
+    fx.packages.push(PackageChange {
+        packages,
+        scope,
+        source: source.to_owned(),
+        reason,
+    });
+}
+
 /// Everything derived from lockfile and manifest changes.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
-    /// Changed packages.
+    /// Changed package scopes.
     pub packages: Vec<PackageChange>,
     /// File changes to drop (lockfiles diffed precisely).
     pub drop: BTreeSet<String>,
@@ -311,6 +359,7 @@ pub(crate) fn effects(
         }
     }
     let all_first: Vec<PackageId> = first.iter().map(|(_, p)| *p).collect();
+    let first_by_root: HashMap<String, PackageId> = first.iter().cloned().collect();
     let governed = |eco: &str, dir: &str| -> Vec<PackageId> {
         let deeper: Vec<&String> = lock_dirs
             .get(eco)
@@ -338,20 +387,24 @@ pub(crate) fn effects(
             // uncertain, so every package of this ecosystem changes for every
             // importer and the file stays a change.
             let mut n = 0usize;
+            let mut packages = Vec::new();
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.packages.push(PackageChange {
-                        package: *p,
-                        importers: all_first.clone(),
-                        source: c.path.clone(),
-                        reason: "lockfile changed, governance uncertain",
-                    });
+                    packages.push(*p);
                 }
             }
+            push_package_change(
+                &mut fx,
+                packages,
+                &all_first,
+                &all_first,
+                &c.path,
+                "lockfile changed, governance uncertain",
+            );
             fx.notes.push(format!(
                 "{}: not a governing lockfile: all {n} {eco} package(s) changed for every importer",
                 c.path
@@ -464,6 +517,7 @@ pub(crate) fn effects(
                 _ => Vec::new(),
             };
             let mut n = 0usize;
+            let mut packages = Vec::new();
             for id in &ids {
                 let Some((name, version)) = new.package_name_version(id) else {
                     continue;
@@ -475,15 +529,18 @@ pub(crate) fn effects(
                     if *v == version || v.trim_start_matches('v') == version.trim_start_matches('v')
                     {
                         n += 1;
-                        fx.packages.push(PackageChange {
-                            package: *p,
-                            importers: importers.clone(),
-                            source: c.path.clone(),
-                            reason: "lockfile diff",
-                        });
+                        packages.push(*p);
                     }
                 }
             }
+            push_package_change(
+                &mut fx,
+                packages,
+                &importers,
+                &all_first,
+                &c.path,
+                "lockfile diff",
+            );
             fx.notes.push(format!(
                 "{}: {} package(s) with a changed closure, {} in the graph",
                 c.path,
@@ -499,20 +556,24 @@ pub(crate) fn effects(
             }
         } else {
             let mut n = 0usize;
+            let mut packages = Vec::new();
             for ((e, _), list) in &ext {
                 if e != eco {
                     continue;
                 }
                 for (_, p) in list {
                     n += 1;
-                    fx.packages.push(PackageChange {
-                        package: *p,
-                        importers: importers.clone(),
-                        source: c.path.clone(),
-                        reason: "lockfile changed, no base",
-                    });
+                    packages.push(*p);
                 }
             }
+            push_package_change(
+                &mut fx,
+                packages,
+                &importers,
+                &all_first,
+                &c.path,
+                "lockfile changed, no base",
+            );
             // With a base revision, the cause is a side that is missing or does not parse.
             let why = match (git.is_some(), old.is_some(), new.is_some()) {
                 (false, _, _) => "changed without old contents (use --since)",
@@ -520,6 +581,63 @@ pub(crate) fn effects(
                 (true, false, true) => "the old contents do not parse",
                 (true, true, true) => "changed",
             };
+            if eco == "npm" {
+                if new.is_none() || (git.is_some() && old.is_none()) {
+                    n += all_first.len();
+                    push_package_change(
+                        &mut fx,
+                        all_first.clone(),
+                        &all_first,
+                        &all_first,
+                        &c.path,
+                        "lockfile changed, no base",
+                    );
+                } else if let Some(LockSide::Js(view)) = &new {
+                    let mut linked = std::collections::BTreeSet::new();
+                    let mut root_linked = false;
+                    for importer in view.importers() {
+                        if !importer
+                            .dependencies
+                            .iter()
+                            .any(|dep| matches!(dep.target, ViewTarget::Importer(_)))
+                        {
+                            continue;
+                        }
+                        let root = match (dir, importer.path.as_str()) {
+                            (d, "." | "") => d.to_owned(),
+                            ("", p) => p.to_owned(),
+                            (d, p) => format!("{d}/{p}"),
+                        };
+                        if importer.path == "." {
+                            root_linked = true;
+                        }
+                        if let Some(id) = first_by_root.get(&root) {
+                            linked.insert(*id);
+                        }
+                    }
+                    if root_linked {
+                        n += all_first.len();
+                        push_package_change(
+                            &mut fx,
+                            all_first.clone(),
+                            &all_first,
+                            &all_first,
+                            &c.path,
+                            "lockfile changed, no base",
+                        );
+                    } else {
+                        n += linked.len();
+                        push_package_change(
+                            &mut fx,
+                            linked.into_iter().collect(),
+                            &all_first,
+                            &all_first,
+                            &c.path,
+                            "lockfile changed, no base",
+                        );
+                    }
+                }
+            }
             fx.notes.push(format!(
                 "{}: {why}: all {n} {eco} package(s) changed for {} importer(s)",
                 c.path,
@@ -568,17 +686,21 @@ pub(crate) fn effects(
                     names.insert(k.split_once(':').map_or(k.as_str(), |x| x.1));
                 }
             }
+            let mut packages = Vec::new();
             for n in &names {
                 if let Some(list) = ext.get(&("npm".to_owned(), (*n).to_owned())) {
                     for (_, p) in list {
-                        fx.packages.push(PackageChange {
-                            package: *p,
-                            importers: vec![importer],
-                            source: c.path.clone(),
-                            reason: "package.json range",
-                        });
+                        packages.push(*p);
                     }
                 }
+            }
+            if !packages.is_empty() {
+                fx.packages.push(PackageChange {
+                    packages,
+                    scope: ChangeScope::Only(vec![importer]),
+                    source: c.path.clone(),
+                    reason: "package.json range",
+                });
             }
             if !names.is_empty() {
                 fx.notes.push(format!(

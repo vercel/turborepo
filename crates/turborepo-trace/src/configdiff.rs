@@ -605,12 +605,16 @@ pub(crate) fn package_links(
     let g = engine.graph().base();
     let rev = engine.reverse();
     let count = config_imports(strict);
+    let by_package: std::collections::BTreeMap<PackageId, (&[PackageId], &str)> = packages
+        .iter()
+        .map(|&(p, importers, source)| (p, (importers, source)))
+        .collect();
     // (config, package, the file that says the package changed)
     let mut linkers: Vec<(NodeId, PackageId, &str)> = Vec::new();
     for i in 0..g.node_count() {
         let n = NodeId(i);
         let p = g.package(n);
-        let Some((_, importers, source)) = packages.iter().find(|(q, _, _)| *q == p) else {
+        let Some(&(importers, source)) = by_package.get(&p) else {
             continue;
         };
         for &s in rev.neighbors(n).0 {

@@ -693,3 +693,20 @@ fn equivalent_trees_across_formats() {
     // Berry has both the unpatched and the patched left-pad.
     assert_eq!(set(&load("yarn/berry-v8/yarn.lock")), pnpm);
 }
+
+#[test]
+fn pnpm_metadata_expansion_is_refused() {
+    let integrity = "a".repeat(4 * 1024);
+    let mut yaml = format!(
+        "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  foo@1.0.0:\n    resolution: \
+         {{integrity: {integrity}}}\nsnapshots:\n"
+    );
+    for variant in 0..500 {
+        yaml.push_str(&format!("  foo@1.0.0(peer{variant}@1.0.0): {{}}\n"));
+    }
+    let err = parse(LockfileKind::Pnpm, &yaml).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref message) if message.contains("package metadata")),
+        "{err}"
+    );
+}

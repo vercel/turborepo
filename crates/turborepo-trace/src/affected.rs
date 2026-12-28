@@ -1207,14 +1207,28 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     // A config module that links a package the lockfile diff changed counts as
     // changed for the nodes that read its values too
     // (crate::configdiff::config_imports).
-    {
-        let scoped: Vec<_> = fx
-            .packages
-            .iter()
-            .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
-            .collect();
-        crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
-    }
+    let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
+        .map(turborepo_trace_graph::PackageId)
+        .filter(|&p| {
+            matches!(
+                g.package_info(p).version,
+                turborepo_trace_graph::PackageVersion::Workspace
+            )
+        })
+        .collect();
+    let scoped: Vec<_> = fx
+        .packages
+        .iter()
+        .flat_map(|change| {
+            let importers = change.importers(&all_importers);
+            let source = change.source.as_str();
+            change
+                .packages
+                .iter()
+                .map(move |&package| (package, importers, source))
+        })
+        .collect();
+    crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
     fx.notes.extend(cfx.notes.iter().cloned());
     // A `next.config` whose route rules changed is no input change for the jest
     // tests of a `next/jest` project (crate::nextconfigdiff).
@@ -1241,10 +1255,11 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         let packages: Vec<crate::tsgovern::ChangedPackage<'_>> = fx
             .packages
             .iter()
-            .map(|p| crate::tsgovern::ChangedPackage {
-                name: g.package_info(p.package).name,
+            .flat_map(|change| change.packages.iter())
+            .map(|&p| crate::tsgovern::ChangedPackage {
+                name: g.package_info(p).name,
                 relinked: false,
-                cause: turborepo_trace_graph::Cause::Package { package: p.package },
+                cause: turborepo_trace_graph::Cause::Package { package: p },
             })
             .chain(
                 fx.importer_deps
@@ -1290,8 +1305,21 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     cs.seeds.extend(tsfx.seeds.iter().cloned());
     cs.type_seeds.extend(cfx.type_seeds.iter().cloned());
     cs.type_seeds.extend(tsfx.type_seeds.iter().cloned());
-    for p in &fx.packages {
-        cs.push_scoped(p.package, p.importers.clone());
+    for change in &fx.packages {
+        match &change.scope {
+            lockdiff::ChangeScope::All => {
+                for &p in &change.packages {
+                    cs.push_package(p);
+                }
+            }
+            lockdiff::ChangeScope::Only(importers) => {
+                let shared: std::sync::Arc<[turborepo_trace_graph::PackageId]> =
+                    importers.as_slice().into();
+                for &p in &change.packages {
+                    cs.push_scoped_shared(p, std::sync::Arc::clone(&shared));
+                }
+            }
+        }
     }
     // Directories the change made or removed: no file of the diff names them, and a
     // lookup that asked for one by name has another answer (crate::dirchange). Of
@@ -2187,17 +2215,33 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
                     .filter(|n| !hit.contains(*n))
                     .map(|n| g.path(n))
                     .collect();
+                let all_importers: Vec<turborepo_trace_graph::PackageId> = (0..g.package_count())
+                    .map(turborepo_trace_graph::PackageId)
+                    .filter(|&p| {
+                        matches!(
+                            g.package_info(p).version,
+                            turborepo_trace_graph::PackageVersion::Workspace
+                        )
+                    })
+                    .collect();
                 let packages: Vec<serde_json::Value> = fx
                     .packages
                     .iter()
-                    .map(|p| {
-                        let info = g.package_info(p.package);
-                        serde_json::json!({
-                            "name": info.name,
-                            "version": info.version.as_str(),
-                            "importers": p.importers.iter().map(|i| g.package_info(*i).root).collect::<Vec<_>>(),
-                            "source": p.source,
-                            "reason": p.reason,
+                    .flat_map(|change| {
+                        let importers: Vec<&str> = change
+                            .importers(&all_importers)
+                            .iter()
+                            .map(|i| g.package_info(*i).root)
+                            .collect();
+                        change.packages.iter().map(move |&package| {
+                            let info = g.package_info(package);
+                            serde_json::json!({
+                                "name": info.name,
+                                "version": info.version.as_str(),
+                                "importers": &importers,
+                                "source": change.source.as_str(),
+                                "reason": change.reason,
+                            })
                         })
                     })
                     .collect();
@@ -2567,7 +2611,7 @@ fn affected<H: HarnessOptions + ?Sized>(
              ms, total {} ms",
             changes.len(),
             fx.drop.len() - wf.drop.len(),
-            fx.packages.len(),
+            fx.packages.iter().map(|c| c.packages.len()).sum::<usize>(),
             report.entry_count + entries.missing.len(),
             report.seed_count,
             report.reached_count,
