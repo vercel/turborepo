@@ -297,6 +297,79 @@ fn fixture_builtin_macro_bang(body: &[Tok], bang: usize, bytes: &[u8]) -> bool {
         .is_some_and(builtin_macro)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureValue {
+    Path,
+    PathBuf,
+    OptionPath,
+    String,
+    OptionString,
+    ResultString,
+    ResultBytes,
+    Bytes,
+    Other,
+}
+
+fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<FixtureValue> {
+    match receiver {
+        FixtureValue::Path | FixtureValue::PathBuf => match method {
+            "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
+            "parent" => Some(FixtureValue::OptionPath),
+            "as_path" => Some(FixtureValue::Path),
+            "to_path_buf" => Some(FixtureValue::PathBuf),
+            "to_str" => Some(FixtureValue::OptionString),
+            "to_string_lossy" => Some(FixtureValue::String),
+            "file_name" | "file_stem" | "extension" | "display" | "components" | "ancestors"
+            | "as_os_str" => Some(FixtureValue::Other),
+            _ => None,
+        },
+        FixtureValue::OptionPath => match method {
+            "unwrap" | "expect" => Some(FixtureValue::Path),
+            _ => None,
+        },
+        FixtureValue::String => match method {
+            "contains" | "starts_with" | "ends_with" | "find" | "rfind" | "as_bytes" | "as_str"
+            | "trim" | "trim_start" | "trim_end" | "lines" | "split" | "split_whitespace"
+            | "chars" | "bytes" | "len" | "is_empty" | "strip_prefix" | "strip_suffix"
+            | "replace" | "to_lowercase" | "to_uppercase" => Some(FixtureValue::Other),
+            _ => None,
+        },
+        FixtureValue::ResultString => match method {
+            "unwrap" | "expect" => Some(FixtureValue::String),
+            "ok" => Some(FixtureValue::OptionString),
+            _ => None,
+        },
+        FixtureValue::OptionString => match method {
+            "unwrap" | "expect" => Some(FixtureValue::String),
+            _ => None,
+        },
+        FixtureValue::ResultBytes => match method {
+            "unwrap" | "expect" => Some(FixtureValue::Bytes),
+            _ => None,
+        },
+        FixtureValue::Bytes | FixtureValue::Other => None,
+    }
+}
+
+fn fixture_method_value(
+    body: &[Tok],
+    dot: usize,
+    bytes: &[u8],
+    fixture_reads: &BTreeSet<u32>,
+    fixture_types: &HashMap<String, String>,
+) -> Option<FixtureValue> {
+    if dot == 0 {
+        return None;
+    }
+    let method = body.get(dot + 1)?;
+    if !matches!(method.kind, TokKind::Ident) {
+        return None;
+    }
+    let word = token_word(method, bytes)?;
+    let receiver = fixture_expression_value(body, dot - 1, bytes, fixture_reads, fixture_types)?;
+    fixture_method_result(receiver, word)
+}
+
 fn fixture_method_safe_at(
     body: &[Tok],
     dot: usize,
@@ -304,20 +377,7 @@ fn fixture_method_safe_at(
     fixture_reads: &BTreeSet<u32>,
     fixture_types: &HashMap<String, String>,
 ) -> bool {
-    if dot == 0 {
-        return false;
-    }
-    let Some(method) = body.get(dot + 1) else {
-        return false;
-    };
-    if !matches!(method.kind, TokKind::Ident) {
-        return false;
-    }
-    let Some(word) = token_word(method, bytes) else {
-        return false;
-    };
-    fixture_path_method(word)
-        && fixture_expression(body, dot - 1, bytes, fixture_reads, fixture_types)
+    fixture_method_value(body, dot, bytes, fixture_reads, fixture_types).is_some()
 }
 
 fn fixture_path_segment(
@@ -349,15 +409,71 @@ fn fixture_path_method(word: &str) -> bool {
     matches!(
         word,
         "join"
-            | "to_path_buf"
+            | "with_file_name"
+            | "with_extension"
+            | "parent"
+            | "file_name"
+            | "file_stem"
+            | "extension"
             | "as_path"
+            | "to_path_buf"
+            | "to_str"
+            | "to_string_lossy"
             | "display"
+            | "components"
+            | "ancestors"
+            | "as_os_str"
             | "unwrap"
             | "expect"
             | "ok"
             | "contains"
+            | "starts_with"
+            | "ends_with"
+            | "find"
+            | "rfind"
             | "as_bytes"
+            | "as_str"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "lines"
+            | "split"
+            | "split_whitespace"
+            | "chars"
+            | "bytes"
+            | "len"
+            | "is_empty"
+            | "strip_prefix"
+            | "strip_suffix"
+            | "replace"
+            | "to_lowercase"
+            | "to_uppercase"
     )
+}
+
+fn fixture_constructor_value(
+    word: &str,
+    body: &[Tok],
+    bytes: &[u8],
+    index: usize,
+    fixture_types: &HashMap<String, String>,
+) -> Option<FixtureValue> {
+    if !fixture_path_constructor(word, body, bytes, index, fixture_types) {
+        return None;
+    }
+    let owner = token_word(&body[index - 3], bytes)?;
+    let canonical = fixture_types
+        .get(owner)
+        .map(String::as_str)
+        .unwrap_or(owner);
+    match (word, canonical) {
+        ("new", "Path") | ("from", "Path") => Some(FixtureValue::Path),
+        ("new", "PathBuf") | ("from", "PathBuf") => Some(FixtureValue::PathBuf),
+        ("new", "String") | ("from", "String") => Some(FixtureValue::String),
+        ("from", "OsString") => Some(FixtureValue::Other),
+        ("from_utf8", "String") | ("from_utf8", "str") => Some(FixtureValue::ResultString),
+        _ => None,
+    }
 }
 
 fn fixture_constructor(word: &str, owner: &str) -> bool {
@@ -444,18 +560,16 @@ fn fixture_path_constructor(
     }
 }
 
-fn fixture_expression(
+fn fixture_expression_value(
     body: &[Tok],
     end: usize,
     bytes: &[u8],
     fixture_reads: &BTreeSet<u32>,
     fixture_types: &HashMap<String, String>,
-) -> bool {
-    let Some(token) = body.get(end) else {
-        return false;
-    };
+) -> Option<FixtureValue> {
+    let token = body.get(end)?;
     if !token.is_punct(b')') {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     let mut open = None;
@@ -466,7 +580,7 @@ fn fixture_expression(
             depth += 1;
         } else if body[cursor].is_punct(b'(') {
             if depth == 0 {
-                return false;
+                return None;
             }
             depth -= 1;
             if depth == 0 {
@@ -475,32 +589,35 @@ fn fixture_expression(
             }
         }
     }
-    let Some(open) = open else {
-        return false;
-    };
+    let open = open?;
     if open == 0 {
-        return false;
+        return None;
     }
     let before = open - 1;
     if body[before].is_punct(b'!') {
-        return before > 0 && body[before - 1].is_ident(bytes, "env");
+        return (before > 0 && body[before - 1].is_ident(bytes, "env"))
+            .then_some(FixtureValue::String);
     }
     if !matches!(body[before].kind, TokKind::Ident) {
-        return false;
+        return None;
     }
-    let Some(word) = token_word(&body[before], bytes) else {
-        return false;
-    };
+    let word = token_word(&body[before], bytes)?;
     if fixture_reads.contains(&body[before].start) {
-        return true;
+        return Some(if word == "read" {
+            FixtureValue::ResultBytes
+        } else {
+            FixtureValue::ResultString
+        });
     }
-    if fixture_path_constructor(word, body, bytes, before, fixture_types) {
-        return true;
+    if let Some(value) = fixture_constructor_value(word, body, bytes, before, fixture_types) {
+        return Some(value);
     }
-    before >= 2
-        && body[before - 1].is_punct(b'.')
-        && fixture_path_method(word)
-        && fixture_expression(body, before - 2, bytes, fixture_reads, fixture_types)
+    if before >= 2 && body[before - 1].is_punct(b'.') && fixture_path_method(word) {
+        let receiver =
+            fixture_expression_value(body, before - 2, bytes, fixture_reads, fixture_types)?;
+        return fixture_method_result(receiver, word);
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1434,11 +1551,9 @@ impl Index {
                         || fixture_path_constructor(word, body, bytes, i, &fixture_types)
                         || (i > 0
                             && body[i - 1].is_punct(b'.')
-                            && fixture_path_method(word)
-                            && i >= 2
-                            && fixture_expression(
+                            && fixture_method_safe_at(
                                 body,
-                                i - 2,
+                                i - 1,
                                 bytes,
                                 &self.fixture_reads,
                                 &fixture_types,
@@ -3250,6 +3365,45 @@ use child::path;
                 "{observer}: {plan:?}"
             );
         }
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn extension_trait_method_on_path_is_not_fixture_exempt() {
+        let source = r#"use lib_a::Check;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap().contains("data");
+}
+#[test] fn trait_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    assert!(std::path::Path::new("tests/reads.rs").contains("assert_eq!(1, 1)"));
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "trait_observer"),
+            "{plan:?}"
+        );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
