@@ -10,17 +10,17 @@ use turbopath::RelativeUnixPathBuf;
 
 use super::{Error, LockfileVersion, SupportedLockfileVersion, dep_path::DepPath};
 
-#[path = "data_fast_parse.rs"]
-mod fast_parse;
 #[path = "next/mod.rs"]
 mod next;
+#[path = "data_parse.rs"]
+mod parse;
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 
 type Packages = BTreeMap<String, PackageSnapshot>;
 type Snapshots = BTreeMap<String, PackageSnapshotV7>;
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PnpmLockfile {
     lockfile_version: LockfileVersion,
@@ -93,7 +93,7 @@ struct DepIndexEntry {
     version: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
 #[serde(untagged)]
 pub(crate) enum PatchFile {
     PathAndHash { path: String, hash: String },
@@ -180,8 +180,7 @@ pub(crate) struct Dependency {
     version: String,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 enum RootDependency {
     Version(String),
     Full(Dependency),
@@ -354,39 +353,7 @@ impl PnpmLockfile {
         if next::declares_next_format(bytes) {
             return next::NextLockfile::read(bytes);
         }
-        if let Some(mut this) = fast_parse::parse(bytes) {
-            this.cached_version = this.compute_version();
-            this.build_dependency_index();
-            return Ok(this);
-        }
-
-        tracing::debug!("pnpm lockfile outside fast-parse subset; using serde path");
-        Self::from_bytes_via_serde(bytes)
-    }
-
-    fn from_bytes_via_serde(bytes: &[u8]) -> Result<Self, crate::Error> {
-        let mut documents = serde_yaml_ng::Deserializer::from_slice(bytes).peekable();
-        let mut leading_documents = Vec::new();
-
-        while let Some(document) = documents.next() {
-            if documents.peek().is_some() {
-                leading_documents.push(serde_yaml_ng::Value::deserialize(document)?);
-                continue;
-            }
-
-            let mut this: Self = Self::deserialize(document)?;
-            this.leading_documents = leading_documents;
-            this.normalize_single_project_lockfile()?;
-            this.cached_version = this.compute_version();
-            this.build_dependency_index();
-            return Ok(this);
-        }
-
-        let mut this: Self = serde_yaml_ng::from_slice(bytes)?;
-        this.normalize_single_project_lockfile()?;
-        this.cached_version = this.compute_version();
-        this.build_dependency_index();
-        Ok(this)
+        Ok(parse::parse(bytes)?)
     }
 
     fn normalize_single_project_lockfile(&mut self) -> Result<(), Error> {
@@ -2411,33 +2378,48 @@ dependencies:
 
     #[test]
     fn test_injected_package_round_trip() {
-        let original_contents = "a:
-  resolution:
-    type: directory,
-    directory: packages/ui,
-  name: ui
-  version: 0.0.0
-  dev: false
-b:
-  resolution:
-    integrity: deadbeef,
-    tarball: path/to/tarball.tar.gz,
-  name: tar
-  version: 0.0.0
-  dev: false
-c:
-  resolution:
-    repo: great-repo.git,
-    commit: greatcommit,
-  name: git
-  version: 0.0.0
-  dev: false
+        let original_contents = "lockfileVersion: '9.0'
+importers:
+  .: {}
+packages:
+  a@1.0.0:
+    resolution:
+      type: directory,
+      directory: packages/ui,
+    name: ui
+    version: 0.0.0
+    dev: false
+  b@1.0.0:
+    resolution:
+      integrity: deadbeef,
+      tarball: path/to/tarball.tar.gz,
+    name: tar
+    version: 0.0.0
+    dev: false
+  c@1.0.0:
+    resolution:
+      repo: great-repo.git,
+      commit: greatcommit,
+    name: git
+    version: 0.0.0
+    dev: false
 ";
-        let original_parsed: Map<String, PackageSnapshot> =
-            serde_yaml_ng::from_str(original_contents).unwrap();
-        let contents = serde_yaml_ng::to_string(&original_parsed).unwrap();
-
-        let reparsed: Map<String, PackageSnapshot> = serde_yaml_ng::from_str(&contents).unwrap();
+        let original_parsed = PnpmLockfile::from_bytes(original_contents.as_bytes()).unwrap();
+        let packages = original_parsed.packages.as_ref().unwrap();
+        assert_eq!(
+            packages["a@1.0.0"].resolution.type_field.as_deref(),
+            Some("directory,")
+        );
+        assert_eq!(
+            packages["b@1.0.0"].resolution.integrity.as_deref(),
+            Some("deadbeef,")
+        );
+        assert_eq!(
+            packages["c@1.0.0"].resolution.repo.as_deref(),
+            Some("great-repo.git,")
+        );
+        let contents = original_parsed.encode().unwrap();
+        let reparsed = PnpmLockfile::from_bytes(&contents).unwrap();
         assert_eq!(original_parsed, reparsed);
     }
 
@@ -4322,10 +4304,6 @@ snapshots:
   lodash@4.17.21: {}
 "#;
         let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
-        assert_eq!(
-            lockfile,
-            PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).unwrap()
-        );
 
         let pruned = lockfile
             .subgraph(&["apps/web".to_string()], &["lodash@4.17.21".to_string()])
