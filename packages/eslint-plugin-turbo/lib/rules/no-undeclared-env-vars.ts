@@ -458,6 +458,27 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // The value of a string that is known without running the code: "KEY", `KEY`,
+  // and in TypeScript also "KEY" as const
+  const staticString = (node: Node): string | undefined => {
+    let current: { type: string; expression?: unknown } = node;
+    while (
+      current.type === "TSAsExpression" ||
+      current.type === "TSSatisfiesExpression"
+    ) {
+      current = current.expression as typeof current;
+    }
+
+    const value = current as Node;
+    if (value.type === "Literal" && typeof value.value === "string") {
+      return value.value;
+    }
+    if (value.type === "TemplateLiteral" && value.expressions.length === 0) {
+      return value.quasis[0].value.cooked ?? undefined;
+    }
+    return undefined;
+  };
+
   // The key that a destructured property reads, or undefined for a key that is
   // only known at runtime. In `{ [name]: value }`, `name` is a variable and not
   // the key itself
@@ -465,10 +486,9 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     computed,
     key
   }: AssignmentProperty): string | undefined => {
-    if (key.type === "Literal" && typeof key.value === "string") {
-      return key.value;
-    }
-    return !computed && key.type === "Identifier" ? key.name : undefined;
+    return !computed && key.type === "Identifier"
+      ? key.name
+      : staticString(key);
   };
 
   // Setting or deleting a key doesn't read it from the environment
@@ -508,13 +528,9 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           ) {
             checkKey(node.parent, node.parent.property.name);
           }
-        } else if (
-          "property" in node.parent &&
-          node.parent.property.type === "Literal" &&
-          typeof node.parent.property.value === "string"
-        ) {
+        } else if ("property" in node.parent) {
           // If we're indexing by a literal, we can check it
-          checkKey(node.parent, node.parent.property.value);
+          checkKey(node.parent, staticString(node.parent.property));
         }
       }
     }
