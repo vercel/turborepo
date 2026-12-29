@@ -43,6 +43,7 @@ pub struct Index {
     changed: HashSet<String>,
     isolated_test: bool,
     fixture_reads: BTreeSet<u32>,
+    fixture_functions: HashSet<String>,
     read_aliases: HashSet<String>,
     qualifier_aliases: HashSet<String>,
     process_aliases: HashSet<String>,
@@ -963,6 +964,9 @@ impl Index {
                     .range(function.body.start as u32..function.body.end as u32)
                     .next()
                     .is_some();
+            if fixture {
+                self.fixture_functions.insert(name.clone());
+            }
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
                 if !fixture && token.is_punct(b'!') {
@@ -1133,7 +1137,7 @@ impl Index {
                     && ["crate", "self", "Self", "super"]
                         .iter()
                         .any(|keyword| body[root].is_ident(bytes, keyword));
-                if called {
+                if called && !fixture {
                     self.calls.insert(word.into());
                 }
                 if !fixture && qualified && !local {
@@ -1144,7 +1148,7 @@ impl Index {
                 }
                 // A qualified or generic call can target an unindexed crate even
                 // when an unrelated indexed file defines the same bare name.
-                if ((called && qualified) || generic) && !local {
+                if !fixture && ((called && qualified) || generic) && !local {
                     self.unresolved.insert(word.into());
                 }
             }
@@ -1217,13 +1221,27 @@ impl Index {
             return None;
         }
         live.extend(self.opaque);
-        // A dependency cannot link back to a test-only function. Calls
-        // between tests and callbacks still have explicit reference edges.
-        if !self.isolated_test {
-            live.extend(self.calls.difference(&self.definitions).cloned());
-            live.extend(self.unresolved);
-        }
         close(&mut live);
+        // Imported and external call roots can still check source bytes or
+        // reach runtime behavior. Keep them live even for a single harness,
+        // except for functions whose reads resolve to unrelated fixtures.
+        let mut pending: Vec<String> = self
+            .calls
+            .difference(&self.definitions)
+            .cloned()
+            .chain(self.unresolved.iter().cloned())
+            .collect();
+        while let Some(symbol) = pending.pop() {
+            live.insert(symbol.clone());
+            for caller in self.callers.get(&symbol).into_iter().flatten() {
+                if self.fixture_functions.contains(caller) {
+                    continue;
+                }
+                if live.insert(caller.clone()) {
+                    pending.push(caller.clone());
+                }
+            }
+        }
         let mut result = Selection {
             harness_names: Some(
                 self.tests
@@ -1737,6 +1755,28 @@ mod tests {
                 "{import}"
             );
         }
+    }
+
+    #[test]
+    fn isolated_test_body_edits_keep_imported_source_validators() {
+        let before = r#"
+            use validation::check_source;
+            #[test] fn changed() { assert_eq!(1, 1); }
+            #[test] fn validates() { check_source(); }
+            #[test] fn independent() { 4; }
+        "#;
+        let after = before.replace("1, 1", "1, 2");
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("tests/prices.rs", "", &after, Some(before))
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["tests/prices.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["independent".to_owned()].into());
+        assert_eq!(plan.selected["tests/prices.rs"], ["changed", "validates"]);
     }
 
     #[test]
