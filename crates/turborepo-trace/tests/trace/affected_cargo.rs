@@ -1264,11 +1264,52 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
 
 #[test]
 fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
-    for (import, call) in [
-        ("use std::fs::read;", r#"read("tests/prices.rs")"#),
+    for (import, validator) in [
+        (
+            "use std::fs::read;",
+            r#"let source = read("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
         (
             "use std::fs::read as read_source;",
-            r#"read_source("tests/prices.rs")"#,
+            r#"let source = read_source("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::OpenOptions; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::{fs::File, io::Read};",
+            r#"let mut source = Vec::new();
+    File::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::read_dir; const DIR: &str = \"tests\";",
+            r#"let entries = read_dir(DIR).unwrap();
+    assert!(entries.count() > 0);"#,
+        ),
+        (
+            "use std::fs as f; use f::OpenOptions as Options; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Options::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
         ),
     ] {
         let (tmp, root) = temp_repo();
@@ -1288,8 +1329,7 @@ fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
 const BASE: &str = "abc";
 #[test] fn changed() {{ assert_eq!(BASE.len(), 3); }}
 #[test] fn validates_source() {{
-    let source = {call}.unwrap();
-    assert!(String::from_utf8(source).unwrap().contains("BASE"));
+    {validator}
 }}
 #[test] fn unrelated() {{ assert!(String::from(BASE).starts_with('a')); }}
 #[test] fn also_affected() {{ changed(); }}

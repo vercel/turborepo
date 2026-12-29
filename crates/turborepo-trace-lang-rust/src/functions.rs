@@ -59,32 +59,56 @@ struct File {
     local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
     source_reads: HashSet<String>,
+    source_aliases: HashMap<String, String>,
     tokens: Vec<Tok>,
 }
 
+fn source_read(word: &str) -> bool {
+    matches!(
+        word,
+        "fs" | "fs_err"
+            | "File"
+            | "OpenOptions"
+            | "Read"
+            | "read"
+            | "read_to_string"
+            | "read_dir"
+            | "read_to_end"
+            | "copy"
+            | "hard_link"
+            | "metadata"
+    )
+}
+
 impl File {
+    fn resolved_import(&self, path: &[String]) -> Option<String> {
+        let mut first = path.first()?.as_str();
+        for _ in 0..32 {
+            let Some(next) = self.source_aliases.get(first) else {
+                break;
+            };
+            if next == first {
+                break;
+            }
+            first = next.as_str();
+        }
+        if path.len() == 1 {
+            Some(first.to_owned())
+        } else {
+            path.last().cloned()
+        }
+    }
+
     fn note_source_import(&mut self, path: &[String], local: &str) {
         if local == "_" || local == "test" || builtin_macro(local) {
             return;
         }
-        let imported = path.last().map(String::as_str);
-        let parent = path.len().checked_sub(2).map(|i| path[i].as_str());
-        let reads = matches!(imported, Some("fs" | "fs_err"))
-            || (matches!(parent, Some("fs" | "fs_err"))
-                && matches!(
-                    imported,
-                    Some(
-                        "read"
-                            | "read_to_string"
-                            | "read_dir"
-                            | "copy"
-                            | "hard_link"
-                            | "metadata"
-                            | "File"
-                    )
-                ));
-        if reads {
+        let Some(imported) = self.resolved_import(path) else {
+            return;
+        };
+        if source_read(&imported) {
             self.source_reads.insert(local.to_owned());
+            self.source_aliases.insert(local.to_owned(), imported);
         }
     }
 }
@@ -465,7 +489,18 @@ impl Index {
                 // subprocess can invoke another test by name, not by path.
                 if matches!(
                     word,
-                    "use" | "env" | "current_exe" | "Command" | "fs" | "read_to_string"
+                    "use"
+                        | "env"
+                        | "current_exe"
+                        | "Command"
+                        | "OpenOptions"
+                        | "File"
+                        | "Read"
+                        | "read"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "read_to_end"
+                        | "fs"
                 ) || source_reads.contains(word)
                 {
                     self.opaque.insert(name.clone());
@@ -732,6 +767,47 @@ mod tests {
                 "use std::fs::{self, read_to_string as rts};",
                 r#"rts("tests/prices.rs")"#,
             ),
+            (
+                "use std::fs::OpenOptions; use std::io::Read;",
+                r#"OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::{fs::File, io::Read};",
+                r#"File::open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs::OpenOptions as Options; use std::io::Read as ReadBytes;",
+                r#"Options::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "",
+                r#"std::fs::OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs::read_dir; const DIR: &str = \"tests\";",
+                r#"read_dir(DIR)"#,
+            ),
+            (
+                "use std::fs::read_dir as entries; const DIR: &str = \"tests\";",
+                r#"entries(DIR)"#,
+            ),
+            (
+                "use std::fs as f; use f::read as r;",
+                r#"r("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs as f; use f::OpenOptions; use std::io::Read;",
+                r#"OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs as f; use f::File as Source; use std::io::Read;",
+                r#"Source::open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs as f; use f as g; const DIR: &str = \"tests\";",
+                r#"g::read_dir(DIR)"#,
+            ),
+            ("use std::io::Read as R; use R as Bytes;", "Bytes"),
         ] {
             let before = format!(
                 "{import}\n#[test] fn changed() {{ assert_eq!(1, 1); }}\n#[test] fn validates() \
