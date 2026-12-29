@@ -20,7 +20,12 @@ itertools.workspace = true
 jsonc-parser = { workspace = true }
 pidlock = { workspace = true }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "time"] }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "io-std",
+  "time",
+] }
 tower-lsp = "0.20.0"
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
