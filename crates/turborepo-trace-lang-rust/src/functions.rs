@@ -256,6 +256,162 @@ fn is_process_api(name: &str) -> bool {
     )
 }
 
+fn token_word<'a>(token: &Tok, bytes: &'a [u8]) -> Option<&'a str> {
+    std::str::from_utf8(token.bytes(bytes)).ok()
+}
+
+fn fixture_path_segment(word: &str, body: &[Tok], index: usize) -> bool {
+    matches!(
+        word,
+        "std"
+            | "core"
+            | "alloc"
+            | "path"
+            | "ffi"
+            | "string"
+            | "str"
+            | "Path"
+            | "PathBuf"
+            | "String"
+            | "OsString"
+            | "env"
+    ) && body.get(index + 1).is_some_and(|t| t.is_punct(b':'))
+        && body.get(index + 2).is_some_and(|t| t.is_punct(b':'))
+}
+
+fn fixture_path_method(word: &str) -> bool {
+    matches!(
+        word,
+        "join"
+            | "to_path_buf"
+            | "as_path"
+            | "display"
+            | "unwrap"
+            | "expect"
+            | "ok"
+            | "contains"
+            | "as_bytes"
+    )
+}
+
+fn fixture_constructor(word: &str, owner: &str) -> bool {
+    match word {
+        "new" | "from" => matches!(owner, "Path" | "PathBuf" | "String" | "OsString"),
+        "from_utf8" => matches!(owner, "String" | "str"),
+        _ => false,
+    }
+}
+
+fn fixture_path_constructor(word: &str, body: &[Tok], bytes: &[u8], index: usize) -> bool {
+    if index < 3
+        || !body[index - 1].is_punct(b':')
+        || !body[index - 2].is_punct(b':')
+        || !matches!(body[index - 3].kind, TokKind::Ident)
+    {
+        return false;
+    }
+    let Some(owner) = token_word(&body[index - 3], bytes) else {
+        return false;
+    };
+    if !fixture_constructor(word, owner) {
+        return false;
+    }
+    let mut segments = Vec::new();
+    let mut cursor = index - 3;
+    while cursor >= 3
+        && body[cursor - 1].is_punct(b':')
+        && body[cursor - 2].is_punct(b':')
+        && matches!(body[cursor - 3].kind, TokKind::Ident)
+    {
+        let Some(segment) = token_word(&body[cursor - 3], bytes) else {
+            return false;
+        };
+        segments.push(segment);
+        cursor -= 3;
+    }
+    segments.reverse();
+    match owner {
+        "Path" | "PathBuf" => {
+            segments.is_empty()
+                || segments == ["path"]
+                || segments == ["std", "path"]
+                || segments == ["core", "path"]
+        }
+        "String" => {
+            segments.is_empty()
+                || segments == ["string"]
+                || segments == ["std", "string"]
+                || segments == ["alloc", "string"]
+        }
+        "OsString" => segments.is_empty() || segments == ["ffi"] || segments == ["std", "ffi"],
+        "str" => {
+            segments.is_empty()
+                || segments == ["str"]
+                || segments == ["std", "str"]
+                || segments == ["core", "str"]
+        }
+        _ => false,
+    }
+}
+
+fn fixture_expression(
+    body: &[Tok],
+    end: usize,
+    bytes: &[u8],
+    fixture_reads: &BTreeSet<u32>,
+) -> bool {
+    let Some(token) = body.get(end) else {
+        return false;
+    };
+    if !token.is_punct(b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    let mut cursor = end + 1;
+    while cursor > 0 {
+        cursor -= 1;
+        if body[cursor].is_punct(b')') {
+            depth += 1;
+        } else if body[cursor].is_punct(b'(') {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+            if depth == 0 {
+                open = Some(cursor);
+                break;
+            }
+        }
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    if open == 0 {
+        return false;
+    }
+    let before = open - 1;
+    if body[before].is_punct(b'!') {
+        return before > 0 && body[before - 1].is_ident(bytes, "env");
+    }
+    if !matches!(body[before].kind, TokKind::Ident) {
+        return false;
+    }
+    let Some(word) = token_word(&body[before], bytes) else {
+        return false;
+    };
+    if fixture_reads.contains(&body[before].start) {
+        return true;
+    }
+    if fixture_path_constructor(word, body, bytes, before) {
+        return true;
+    }
+    before >= 2
+        && body[before - 1].is_punct(b'.')
+        && fixture_path_method(word)
+        && fixture_expression(body, before - 2, bytes, fixture_reads)
+}
+
 #[derive(Clone, Copy)]
 enum AliasKind {
     Read,
@@ -1124,40 +1280,22 @@ impl Index {
                     || fixture_env;
                 let fixture_safe = fixture
                     && (fixture_independent
-                        || matches!(
-                            word,
-                            "Path"
-                                | "PathBuf"
-                                | "new"
-                                | "from"
-                                | "join"
-                                | "to_path_buf"
-                                | "as_path"
-                                | "display"
-                                | "unwrap"
-                                | "expect"
-                                | "ok"
-                                | "contains"
-                                | "as_bytes"
-                                | "String"
-                                | "str"
-                                | "from_utf8"
-                                | "std"
-                                | "env"
-                                | "var"
-                                | "current_dir"
-                        ));
-                if fixture && !fixture_independent {
+                        || fixture_path_segment(word, body, i)
+                        || fixture_path_constructor(word, body, bytes, i)
+                        || (i > 0
+                            && body[i - 1].is_punct(b'.')
+                            && fixture_path_method(word)
+                            && i >= 2
+                            && fixture_expression(body, i - 2, bytes, &self.fixture_reads)));
+                if fixture && !fixture_safe {
                     self.fixture_references
                         .entry(name.clone())
                         .or_default()
                         .insert(word.to_owned());
-                    if !fixture_safe {
-                        self.fixture_unsafe_references
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(word.to_owned());
-                    }
+                    self.fixture_unsafe_references
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(word.to_owned());
                 }
                 let opaque = base_opaque
                     || match word {
@@ -1166,7 +1304,7 @@ impl Index {
                         "env" => !fixture || !fixture_env,
                         "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
                         | "execve" | "CommandExt" => true,
-                        _ if process_alias => true,
+                        _ if process_alias => !fixture || !fixture_safe,
                         _ if read_qualifier => !fixture || !fixture_qualifier,
                         _ if read_direct => !fixture || !self.fixture_reads.contains(&token.start),
                         _ => false,
@@ -2585,6 +2723,135 @@ pub fn read_source(path: &std::path::Path) -> String { load(path).unwrap() }
             plan.selected["tests/reads.rs"]
                 .iter()
                 .any(|name| name == "child_source_validator"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn child_module_allowlisted_reexport_does_not_bypass_fixture_exemption() {
+        for name in [
+            "join",
+            "to_path_buf",
+            "as_path",
+            "display",
+            "unwrap",
+            "expect",
+            "ok",
+            "contains",
+            "as_bytes",
+            "new",
+            "from",
+            "from_utf8",
+            "Path",
+            "PathBuf",
+            "String",
+            "std",
+            "var",
+            "current_dir",
+            "parent",
+        ] {
+            let source = format!(
+                r#"mod child;
+use child::{name};
+
+#[test] fn edited() {{ assert_eq!(1, 1); }}
+#[test] fn fixture_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}}
+#[test] fn child_source_validator() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = {name}(&source);
+}}
+#[test] fn unrelated() {{}}
+"#
+            );
+            let fixture_reads = source
+                .match_indices("read_to_string(&fixture)")
+                .map(|(offset, _)| offset as u32)
+                .collect();
+            let after = source.replace("1, 1", "2, 1");
+            let mut index = Index::isolated_test(fixture_reads);
+            assert!(
+                index
+                    .add("tests/reads.rs", "", &after, Some(&source))
+                    .is_some(),
+                "{name}"
+            );
+            assert!(
+                index
+                    .add(
+                        "tests/reads/child.rs",
+                        "child",
+                        &format!("pub use lib_a::check_source as {name};\n"),
+                        None,
+                    )
+                    .is_some(),
+                "{name}"
+            );
+            let plan = index
+                .finish(&BTreeSet::from(["tests/reads.rs"]))
+                .expect("expected exact selection");
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == "child_source_validator"),
+                "{name}: {plan:?}"
+            );
+            assert!(plan.skip.contains("fixture_reader"), "{name}: {plan:?}");
+            assert!(plan.skip.contains("unrelated"), "{name}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn qualified_child_path_constructor_does_not_bypass_fixture_exemption() {
+        let source = r#"mod child;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = child::Path::new(&source);
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        assert!(
+            index
+                .add(
+                    "tests/reads/child.rs",
+                    "child",
+                    "pub mod Path { pub use lib_a::check_source as new; }\n",
+                    None,
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "child_source_validator"),
             "{plan:?}"
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
