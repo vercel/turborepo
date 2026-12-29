@@ -114,6 +114,8 @@ pub struct TaskSummaryTaskDefinition {
     cargo_test_binaries: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cargo_test_libraries: BTreeMap<String, turborepo_types::CargoLibraryTests>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cargo_test_skip_exact: Vec<String>,
     outputs: Vec<String>,
     cache: bool,
     depends_on: Vec<String>,
@@ -334,7 +336,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             with: _,
             experimental_ci: _,
             command: _,
-            added_args: _,
+            added_args,
             cargo_test_binaries,
             cargo_test_libraries,
         } = value;
@@ -359,7 +361,22 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
         let mut input_globs: Vec<_> = inputs.all_globs().map(str::to_owned).collect();
         input_globs.sort();
 
+        // Only the generated argv is authoritative. Never parse a displayed
+        // command or copy filters supplied by the user into a CI shard.
+        let cargo_test_skip_exact = added_args
+            .iter()
+            .position(|arg| arg == "--")
+            .and_then(|i| added_args[i + 1..].split_first())
+            .filter(|(flag, _)| flag.as_str() == "--exact")
+            .and_then(|(_, skips)| {
+                skips
+                    .iter()
+                    .map(|arg| arg.strip_prefix("--skip=").map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
         Self {
+            cargo_test_skip_exact,
             cargo_test_binaries,
             cargo_test_libraries,
             outputs,

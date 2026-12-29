@@ -102,6 +102,11 @@ impl AffectedTests for CargoAffectedTests {
                                     .split_once('/')
                                     .is_some_and(|(name, _)| contract.includes_tests(name))
                             });
+                            // --exact also changes the meaning of user filters and
+                            // configured --skip prefixes. Never reinterpret either.
+                            if cx.has_pass_through_args || task.argv.iter().any(|arg| arg == "--") {
+                                selected.skip_exact.clear();
+                            }
                             let result = narrow_cargo_test(&crates, &selected);
                             if matches!(&result, Narrowed::Args(args) if args.is_empty()) {
                                 continue;
@@ -178,9 +183,6 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
             CargoTests::Package => {}
         }
     }
-    if binaries.is_empty() && libraries.is_empty() {
-        return Narrowed::Args(args);
-    }
     if binaries.len() == selected.len() {
         for name in binaries.values().flatten().collect::<BTreeSet<_>>() {
             args.extend(["--test".to_owned(), name.clone()]);
@@ -189,6 +191,18 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
     // Cargo cannot combine --lib and --doc in a single invocation.
     if libraries.len() == selected.len() && libraries.values().all(|lib| !lib.doctests) {
         args.push("--lib".to_owned());
+    }
+    if !selection.skip_exact.is_empty() {
+        args.extend(["--".to_owned(), "--exact".to_owned()]);
+        args.extend(
+            selection
+                .skip_exact
+                .iter()
+                .map(|name| format!("--skip={name}")),
+        );
+    }
+    if binaries.is_empty() && libraries.is_empty() {
+        return Narrowed::Args(args);
     }
     Narrowed::Cargo {
         args,
@@ -228,6 +242,7 @@ mod tests {
     fn packages(names: &[&str]) -> CargoSelection {
         CargoSelection {
             source_only: false,
+            skip_exact: BTreeSet::new(),
             packages: names
                 .iter()
                 .map(|name| ((*name).to_owned(), CargoTests::Package))

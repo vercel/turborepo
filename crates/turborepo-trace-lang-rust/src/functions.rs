@@ -1,0 +1,539 @@
+//! Refine a Cargo harness without executing the compiler or expanding macros.
+//! The graph deliberately merges equal spellings: an ambiguous reference can
+//! keep extra tests, but must never pick just one of several possible callees.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Range,
+};
+
+use syn::{Attribute, Item, UseTree};
+
+use crate::lexer::{Tok, TokKind, tokenize};
+
+/// A module declaration whose source is in another file.
+#[derive(Debug)]
+pub struct Module {
+    /// Conventional path components relative to this file's module directory.
+    pub path: Vec<String>,
+    /// Full module name relative to the harness root.
+    pub name: String,
+}
+
+/// Only names that are safe to exclude across the entire Cargo invocation.
+#[derive(Debug, Default)]
+pub struct Selection {
+    /// Names for `libtest --exact --skip=...`.
+    pub skip: BTreeSet<String>,
+    /// Remaining tests by target source path, for trace reporting.
+    pub selected: BTreeMap<String, Vec<String>>,
+}
+
+/// One invocation, including all harnesses that share its filter arguments.
+#[derive(Default)]
+pub struct Index {
+    tokens: usize,
+    callers: HashMap<String, Vec<String>>,
+    definitions: HashSet<String>,
+    calls: HashSet<String>,
+    changed: HashSet<String>,
+    opaque: HashSet<String>,
+    tests: BTreeMap<String, Vec<(String, String)>>,
+}
+
+struct Function {
+    name: String,
+    test: Option<String>,
+    body: Range<usize>,
+}
+
+#[derive(Default)]
+struct File {
+    functions: Vec<Function>,
+    modules: Vec<Module>,
+    aliases: Vec<(String, String)>,
+    tokens: Vec<Tok>,
+}
+
+fn qualify(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{module}::{name}")
+    }
+}
+
+fn builtin_macro(word: &str) -> bool {
+    matches!(
+        word,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "matches"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "vec"
+            | "format"
+            | "panic"
+    )
+}
+
+fn ordinary(attrs: &[Attribute]) -> Option<()> {
+    attrs
+        .iter()
+        .all(|a| {
+            if a.path().is_ident("cfg") {
+                return a
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|ident| ident == "test");
+            }
+            [
+                "test",
+                "ignore",
+                "should_panic",
+                "inline",
+                "allow",
+                "warn",
+                "deny",
+                "forbid",
+                "doc",
+                "must_use",
+                "cold",
+            ]
+            .iter()
+            .any(|key| a.path().is_ident(key))
+        })
+        .then_some(())
+}
+
+impl File {
+    fn parse(text: &str, module: &str) -> Option<Self> {
+        if text.len() > 512 * 1024 {
+            return None;
+        }
+        let mut file = Self::default();
+        let mut issues = Vec::new();
+        tokenize(text.as_bytes(), &mut file.tokens, &mut issues);
+        if !issues.is_empty() || text.starts_with('\u{feff}') || file.tokens.len() > 65_536 {
+            return None;
+        }
+        // Bound parser recursion before constructing the syntax tree. In
+        // particular, a long chain of operators need not have nested braces.
+        let mut depth = 0_usize;
+        let mut run = 0;
+        for token in &file.tokens {
+            // Reject ambiguous spellings rather than guess at rustc's raw
+            // identifier handling or Unicode normalization.
+            if matches!(token.kind, TokKind::RawIdent)
+                || (matches!(token.kind, TokKind::Ident)
+                    && (token.bytes(text.as_bytes()).len() > 256
+                        || !token.bytes(text.as_bytes()).is_ascii()))
+            {
+                return None;
+            }
+            match token.kind {
+                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Punct(b')' | b']' | b'}') => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+            run += 1;
+            if token.is_punct(b';') || token.is_punct(b'}') {
+                run = 0;
+            }
+            if depth > 48 || run > 512 {
+                return None;
+            }
+        }
+        let parsed = syn::parse_file(text).ok()?;
+        if parsed.shebang.is_some() {
+            return None;
+        }
+        let mut observer = false;
+        crate::equivalent::observers(text.as_bytes(), &file.tokens, |_| observer = true);
+        if observer {
+            return None;
+        }
+        ordinary(&parsed.attrs)?;
+        file.items(&parsed.items, module, &mut Vec::new())?;
+        // An impl nested in a block is visible outside that function. A
+        // body edit could therefore affect callers with no reference to it.
+        let mut functions = file.functions.iter().peekable();
+        for token in &file.tokens {
+            let offset = token.start as usize;
+            while functions.peek().is_some_and(|f| f.body.end <= offset) {
+                functions.next();
+            }
+            if functions.peek().is_some_and(|f| f.body.start <= offset)
+                && (token.is_punct(b'#')
+                    || ["impl", "macro_rules", "use", "unsafe"]
+                        .iter()
+                        .any(|word| token.is_ident(text.as_bytes(), word)))
+            {
+                return None;
+            }
+        }
+        Some(file)
+    }
+
+    fn items(&mut self, items: &[Item], module: &str, path: &mut Vec<String>) -> Option<()> {
+        for item in items {
+            match item {
+                Item::Fn(f) => self.function(&f.sig, &f.attrs, &f.block, module)?,
+                Item::Use(u) => {
+                    ordinary(&u.attrs)?;
+                    // A wildcard from an unknown module could shadow an
+                    // assertion macro or the built-in test attribute.
+                    if !matches!(&u.tree, UseTree::Path(path) if path.ident == "super" && matches!(*path.tree,UseTree::Glob(_)))
+                    {
+                        self.import(&u.tree)?;
+                    }
+                }
+                Item::Mod(m) => {
+                    ordinary(&m.attrs)?;
+                    let part = m.ident.to_string();
+                    let name = qualify(module, &part);
+                    path.push(part);
+                    if let Some((_, content)) = &m.content {
+                        self.items(content, &name, path)?;
+                    } else {
+                        self.modules.push(Module {
+                            path: path.clone(),
+                            name,
+                        });
+                    }
+                    path.pop();
+                }
+                Item::Impl(i) if i.trait_.is_none() => {
+                    ordinary(&i.attrs)?;
+                    for member in &i.items {
+                        let syn::ImplItem::Fn(f) = member else {
+                            return None;
+                        };
+                        self.function(&f.sig, &f.attrs, &f.block, module)?;
+                    }
+                }
+                Item::Struct(s) => ordinary(&s.attrs)?,
+                Item::Type(t) => ordinary(&t.attrs)?,
+                // Trait dispatch, generated items, statics and constants may
+                // reference functions without an ordinary call expression.
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn import(&mut self, tree: &UseTree) -> Option<()> {
+        let name = match tree {
+            UseTree::Rename(r) => {
+                self.aliases
+                    .push((r.ident.to_string(), r.rename.to_string()));
+                &r.rename
+            }
+            UseTree::Group(group) => return group.items.iter().try_for_each(|t| self.import(t)),
+            UseTree::Path(p) => return self.import(&p.tree),
+            UseTree::Glob(_) => return None,
+            UseTree::Name(n) => &n.ident,
+        };
+        (name != "test" && !builtin_macro(&name.to_string())).then_some(())
+    }
+
+    fn function(
+        &mut self,
+        sig: &syn::Signature,
+        attrs: &[Attribute],
+        block: &syn::Block,
+        module: &str,
+    ) -> Option<()> {
+        ordinary(attrs)?;
+        if sig.abi.is_some() || sig.unsafety.is_some() || sig.constness.is_some() {
+            return None;
+        }
+        let name = sig.ident.to_string();
+        let test = attrs
+            .iter()
+            .any(|a| a.path().is_ident("test"))
+            .then(|| qualify(module, &name));
+        let span: proc_macro2::Span = block.brace_token.span.join();
+        let body = span.byte_range();
+        self.functions.push(Function { name, test, body });
+        Some(())
+    }
+
+    fn changed(
+        &self,
+        text: &str,
+        before: &str,
+        module: &str,
+        changed: &mut HashSet<String>,
+    ) -> Option<()> {
+        let old = Self::parse(before, module)?;
+        if old.functions.len() != self.functions.len() {
+            return None;
+        }
+        let (mut a, mut b) = (0, 0);
+        for (left, right) in old.functions.iter().zip(&self.functions) {
+            if before.get(a..left.body.start)? != text.get(b..right.body.start)? {
+                return None;
+            }
+            if before.get(left.body.clone())? != text.get(right.body.clone())? {
+                changed.insert(right.name.clone());
+            }
+            (a, b) = (left.body.end, right.body.end);
+        }
+        (before.get(a..)? == text.get(b..)?).then_some(())
+    }
+}
+
+impl Index {
+    /// Add one harness module. Discard the entire index on `None`. If the
+    /// module changed, `before` must be its contents from the same SCM base.
+    pub fn add(
+        &mut self,
+        target: &str,
+        module: &str,
+        text: &str,
+        before: Option<&str>,
+    ) -> Option<Vec<Module>> {
+        let file = File::parse(text, module)?;
+        self.tokens += file.tokens.len();
+        if self.tokens > 262_144 {
+            return None;
+        }
+        if let Some(old) = before {
+            file.changed(text, old, module, &mut self.changed)?;
+        }
+        for (from, alias) in file.aliases {
+            self.calls.insert(from.clone());
+            self.definitions.insert(alias.clone());
+            self.callers.entry(from).or_default().push(alias);
+        }
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for function in file.functions {
+            let name = function.name;
+            self.definitions.insert(name.clone());
+            if let Some(test) = function.test {
+                if !test.is_ascii() || test.contains('#') {
+                    return None;
+                }
+                self.tests
+                    .entry(target.into())
+                    .or_default()
+                    .push((test, name.clone()));
+            }
+            while file
+                .tokens
+                .get(start)
+                .is_some_and(|t| (t.start as usize) < function.body.start)
+            {
+                start += 1;
+            }
+            let end = start
+                + file.tokens[start..].partition_point(|t| (t.start as usize) < function.body.end);
+            let body = &file.tokens[start..end];
+            start = end;
+            for (i, token) in body.iter().enumerate() {
+                let next = body.get(i + 1);
+                if !matches!(token.kind, TokKind::Ident) {
+                    if matches!(token.kind, TokKind::Punct(b')' | b']' | b'?' | b'}'))
+                        && next.is_some_and(|t| t.is_punct(b'('))
+                    {
+                        self.opaque.insert(name.clone());
+                    }
+                    continue;
+                }
+                let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
+                // Follow references, not just calls: paths, method receivers,
+                // aliases, callbacks and assertion arguments all count.
+                self.callers
+                    .entry(word.into())
+                    .or_default()
+                    .push(name.clone());
+                if next.is_some_and(|t| t.is_punct(b'(')) {
+                    self.calls.insert(word.into());
+                }
+                if next.is_some_and(|t| t.is_punct(b'!'))
+                    && !body.get(i + 2).is_some_and(|t| t.is_punct(b'='))
+                    && (i.checked_sub(1).is_some_and(|n| body[n].is_punct(b':'))
+                        || !builtin_macro(word))
+                {
+                    self.opaque.insert(name.clone());
+                }
+            }
+        }
+        Some(file.modules)
+    }
+
+    /// Close the reverse call graph. A candidate exclusion is invalid if the
+    /// same exact name must run in even one other harness.
+    pub fn finish(self, targets: &BTreeSet<&str>) -> Option<Selection> {
+        if self.changed.is_empty() {
+            return None;
+        }
+        let mut live = self.changed;
+        let close = |live: &mut HashSet<String>| {
+            let mut pending: Vec<_> = live.iter().cloned().collect();
+            while let Some(symbol) = pending.pop() {
+                for caller in self.callers.get(&symbol).into_iter().flatten() {
+                    if live.insert(caller.clone()) {
+                        pending.push(caller.clone());
+                    }
+                }
+            }
+        };
+        close(&mut live);
+        // An opaque call alone isn't evidence that we found a path from
+        // the edit to a test. Keep the original plan in that case.
+        if !self.tests.iter().any(|(path, tests)| {
+            targets.contains(path.as_str()) && tests.iter().any(|(_, symbol)| live.contains(symbol))
+        }) {
+            return None;
+        }
+        live.extend(self.opaque);
+        live.extend(self.calls.difference(&self.definitions).cloned());
+        close(&mut live);
+        let mut result = Selection::default();
+        for (target, tests) in self.tests {
+            if !targets.contains(target.as_str()) {
+                continue;
+            }
+            let names = result.selected.entry(target).or_default();
+            for (full, symbol) in tests {
+                if live.contains(&symbol) {
+                    names.push(full);
+                } else {
+                    result.skip.insert(full);
+                }
+            }
+            names.sort();
+            names.dedup();
+        }
+        let bytes = result
+            .skip
+            .iter()
+            .map(|s| s.len() + " --skip=".len())
+            .sum::<usize>();
+        if result.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
+            return None;
+        }
+        Some(result)
+    }
+}
+
+/// Custom harnesses are not required to understand libtest flags.
+pub fn standard_harness(manifest: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(manifest) else {
+        return false;
+    };
+    if table
+        .get("package")
+        .and_then(|p| p.get("build"))
+        .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return false;
+    }
+    let standard = |target: &toml::Value| {
+        target.get("proc-macro").is_none()
+            && target
+                .get("harness")
+                .is_none_or(|h| h.as_bool() == Some(true))
+    };
+    table.get("lib").is_none_or(standard)
+        && ["test", "bin", "example", "bench"].iter().all(|key| {
+            table.get(*key).is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|targets| targets.iter().all(standard))
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(before: &str, after: &str) -> Option<Selection> {
+        let mut index = Index::default();
+        index.add("lib.rs", "", after, Some(before))?;
+        index.finish(&BTreeSet::from(["lib.rs"]))
+    }
+
+    #[test]
+    fn follows_methods_callbacks_and_recursive_helpers_but_not_strings() {
+        let source = r#"
+            struct Price;
+            impl Price { fn tax(&self) -> u32 { 1 } }
+            fn subtotal() -> u32 { Price.tax() }
+            fn total(n: u32) -> u32 { if n == 0 { subtotal() } else { total(n - 1) } }
+            #[cfg(test)] mod tests {
+                use super::*;
+                #[test] fn recursive() { assert_eq!(total(2), 1); }
+                #[test] fn callback() { let f = Price::tax; assert_eq!(f(&Price), 1); }
+                #[test] fn opaque() { external!(); }
+                #[test] fn independent() { assert_eq!("tax()", "tax()"); }
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["tests::independent".to_owned()].into());
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["tests::callback", "tests::opaque", "tests::recursive"]
+        );
+    }
+
+    #[test]
+    fn shared_filters_cannot_suppress_a_test_needed_in_another_binary() {
+        let mut index = Index::default();
+        let source = "fn price() { 1; } #[test] fn same() { price(); }";
+        assert!(
+            index
+                .add("lib.rs", "", &source.replace('1', "2"), Some(source))
+                .is_some()
+        );
+        assert!(
+            index
+                .add(
+                    "it.rs",
+                    "",
+                    "#[test] fn same() {} #[test] fn other() {}",
+                    None
+                )
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "it.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["other".to_owned()].into());
+        assert_eq!(plan.selected["it.rs"], ["same"]);
+    }
+
+    #[test]
+    fn unsupported_or_unexplained_edits_keep_the_original_plan() {
+        let source = "fn price() { 1; } #[test] fn one() { price(); } #[test] fn two() {}";
+        for changed in [
+            source.replace("fn price", "pub fn price"),
+            source.replace("1;", "line!();"),
+            source.replace("1;", "("),
+            source.replace("price() {", "r#price() {"),
+            source.to_owned(),
+        ] {
+            assert!(edit(source, &changed).is_none(), "{changed}");
+        }
+        for extra in [
+            "#[custom] fn wrapper() {}",
+            "generate_tests!();",
+            "use custom::assert_eq;",
+            "fn nested() { impl Price { fn amount() {} } }",
+            "impl Drop for Price { fn drop(&mut self) {} }",
+        ] {
+            let old = format!("{source} {extra}");
+            assert!(edit(&old, &old.replace("1;", "2;")).is_none());
+        }
+        assert!(!standard_harness(
+            "[[test]]\nname = 'custom'\nharness = false"
+        ));
+        assert!(!standard_harness("[package]\nbuild = 'custom.rs'"));
+    }
+}

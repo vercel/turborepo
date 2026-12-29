@@ -43,6 +43,8 @@ impl CargoTests {
 /// workspace.
 #[derive(Debug, Default)]
 pub struct CargoSelection {
+    /// Exact libtest names safe to skip in every target of this invocation.
+    pub skip_exact: BTreeSet<String>,
     /// Every edit is source trivia with no selected byte reader.
     pub source_only: bool,
     /// Tests selected by package name.
@@ -121,6 +123,7 @@ pub fn affected_cargo_packages(
         })
         .collect();
     Ok(Some(CargoSelection {
+        skip_exact: doc.skip_exact,
         source_only: doc.source_only,
         packages: selected,
         features,
@@ -239,6 +242,28 @@ pub(crate) struct TestPlan {
 }
 
 impl TestPlan {
+    /// All test binaries which can share a Cargo invocation with the selected
+    /// roots. Even a sibling harness can contain an identically named test.
+    #[cfg(feature = "rust")]
+    pub(crate) fn harnesses<'a>(&'a self, paths: &BTreeSet<&str>) -> Option<BTreeSet<&'a str>> {
+        let mut packages = HashSet::new();
+        for path in paths {
+            for owner in self.roots.get(*path)? {
+                packages.insert(&owner.package);
+            }
+        }
+        let mut targets = BTreeSet::new();
+        for (path, owners) in &self.roots {
+            if owners
+                .iter()
+                .any(|o| o.tested && packages.contains(&o.package))
+            {
+                targets.insert(path.as_str());
+            }
+        }
+        Some(targets)
+    }
+
     fn load(
         root: &Path,
         members: &HashMap<String, String>,

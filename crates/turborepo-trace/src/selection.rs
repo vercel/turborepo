@@ -131,6 +131,10 @@ pub(crate) struct Counts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Document {
     #[serde(skip)]
+    pub(crate) skip_exact: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) functions: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
     pub(crate) source_only: bool,
     pub(crate) schema: String,
     pub(crate) version: u32,
@@ -164,6 +168,8 @@ impl Document {
         frameworks: Vec<String>,
     ) -> Document {
         Document {
+            skip_exact: BTreeSet::new(),
+            functions: BTreeMap::new(),
             source_only: false,
             schema: SCHEMA.to_owned(),
             version: VERSION,
@@ -727,6 +733,8 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         });
     }
     Document {
+        skip_exact: BTreeSet::new(),
+        functions: BTreeMap::new(),
         source_only: i.source_only,
         schema: SCHEMA.to_owned(),
         version: VERSION,

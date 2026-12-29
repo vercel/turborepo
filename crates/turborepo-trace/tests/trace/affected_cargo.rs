@@ -9,7 +9,7 @@ use std::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
-use turborepo_trace::{CargoTests, Packages, Repo, affected_cargo_packages};
+use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo, affected_cargo_packages};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -96,6 +96,10 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
 }
 
 fn selected_with_probe(root: &Path, env: &ProbeEnv) -> Option<BTreeMap<String, CargoTests>> {
+    selection(root, env).map(|selection| selection.packages)
+}
+
+fn selection(root: &Path, env: &ProbeEnv) -> Option<CargoSelection> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
     let packages = Packages::default();
@@ -118,7 +122,6 @@ fn selected_with_probe(root: &Path, env: &ProbeEnv) -> Option<BTreeMap<String, C
         env,
     )
     .unwrap()
-    .map(|selection| selection.packages)
 }
 
 fn workspace(root: &Path, lib_a_toml: &str) {
@@ -1217,4 +1220,44 @@ fn a_sibling_test_root_runs_the_whole_workspace_test() {
             git(&root, &["checkout", "--", rel]);
         }
     }
+}
+
+#[test]
+fn function_filters_follow_modules_and_cross_crate_aliases() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "mod words; pub use words::greeting as hello;\n",
+    );
+    let words = "crates/lib-a/src/words.rs";
+    write(&root, words, "pub fn greeting() -> u32 { 1 }\n");
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() { lib_a::hello(); }\n",
+    );
+    write(
+        &root,
+        "crates/app/tests/check.rs",
+        r#"
+        use lib_a::hello as message;
+        #[test] fn changed() { assert_eq!(message(), 1); }
+        #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+    "#,
+    );
+    commit(&root, "base");
+    write(&root, words, "pub fn greeting() -> u32 { 2 }\n");
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        _tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(plan.skip_exact, ["unrelated".to_owned()].into(), "{plan:?}");
+    write(&root, words, "pub fn greeting() -> u64 { 2 }\n");
+    assert!(selection(&root, &env).unwrap().skip_exact.is_empty());
 }

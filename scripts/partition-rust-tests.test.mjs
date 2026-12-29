@@ -92,6 +92,7 @@ for (const total of [2, 3]) {
 
 test("CI pauses experimental trace suites before partitioning", () => {
   const all = cargoShardArgs({ crates: CRATES });
+  assert.equal(cargoShardArgs({ crates: CRATES, skipExact: ["case"] }), all);
   assert.equal(
     all,
     `-p turbo -p turbopath -p turborepo-cache -p wax ${CLI_FILTER}`
@@ -143,6 +144,12 @@ test("Windows splits only the CLI suite, keeping other tests and features", () =
     `${pkg} ${CLI_FILTER} --skip ${filters.join(" --skip ")}`
   );
   assert.deepEqual([third, fourth], ["-p a", "-p b"]);
+  assert.deepEqual(shards({ skipExact: ["tests::case"] }), [
+    first,
+    second,
+    "-p a -- --exact --skip=tests::case",
+    "-p b -- --exact --skip=tests::case"
+  ]);
   const selected = shards({ binaries: { turbo: ["cli", "other"] } });
   assert.ok(selected[0].includes("--test cli --test other"));
   assert.equal(selected[1], second);
@@ -238,6 +245,57 @@ test("library-only packages keep doctests and features without filtering other p
       "-p a --features=a/extra --doc"
     ].join("\n")
   );
+});
+
+test("exact skips reach full, integration and library invocations but not doctests", () => {
+  const task = {
+    taskId: "turborepo-crates#test",
+    command: "cargo test --workspace --locked",
+    resolvedTaskDefinition: {
+      cargoTestLibraries: { a: { doctests: true } },
+      cargoTestBinaries: { b: ["smoke"] },
+      cargoTestSkipExact: ["root_test", "tests::nested::case_2"]
+    }
+  };
+  const selected = selectionFromDryRun({ tasks: [task] }, ["a", "b", "c"]);
+  const suffix = "-- --exact --skip=root_test --skip=tests::nested::case_2";
+  assert.equal(
+    cargoShardArgs(selected),
+    [
+      `-p c ${suffix}`,
+      `-p b --test smoke ${suffix}`,
+      `-p a --lib ${suffix}`,
+      "-p a --doc"
+    ].join("\n")
+  );
+});
+
+test("malformed exact skips preserve target selection without partial skips", () => {
+  const args = (skipExact) =>
+    cargoShardArgs({ crates: ["a"], binaries: { a: ["smoke"] }, skipExact });
+  for (const names of [
+    null,
+    "test",
+    [],
+    ["a", 1],
+    ["a", "a"],
+    ["b", "a"],
+    [""],
+    ["a", "bad name"],
+    ["--flag"],
+    ["bad-name"],
+    ["a::"],
+    ["a:b"],
+    ["a::2bad"],
+    ["a\nb"],
+    ["café"]
+  ]) {
+    assert.equal(args(names), "-p a --test smoke");
+  }
+  const prefix = " -- --exact --skip=a --skip=";
+  const limit = "b".repeat(8 * 1024 - prefix.length);
+  assert.equal(args(["a", limit]), `-p a --test smoke${prefix}${limit}`);
+  assert.equal(args(["a", `${limit}b`]), "-p a --test smoke");
 });
 
 test("conflicting or incomplete library filters run the full package", () => {

@@ -2582,7 +2582,7 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
     let source = app.join("tests/smoke.rs");
     fs::write(
         &source,
-        "#[test] fn kept() {}\n#[test] fn paused() { panic!() }\n",
+        "#[test] fn kept() {}\n#[test] fn paused_case() { panic!() }\n",
     )
     .unwrap();
     commit_changes(dir);
@@ -2608,6 +2608,17 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
     );
     assert_command_success(&output, "share the test harness separator");
     assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
+    // A body-only edit would otherwise introduce --exact, changing the
+    // configured substring skip and running paused_case.
+    fs::write(
+        &source,
+        "#[test] fn kept() { assert!(false); }\n#[test] fn paused_case() { panic!() }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a --test smoke -- --skip paused"
+    );
     fs::write(source, "#[test] fn edited() {}\n").unwrap();
     assert_eq!(
         workspace_test_command(dir),
@@ -3721,6 +3732,99 @@ fn test_inferred_workspace_test_runs_only_the_library_without_doctests() {
             "acme#test:lib"
         ])
     );
+}
+
+#[test]
+fn test_inferred_workspace_test_runs_only_callers_of_a_changed_function() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::remove_file(app.join("src/main.rs")).unwrap();
+    let manifest = app.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ndoctest = false\n");
+    fs::write(manifest, text).unwrap();
+    let lib = app.join("src/lib.rs");
+    let source = r#"pub fn tax() -> u32 { 2 }
+pub fn postage() -> u32 { 5 }
+
+#[cfg(test)]
+mod tests {
+    fn total() -> u32 { 10 + super::tax() }
+    #[test] fn shipping() { assert_eq!(super::postage(), 5); }
+    #[test] fn shipping_tax() { assert!(super::tax() > 0); }
+    #[test] fn invoice() { assert_eq!(total(), 11); }
+}
+"#;
+    // Same working tree, different bases: only the selected tests change.
+    fs::write(&lib, source.replace("{ 5 }", "{ 4 }")).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, source.replace("{ 2 }", "{ 1 }")).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, source).unwrap();
+
+    let task = workspace_test_task(dir);
+    assert!(
+        task["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" -- --exact --skip=tests::shipping"),
+        "{task}"
+    );
+    assert_eq!(
+        task["resolvedTaskDefinition"]["cargoTestSkipExact"],
+        serde_json::json!(["tests::shipping"])
+    );
+    #[cfg(not(windows))]
+    {
+        let trace = inferred_test_run_with_env(
+            dir,
+            &[
+                "trace",
+                "affected",
+                "--base",
+                "HEAD",
+                "--tests",
+                "cargo-test",
+                "--json",
+            ],
+            &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+        );
+        assert_command_success(&trace, "trace changed function");
+        let json: serde_json::Value = serde_json::from_slice(&trace.stdout).unwrap();
+        let items = json["affectedTests"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{json}");
+        assert_eq!(items[0]["path"], "crates/app/src/lib.rs");
+        assert_eq!(
+            items[0]["functions"],
+            serde_json::json!(["tests::invoice", "tests::shipping_tax"])
+        );
+    }
+
+    let other = &[("TURBO_SCM_BASE", "HEAD^")];
+    let dry = inferred_test_run_with_env(dir, &["run", "acme#test", "--dry=json"], other);
+    assert_command_success(&dry, "dry run for postage edit");
+    let json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let postage = &json["tasks"][0];
+    assert_eq!(postage["taskId"], "acme#test");
+    assert_eq!(
+        postage["resolvedTaskDefinition"]["cargoTestSkipExact"],
+        serde_json::json!(["tests::invoice", "tests::shipping_tax"])
+    );
+    assert_ne!(postage["hash"], task["hash"]);
+
+    let args = &["run", "acme#test"];
+    let pass = inferred_test_run_with_env(dir, args, other);
+    assert_command_success(&pass, "only shipping runs for the postage edit");
+    assert!(String::from_utf8_lossy(&pass.stdout).contains("test tests::shipping ... ok"));
+    let fail = inferred_test_run(dir, args);
+    assert!(!fail.status.success(), "{fail:?}");
+    let log = String::from_utf8_lossy(&fail.stdout);
+    assert!(log.contains("test tests::shipping_tax ... ok"), "{fail:?}");
+    assert!(log.contains("test tests::invoice ... FAILED"), "{fail:?}");
+    assert!(log.contains("left: 12"), "{fail:?}");
+    assert!(!log.contains("test tests::shipping ..."), "{fail:?}");
 }
 
 #[test]
