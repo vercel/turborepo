@@ -1703,6 +1703,39 @@ snapshots:
     }
 
     #[test]
+    fn test_scanner_block_scalar_eof_and_folded_spaces() {
+        let lockfile = |scalar: &str| {
+            format!(
+                "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  a@1.0.0:\n    \
+                 resolution: {{integrity: sha512-a}}\n    deprecated: {scalar}"
+            )
+        };
+        for scalar in [
+            "|+\n      kept",
+            "|+\n      kept\n",
+            "|+\n      kept\n      ",
+            "|+\n      kept\n      \n",
+            "|+\n      kept\n     ",
+            "|+\n      kept\n     \n",
+            "|\n      kept",
+            "|\n      kept\n",
+            "|\n      a\n      b",
+            ">\n      kept",
+            ">\n      kept\n",
+            ">\n      kept \n",
+            ">\n      kept \n      next\n",
+            ">-\n      kept ",
+            ">+\n      kept ",
+            ">+\n      kept \n",
+            ">+\n      kept \n      next\n",
+            ">+\n      a\n\n      b\n",
+            ">\n      a \n\n      b\n",
+        ] {
+            assert_scanner_matches_serde(&lockfile(scalar));
+        }
+    }
+
+    #[test]
     fn test_scanner_sequence_forms_differential() {
         assert_scanner_matches_serde(
             "lockfileVersion: '9.0'\nneverBuiltDependencies:\n- \
