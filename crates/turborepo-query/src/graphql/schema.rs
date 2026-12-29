@@ -230,6 +230,7 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
         fragments,
         errors: Vec::new(),
         validated_fragments: HashSet::new(),
+        invalid_fragments: HashSet::new(),
         active_fragments: Vec::new(),
     };
     let mut fragment_heights = HashMap::new();
@@ -337,6 +338,7 @@ struct Validator<'a> {
     fragments: HashMap<&'a str, &'a super::parser::Fragment>,
     errors: Vec<ExecError>,
     validated_fragments: HashSet<String>,
+    invalid_fragments: HashSet<String>,
     active_fragments: Vec<String>,
 }
 
@@ -401,14 +403,18 @@ impl Validator<'_> {
                         self.error(*pos, format!("Unknown fragment \"{name}\"."));
                         continue;
                     };
-                    let condition = fragment.type_condition.clone();
-                    if !self.data.types.contains_key(&condition) {
-                        if self.validated_fragments.insert(name.clone()) {
-                            self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
-                        }
+                    if self.invalid_fragments.contains(name.as_str()) {
                         continue;
                     }
-                    if !types_overlap(self.data, typename, &condition) {
+                    let condition = fragment.type_condition.as_str();
+                    if !self.validated_fragments.contains(name.as_str())
+                        && !self.data.types.contains_key(condition)
+                    {
+                        self.invalid_fragments.insert(name.clone());
+                        self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
+                        continue;
+                    }
+                    if !types_overlap(self.data, typename, condition) {
                         self.error(
                             *pos,
                             format!(
@@ -419,6 +425,7 @@ impl Validator<'_> {
                         continue;
                     }
                     if self.validated_fragments.insert(name.clone()) {
+                        let condition = fragment.type_condition.clone();
                         let selection_set = fragment.selection_set.clone();
                         self.active_fragments.push(name.clone());
                         self.validate_selection_set(&condition, &selection_set, depth + 1);
@@ -747,6 +754,29 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "depth validation took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn caches_unknown_type_fragment_before_cloning_long_type_name() {
+        const SPREADS: usize = 30_000;
+        let unknown_type = "T".repeat(128 * 1024);
+        let mut query = String::from("query {");
+        for _ in 0..SPREADS {
+            query.push_str(" ...F");
+        }
+        query.push_str(" }\nfragment F on ");
+        query.push_str(&unknown_type);
+        query.push_str(" { version }\n");
+        let start = std::time::Instant::now();
+        let doc = parse(&query).unwrap();
+        let errors = validate(&doc, schema_data());
+        let elapsed = start.elapsed();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("Unknown type"), "{errors:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "unknown-type validation took {elapsed:?}"
         );
     }
 }
