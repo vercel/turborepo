@@ -80,6 +80,64 @@ fn builtin_macro(word: &str) -> bool {
     )
 }
 
+fn keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "gen"
+            | "macro"
+            | "macro_rules"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
 fn ordinary(attrs: &[Attribute]) -> Option<()> {
     attrs
         .iter()
@@ -177,16 +235,23 @@ impl File {
             }
             if matches!(token.kind, TokKind::Ident)
                 && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
-                && !file.tokens.get(index + 2).is_some_and(|t| t.is_punct(b'='))
+                && file
+                    .tokens
+                    .get(index + 2)
+                    .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
             {
                 let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
+                // A macro invocation is an identifier followed by `!` and a
+                // delimited token tree. Keywords can precede unary negation
+                // (`if !(flag)`), which is not a macro call.
                 // An opaque macro can expand to a non-local implementation or
                 // otherwise reference code outside this function. Without
                 // expanding it, no exact test exclusion is safe.
-                if !builtin_macro(word)
-                    || index
-                        .checked_sub(1)
-                        .is_some_and(|n| file.tokens[n].is_punct(b':'))
+                if !keyword(word)
+                    && (!builtin_macro(word)
+                        || index
+                            .checked_sub(1)
+                            .is_some_and(|n| file.tokens[n].is_punct(b':')))
                 {
                     return None;
                 }
@@ -573,6 +638,29 @@ mod tests {
             "[[test]]\nname = 'custom'\nharness = false"
         ));
         assert!(!standard_harness("[package]\nbuild = 'custom.rs'"));
+    }
+
+    #[test]
+    fn unary_negation_is_not_treated_as_a_macro() {
+        let source = r#"
+            fn ready(flag: bool) -> bool {
+                if !flag { return false; }
+                if !(flag) { return !flag; }
+                while !(flag) { return false; }
+                true
+            }
+            fn decide(flag: bool) -> bool {
+                match !(flag) { true => false, false => true }
+            }
+            fn price() -> u32 { 1 }
+            #[test] fn direct() { assert_eq!(price(), 1); }
+            #[test] fn unrelated() { assert_eq!(ready(true), decide(false)); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["direct"]);
     }
 
     #[test]
