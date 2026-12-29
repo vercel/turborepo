@@ -23,6 +23,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct Layer {
     pub index: NameIndex,
     scoped: Vec<(String, Vec<FileNames>)>,
+    source_dirs: HashSet<String>,
     test_modules: NodeSet,
     /// Source files with a names fact.
     pub files: usize,
@@ -253,7 +254,14 @@ struct FileNames {
 impl Layer {
     /// Test-only names are added to a target-specific index later. Retain
     /// source edits named by such a test, including reads of directory entries.
-    pub(crate) fn test_names_source(&self, path: &str) -> bool {
+    pub(crate) fn names_source(&self, path: &str) -> bool {
+        if self.source_dirs.contains("")
+            || path
+                .match_indices('/')
+                .any(|(i, _)| self.source_dirs.contains(&path[..i]))
+        {
+            return true;
+        }
         self.scoped.iter().any(|(dir, files)| {
             files.iter().any(|f| {
                 f.overflow
@@ -844,6 +852,7 @@ pub(crate) fn build<V: GraphView>(
         return Layer {
             index: NameIndex::new(),
             scoped: Vec::new(),
+            source_dirs: HashSet::new(),
             test_modules: engine.empty(),
             files: 0,
             names: 0,
@@ -876,9 +885,19 @@ pub(crate) fn build<V: GraphView>(
     let mut scoped: std::collections::BTreeMap<String, Vec<FileNames>> =
         std::collections::BTreeMap::new();
     let test_modules = crate::rustnames::test_modules(engine);
+    let mut source_dirs = HashSet::new();
     for mut f in per_file {
         names += f.seen;
         let node = f.node;
+        if !f.cwd_dirs.is_empty()
+            && let Some(dir) = crate::rustnames::crate_dir(g, node)
+        {
+            for (rel, pattern, _, _) in &f.cwd_dirs {
+                if pattern == facts::EVERYTHING_BELOW {
+                    source_dirs.insert(turborepo_trace_graph::join_rel(&dir, rel));
+                }
+            }
+        }
         if test_modules.contains(node)
             && let Some(dir) = crate::rustnames::crate_dir(g, node)
         {
@@ -946,6 +965,7 @@ pub(crate) fn build<V: GraphView>(
     Layer {
         index,
         scoped: scoped.into_iter().collect(),
+        source_dirs,
         test_modules,
         files,
         names,

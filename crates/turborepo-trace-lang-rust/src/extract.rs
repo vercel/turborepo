@@ -140,6 +140,9 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
             "location",
             "missing_docs",
             "proc_macro",
+            "enum",
+            "struct",
+            "union",
         ]
         .iter()
         .any(|key| memchr::memmem::find(src, key.as_bytes()).is_some())

@@ -1202,7 +1202,11 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     };
 
     #[cfg(feature = "rust")]
+    // An explicit task request includes authored input globs. It needs byte
+    // changes even when Cargo would compile the same source tokens.
     if !strict
+        && tasks.is_empty()
+        && !all_tasks
         && !no_refresh
         && tests
             .iter()
@@ -1355,7 +1359,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             if !text_only(change) {
                 return true;
             }
-            let mut named = layer.test_names_source(&change.path);
+            let mut named = layer.names_source(&change.path);
             layer.index.named(&change.path, &mut |at, by| {
                 use turborepo_trace_graph::NamedBy;
                 named |= match by {

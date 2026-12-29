@@ -86,6 +86,50 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+#[test]
+fn explicit_globs_still_read_rust_source_bytes_with_test_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo","scripts":{"validate":"node validate.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("validate.js"), "console.log('validate')").unwrap();
+    std::fs::write(
+        root.join("turbo.json"),
+        r#"{"tasks":{"validate":{"inputs":["src/**/*.rs"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn value() {}\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    std::fs::write(root.join("src/lib.rs"), "// changed\npub fn value() {}\n").unwrap();
+    let output = harness(
+        root,
+        &[
+            "affected",
+            "--since",
+            "HEAD",
+            "--tests",
+            "cargo-test",
+            "--tasks",
+            "task:.#validate",
+        ],
+    );
+    assert!(
+        output.lines().any(|line| line == "task:.#validate"),
+        "{output}"
+    );
+}
+
 fn since_head(root: &Path) -> Vec<String> {
     harness(root, &["affected", "--tests", "jest", "--since", "HEAD"])
         .lines()

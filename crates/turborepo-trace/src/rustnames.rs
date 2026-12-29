@@ -86,10 +86,39 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         {
             continue;
         }
+        let local_type = |module: &str, name: &str| {
+            if module.is_empty()
+                || !module
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return false;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let sibling = format!("{parent}/{module}.rs");
+            let Some(id) = g.node_by_path(&sibling) else {
+                return false;
+            };
+            g.package(id) == g.package(n)
+                && observations
+                    .types
+                    .get(&id)
+                    .is_some_and(|names| names.contains(name))
+                && {
+                    let (parents, attrs) = engine.reverse().neighbors(n);
+                    parents.iter().zip(attrs).any(|(&parent, attr)| {
+                        attr.kind() == RefKind::Mod
+                            && g.out_edges(NodeId(parent))
+                                .any(|e| e.kind() == RefKind::Mod && e.to == Some(id))
+                    })
+                }
+        };
         let effect = if old != text
             && (runtime_equivalent(&old, &text)
                 || (!observations.sensitive.contains(&g.package(n))
-                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)))
+                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text, &local_type)))
         {
             // A test-only reader observes the bytes in its test build; keep
             // that seed in test scope instead of promoting it to production.
@@ -127,6 +156,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
 #[cfg(feature = "rust")]
 #[derive(Default)]
 struct Observations {
+    types: std::collections::HashMap<NodeId, std::collections::HashSet<String>>,
     sensitive: std::collections::HashSet<turborepo_trace_graph::PackageId>,
     docs: std::collections::HashSet<turborepo_trace_graph::PackageId>,
 }
@@ -148,6 +178,9 @@ impl Observations {
         }) {
             let package = g.package(node);
             match observation {
+                Observer::LocalType(name) => {
+                    result.types.entry(node).or_default().insert(name);
+                }
                 Observer::Position => {
                     result.sensitive.insert(package);
                 }

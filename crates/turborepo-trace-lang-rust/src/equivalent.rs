@@ -9,24 +9,24 @@ use crate::lexer::{BRACKETS, Tok, TokKind, tokenize_with_comments};
 /// Compare compiler inputs, not raw file contents. Readers that consume bytes
 /// (including `include_str!`) must still be invalidated separately.
 pub fn runtime_equivalent(before: &str, after: &str) -> bool {
-    let Some(old) = analyze(before, false) else {
+    let Some(old) = analyze(before, false, &|_, _| false) else {
         return false;
     };
-    analyze(after, false).is_some_and(|new| old == new)
+    analyze(after, false, &|_, _| false).is_some_and(|new| old == new)
 }
 
 /// Compare the ordinary Cargo test build when the source graph has no
 /// observable caller locations. Diagnostic positions are not test inputs.
-pub fn test_equivalent(before: &str, after: &str) -> bool {
-    let Some(old) = analyze(before, true) else {
+pub fn test_equivalent(before: &str, after: &str, local_type: &dyn Fn(&str, &str) -> bool) -> bool {
+    let Some(old) = analyze(before, true, local_type) else {
         return false;
     };
-    analyze(after, true).is_some_and(|new| old == new)
+    analyze(after, true, local_type).is_some_and(|new| old == new)
 }
 
 /// Source observations are recorded during extraction so selection can check
 /// unchanged dependencies and consumers without reopening the entire workspace.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Observer {
     /// The current module reads a source position.
     Position,
@@ -40,13 +40,18 @@ pub enum Observer {
     Docs,
     /// A local procedural macro can inspect doc attributes.
     Derive,
+    /// A module-level type whose name is also a prelude derive.
+    LocalType(String),
 }
 
 impl turborepo_trace_core::Fact for Observer {
     const TAG: &'static str = "rust-observer:";
     type Decoded<'a> = Self;
     fn encode(&self) -> String {
-        format!("{}{:?}", Self::TAG, self)
+        match self {
+            Self::LocalType(name) => format!("{}type:{name}", Self::TAG),
+            _ => format!("{}{:?}", Self::TAG, self),
+        }
     }
     fn decode(text: &str) -> Option<Self> {
         match text.strip_prefix(Self::TAG)? {
@@ -56,13 +61,18 @@ impl turborepo_trace_core::Fact for Observer {
             "Location" => Some(Self::Location),
             "Docs" => Some(Self::Docs),
             "Derive" => Some(Self::Derive),
+            value if value.starts_with("type:") => Some(Self::LocalType(value[5..].to_owned())),
             _ => None,
         }
     }
 }
 
 pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Observer)) {
-    let mut in_use = false;
+    let mut use_depth = None;
+    let mut depth = 0usize;
+    let mut types = std::collections::HashSet::new();
+    let mut imported = std::collections::HashSet::new();
+    let mut opaque = false;
     let mut position = false;
     let mut exported = false;
     let mut deny = false;
@@ -72,10 +82,38 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
         let prev = i.checked_sub(1).and_then(|k| tokens.get(k));
         let next = tokens.get(i + 1);
         if token.is_punct(b';') {
-            in_use = false;
+            use_depth = None;
+        }
+        // A type and a derive can share a name. Only record a local type
+        // when this module cannot also import or re-export that derive.
+        if token.is_ident(bytes, "use") {
+            use_depth = Some(depth);
+        }
+        if use_depth == Some(0) {
+            opaque |= token.is_punct(b'*');
+            if let Some(name) = ident_word(bytes, token).filter(|name| builtin_derive(name)) {
+                imported.insert(name);
+            }
+        }
+        if depth == 0 {
+            if matches!(
+                ident_word(bytes, token),
+                Some(b"enum" | b"struct" | b"union")
+            ) && let Some(name) = next
+                .and_then(|t| ident_word(bytes, t))
+                .filter(|name| builtin_derive(name))
+            {
+                types.insert(name);
+            }
+            opaque |= token.is_ident(bytes, "macro_use") || token.is_ident(bytes, "include");
+        }
+        if token.is_punct(b'{') {
+            depth += 1;
+        }
+        if token.is_punct(b'}') {
+            depth = depth.saturating_sub(1);
         }
         match ident_word(bytes, token) {
-            Some(b"use") => in_use = true,
             Some(b"deny" | b"forbid") => deny = true,
             Some(b"missing_docs" | b"missing_docs_in_private_items") if deny => {
                 emit(Observer::Docs)
@@ -86,28 +124,55 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
                 emit(Observer::Derive)
             }
             Some(b"macro_export") => exported = true,
-            Some(b"pub") if next.is_some_and(|t| t.is_ident(bytes, "fn")) => exported = true,
+            // Visibility can be followed by const, unsafe, extern or async.
+            // Trait methods may have no explicit visibility at all.
+            Some(b"pub" | b"trait") => exported |= !next.is_some_and(|t| t.is_punct(b'(')),
+            Some(b"impl") => {
+                exported |= tokens[i + 1..]
+                    .iter()
+                    .take(64)
+                    .take_while(|t| !t.is_punct(b'{'))
+                    .any(|t| t.is_ident(bytes, "for"))
+            }
             Some(b"line" | b"column") => {
                 let invocation = next.is_some_and(|t| t.is_punct(b'!'))
                     && tokens
                         .get(i + 2)
                         .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'{' | b'[')));
-                position |= invocation || (in_use && next.is_some_and(|t| t.is_ident(bytes, "as")));
+                position |= invocation
+                    || (use_depth.is_some() && next.is_some_and(|t| t.is_ident(bytes, "as")));
             }
             Some(b"caller") => {
                 position |=
                     prev.is_some_and(|t| t.is_punct(b':')) && next.is_some_and(|t| t.is_punct(b'('))
             }
             Some(b"set_hook" | b"update_hook") => {
-                let qualifier = i.checked_sub(3).and_then(|j| ident_word(bytes, &tokens[j]));
-                if !prev.is_some_and(|t| t.is_punct(b':'))
-                    || matches!(qualifier, None | Some(b"panic"))
-                {
-                    hook = true;
-                }
+                // A qualified name may use an alias. Only a closure that
+                // explicitly discards the hook argument cannot inspect it.
+                let ignores_info = tokens.get(i + 1..i + 10).is_some_and(|args| {
+                    args[0].is_punct(b'(')
+                        && args[1].is_ident(bytes, "Box")
+                        && args[2].is_punct(b':')
+                        && args[3].is_punct(b':')
+                        && args[4].is_ident(bytes, "new")
+                        && args[5].is_punct(b'(')
+                        && args[6].is_punct(b'|')
+                        && args[7].is_ident(bytes, "_")
+                        && args[8].is_punct(b'|')
+                });
+                hook |= !ignores_info;
             }
             Some(b"location") => location |= next.is_some_and(|t| t.is_punct(b'(')),
             _ => {}
+        }
+    }
+    if !opaque {
+        let mut local: Vec<_> = types.difference(&imported).copied().collect();
+        local.sort_unstable();
+        for name in local {
+            emit(Observer::LocalType(
+                String::from_utf8_lossy(name).into_owned(),
+            ));
         }
     }
     if position {
@@ -134,7 +199,7 @@ struct Imports<'a> {
 }
 
 impl<'a> Imports<'a> {
-    fn collect(src: &'a [u8], tokens: &[Tok]) -> Self {
+    fn collect(src: &'a [u8], tokens: &[Tok], local_type: &dyn Fn(&str, &str) -> bool) -> Self {
         let mut imports = Self::default();
         let mut rest = tokens;
         while let Some(start) = rest.iter().position(|t| t.is_ident(src, "use")) {
@@ -153,16 +218,30 @@ impl<'a> Imports<'a> {
                     matches!(t.kind, TokKind::Punct(b'{' | b'}' | b','))
                         || (t.kind == TokKind::Ident && !t.is_ident(src, "as"))
                 });
-            // A glob cannot override a prelude derive (rustc reports E0659).
-            // An explicit import, including an alias, can. Local re-exports
-            // of procedural derives are also tracked by the graph.
-            if path.first().is_some_and(|t| {
-                t.is_ident(src, "super") || t.is_ident(src, "self") || t.is_ident(src, "crate")
-            }) {
-                continue;
-            }
+            // Resolve only direct imports of sibling types. Local imports
+            // can re-export external macros, even under a prelude name.
+            let sibling = path.first().is_some_and(|t| t.is_ident(src, "super"))
+                && path
+                    .get(1..3)
+                    .is_some_and(|s| s.iter().all(|t| t.is_punct(b':')))
+                && path
+                    .get(4..6)
+                    .is_some_and(|s| s.iter().all(|t| t.is_punct(b':')))
+                && path[6..].iter().all(|t| {
+                    matches!(t.kind, TokKind::Punct(b',' | b'{' | b'}'))
+                        || (t.kind == TokKind::Ident && !t.is_ident(src, "as"))
+                });
             for token in path {
                 if let Some(name) = ident_word(src, token) {
+                    if sibling
+                        && builtin_derive(name)
+                        && local_type(
+                            std::str::from_utf8(path[3].bytes(src)).unwrap_or_default(),
+                            std::str::from_utf8(name).unwrap_or_default(),
+                        )
+                    {
+                        continue;
+                    }
                     if direct_serde && matches!(name, b"Serialize" | b"Deserialize") {
                         imports.serde.insert(name);
                     } else {
@@ -173,6 +252,21 @@ impl<'a> Imports<'a> {
         }
         imports
     }
+}
+
+fn builtin_derive(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Debug"
+            | b"Default"
+            | b"Clone"
+            | b"Copy"
+            | b"Hash"
+            | b"PartialEq"
+            | b"Eq"
+            | b"PartialOrd"
+            | b"Ord"
+    )
 }
 
 fn ordinary_attribute(src: &[u8], attr: &[Tok], imports: &Imports<'_>) -> bool {
@@ -187,8 +281,7 @@ fn ordinary_attribute(src: &[u8], attr: &[Tok], imports: &Imports<'_>) -> bool {
                 !imports.other.contains(name)
                     && match name {
                         b"Serialize" | b"Deserialize" => imports.serde.contains(name),
-                        b"Debug" | b"Default" | b"Clone" | b"Copy" | b"Hash" | b"PartialEq"
-                        | b"Eq" | b"PartialOrd" | b"Ord" => true,
+                        _ if builtin_derive(name) => true,
                         _ => false,
                     }
             }),
@@ -254,7 +347,11 @@ struct Source<'a> {
     docs: Vec<(usize, &'a str)>,
 }
 
-fn analyze(src: &str, test: bool) -> Option<Source<'_>> {
+fn analyze<'a>(
+    src: &'a str,
+    test: bool,
+    local_type: &dyn Fn(&str, &str) -> bool,
+) -> Option<Source<'a>> {
     let bytes = src.as_bytes();
     let (mut tokens, mut issues, mut docs) = (Vec::new(), Vec::new(), Vec::new());
     tokenize_with_comments(bytes, &mut tokens, &mut issues, |next, span| {
@@ -277,14 +374,31 @@ fn analyze(src: &str, test: bool) -> Option<Source<'_>> {
         return None;
     }
     // Procedural attributes can inspect spans even without doc comments.
-    if test && macro_attrs(bytes, &tokens, &mates, true) {
+    if test && macro_attrs(bytes, &tokens, &mates, true, local_type) {
         return None;
+    }
+    // Rustdoc joins comments separated by attributes on the same item.
+    // Map each group to the token following the entire attribute sequence.
+    if test && !docs.is_empty() {
+        let mut end = 0;
+        for (next, _) in &mut docs {
+            end = end.max(*next);
+            while tokens.get(end).is_some_and(|t| t.is_punct(b'#')) {
+                let open =
+                    end + 1 + usize::from(tokens.get(end + 1).is_some_and(|t| t.is_punct(b'!')));
+                if !tokens.get(open).is_some_and(|t| t.is_punct(b'[')) {
+                    break;
+                }
+                end = mates.get(open).copied().flatten()? + 1;
+            }
+            *next = end;
+        }
     }
     // Rustdoc joins attributes across comments and other attributes. Avoid
     // guessing which item a derive, proc macro or code block belongs to.
     if !docs.is_empty()
         && !has_examples(&docs, test)
-        && (test || !macro_attrs(bytes, &tokens, &mates, false))
+        && (test || !macro_attrs(bytes, &tokens, &mates, false, local_type))
     {
         let calls = macro_calls(&tokens, &mates);
         // Comments arrive and macro calls are recorded in source order, and
@@ -530,11 +644,17 @@ fn attr_visible(src: &[u8], t: &[Tok], start: usize, end: usize, _mates: &Matche
     !(has_word(BUILTINS, n) || n.starts_with("rustc_"))
 }
 
-fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches, test: bool) -> bool {
+fn macro_attrs(
+    src: &[u8],
+    t: &[Tok],
+    mates: &Matches,
+    test: bool,
+    local_type: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     if t.iter().any(|token| token.is_ident(src, "missing_docs")) {
         return true;
     }
-    let imports = std::cell::LazyCell::new(|| Imports::collect(src, t));
+    let imports = std::cell::LazyCell::new(|| Imports::collect(src, t, local_type));
     for i in 0..t.len() {
         if !t[i].is_punct(b'#') {
             continue;
@@ -557,7 +677,10 @@ fn macro_attrs(src: &[u8], t: &[Tok], mates: &Matches, test: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Observer, observers, runtime_equivalent, test_equivalent};
+    use super::{Observer, observers, runtime_equivalent};
+    fn test_equivalent(before: &str, after: &str) -> bool {
+        super::test_equivalent(before, after, &|_, _| false)
+    }
 
     fn observes_position(src: &str) -> bool {
         let mut tokens = Vec::new();
@@ -573,6 +696,43 @@ mod tests {
     fn rustdoc_removes_only_shared_indentation() {
         let docs = "///Example:\n///\n///    assert_eq!(1, 1);\npub fn value() {}";
         assert!(!test_equivalent(docs, &docs.replace("1, 1", "1, 2")));
+    }
+
+    #[test]
+    fn inline_attributes_do_not_split_a_rustdoc_example() {
+        let docs = "/// Example:\n///\n#[inline]\n///     assert_eq!(1, 1);\npub fn f() {}";
+        assert!(!test_equivalent(docs, &docs.replace("1, 1", "1, 2")));
+    }
+
+    #[test]
+    fn a_type_can_share_a_name_with_a_reexported_macro() {
+        for (code, plain) in [
+            ("pub enum Default { A }", true),
+            ("pub enum Default { A } pub use custom::Default;", false),
+            (
+                "pub use custom::Foo as Default; pub enum Default { A }",
+                false,
+            ),
+            ("pub use custom::*; pub enum Default { A }", false),
+        ] {
+            let mut tokens = Vec::new();
+            crate::lexer::tokenize(code.as_bytes(), &mut tokens, &mut Vec::new());
+            let mut facts = Vec::new();
+            observers(code.as_bytes(), &tokens, |fact| facts.push(fact));
+            assert_eq!(
+                facts.contains(&Observer::LocalType("Default".into())),
+                plain,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_imports_may_reexport_external_derive_macros() {
+        for from in ["crate", "self", "super"] {
+            let code = format!("use {from}::Debug;\n/// old\n#[derive(Debug)] struct X;");
+            assert!(!test_equivalent(&code, &code.replace("old", "new")));
+        }
     }
 
     #[test]
@@ -661,6 +821,7 @@ mod tests {
     fn observations_are_code_not_mentions() {
         for code in [
             "use std::{line as here};",
+            "fn f() { use std::line as here; let _ = here!(); }",
             "let n = r#column!();",
             "Location:: /* location */ caller()",
             "macro_rules! m { () => { line!() } }",

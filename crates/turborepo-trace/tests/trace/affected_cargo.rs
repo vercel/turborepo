@@ -357,7 +357,7 @@ fn a_dependency_can_observe_the_callers_position() {
     write(
         &root,
         "crates/helper/src/inner.rs",
-        "#[track_caller] pub fn here() -> u32 { std::panic::Location::caller().line() }\n",
+        "#[track_caller] pub const fn here() -> u32 { std::panic::Location::caller().line() }\n",
     );
     let source = "pub fn greeting() -> u32 { helper::here() }\n";
     write(&root, "crates/lib-a/src/lib.rs", source);
@@ -393,12 +393,12 @@ fn a_sibling_module_can_install_the_consumers_panic_hook() {
     write(
         &root,
         "crates/app/src/hooks.rs",
-        r#"pub fn line(f: fn() -> u32) -> u32 {
+        r#"use std::panic as p; pub fn line(f: fn() -> u32) -> u32 {
         let (tx, rx) = std::sync::mpsc::channel();
         let old = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| tx.send(info.location().unwrap().line()).unwrap()));
+        p::set_hook(Box::new(move |info| tx.send(info.location().unwrap().line()).unwrap()));
         let _ = std::panic::catch_unwind(f);
-        std::panic::set_hook(old);
+        p::set_hook(old);
         rx.try_recv().unwrap()
     }"#,
     );
@@ -431,6 +431,34 @@ fn computed_source_readers_see_test_scoped_paths_and_directories() {
         change(&root, "crates/lib-a/src/lib.rs", "// FORBIDDEN\n");
         assert!(selected(&root).unwrap().contains_key("lib-a"), "{body}");
     }
+}
+
+#[test]
+fn computed_directory_reads_in_a_library_keep_its_integration_test() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() { check_dir("src"); }
+        fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }"#,
+    );
+    write(
+        &root,
+        "crates/lib-a/tests/check.rs",
+        "#[test] fn check() { lib_a::greeting(); }",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "\n// FORBIDDEN\n");
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
 }
 
 #[test]
