@@ -339,10 +339,15 @@ fn plain_scalar_ok(s: &str) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::berry::LockfileData;
+    use crate::{
+        berry::LockfileData,
+        differential::{self, Rng},
+    };
 
     fn assert_fast_matches_serde(input: &str) {
         let fast = parse(input).expect("fast path must accept this input");
@@ -495,5 +500,521 @@ mod tests {
         let missing_resolution = &format!("{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n");
         assert!(parse(missing_resolution).is_some());
         assert!(LockfileData::from_bytes(missing_resolution.as_bytes()).is_err());
+    }
+
+    const BERRY_REPLAY: &str = "TURBO_LOCKFILES_REPLAY_BERRY";
+    const BERRY_DEFAULT_CASES: usize = 48;
+    const BERRY_LONG_CASES: usize = 1024;
+
+    const VB_CACHE_KEY: u16 = 1 << 0;
+    const VB_COMMENTS: u16 = 1 << 1;
+    const VB_REVERSE: u16 = 1 << 2;
+    const VB_ALL: [u16; 3] = [VB_CACHE_KEY, VB_COMMENTS, VB_REVERSE];
+
+    const BE_DEPS: u16 = 1 << 0;
+    const BE_PEER_DEPS: u16 = 1 << 1;
+    const BE_DEPS_META: u16 = 1 << 2;
+    const BE_PEER_META: u16 = 1 << 3;
+    const BE_BIN: u16 = 1 << 4;
+    const BE_CHECKSUM: u16 = 1 << 5;
+    const BE_CONDITIONS: u16 = 1 << 6;
+    const BE_LANG: u16 = 1 << 7;
+    const BE_LINK: u16 = 1 << 8;
+    const BE_UNKNOWN_SCALAR: u16 = 1 << 9;
+    const BE_QUOTED_KEY: u16 = 1 << 10;
+    const BE_ALL: [u16; 11] = [
+        BE_DEPS,
+        BE_PEER_DEPS,
+        BE_DEPS_META,
+        BE_PEER_META,
+        BE_BIN,
+        BE_CHECKSUM,
+        BE_CONDITIONS,
+        BE_LANG,
+        BE_LINK,
+        BE_UNKNOWN_SCALAR,
+        BE_QUOTED_KEY,
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum BerryDecline {
+        TrailingSpace,
+        TabComment,
+        Crlf,
+        UnknownBlock,
+        EmptyDependencies,
+        FloatVersion,
+        InvalidEscapeKey,
+        MissingMetadata,
+        MissingResolution,
+        CacheKeyInPackage,
+    }
+
+    impl BerryDecline {
+        const ALL: [Self; 10] = [
+            Self::TrailingSpace,
+            Self::TabComment,
+            Self::Crlf,
+            Self::UnknownBlock,
+            Self::EmptyDependencies,
+            Self::FloatVersion,
+            Self::InvalidEscapeKey,
+            Self::MissingMetadata,
+            Self::MissingResolution,
+            Self::CacheKeyInPackage,
+        ];
+
+        fn declines_parse(self) -> bool {
+            !matches!(
+                self,
+                Self::MissingMetadata | Self::MissingResolution | Self::CacheKeyInPackage
+            )
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct BerryEntry {
+        key: String,
+        variant: u8,
+        flags: u16,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct BerryCase {
+        flags: u16,
+        entries: Vec<BerryEntry>,
+        decline: Option<BerryDecline>,
+    }
+
+    const BERRY_DEP_VALUES: [&str; 6] = [
+        "\"npm:^1.0.0\"",
+        "npm:^4.17.21",
+        "~16",
+        "3 || 4 || 5",
+        "2",
+        "012",
+    ];
+
+    impl BerryCase {
+        fn render(&self) -> String {
+            let mut out = String::new();
+            if self.flags & VB_COMMENTS != 0 {
+                out.push_str("# generated berry lockfile\n\n");
+            }
+            if self.decline != Some(BerryDecline::MissingMetadata) {
+                out.push_str("__metadata:\n  version: 8\n");
+                if self.flags & VB_CACHE_KEY != 0 {
+                    out.push_str("  cacheKey: 10c0\n");
+                }
+                out.push('\n');
+            }
+            if self.decline == Some(BerryDecline::TabComment) {
+                out.push_str("# tab\tcomment\n");
+            }
+            let mut render_entry = |index: usize, entry: &BerryEntry| {
+                if self.flags & VB_COMMENTS != 0 && index > 0 {
+                    out.push_str("# next entry\n");
+                }
+                let first = index == 0;
+                let key = if first && self.decline == Some(BerryDecline::InvalidEscapeKey) {
+                    "a\"b@npm:^1".to_string()
+                } else {
+                    entry.key.clone()
+                };
+                let key_line = if entry.flags & BE_QUOTED_KEY != 0 || key.contains('"') {
+                    format!("\"{}\":", key.replace('"', "\\\""))
+                } else if key.contains(':') || key.starts_with('@') {
+                    format!("\"{key}\":")
+                } else {
+                    format!("{key}:")
+                };
+                out.push_str(&key_line);
+                out.push('\n');
+                let version = if first && self.decline == Some(BerryDecline::FloatVersion) {
+                    "1.5".to_string()
+                } else {
+                    format!("1.{}.{index}", entry.variant)
+                };
+                let version_line = if first && self.decline == Some(BerryDecline::TrailingSpace) {
+                    format!("  version: {version}  ")
+                } else {
+                    format!("  version: {version}")
+                };
+                out.push_str(&version_line);
+                out.push('\n');
+                if !(first && self.decline == Some(BerryDecline::MissingResolution)) {
+                    out.push_str(&format!(
+                        "  resolution: \"pkg-{index}@npm:1.{}.{index}\"\n",
+                        entry.variant
+                    ));
+                }
+                if first && self.decline == Some(BerryDecline::CacheKeyInPackage) {
+                    out.push_str("  cacheKey: 10c0\n");
+                }
+                if entry.flags & BE_DEPS != 0 {
+                    out.push_str("  dependencies:\n");
+                    let count = if entry.variant.is_multiple_of(2) {
+                        1
+                    } else {
+                        2
+                    };
+                    for dep in 0..count {
+                        let value = BERRY_DEP_VALUES
+                            [(entry.variant as usize + dep) % BERRY_DEP_VALUES.len()];
+                        out.push_str(&format!("    dep-{dep}: {value}\n"));
+                    }
+                }
+                if entry.flags & BE_PEER_DEPS != 0 {
+                    out.push_str("  peerDependencies:\n");
+                    let count = if entry.variant.is_multiple_of(2) {
+                        1
+                    } else {
+                        2
+                    };
+                    for dep in 0..count {
+                        let value = BERRY_DEP_VALUES
+                            [(entry.variant as usize + dep + 1) % BERRY_DEP_VALUES.len()];
+                        out.push_str(&format!("    peer-{dep}: {value}\n"));
+                    }
+                }
+                if entry.flags & BE_DEPS_META != 0 {
+                    out.push_str(
+                        "  dependenciesMeta:\n    dep-0:\n      optional: true\n      unplugged: \
+                         false\n      built: true\n",
+                    );
+                }
+                if entry.flags & BE_PEER_META != 0 {
+                    out.push_str("  peerDependenciesMeta:\n    peer-0:\n      optional: true\n");
+                }
+                if entry.flags & BE_BIN != 0 {
+                    out.push_str("  bin:\n    cmd: ./bin/cmd.js\n");
+                }
+                if entry.flags & BE_CHECKSUM != 0 {
+                    out.push_str(&format!("  checksum: 10c0/abc{index}\n"));
+                }
+                if entry.flags & BE_CONDITIONS != 0 {
+                    out.push_str("  conditions: os=darwin & cpu=x64\n");
+                }
+                if entry.flags & BE_LANG != 0 {
+                    out.push_str("  languageName: node\n");
+                }
+                if entry.flags & BE_LINK != 0 {
+                    out.push_str("  linkType: hard\n");
+                }
+                if entry.flags & BE_UNKNOWN_SCALAR != 0 {
+                    out.push_str("  futureField: value\n");
+                }
+                if first && self.decline == Some(BerryDecline::UnknownBlock) {
+                    out.push_str("  unknownBlock:\n    key: value\n");
+                }
+                if first && self.decline == Some(BerryDecline::EmptyDependencies) {
+                    out.push_str("  dependencies:\n");
+                }
+                out.push('\n');
+            };
+            if self.flags & VB_REVERSE != 0 {
+                for (index, entry) in self.entries.iter().enumerate().rev() {
+                    render_entry(index, entry);
+                }
+            } else {
+                for (index, entry) in self.entries.iter().enumerate() {
+                    render_entry(index, entry);
+                }
+            }
+            if self.decline == Some(BerryDecline::Crlf) {
+                out = out.replace('\n', "\r\n");
+            }
+            out
+        }
+    }
+
+    fn generate_berry_case(rng: &mut Rng, index: usize) -> BerryCase {
+        let mut flags = 0u16;
+        if index < VB_ALL.len() {
+            flags |= VB_ALL[index];
+        }
+        for bit in VB_ALL {
+            if rng.bool() {
+                flags |= bit;
+            }
+        }
+        let entry_count = rng.below(3);
+        let mut entries = Vec::with_capacity(entry_count);
+        for entry_index in 0..entry_count {
+            let mut entry_flags = 0u16;
+            for bit in BE_ALL {
+                if rng.below(3) == 0 {
+                    entry_flags |= bit;
+                }
+            }
+            if index < BE_ALL.len() && entry_index == 0 {
+                entry_flags |= BE_ALL[index];
+            }
+            let key = if entry_flags & BE_QUOTED_KEY != 0 || rng.bool() {
+                format!("@scope/pkg-{entry_index}@npm:^1.0.0")
+            } else {
+                format!("pkg-{entry_index}@^1.0.0")
+            };
+            entries.push(BerryEntry {
+                key,
+                variant: rng.below(4) as u8,
+                flags: entry_flags,
+            });
+        }
+        BerryCase {
+            flags,
+            entries,
+            decline: None,
+        }
+    }
+
+    fn compare_berry_data(left: &LockfileData, right: &LockfileData) -> Result<(), String> {
+        if left.metadata != right.metadata {
+            return Err(String::from("berry metadata diverged"));
+        }
+        if left.packages != right.packages {
+            return Err(String::from("berry packages diverged"));
+        }
+        Ok(())
+    }
+
+    fn check_berry_yaml(input: &str) -> Result<(), String> {
+        let entries =
+            parse(input).ok_or_else(|| String::from("fast path declined supported input"))?;
+        let fast_data = LockfileData::try_from(entries)
+            .map_err(|error| format!("fast entries failed conversion: {error}"))?;
+        let serde_data: LockfileData = serde_yaml_ng::from_str(input)
+            .map_err(|error| format!("serde parse error: {error}"))?;
+        compare_berry_data(&fast_data, &serde_data)?;
+        let via_api = LockfileData::from_bytes(input.as_bytes())
+            .map_err(|error| format!("from_bytes error: {error}"))?;
+        compare_berry_data(&fast_data, &via_api)?;
+        let encoded = format!("{fast_data}");
+        let reparsed = LockfileData::from_bytes(encoded.as_bytes())
+            .map_err(|error| format!("round-trip parse error: {error}"))?;
+        compare_berry_data(&fast_data, &reparsed)?;
+        Ok(())
+    }
+
+    fn check_berry_fallback_yaml(input: &str) -> Result<(), String> {
+        let fallback = LockfileData::from_bytes(input.as_bytes());
+        let serde = serde_yaml_ng::from_str::<LockfileData>(input);
+        match (fallback, serde) {
+            (Ok(fallback), Ok(serde)) => compare_berry_data(&fallback, &serde),
+            (Err(fallback), Err(serde)) => {
+                let fallback = fallback.to_string();
+                let serde = serde.to_string();
+                if fallback == serde
+                    || fallback
+                        .strip_prefix("Unable to parse yaml: ")
+                        .is_some_and(|rest| rest == serde)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "fallback error diverged from serde: {fallback} vs {serde}"
+                    ))
+                }
+            }
+            (fallback, serde) => Err(format!(
+                "fallback result kind diverged from serde: {:?} vs {:?}",
+                fallback.map(|_| ()),
+                serde.map(|_| ())
+            )),
+        }
+    }
+
+    fn check_berry_supported(case: &BerryCase) -> Result<(), String> {
+        let input = case.render();
+        check_berry_yaml(&input)?;
+        let data = LockfileData::from_bytes(input.as_bytes())
+            .map_err(|error| format!("from_bytes error: {error}"))?;
+        if data.metadata.version != "8" {
+            return Err(format!(
+                "metadata version diverged: {}",
+                data.metadata.version
+            ));
+        }
+        let expected_keys: BTreeSet<_> =
+            case.entries.iter().map(|entry| entry.key.clone()).collect();
+        let actual_keys: BTreeSet<_> = data.packages.keys().cloned().collect();
+        if actual_keys != expected_keys {
+            return Err(format!(
+                "package keys mismatch: {actual_keys:?} != {expected_keys:?}"
+            ));
+        }
+        for (index, entry) in case.entries.iter().enumerate() {
+            let expected_version = format!("1.{}.{index}", entry.variant);
+            let package = data
+                .packages
+                .get(&entry.key)
+                .ok_or_else(|| format!("missing generated package {}", entry.key))?;
+            if package.version != expected_version {
+                return Err(format!(
+                    "package version mismatch for {}: {} != {expected_version}",
+                    entry.key, package.version
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_berry_decline(case: &BerryCase) -> Result<(), String> {
+        let input = case.render();
+        let parsed = parse(&input);
+        let decline = case.decline.expect("decline case has a kind");
+        if decline.declines_parse() {
+            if parsed.is_some() {
+                return Err(String::from("decline input stayed on the fast path"));
+            }
+        } else if parsed.is_none() {
+            return Err(String::from(
+                "semantic-fallback input declined before semantic conversion",
+            ));
+        }
+        check_berry_fallback_yaml(&input)
+    }
+
+    fn berry_shrinks(case: &BerryCase) -> Vec<BerryCase> {
+        let mut candidates = Vec::new();
+        for bit in VB_ALL {
+            if case.flags & bit != 0 {
+                let mut candidate = case.clone();
+                candidate.flags &= !bit;
+                candidates.push(candidate);
+            }
+        }
+        if !case.entries.is_empty() {
+            let mut candidate = case.clone();
+            candidate.entries.pop();
+            candidates.push(candidate);
+        }
+        for index in 0..case.entries.len() {
+            for bit in BE_ALL {
+                if case.entries[index].flags & bit != 0 {
+                    let mut candidate = case.clone();
+                    candidate.entries[index].flags &= !bit;
+                    candidates.push(candidate);
+                }
+            }
+            if case.entries[index].variant != 0 {
+                let mut candidate = case.clone();
+                candidate.entries[index].variant = 0;
+                candidates.push(candidate);
+            }
+        }
+        candidates
+    }
+
+    fn run_berry_generated(count: usize, seed: u64, decline: bool, test_filter: &str) {
+        let mut rng = Rng::new(seed);
+        for index in 0..count {
+            let mut case = generate_berry_case(&mut rng, index);
+            if decline {
+                case.decline = Some(BerryDecline::ALL[index % BerryDecline::ALL.len()]);
+                if case.entries.is_empty() {
+                    case.entries.push(BerryEntry {
+                        key: String::from("pkg-0@^1.0.0"),
+                        variant: 0,
+                        flags: 0,
+                    });
+                }
+            }
+            let check = |candidate: &BerryCase| {
+                if decline {
+                    check_berry_decline(candidate)
+                } else {
+                    check_berry_supported(candidate)
+                }
+            };
+            if let Err(error) = check(&case) {
+                let minimized = differential::shrink(case.clone(), berry_shrinks, |candidate| {
+                    let input = candidate.render();
+                    let parsed = parse(&input).is_some();
+                    let expect_parsed = candidate
+                        .decline
+                        .is_some_and(|decline| !decline.declines_parse());
+                    let contract = if decline {
+                        parsed == expect_parsed
+                    } else {
+                        parsed
+                    };
+                    contract && check(candidate).is_err()
+                });
+                let input = minimized.render();
+                let detail = check(&minimized).unwrap_err();
+                let name = if decline {
+                    "berry-decline.lock"
+                } else {
+                    "berry-supported.lock"
+                };
+                let path = differential::save_failure(name, &input);
+                panic!(
+                    "berry generated differential failure (seed {seed}, case \
+                     {index})\n{detail}\n--- minimized input ---\n{input}\n--- replay \
+                     ---\n{BERRY_REPLAY}={} cargo test -p turborepo-lockfiles \
+                     {test_filter}\noriginal error: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_generated_berry_supported_differential() {
+        if let Some(input) = differential::replay_input(BERRY_REPLAY) {
+            if parse(&input).is_some() {
+                check_berry_yaml(&input).expect("berry replay failed");
+            } else {
+                check_berry_fallback_yaml(&input).expect("berry decline replay failed");
+            }
+            return;
+        }
+        run_berry_generated(
+            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", BERRY_DEFAULT_CASES),
+            0x4245_5252_0000_0001,
+            false,
+            "test_generated_berry_supported_differential",
+        );
+    }
+
+    #[test]
+    fn test_generated_berry_decline_differential() {
+        if let Some(input) = differential::replay_input(BERRY_REPLAY) {
+            if parse(&input).is_some() {
+                check_berry_yaml(&input).expect("berry replay failed");
+            } else {
+                check_berry_fallback_yaml(&input).expect("berry decline replay failed");
+            }
+            return;
+        }
+        run_berry_generated(
+            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", BERRY_DEFAULT_CASES),
+            0x4245_5252_0000_0002,
+            true,
+            "test_generated_berry_decline_differential",
+        );
+    }
+
+    #[test]
+    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
+    fn test_generated_berry_supported_differential_long() {
+        run_berry_generated(
+            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", BERRY_LONG_CASES),
+            0x4245_5252_0000_0001,
+            false,
+            "test_generated_berry_supported_differential_long",
+        );
+    }
+
+    #[test]
+    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
+    fn test_generated_berry_decline_differential_long() {
+        run_berry_generated(
+            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", BERRY_LONG_CASES),
+            0x4245_5252_0000_0002,
+            true,
+            "test_generated_berry_decline_differential_long",
+        );
     }
 }

@@ -16,6 +16,8 @@ mod bun;
 mod cargo;
 mod closure_dp;
 pub mod diff;
+#[cfg(test)]
+mod differential;
 mod error;
 pub mod js;
 mod npm;
