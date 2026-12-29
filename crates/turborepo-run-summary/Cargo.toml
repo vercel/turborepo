@@ -14,7 +14,6 @@ rayon = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 svix-ksuid = { version = "0.7.0", features = ["serde"] }
-unicode-width = "0.1.13"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing = { workspace = true }
@@ -33,6 +32,7 @@ turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-types = { workspace = true }
+unicode-width = "0.1.13"
 url = { workspace = true }
 
 [dev-dependencies]
