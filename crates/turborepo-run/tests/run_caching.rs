@@ -4,13 +4,21 @@ use std::fs;
 
 use turborepo_run::{RemoteCacheStatus, opts::RemoteCacheDisabledReason};
 use turborepo_run_summary::{CacheOutcome, CacheSource};
-use turborepo_testkit::{RunOutcome, TestRepo, workspace_root};
+use turborepo_testkit::{RunOutcome, TestRepo, combined_output, workspace_root};
 
 fn monorepo(fixture: &str) -> TestRepo {
     TestRepo::builder()
         .fixture(fixture)
         .package_manager("npm@10.5.0")
         .install_deps(true)
+        .build()
+        .expect("build test repository")
+}
+
+fn fixture_repo(fixture: &str, package_manager: &str) -> TestRepo {
+    TestRepo::builder()
+        .fixture(fixture)
+        .package_manager(package_manager)
         .build()
         .expect("build test repository")
 }
@@ -37,6 +45,26 @@ fn cache_status(outcome: &RunOutcome, task_id: &str) -> CacheOutcome {
         .shared
         .cache
         .status()
+}
+
+fn task_input_hash(outcome: &RunOutcome, task_id: &str, input: &str) -> String {
+    outcome
+        .task(task_id)
+        .unwrap_or_else(|| panic!("task {task_id} is not in the run"))
+        .shared
+        .inputs
+        .iter()
+        .find(|(path, _)| path.as_str() == input)
+        .unwrap_or_else(|| panic!("task {task_id} has no input {input}"))
+        .1
+        .clone()
+}
+
+fn head_sha(repo: &TestRepo) -> String {
+    String::from_utf8(repo.git(&["rev-parse", "HEAD"]).unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
 }
 
 #[test]
@@ -388,4 +416,533 @@ fn test_gitignored_output_deletion_restores_from_cache() {
         output_dir.join("result.txt").exists(),
         "expected cache hit to restore deleted output"
     );
+}
+
+#[test]
+fn test_global_deps_change_causes_cache_miss() {
+    let repo = fixture_repo("global_deps", "npm@10.5.0");
+    let args = ["build", "-F", "my-app", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "my-app#build"), CacheOutcome::Miss);
+
+    fs::write(repo.root().join("global_deps/foo.txt"), "new text").unwrap();
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "my-app#build"), CacheOutcome::Miss);
+
+    let contributing = repo.root().join("global_deps/CONTRIBUTING.md");
+    let mut contents = fs::read_to_string(&contributing).unwrap_or_default();
+    contents.push_str("\nSubmit a PR!");
+    fs::write(&contributing, contents).unwrap();
+
+    let third = repo.run(&args).unwrap();
+    assert_eq!(third.exit_code(), 0);
+    assert_eq!(cache_status(&third, "my-app#build"), CacheOutcome::Hit);
+    assert!(third.full_turbo());
+}
+
+#[test]
+fn test_baseline_cache_hit() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    let args = ["run", "build", "--filter=util", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "util#build"), CacheOutcome::Miss);
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "util#build"), CacheOutcome::Hit);
+    assert!(second.full_turbo());
+}
+
+#[test]
+fn test_input_directory_glob_causes_cache_miss() {
+    let repo = fixture_repo("dir_globs", "npm@10.5.0");
+    let args = ["build", "--filter=util", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "util#build"), CacheOutcome::Miss);
+
+    fs::write(repo.root().join("packages/util/src/oops.txt"), "").unwrap();
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "util#build"), CacheOutcome::Miss);
+
+    let hello = fs::read_to_string(repo.root().join("packages/util/dist/hello.txt")).unwrap();
+    assert!(hello.contains("world"));
+
+    fs::remove_file(repo.root().join("packages/util/dist/hello.txt")).unwrap();
+
+    let third = repo.run(&args).unwrap();
+    assert_eq!(third.exit_code(), 0);
+    assert_eq!(cache_status(&third, "util#build"), CacheOutcome::Hit);
+    assert!(third.full_turbo());
+
+    let hello_restored =
+        fs::read_to_string(repo.root().join("packages/util/dist/hello.txt")).unwrap();
+    assert!(hello_restored.contains("world"));
+}
+
+#[test]
+fn test_gitignored_file_in_explicit_inputs() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    let src = workspace_root()
+        .unwrap()
+        .join("turborepo-tests/integration/fixtures/turbo-configs/gitignored-inputs.json");
+    fs::copy(&src, repo.root().join("turbo.json")).unwrap();
+    repo.commit_all("replace turbo.json").unwrap();
+
+    repo.write_file("packages/util/internal.txt", "hello world\n")
+        .unwrap();
+    let mut gitignore = fs::read_to_string(repo.root().join(".gitignore")).unwrap_or_default();
+    gitignore.push_str("\npackages/util/internal.txt\n");
+    repo.write_file(".gitignore", gitignore).unwrap();
+    repo.git(&["add", "."]).unwrap();
+    repo.git(&["commit", "-m", "add internal.txt", "--quiet"])
+        .unwrap();
+
+    let args = [
+        "run",
+        "build",
+        "--filter=util",
+        "--output-logs=hash-only",
+        "--summarize",
+    ];
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "util#build"), CacheOutcome::Miss);
+    let first_hash = task_input_hash(&first, "util#build", "internal.txt");
+
+    repo.write_file("packages/util/internal.txt", "hello world\nchanged!\n")
+        .unwrap();
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "util#build"), CacheOutcome::Miss);
+    let second_hash = task_input_hash(&second, "util#build", "internal.txt");
+    assert_ne!(
+        first_hash, second_hash,
+        "internal.txt hash should change after content change"
+    );
+}
+
+const TURBO_JSON_GLOBAL_DEPS: &str = r#"{
+  "globalDependencies": ["config.txt"],
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}
+"#;
+
+const TURBO_JSON_GLOBAL_INPUTS: &str = r#"{
+  "futureFlags": { "globalConfiguration": true },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}
+"#;
+
+const TURBO_JSON_GLOBAL_INPUTS_JIT: &str = r#"{
+  "futureFlags": { "globalConfiguration": true },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "inputs": [{ "mode": "jit", "globs": ["src/**"] }],
+      "outputs": []
+    }
+  }
+}
+"#;
+
+const TURBO_JSON_GLOBAL_INPUTS_TOPO: &str = r#"{
+  "futureFlags": { "globalConfiguration": true },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    }
+  }
+}
+"#;
+
+fn global_inputs_repo(turbo_json: &str) -> TestRepo {
+    let repo = fixture_repo("global_inputs", "npm@10.5.0");
+    repo.write_file("turbo.json", turbo_json).unwrap();
+    repo.commit_all("set turbo config").unwrap();
+    repo
+}
+
+#[test]
+fn test_global_dependencies_cannot_be_excluded_by_task_inputs() {
+    let repo = global_inputs_repo(TURBO_JSON_GLOBAL_DEPS);
+    let args = ["build", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert!(!first.full_turbo());
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert!(second.full_turbo());
+
+    repo.write_file("config.txt", "changed value").unwrap();
+
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert_eq!(cache_status(&changed, "app-a#build"), CacheOutcome::Miss);
+    assert_eq!(cache_status(&changed, "app-b#build"), CacheOutcome::Miss);
+}
+
+#[test]
+fn test_global_inputs_can_be_excluded_and_affect_tasks() {
+    let repo = global_inputs_repo(TURBO_JSON_GLOBAL_INPUTS);
+    let args = ["build", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert!(!first.full_turbo());
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert!(second.full_turbo());
+
+    let base_sha = head_sha(&repo);
+    repo.write_file("config.txt", "changed value").unwrap();
+
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert!(!changed.full_turbo());
+    assert_eq!(cache_status(&changed, "app-a#build"), CacheOutcome::Miss);
+    assert_eq!(cache_status(&changed, "app-b#build"), CacheOutcome::Hit);
+
+    repo.commit_all("change config").unwrap();
+
+    let affected = repo
+        .run_with_env(
+            &["build", "--affected", "--output-logs=hash-only"],
+            &[("TURBO_SCM_BASE", &base_sha), ("TURBO_SCM_HEAD", "HEAD")],
+        )
+        .unwrap();
+    assert_eq!(affected.exit_code(), 0);
+    assert!(affected.task("app-a#build").is_some());
+    assert!(affected.task("app-b#build").is_some());
+}
+
+#[test]
+fn test_global_inputs_preserves_default_package_file_hashing() {
+    let repo = global_inputs_repo(TURBO_JSON_GLOBAL_INPUTS);
+    let args = ["build", "-F", "app-a", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "app-a#build"), CacheOutcome::Miss);
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "app-a#build"), CacheOutcome::Hit);
+    assert!(second.full_turbo());
+
+    repo.write_file("packages/app-a/index.js", "console.log('modified');")
+        .unwrap();
+
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert_eq!(cache_status(&changed, "app-a#build"), CacheOutcome::Miss);
+}
+
+#[test]
+fn test_global_inputs_exclusion_not_defeated_by_phantom_dependency_tasks() {
+    let repo = global_inputs_repo(TURBO_JSON_GLOBAL_INPUTS_TOPO);
+    let args = ["build", "--output-logs=hash-only"];
+
+    repo.run(&args).unwrap();
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert!(second.full_turbo());
+
+    repo.write_file("config.txt", "changed value").unwrap();
+
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert_eq!(cache_status(&changed, "app-a#build"), CacheOutcome::Miss);
+    assert_eq!(cache_status(&changed, "app-b#build"), CacheOutcome::Hit);
+}
+
+#[test]
+fn test_global_inputs_invalidate_jit_only_task() {
+    let repo = global_inputs_repo(TURBO_JSON_GLOBAL_INPUTS_JIT);
+    let args = ["build", "-F", "app-a", "--output-logs=hash-only"];
+
+    let first = repo.run(&args).unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert_eq!(cache_status(&first, "app-a#build"), CacheOutcome::Miss);
+
+    let second = repo.run(&args).unwrap();
+    assert_eq!(second.exit_code(), 0);
+    assert_eq!(cache_status(&second, "app-a#build"), CacheOutcome::Hit);
+
+    repo.write_file("config.txt", "changed value").unwrap();
+
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert_eq!(cache_status(&changed, "app-a#build"), CacheOutcome::Miss);
+}
+
+fn write_bun_patch_files(repo: &TestRepo, mark: &str) {
+    repo.write_file(
+        "patches/dep-a.patch",
+        format!(
+            "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1 \
+             @@\n-module.exports = 'original';\n+module.exports = '{mark}';\n"
+        ),
+    )
+    .unwrap();
+    repo.write_file(
+        "node_modules/dep-a/index.js",
+        format!("module.exports = '{mark}';\n"),
+    )
+    .unwrap();
+}
+
+fn bun_patch_repo() -> TestRepo {
+    let mut builder = TestRepo::builder()
+        .file(
+            "package.json",
+            r#"{"name":"root","private":true,"packageManager":"bun@1.4.2","workspaces":["packages/*"],"patchedDependencies":{"dep-a@1.1.0":"patches/dep-a.patch"}}"#,
+        )
+        .file(
+            "bun.lock",
+            r#"{
+              "lockfileVersion": 1,
+              "workspaces": {
+                "": {"name":"root"},
+                "packages/a": {"name":"a","dependencies":{"dep-a":"1.1.0"}},
+                "packages/b": {"name":"b"}
+              },
+              "packages": {
+                "a": ["a@workspace:packages/a"],
+                "b": ["b@workspace:packages/b"],
+                "dep-a": ["dep-a@1.1.0", "", {}, "sha512-dep-a"]
+              },
+              "patchedDependencies": {"dep-a@1.1.0":"patches/dep-a.patch"}
+            }"#,
+        )
+        .file(
+            "turbo.json",
+            r#"{"tasks":{"build":{"outputs":["dist/**"]}}}"#,
+        )
+        .file(".gitignore", "node_modules\n.turbo\ndist\n");
+    for (name, value) in [("a", "require('dep-a')"), ("b", "'unrelated'")] {
+        let dependencies = if name == "a" {
+            serde_json::json!({"dep-a": "1.1.0"})
+        } else {
+            serde_json::json!({})
+        };
+        builder = builder
+            .file(
+                format!("packages/{name}/package.json"),
+                serde_json::json!({
+                    "name": name,
+                    "dependencies": dependencies,
+                    "scripts": {"build": "node build.cjs"}
+                })
+                .to_string(),
+            )
+            .file(
+                format!("packages/{name}/build.cjs"),
+                format!(
+                    "const fs = require('fs'); fs.mkdirSync('dist', {{recursive: true}}); \
+                     fs.writeFileSync('dist/out.json', JSON.stringify({value}));"
+                ),
+            );
+    }
+    let repo = builder.build().unwrap();
+    write_bun_patch_files(&repo, "P1");
+    repo
+}
+
+#[test]
+fn bun_patch_content_changes_invalidate_only_consumers() {
+    let repo = bun_patch_repo();
+    let args = ["run", "build", "--output-logs=hash-only"];
+
+    let initial = repo.run(&args).unwrap();
+    assert_eq!(initial.exit_code(), 0);
+    assert_eq!((initial.cached(), initial.attempted()), (0, 2));
+    assert_eq!(
+        fs::read_to_string(repo.root().join("packages/a/dist/out.json")).unwrap(),
+        "\"P1\""
+    );
+    let warm = repo.run(&args).unwrap();
+    assert_eq!(warm.exit_code(), 0);
+    assert_eq!((warm.cached(), warm.attempted()), (2, 2));
+    assert!(warm.full_turbo());
+    let lockfile_before = fs::read(repo.root().join("bun.lock")).unwrap();
+    let manifest_before = fs::read(repo.root().join("package.json")).unwrap();
+
+    write_bun_patch_files(&repo, "P2");
+    let changed = repo.run(&args).unwrap();
+    assert_eq!(changed.exit_code(), 0);
+    assert_eq!(cache_status(&changed, "a#build"), CacheOutcome::Miss);
+    assert_eq!(cache_status(&changed, "b#build"), CacheOutcome::Hit);
+    assert_eq!((changed.cached(), changed.attempted()), (1, 2));
+    assert_eq!(
+        fs::read_to_string(repo.root().join("packages/a/dist/out.json")).unwrap(),
+        "\"P2\""
+    );
+    assert_eq!(
+        fs::read(repo.root().join("bun.lock")).unwrap(),
+        lockfile_before
+    );
+    assert_eq!(
+        fs::read(repo.root().join("package.json")).unwrap(),
+        manifest_before
+    );
+
+    let warm = repo.run(&args).unwrap();
+    assert_eq!(warm.exit_code(), 0);
+    assert_eq!((warm.cached(), warm.attempted()), (2, 2));
+    assert!(warm.full_turbo());
+
+    fs::remove_file(repo.root().join("patches/dep-a.patch")).unwrap();
+    let output = repo
+        .turbo()
+        .unwrap()
+        .args(["run", "build", "--output-logs=hash-only"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(combined_output(&output).contains("patches/dep-a.patch"));
+}
+
+#[test]
+fn test_filter_git_range_no_changes() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+
+    let outcome = repo.run(&["run", "build", "--filter=[main]"]).unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(outcome.attempted(), 0);
+    assert_eq!(outcome.success(), 0);
+    assert!(outcome.tasks().is_empty());
+}
+
+#[test]
+fn test_filter_git_range_with_unstaged() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    repo.write_file("bar.txt", "new file contents\n").unwrap();
+
+    let outcome = repo.run(&["run", "build", "--filter=[main]"]).unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(package_names(&outcome), ["//"]);
+}
+
+#[test]
+fn test_filter_git_range_committed_change() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    let foo_path = repo.root().join("foo.txt");
+    let mut contents = fs::read_to_string(&foo_path).unwrap_or_default();
+    contents.push_str("\nglobal dependency");
+    fs::write(&foo_path, contents).unwrap();
+    repo.git(&["commit", "-am", "global dependency change", "--quiet"])
+        .unwrap();
+
+    let outcome = repo
+        .run(&["run", "build", "--filter=[HEAD^]", "--output-logs", "none"])
+        .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!((outcome.success(), outcome.attempted()), (2, 2));
+}
+
+#[test]
+fn test_filter_git_range_two_dot_committed_change() {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    let foo_path = repo.root().join("foo.txt");
+    let mut contents = fs::read_to_string(&foo_path).unwrap_or_default();
+    contents.push_str("\nglobal dependency");
+    fs::write(&foo_path, contents).unwrap();
+    repo.git(&["commit", "-am", "global dependency change", "--quiet"])
+        .unwrap();
+
+    let outcome = repo
+        .run(&[
+            "run",
+            "build",
+            "--filter=[HEAD^..HEAD]",
+            "--output-logs",
+            "none",
+        ])
+        .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!((outcome.success(), outcome.attempted()), (2, 2));
+}
+
+fn affected_branch_repo() -> TestRepo {
+    let repo = fixture_repo("basic_monorepo", "npm@10.5.0");
+    repo.git(&["checkout", "-b", "my-branch"]).unwrap();
+    repo
+}
+
+#[test]
+fn test_affected_run_with_file_change() {
+    let repo = affected_branch_repo();
+    repo.write_file("apps/my-app/new.js", "foo").unwrap();
+
+    let outcome = repo
+        .run(&["run", "build", "--affected", "--log-order", "grouped"])
+        .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(package_names(&outcome), ["my-app"]);
+    assert_eq!((outcome.success(), outcome.attempted()), (1, 1));
+}
+
+#[test]
+fn test_affected_scm_base_override() {
+    let repo = affected_branch_repo();
+    repo.write_file("apps/my-app/new.js", "foo").unwrap();
+    repo.git(&["add", "."]).unwrap();
+    repo.git(&["commit", "-m", "add foo", "--quiet"]).unwrap();
+
+    let outcome = repo
+        .run_with_env(
+            &["run", "build", "--affected", "--log-order", "grouped"],
+            &[("TURBO_SCM_BASE", "HEAD")],
+        )
+        .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!((outcome.success(), outcome.attempted()), (0, 0));
+}
+
+#[test]
+fn test_affected_scm_head_override() {
+    let repo = affected_branch_repo();
+    repo.write_file("apps/my-app/new.js", "foo").unwrap();
+    repo.git(&["add", "."]).unwrap();
+    repo.git(&["commit", "-m", "add foo", "--quiet"]).unwrap();
+
+    let outcome = repo
+        .run_with_env(
+            &["run", "build", "--affected", "--log-order", "grouped"],
+            &[("TURBO_SCM_HEAD", "main")],
+        )
+        .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!((outcome.success(), outcome.attempted()), (0, 0));
 }

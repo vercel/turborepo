@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use async_graphql::{Enum, Object, SimpleObject};
 use camino::Utf8PathBuf;
 use miette::SourceSpan;
 use turbopath::AbsoluteSystemPathBuf;
@@ -10,14 +9,15 @@ use crate::{
     file_trace::{ImportTraceType, TraceError, Tracer},
 };
 
-pub struct File {
+#[derive(Clone)]
+pub(crate) struct File {
     run: Arc<dyn QueryRun>,
     path: AbsoluteSystemPathBuf,
     ast: Option<serde_json::Value>,
 }
 
 impl File {
-    pub fn new(run: Arc<dyn QueryRun>, path: AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn new(run: Arc<dyn QueryRun>, path: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let path = confine_file_path(&run.workspace().repo_root, path)?;
 
         Ok(Self {
@@ -27,7 +27,7 @@ impl File {
         })
     }
 
-    pub fn with_ast(mut self, ast: Option<serde_json::Value>) -> Self {
+    pub(crate) fn with_ast(mut self, ast: Option<serde_json::Value>) -> Self {
         self.ast = ast;
         self
     }
@@ -110,10 +110,9 @@ impl From<TraceError> for Diagnostic {
     }
 }
 
-#[derive(SimpleObject)]
-struct TraceResult {
-    files: Array<File>,
-    errors: Array<Diagnostic>,
+pub(crate) struct TraceResult {
+    pub(crate) files: Array<File>,
+    pub(crate) errors: Array<Diagnostic>,
 }
 
 impl TraceResult {
@@ -141,8 +140,8 @@ impl TraceResult {
 }
 
 /// The type of imports to trace.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Enum)]
-pub enum ImportType {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportType {
     /// Trace all imports.
     All,
     /// Trace only `import type` imports
@@ -161,9 +160,8 @@ impl From<ImportType> for ImportTraceType {
     }
 }
 
-#[Object]
 impl File {
-    async fn contents(&self) -> Result<String, Error> {
+    pub(crate) async fn contents(&self) -> Result<String, Error> {
         let contents = self.path.read_to_string().map_err(|source| Error::Server {
             operation: "contents",
             source,
@@ -171,7 +169,7 @@ impl File {
         Ok(contents)
     }
 
-    async fn path(&self) -> Result<String, Error> {
+    pub(crate) async fn path(&self) -> Result<String, Error> {
         Ok(self
             .run
             .workspace()
@@ -180,13 +178,13 @@ impl File {
             .map(|path| path.to_string())?)
     }
 
-    async fn absolute_path(&self) -> Result<String, Error> {
+    pub(crate) async fn absolute_path(&self) -> Result<String, Error> {
         Ok(self.path.to_string())
     }
 
-    async fn dependencies(
+    pub(crate) async fn dependencies(
         &self,
-        ctx: &async_graphql::Context<'_>,
+        lookahead: &crate::graphql::Lookahead<'_>,
         depth: Option<usize>,
         ts_config: Option<String>,
         import_type: Option<ImportType>,
@@ -198,19 +196,13 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        tracer.set_include_ast(
-            ctx.look_ahead()
-                .field("files")
-                .field("items")
-                .field("ast")
-                .exists(),
-        );
+        tracer.set_include_ast(lookahead.has_path(&["files", "items", "ast"]));
 
         if let Some(import_type) = import_type {
             tracer.set_import_type(import_type.into());
         }
 
-        let include_errors = ctx.look_ahead().field("errors").exists();
+        let include_errors = lookahead.has_field("errors");
 
         let mut result = tracer.trace(depth).await;
         if emit_errors.unwrap_or(true) {
@@ -220,9 +212,9 @@ impl File {
         TraceResult::new(result, self.run.clone(), include_errors)
     }
 
-    async fn dependents(
+    pub(crate) async fn dependents(
         &self,
-        ctx: &async_graphql::Context<'_>,
+        lookahead: &crate::graphql::Lookahead<'_>,
         ts_config: Option<String>,
         import_type: Option<ImportType>,
     ) -> Result<TraceResult, Error> {
@@ -232,19 +224,13 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        tracer.set_include_ast(
-            ctx.look_ahead()
-                .field("files")
-                .field("items")
-                .field("ast")
-                .exists(),
-        );
+        tracer.set_include_ast(lookahead.has_path(&["files", "items", "ast"]));
 
         if let Some(import_type) = import_type {
             tracer.set_import_type(import_type.into());
         }
 
-        let include_errors = ctx.look_ahead().field("errors").exists();
+        let include_errors = lookahead.has_field("errors");
 
         let mut result = tracer.reverse_trace().await;
         result.emit_errors();
@@ -252,7 +238,7 @@ impl File {
         TraceResult::new(result, self.run.clone(), include_errors)
     }
 
-    async fn ast(&self) -> Option<serde_json::Value> {
+    pub(crate) async fn ast(&self) -> Option<serde_json::Value> {
         if let Some(ast) = &self.ast {
             Some(ast.clone())
         } else {

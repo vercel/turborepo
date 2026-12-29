@@ -1,11 +1,11 @@
 use std::{collections::HashSet, sync::Arc};
 
-use async_graphql::{Object, SimpleObject};
 use itertools::Itertools;
 use turborepo_repository::package_graph::{DependencyKind, PackageName};
 
 use crate::{Array, Error, PackagePredicate, QueryRun, package::Package};
 
+#[derive(Clone)]
 pub(crate) struct PackageGraph {
     run: Arc<dyn QueryRun>,
     center: Option<PackageName>,
@@ -28,16 +28,16 @@ impl PackageGraph {
     }
 }
 
-#[derive(Debug, Clone, SimpleObject, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Edge {
-    source: String,
-    target: String,
-    kind: DependencyKindGraphQL,
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) kind: DependencyKindGraphQL,
 }
 
-#[derive(Debug, Clone, SimpleObject, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct DependencyKindGraphQL {
-    kind: String,
+    pub(crate) kind: String,
 }
 
 impl From<DependencyKind> for DependencyKindGraphQL {
@@ -58,9 +58,8 @@ impl From<DependencyKind> for DependencyKindGraphQL {
     }
 }
 
-#[Object]
 impl PackageGraph {
-    async fn nodes(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn nodes(&self) -> Result<Array<Package>, Error> {
         let graph = self.run.workspace().pkg_dep_graph();
         let direct_dependencies = self.center.as_ref().and_then(|center| {
             graph
@@ -117,7 +116,7 @@ impl PackageGraph {
         Ok(nodes)
     }
 
-    async fn edges(&self) -> Array<Edge> {
+    pub(crate) async fn edges(&self) -> Array<Edge> {
         let graph = self.run.workspace().pkg_dep_graph();
         let direct_dependencies = self.center.as_ref().and_then(|center| {
             graph
