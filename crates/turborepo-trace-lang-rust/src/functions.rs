@@ -84,6 +84,15 @@ fn is_read_api(name: &str) -> bool {
             | "copy"
             | "hard_link"
             | "metadata"
+            | "symlink_metadata"
+            | "canonicalize"
+            | "read_link"
+            | "try_exists"
+            | "exists"
+            | "is_file"
+            | "is_dir"
+            | "file_type"
+            | "permissions"
             | "open"
             | "open_buffered"
     )
@@ -537,6 +546,15 @@ impl Index {
                             | "copy"
                             | "hard_link"
                             | "metadata"
+                            | "symlink_metadata"
+                            | "canonicalize"
+                            | "read_link"
+                            | "try_exists"
+                            | "exists"
+                            | "is_file"
+                            | "is_dir"
+                            | "file_type"
+                            | "permissions"
                             | "open"
                             | "open_buffered"
                             | "read_to_end"
@@ -1124,5 +1142,92 @@ use std::io::Read as Reader;
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn metadata_source_reads_disable_fixture_exemptions() {
+        let source = r#"#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn metadata_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    assert_eq!(source.symlink_metadata().unwrap().len(), 10);
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "metadata_source_reader"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn aliased_metadata_source_reads_disable_fixture_exemptions() {
+        for imports in [
+            "use std::fs::symlink_metadata as metadata_file;\n",
+            "use std::fs as f;\nuse f as g;\nuse g::symlink_metadata as metadata_file;\n",
+        ] {
+            let source = format!(
+                r#"{imports}
+#[test] fn edited() {{ assert_eq!(1, 1); }}
+#[test] fn aliased_metadata_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = metadata_file(&source).unwrap().len();
+}}
+#[test] fn fixture_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}}
+#[test] fn unrelated() {{}}
+"#
+            );
+            let fixture_reads = source
+                .match_indices("read_to_string")
+                .map(|(offset, _)| offset as u32)
+                .collect();
+            let after = source.replace("1, 1", "2, 1");
+            let mut index = Index::isolated_test(fixture_reads);
+            assert!(
+                index
+                    .add("tests/reads.rs", "", &after, Some(&source))
+                    .is_some(),
+                "{imports}"
+            );
+            let plan = index
+                .finish(&BTreeSet::from(["tests/reads.rs"]))
+                .expect("expected exact selection");
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|name| name == "aliased_metadata_reader"),
+                "{imports}: {plan:?}"
+            );
+            assert!(plan.skip.contains("fixture_reader"), "{imports}: {plan:?}");
+            assert!(plan.skip.contains("unrelated"), "{imports}: {plan:?}");
+        }
     }
 }
