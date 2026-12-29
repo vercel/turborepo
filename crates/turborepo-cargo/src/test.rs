@@ -3543,3 +3543,180 @@ fn workspace_members_inherit_internal_dependencies_from_workspace() {
         }
     }
 }
+
+#[test]
+fn prune_root_manifest_preserves_comments_and_formatting() {
+    let manifest = r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/*"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+    # removed crate
+    "crates/gone",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+path-dep = { path = "crates/gone" }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert_eq!(
+        pruned,
+        r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/app"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+"#
+    );
+}
+
+#[test]
+fn prune_root_manifest_reports_invalid_toml_diagnostics() {
+    let error = prune_root_manifest("[workspace]\nmembers = [\n", &[]).unwrap_err();
+    assert!(matches!(error, Error::ManifestParse(_)));
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("failed to parse Cargo.toml"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("TOML parse error at line"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn prune_root_manifest_removes_child_section_and_dotted_dependencies() {
+    let manifest = r#"[workspace]
+members = ["crates/app", "crates/gone"]
+
+[workspace.dependencies]
+kept = { version = "1" }
+dotted-gone.path = "crates/gone"
+
+[workspace.dependencies.gone]
+path = "crates/gone"
+
+[workspace.dependencies.gone.sub]
+path = "crates/gone/sub"
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert!(!pruned.contains("dotted-gone"));
+    assert!(!pruned.contains("[workspace.dependencies.gone]"));
+    assert!(!pruned.contains("[workspace.dependencies.gone.sub]"));
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_supports_inline_and_implicit_workspace_tables() {
+    let inline = r#"workspace = { members = ["crates/app", "crates/gone"], resolver = "2" }
+"#;
+    let pruned = prune_root_manifest(inline, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(parsed["workspace"]["resolver"].as_str(), Some("2"));
+
+    let implicit = r#"[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = "1"
+"#;
+    let pruned = prune_root_manifest(implicit, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(
+        parsed["workspace"]["package"]["version"].as_str(),
+        Some("0.1.0")
+    );
+    assert_eq!(
+        parsed["workspace"]["dependencies"]["serde"].as_str(),
+        Some("1")
+    );
+}
+
+#[test]
+fn prune_root_manifest_updates_inline_workspace_and_dependencies() {
+    let manifest = r#"workspace = { members = ["crates/app", "crates/gone"], dependencies = { kept = { path = "crates/app" }, gone = { path = "crates/gone" } } }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_handles_multiline_inline_workspace() {
+    let manifest = r#"workspace = {
+  members = ["crates/app", "crates/gone"],
+  dependencies = {
+    kept = { path = "crates/app" },
+    gone = { path = "crates/gone" },
+  },
+}
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_handles_repository_fixture() {
+    let manifest = include_str!("../../../Cargo.toml");
+    let pruned = prune_root_manifest(manifest, &["crates/turbopath".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let members = parsed["workspace"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].as_str(), Some("crates/turbopath"));
+    assert!(pruned.contains(
+        "# usage-derive 6.5.0 reads this table line by line to resolve the usage-rs facade"
+    ));
+    assert!(pruned.contains("[profile.release-turborepo]\ninherits = \"release\"\nstrip = true\n"));
+}

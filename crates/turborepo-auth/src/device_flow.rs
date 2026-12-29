@@ -346,9 +346,42 @@ pub(crate) async fn poll_for_token(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_user_agent_format() {
-        assert!(USER_AGENT.contains("@ turbo"));
+    #[tokio::test]
+    async fn device_authorization_sends_user_agent_header() {
+        let server = httpmock::MockServer::start_async().await;
+        let host = hostname::get()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let expected_user_agent = format!("{host} @ turbo");
+        let authorization = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/device")
+                    .header("user-agent", expected_user_agent.as_str());
+                then.status(200).body(
+                    r#"{
+                        "device_code": "dc_abc",
+                        "user_code": "ABCD-1234",
+                        "verification_uri": "https://vercel.com/device",
+                        "expires_in": 900
+                    }"#,
+                );
+            })
+            .await;
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://vercel.com".to_string(),
+            device_authorization_endpoint: server.url("/device"),
+            token_endpoint: server.url("/token"),
+            revocation_endpoint: server.url("/revoke"),
+            introspection_endpoint: server.url("/introspect"),
+        };
+
+        let response = device_authorization_request(&reqwest::Client::new(), &metadata)
+            .await
+            .expect("device authorization request should succeed");
+
+        assert_eq!(response.device_code, "dc_abc");
+        authorization.assert_async().await;
     }
 
     #[test]
