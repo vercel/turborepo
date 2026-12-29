@@ -255,6 +255,10 @@ pub struct UncoveredTask {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AffectedTest {
+    /// Selected Rust test functions, when the harness could be narrowed.
+    /// Omitted for whole files, other frameworks and conservative fallbacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions: Option<Vec<String>>,
     /// Relative to the repository root, `/`-separated.
     pub path: String,
     /// turbo's name of its package (`//`: the root).
@@ -634,6 +638,7 @@ fn report(
                     package: package.clone(),
                     task: task_of(&[]),
                     framework: None,
+                    functions: None,
                     reason,
                 });
                 return;
@@ -650,6 +655,11 @@ fn report(
                     package: package.clone(),
                     task: task_of(std::slice::from_ref(&framework)),
                     framework: Some(framework),
+                    functions: if framework == Framework::CargoTest && all.is_none() {
+                        doc.functions.get(path).cloned()
+                    } else {
+                        None
+                    },
                     reason: reason.clone(),
                 });
             }

@@ -454,6 +454,7 @@ mod tests {
             unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
                 AffectedTest {
+                    functions: None,
                     path: "packages/a/a.test.ts".into(),
                     package: "a".into(),
                     task: Some("a#test".into()),
@@ -461,6 +462,7 @@ mod tests {
                     reason: Reason::TestChanged,
                 },
                 AffectedTest {
+                    functions: None,
                     path: "packages/b/b.test.ts".into(),
                     package: "b".into(),
                     task: None,
