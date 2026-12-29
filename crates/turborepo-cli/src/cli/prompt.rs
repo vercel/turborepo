@@ -112,24 +112,27 @@ fn menu(prompt: &str, items: &[&str], default: usize, filter: bool) -> io::Resul
         if cursor >= matches.len() {
             cursor = matches.len().saturating_sub(1);
         }
-        let max_rows = usize::from(term.size().0).saturating_sub(2).max(1);
+        let (terminal_rows, terminal_columns) = term.size();
+        let max_rows = usize::from(terminal_rows).saturating_sub(2).max(1);
+        let width = usize::from(terminal_columns.max(1));
         let start = cursor.saturating_sub(max_rows - 1);
-        let prompt_rows = prompt.chars().filter(|&c| c == '\n').count() + 1;
-        let mut lines = 0;
-        if filter {
-            term.write_line(&format!("{prompt} {query}"))?;
+        let header = if filter {
+            format!("{prompt} {query}")
         } else {
-            term.write_line(&format!("{prompt}:"))?;
-        }
-        lines += prompt_rows;
+            format!("{prompt}:")
+        };
+        term.write_line(&header)?;
+        let mut lines = wrapped_rows(&header, width);
         for (row, index) in matches.iter().enumerate().skip(start).take(max_rows) {
             let marker = if row == cursor { ">" } else { " " };
-            term.write_line(&format!("{marker} {}", items[*index]))?;
-            lines += 1;
+            let line = format!("{marker} {}", items[*index]);
+            term.write_line(&line)?;
+            lines += wrapped_rows(&line, width);
         }
         if matches.is_empty() {
-            term.write_line("  No matches")?;
-            lines += 1;
+            let line = "  No matches";
+            term.write_line(line)?;
+            lines += wrapped_rows(line, width);
         }
         term.flush()?;
         let key = term.read_key()?;
@@ -165,6 +168,17 @@ fn menu(prompt: &str, items: &[&str], default: usize, filter: bool) -> io::Resul
             _ => {}
         }
     }
+}
+
+/// Number of physical terminal rows `text` occupies at `width` columns.
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    text.split('\n')
+        .map(|line| {
+            let line_width = console::measure_text_width(line);
+            line_width.div_ceil(width).max(1)
+        })
+        .sum()
 }
 
 fn finish(term: &Term, prompt: &str, items: &[&str], index: usize) -> io::Result<usize> {
@@ -212,4 +226,28 @@ fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
         }
     }
     Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrapped_rows;
+
+    #[test]
+    fn wrapped_rows_counts_physical_rows() {
+        assert_eq!(wrapped_rows("", 80), 1);
+        assert_eq!(wrapped_rows("short", 80), 1);
+        assert_eq!(wrapped_rows(&"a".repeat(80), 80), 1);
+        assert_eq!(wrapped_rows(&"a".repeat(81), 80), 2);
+        assert_eq!(wrapped_rows("first\nsecond", 80), 2);
+        assert_eq!(wrapped_rows(&format!("{}\nsecond", "a".repeat(81)), 80), 3);
+        assert_eq!(wrapped_rows("abcdef", 4), 2);
+
+        let styled = console::Style::new()
+            .force_styling(true)
+            .bold()
+            .apply_to("a".repeat(81))
+            .to_string();
+        assert!(styled.contains('\x1b'));
+        assert_eq!(wrapped_rows(&styled, 80), 2);
+    }
 }
