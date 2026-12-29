@@ -587,7 +587,29 @@ fn set_inline_value_at_path(raw: &str, path: &[&str], value: &str) -> Option<Str
         let trimmed_len = last.trim_end_matches([' ', '\t', '\r', '\n']).len();
         let tail_ws = last[trimmed_len..].to_owned();
         last.truncate(trimmed_len);
-        parts.push(format!(" {key_source} = {value}"));
+        if let Some(comment_index) = inline_trailing_comment_index(last) {
+            let prefix = &last[..comment_index];
+            let prefix_trimmed = prefix.trim_end_matches([' ', '\t', '\r', '\n']);
+            let gap = &prefix[prefix_trimmed.len()..];
+            let comment = &last[comment_index..];
+            let leading_len = last.len() - last.trim_start_matches([' ', '\t', '\r', '\n']).len();
+            let leading = &last[..leading_len];
+            let indent = if leading.contains('\n') {
+                leading.rsplit('\n').next().unwrap_or("")
+            } else {
+                ""
+            };
+            let newline = if last.contains("\r\n") || tail_ws.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let updated =
+                format!("{prefix_trimmed},{gap}{comment}{newline}{indent}{key_source} = {value}");
+            *last = updated;
+        } else {
+            parts.push(format!(" {key_source} = {value}"));
+        }
         rebuilt.push_str(&parts.join(","));
         rebuilt.push_str(&tail_ws);
         if let Some(trailing) = trailing {
@@ -620,11 +642,130 @@ fn inline_segment_key(raw: &str) -> Option<(usize, Vec<String>)> {
 fn inline_segment_value_range(raw: &str, eq: usize) -> Range<usize> {
     let bytes = raw.as_bytes();
     let mut start = eq + 1;
-    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
-        start += 1;
+    loop {
+        while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+            start += 1;
+        }
+        if start < bytes.len() && bytes[start] == b'#' {
+            start = next_line(raw, start);
+            continue;
+        }
+        break;
     }
-    let end = start + raw[start..].trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let stop = inline_value_end(raw, start);
+    let end = start
+        + raw[start..stop]
+            .trim_end_matches([' ', '\t', '\r', '\n'])
+            .len();
     start..end
+}
+
+fn inline_value_end(raw: &str, start: usize) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Normal,
+        Basic,
+        Literal,
+        MultiBasic,
+        MultiLiteral,
+    }
+
+    let bytes = raw.as_bytes();
+    let mut mode = Mode::Normal;
+    let mut depth = 0usize;
+    let mut i = start;
+    let mut stop = bytes.len();
+    while i < bytes.len() {
+        match mode {
+            Mode::Normal => match bytes[i] {
+                b'"' => {
+                    if bytes[i..].starts_with(b"\"\"\"") {
+                        mode = Mode::MultiBasic;
+                        i += 3;
+                    } else {
+                        mode = Mode::Basic;
+                        i += 1;
+                    }
+                }
+                b'\'' => {
+                    if bytes[i..].starts_with(b"'''") {
+                        mode = Mode::MultiLiteral;
+                        i += 3;
+                    } else {
+                        mode = Mode::Literal;
+                        i += 1;
+                    }
+                }
+                b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'#' if depth == 0 => {
+                    stop = i;
+                    break;
+                }
+                b'#' => {
+                    i = next_line(raw, i);
+                }
+                b'\n' if depth == 0 => {
+                    stop = i;
+                    break;
+                }
+                _ => i += 1,
+            },
+            Mode::Basic => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    if bytes[i] == b'"' {
+                        mode = Mode::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            Mode::Literal => {
+                if bytes[i] == b'\'' {
+                    mode = Mode::Normal;
+                }
+                i += 1;
+            }
+            Mode::MultiBasic => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    mode = Mode::Normal;
+                    while i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Mode::MultiLiteral => {
+                if bytes[i..].starts_with(b"'''") {
+                    mode = Mode::Normal;
+                    while i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    stop
+}
+
+fn inline_trailing_comment_index(segment: &str) -> Option<usize> {
+    let (eq, _) = inline_segment_key(segment)?;
+    let range = inline_segment_value_range(segment, eq);
+    segment[range.end..]
+        .find('#')
+        .map(|offset| range.end + offset)
 }
 
 fn replace_inline_segment_value(raw: &str, range: &Range<usize>, value: &str) -> String {
@@ -1504,6 +1645,84 @@ uv = {
   },
 }
 "#
+        );
+    }
+
+    #[test]
+    fn excludes_trailing_comments_from_inline_value_spans() {
+        let source = "[tool]\nuv = {\n  workspace = { members = [\"packages/app\", \
+                      \"packages/gone\"] } # ws\n}\n";
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.set_string_array(
+            &["tool", "uv", "workspace"],
+            "members",
+            &["packages/app".to_string()]
+        ));
+        assert_eq!(
+            editor.into_string(),
+            "[tool]\nuv = {\n  workspace = { members = [\"packages/app\"] } # ws\n}\n"
+        );
+
+        let source = r#"[tool]
+uv = {
+  workspace = {
+    members = ["packages/app", "packages/gone"],
+    sources = {
+      gone = { workspace = true },
+      py-app = { workspace = true },
+    },
+  } # ws
+}
+"#;
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.remove_table_entries(
+            &["tool", "uv", "workspace", "sources"],
+            &["gone".to_string()]
+        ));
+        let edited = editor.into_string();
+        assert!(edited.contains("# ws"));
+        let parsed: Table = edited.parse().unwrap();
+        let sources = parsed["tool"]["uv"]["workspace"]["sources"]
+            .as_table()
+            .unwrap();
+        assert_eq!(
+            sources.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["py-app"]
+        );
+
+        let source = r#"[tool]
+uv = {
+  workspace = {
+    exclude = ["packages/skipped"] # skip
+  }
+}
+"#;
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.set_string_array(
+            &["tool", "uv", "workspace"],
+            "members",
+            &["packages/app".to_string()]
+        ));
+        let edited = editor.into_string();
+        assert_eq!(
+            edited,
+            r#"[tool]
+uv = {
+  workspace = {
+    exclude = ["packages/skipped"], # skip
+    members = ["packages/app"]
+  }
+}
+"#
+        );
+        let parsed: Table = edited.parse().unwrap();
+        assert_eq!(
+            parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+            Some("packages/app")
+        );
+        assert_eq!(
+            parsed["tool"]["uv"]["workspace"]["exclude"][0].as_str(),
+            Some("packages/skipped")
         );
     }
 
