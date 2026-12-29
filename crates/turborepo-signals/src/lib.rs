@@ -10,10 +10,7 @@ pub mod signals;
 
 use std::{
     fmt::Debug,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 pub use foreground::{ForegroundChild, foreground_child};
@@ -22,17 +19,17 @@ pub use interrupts::{ConsoleInterruptGuard, Interrupts};
 use signals::Signal;
 use tokio::{
     pin,
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 
 /// Why the signal handler started shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
     /// A real OS signal, such as Ctrl+C or SIGTERM, started shutdown.
-    Signal = 1,
+    Signal,
     /// Shutdown started because `close()` was called or because the signal
     /// source ended without yielding a signal.
-    Close = 2,
+    Close,
 }
 
 /// SignalHandler notifies subscribers when shutdown starts because of a real
@@ -44,8 +41,7 @@ pub struct SignalHandler {
     close: mpsc::Sender<()>,
     in_process_signal: mpsc::UnboundedSender<Signal>,
     signals: watch::Receiver<u64>,
-    shutdown_reason: Arc<AtomicU8>,
-    started: Arc<Notify>,
+    shutdown_reason: watch::Sender<Option<ShutdownReason>>,
 }
 
 #[derive(Debug, Default)]
@@ -90,10 +86,8 @@ impl SignalHandler {
     pub fn new(signal_source: impl Stream<Item = Option<Signal>> + Send + 'static) -> Self {
         let state = Arc::new(Mutex::new(HandlerState::default()));
         let worker_state = state.clone();
-        let shutdown_reason = Arc::new(AtomicU8::new(0));
+        let (shutdown_reason, _) = watch::channel(None);
         let worker_shutdown_reason = shutdown_reason.clone();
-        let started = Arc::new(Notify::new());
-        let worker_started = started.clone();
         let (close, mut rx) = mpsc::channel::<()>(1);
         let (in_process_signal, mut in_process_signal_rx) = mpsc::unbounded_channel::<Signal>();
         let (signal_tx, signals) = watch::channel(0u64);
@@ -116,8 +110,7 @@ impl SignalHandler {
                 },
                 _ = rx.recv() => (ShutdownReason::Close, None),
             };
-            worker_shutdown_reason.store(shutdown_reason as u8, Ordering::Release);
-            worker_started.notify_waiters();
+            worker_shutdown_reason.send_replace(Some(shutdown_reason));
 
             let mut callbacks = {
                 let mut state = worker_state
@@ -162,7 +155,6 @@ impl SignalHandler {
             in_process_signal,
             signals,
             shutdown_reason,
-            started,
         }
     }
 
@@ -205,23 +197,24 @@ impl SignalHandler {
 
     /// Wait until shutdown starts because of a real OS signal.
     pub async fn signal_started(&self) {
+        let mut shutdown_reason = self.shutdown_reason.subscribe();
         loop {
-            let started = self.started.notified();
-            match self.shutdown_reason() {
+            let reason = *shutdown_reason.borrow_and_update();
+            match reason {
                 Some(ShutdownReason::Signal) => return,
                 Some(ShutdownReason::Close) => std::future::pending::<()>().await,
-                None => started.await,
+                None => {
+                    if shutdown_reason.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
             }
         }
     }
 
     /// Return the reason shutdown started, if shutdown has started.
     pub fn shutdown_reason(&self) -> Option<ShutdownReason> {
-        match self.shutdown_reason.load(Ordering::Acquire) {
-            1 => Some(ShutdownReason::Signal),
-            2 => Some(ShutdownReason::Close),
-            _ => None,
-        }
+        *self.shutdown_reason.borrow()
     }
 
     #[cfg(test)]
@@ -256,6 +249,7 @@ mod test {
     use std::{assert_matches, time::Duration};
 
     use futures::stream;
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -287,7 +281,6 @@ mod test {
             "done shouldn't be finished"
         );
         drop(guard);
-        tokio::time::sleep(Duration::from_millis(5)).await;
         handler.done().await;
     }
 
@@ -469,20 +462,12 @@ mod test {
             Some(DEFAULT_SIGNAL)
         }));
 
-        let signal_started = {
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                handler.signal_started().await;
-            })
-        };
-
         handler.close().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut signal_started = Box::pin(handler.signal_started());
         assert!(
-            !signal_started.is_finished(),
+            futures::poll!(signal_started.as_mut()).is_pending(),
             "signal_started should stay pending for close-driven shutdown"
         );
-        signal_started.abort();
     }
 
     #[tokio::test]
@@ -506,6 +491,21 @@ mod test {
             .expect("signal_started should resolve after a signal")
             .unwrap();
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
+        handler.done().await;
+    }
+
+    #[tokio::test]
+    async fn test_signal_started_resolves_after_signal_already_started() {
+        let handler = SignalHandler::new(stream::iter([Some(DEFAULT_SIGNAL)]));
+        let subscriber = handler.subscribe().unwrap();
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(DEFAULT_SIGNAL));
+
+        tokio::time::timeout(Duration::from_secs(1), handler.signal_started())
+            .await
+            .expect("signal_started should resolve once a signal has started shutdown");
+        assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
+        drop(guard);
         handler.done().await;
     }
 
