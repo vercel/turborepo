@@ -1379,6 +1379,58 @@ const BASE: &str = "abc";
 }
 
 #[test]
+fn isolated_test_body_edits_preserve_imported_source_validators() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+pub fn check_source() {
+    let _ = std::fs::read_to_string(std::env::var("SOURCE_FILE").unwrap());
+}
+"#,
+    );
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"use lib_a::check_source;
+const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(1, 1); }
+#[test] fn validates() { check_source(); }
+#[test] fn unrelated() { 4; }
+"#;
+    write(&root, path, source);
+    commit(&root, "imported source validator");
+    write(&root, path, &source.replace("1, 1", "1, 2"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        plan.skip_exact,
+        ["unrelated".to_owned()].into(),
+        "imported validator must stay selected: {plan:?}"
+    );
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
 fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
     let (tmp, root) = temp_repo();
     workspace(

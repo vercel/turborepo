@@ -42,6 +42,44 @@ fn affected(root: &Path, changed: &[&str]) -> Vec<String> {
     affected_with(root, changed, &[])
 }
 
+fn run_all(root: &Path, args: &[&str]) -> Vec<String> {
+    let mut all = vec!["affected", "--tests", "all"];
+    all.extend_from_slice(args);
+    let o = Command::new(support::harness())
+        .args(&all)
+        .current_dir(root)
+        .env_remove("TURBO_TRACE_DEBUG_ENV")
+        .output()
+        .expect("run the harness");
+    assert!(
+        o.status.success(),
+        "harness {all:?} failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut v: Vec<String> = String::from_utf8(o.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    v.sort();
+    v
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 fn strict(root: &Path, changed: &[&str]) -> Vec<String> {
     affected_with(root, changed, &["--strict"])
 }
@@ -749,5 +787,40 @@ fn module_path_relative_to_an_unknown_working_directory() {
     assert_eq!(
         affected(r, &["examples/packages/events/seed.config.ts"]),
         test
+    );
+}
+
+#[test]
+fn all_framework_selection_keeps_js_validators_of_rust_test_source() {
+    let d = repo();
+    let r = d.path();
+    write(
+        r,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/rust\"]\nresolver = \"2\"\n",
+    );
+    write(
+        r,
+        "crates/rust/Cargo.toml",
+        "[package]\nname = \"rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(r, "crates/rust/src/lib.rs", "pub fn value() -> u32 { 1 }\n");
+    let path = "crates/rust/tests/prices.rs";
+    let source = "#[test] fn changed() { assert_eq!(1, 1); }\n#[test] fn unrelated() { 4; }\n";
+    write(r, path, source);
+    write(
+        r,
+        "src/validator.test.js",
+        "const fs = require('node:fs');\ntest('validator', () => { \
+         fs.readFileSync(process.env.RUST_TEST_SOURCE, 'utf8'); });\n",
+    );
+    git(r, &["init", "-q"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    write(r, path, &source.replace("1, 1", "1, 2"));
+    let out = run_all(r, &["--since", "HEAD"]);
+    assert!(
+        out.contains(&"src/validator.test.js".to_owned()),
+        "JS validator of changed Rust test source must stay selected: {out:?}"
     );
 }

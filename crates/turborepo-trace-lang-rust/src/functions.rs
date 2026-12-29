@@ -41,7 +41,6 @@ pub struct Index {
     calls: HashSet<String>,
     unresolved: HashSet<String>,
     changed: HashSet<String>,
-    isolated_test: bool,
     opaque: HashSet<String>,
     types: HashMap<String, TypeInfo>,
     tests: BTreeMap<String, Vec<(String, String)>>,
@@ -723,15 +722,6 @@ pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
 }
 
 impl Index {
-    /// Only for a standalone test binary with no importers. External crates
-    /// cannot refer to its test functions by a qualified or generic call.
-    pub fn isolated_test() -> Self {
-        Self {
-            isolated_test: true,
-            ..Self::default()
-        }
-    }
-
     /// Add one harness module. Discard the entire index on `None`. If the
     /// module changed, `before` must be its contents from the same SCM base.
     pub fn add(
@@ -747,7 +737,7 @@ impl Index {
             return None;
         }
         if let Some(old) = before {
-            self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
+            file.changed(text, old, module, &mut self.changed)?;
         }
         for import in file.imports {
             self.unresolved.insert(import);
@@ -983,12 +973,10 @@ impl Index {
             return None;
         }
         live.extend(self.opaque);
-        // A dependency cannot link back to a test-only function. Calls
-        // between tests and callbacks still have explicit reference edges.
-        if !self.isolated_test {
-            live.extend(self.calls.difference(&self.definitions).cloned());
-            live.extend(self.unresolved);
-        }
+        // Imported and external call roots can still check source bytes or
+        // reach runtime behavior. Keep them live even for a single harness.
+        live.extend(self.calls.difference(&self.definitions).cloned());
+        live.extend(self.unresolved);
         close(&mut live);
         let mut result = Selection {
             harness_names: Some(
@@ -1486,7 +1474,7 @@ mod tests {
                  {{ let _ = {call}; }}\n#[test] fn independent() {{ 4; }}\n"
             );
             let after = before.replace("1, 1", "1, 2");
-            let mut index = Index::isolated_test();
+            let mut index = Index::default();
             assert!(
                 index
                     .add("tests/prices.rs", "", &after, Some(&before))
@@ -1503,6 +1491,28 @@ mod tests {
                 "{import}"
             );
         }
+    }
+
+    #[test]
+    fn isolated_test_body_edits_keep_imported_source_validators() {
+        let before = r#"
+            use validation::check_source;
+            #[test] fn changed() { assert_eq!(1, 1); }
+            #[test] fn validates() { check_source(); }
+            #[test] fn independent() { 4; }
+        "#;
+        let after = before.replace("1, 1", "1, 2");
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("tests/prices.rs", "", &after, Some(before))
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["tests/prices.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["independent".to_owned()].into());
+        assert_eq!(plan.selected["tests/prices.rs"], ["changed", "validates"]);
     }
 
     #[test]

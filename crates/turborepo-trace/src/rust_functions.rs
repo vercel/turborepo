@@ -81,11 +81,7 @@ pub(super) fn refine(
     };
     let read_base = base.reader()?;
     let links = base.links_at_base();
-    let mut index = if isolated && targets.len() == 1 {
-        Index::isolated_test()
-    } else {
-        Index::default()
-    };
+    let mut index = Index::default();
     let mut budget = MAX_CONFIG_FILE_BYTES;
     let mut seen = HashSet::new();
     let mut manifests = HashSet::new();

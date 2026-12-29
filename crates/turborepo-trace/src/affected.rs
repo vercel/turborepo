@@ -1222,10 +1222,17 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
 
     let scoped_source = |c: &Change| cs.text_edit(dg, c) || cs.test_body_edit(dg, c);
     // The uncertainty floor covers unresolved executable changes. Concrete
-    // data readers remain seeds even if no compiler input changed.
-    let isolated_tests = !changes.is_empty() && changes.iter().all(|c| cs.test_body_edit(dg, c));
+    // data readers remain seeds even if no compiler input changed. Ignore the
+    // floor only when the selection is exclusively Rust tests; other
+    // frameworks (and all-framework selection) can still read the bytes.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let isolated_tests =
+        rust_only && !changes.is_empty() && changes.iter().all(|c| cs.test_body_edit(dg, c));
     let eval_opts = if isolated_tests
-        || (!changes.is_empty() && changes.iter().all(scoped_source) && cs.seeds.is_empty())
+        || (rust_only
+            && !changes.is_empty()
+            && changes.iter().all(scoped_source)
+            && cs.seeds.is_empty())
     {
         eval_opts.policy(Policy::Ignore)
     } else {
