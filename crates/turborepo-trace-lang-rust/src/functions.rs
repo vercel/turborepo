@@ -80,6 +80,7 @@ struct File {
     source_reads: HashSet<String>,
     source_aliases: HashMap<String, String>,
     fixture_types: HashMap<String, String>,
+    fixture_shadows: HashSet<String>,
     type_aliases: Vec<(String, HashSet<String>)>,
     imports: Vec<String>,
     types: Vec<(String, TypeInfo)>,
@@ -170,6 +171,10 @@ impl File {
         }
     }
 
+    fn note_fixture_shadow(&mut self, name: &str) {
+        self.fixture_shadows.insert(name.to_owned());
+    }
+
     fn note_fixture_import(&mut self, path: &[String], local: &str) {
         if local == "_" || local == "test" || builtin_macro(local) {
             return;
@@ -184,7 +189,10 @@ impl File {
             ["std" | "core", "ffi"] => "ffi",
             ["std" | "core", "ffi", "OsString"] => "OsString",
             ["std" | "core", "str"] => "str",
-            _ => return,
+            _ => {
+                self.fixture_shadows.insert(local.to_owned());
+                return;
+            }
         };
         self.fixture_types
             .insert(local.to_owned(), canonical.to_owned());
@@ -279,6 +287,37 @@ fn is_process_api(name: &str) -> bool {
 
 fn token_word<'a>(token: &Tok, bytes: &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(token.bytes(bytes)).ok()
+}
+
+fn fixture_builtin_macro_bang(body: &[Tok], bang: usize, bytes: &[u8]) -> bool {
+    bang.checked_sub(1)
+        .and_then(|index| body.get(index))
+        .filter(|token| matches!(token.kind, TokKind::Ident))
+        .and_then(|token| token_word(token, bytes))
+        .is_some_and(builtin_macro)
+}
+
+fn fixture_method_safe_at(
+    body: &[Tok],
+    dot: usize,
+    bytes: &[u8],
+    fixture_reads: &BTreeSet<u32>,
+    fixture_types: &HashMap<String, String>,
+) -> bool {
+    if dot == 0 {
+        return false;
+    }
+    let Some(method) = body.get(dot + 1) else {
+        return false;
+    };
+    if !matches!(method.kind, TokKind::Ident) {
+        return false;
+    }
+    let Some(word) = token_word(method, bytes) else {
+        return false;
+    };
+    fixture_path_method(word)
+        && fixture_expression(body, dot - 1, bytes, fixture_reads, fixture_types)
 }
 
 fn fixture_path_segment(
@@ -783,6 +822,10 @@ impl File {
         file.resolve_source_types();
         file.resolve_imports();
         file.resolve_source_read_aliases();
+        let shadows: Vec<String> = file.fixture_shadows.iter().cloned().collect();
+        for shadow in shadows {
+            file.fixture_types.remove(&shadow);
+        }
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -832,7 +875,10 @@ impl File {
     fn items(&mut self, items: &[Item], module: &str, path: &mut Vec<String>) -> Option<()> {
         for item in items {
             match item {
-                Item::Fn(f) => self.function(&f.sig, &f.attrs, &f.block, module)?,
+                Item::Fn(f) => {
+                    self.note_fixture_shadow(&f.sig.ident.to_string());
+                    self.function(&f.sig, &f.attrs, &f.block, module)?;
+                }
                 Item::Use(u) => {
                     ordinary(&u.attrs)?;
                     // A wildcard from an unknown module could shadow an
@@ -845,6 +891,7 @@ impl File {
                 Item::Mod(m) => {
                     ordinary(&m.attrs)?;
                     let part = m.ident.to_string();
+                    self.note_fixture_shadow(&part);
                     let name = qualify(module, &part);
                     path.push(part);
                     if let Some((_, content)) = &m.content {
@@ -870,6 +917,7 @@ impl File {
                 Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => {
                     ordinary(&s.attrs)?;
+                    self.note_fixture_shadow(&s.ident.to_string());
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&s.generics, &mut info, &mut generics);
@@ -880,6 +928,7 @@ impl File {
                 }
                 Item::Enum(e) => {
                     ordinary(&e.attrs)?;
+                    self.note_fixture_shadow(&e.ident.to_string());
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&e.generics, &mut info, &mut generics);
@@ -895,6 +944,7 @@ impl File {
                 }
                 Item::Type(t) => {
                     ordinary(&t.attrs)?;
+                    self.note_fixture_shadow(&t.ident.to_string());
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&t.generics, &mut info, &mut generics);
@@ -1037,11 +1087,23 @@ impl File {
         // Validate block imports just like module imports. Nested imports
         // not inspected here still cause the token scan to fall back.
         for stmt in &block.stmts {
-            if let syn::Stmt::Item(Item::Use(u)) = stmt {
-                ordinary(&u.attrs)?;
-                self.import(&u.tree)?;
-                self.local_imports
-                    .insert(u.use_token.span.byte_range().start);
+            if let syn::Stmt::Item(item) = stmt {
+                match item {
+                    Item::Use(u) => {
+                        ordinary(&u.attrs)?;
+                        self.import(&u.tree)?;
+                        self.local_imports
+                            .insert(u.use_token.span.byte_range().start);
+                    }
+                    Item::Fn(f) => self.note_fixture_shadow(&f.sig.ident.to_string()),
+                    Item::Struct(s) => self.note_fixture_shadow(&s.ident.to_string()),
+                    Item::Enum(e) => self.note_fixture_shadow(&e.ident.to_string()),
+                    Item::Type(t) => self.note_fixture_shadow(&t.ident.to_string()),
+                    Item::Mod(m) => self.note_fixture_shadow(&m.ident.to_string()),
+                    Item::Const(c) => self.note_fixture_shadow(&c.ident.to_string()),
+                    Item::Static(s) => self.note_fixture_shadow(&s.ident.to_string()),
+                    _ => {}
+                }
             }
         }
         let name = sig.ident.to_string();
@@ -1222,45 +1284,64 @@ impl Index {
                     continue;
                 }
                 let next = body.get(i + 1);
-                if !fixture && token.is_punct(b'!') {
+                if token.is_punct(b'!') {
                     // Unary `!` invokes `Not::not` implicitly. Accepted macro
                     // calls (assertions, formatting, collection macros) can
                     // also invoke traits in their expansion that the lexical
-                    // call graph cannot follow.
-                    if is_macro_bang(body, i, bytes) || !next.is_some_and(|t| t.is_punct(b'=')) {
+                    // call graph cannot follow. A fixture read only excuses a
+                    // builtin macro invocation directly beside it, not arbitrary
+                    // external macros.
+                    if !(fixture && fixture_builtin_macro_bang(body, i, bytes))
+                        && (is_macro_bang(body, i, bytes)
+                            || !next.is_some_and(|t| t.is_punct(b'=')))
+                    {
                         self.opaque.insert(name.clone());
                     }
                     continue;
                 }
-                if !fixture
-                    && matches!(
-                        token.kind,
-                        TokKind::Punct(
-                            b'=' | b'+'
-                                | b'-'
-                                | b'*'
-                                | b'/'
-                                | b'%'
-                                | b'&'
-                                | b'|'
-                                | b'^'
-                                | b'<'
-                                | b'>'
-                                | b'?'
-                                | b'.'
-                                | b'['
-                        )
+                if matches!(
+                    token.kind,
+                    TokKind::Punct(
+                        b'=' | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'.'
+                            | b'['
                     )
-                {
+                ) {
                     // Operators, assignment, `?`, indexing and dot access can
                     // invoke implicit trait methods (`PartialEq`, `Add`,
                     // `Try`, `Index`, `Deref`, ...) that the lexical call graph
                     // cannot follow. Keep anything that can reach this function
-                    // live.
-                    self.opaque.insert(name.clone());
+                    // live, except the exact syntax of proven fixture path/read
+                    // expressions.
+                    let fixture_punct_safe = fixture
+                        && (token.is_punct(b'=')
+                            || (token.is_punct(b'.')
+                                && fixture_method_safe_at(
+                                    body,
+                                    i,
+                                    bytes,
+                                    &self.fixture_reads,
+                                    &fixture_types,
+                                ))
+                            || (token.is_punct(b'&')
+                                && next.is_some_and(|t| matches!(t.kind, TokKind::Ident))
+                                && !body.get(i + 2).is_some_and(|t| t.is_punct(b':'))));
+                    if !fixture_punct_safe {
+                        self.opaque.insert(name.clone());
+                    }
                     continue;
                 }
-                if !fixture && token.is_ident(bytes, "for") {
+                if token.is_ident(bytes, "for") {
                     // A `for` loop invokes `IntoIterator`.
                     self.opaque.insert(name.clone());
                     continue;
@@ -1278,27 +1359,26 @@ impl Index {
                 // subprocess can invoke another test by name, not by path.
                 // Check each read separately. A resolved fixture alongside
                 // a dynamic read or a read of the changed test isn't enough.
-                let base_opaque = !fixture
-                    && (matches!(
-                        word,
-                        "use"
-                            | "env"
-                            | "current_exe"
-                            | "Command"
-                            | "OpenOptions"
-                            | "File"
-                            | "Read"
-                            | "open"
-                            | "open_buffered"
-                            | "read"
-                            | "read_to_string"
-                            | "read_dir"
-                            | "read_to_end"
-                            | "read_exact"
-                            | "read_line"
-                            | "read_until"
-                            | "fs"
-                    ) || source_reads.contains(word));
+                let base_opaque = matches!(
+                    word,
+                    "use"
+                        | "env"
+                        | "current_exe"
+                        | "Command"
+                        | "OpenOptions"
+                        | "File"
+                        | "Read"
+                        | "open"
+                        | "open_buffered"
+                        | "read"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "read_to_end"
+                        | "read_exact"
+                        | "read_line"
+                        | "read_until"
+                        | "fs"
+                ) || source_reads.contains(word);
                 let process_alias = self.process_aliases.contains(word);
                 let read_qualifier = word == "fs" || self.qualifier_aliases.contains(word);
                 let read_direct = self.read_aliases.contains(word)
@@ -1375,16 +1455,16 @@ impl Index {
                             .insert(word.to_owned());
                     }
                 }
-                let opaque = base_opaque
+                let opaque = (base_opaque && !fixture_safe)
                     || match word {
                         "current_exe" | "Command" => true,
                         "use" => !fixture,
-                        "env" => !fixture || !fixture_env,
+                        "env" => !fixture_env,
                         "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
                         | "execve" | "CommandExt" => true,
-                        _ if process_alias => !fixture || !fixture_safe,
-                        _ if read_qualifier => !fixture || !fixture_qualifier,
-                        _ if read_direct => !fixture || !self.fixture_reads.contains(&token.start),
+                        _ if process_alias => !fixture_safe,
+                        _ if read_qualifier => !fixture_safe,
+                        _ if read_direct => !fixture_safe,
                         _ => false,
                     };
                 if opaque {
@@ -1416,10 +1496,10 @@ impl Index {
                     && ["crate", "self", "Self", "super"]
                         .iter()
                         .any(|keyword| body[root].is_ident(bytes, keyword));
-                if called && (!fixture || !fixture_safe) {
+                if called && !fixture_safe {
                     self.calls.insert(word.into());
                 }
-                if !fixture && qualified && !local {
+                if qualified && !local && !fixture_safe {
                     // Any non-local path may reference an external type whose
                     // construction or destruction has implicit side effects
                     // (for example a `Drop` implementation).
@@ -1427,7 +1507,7 @@ impl Index {
                 }
                 // A qualified or generic call can target an unindexed crate even
                 // when an unrelated indexed file defines the same bare name.
-                if !fixture && ((called && qualified) || generic) && !local {
+                if ((called && qualified) || generic) && !local && !fixture_safe {
                     self.unresolved.insert(word.into());
                 }
             }
@@ -3032,5 +3112,145 @@ use child::path;
             }
             assert!(plan.skip.contains("unrelated"), "{child}: {plan:?}");
         }
+    }
+
+    #[test]
+    fn shadowed_std_constructor_is_not_fixture_safe() {
+        let source = r#"use std::path::Path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn shadowed_validator() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    use lib_a::Path;
+    let _ = Path::new("tests/reads.rs");
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "shadowed_validator"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn qualified_and_generic_external_calls_beside_fixture_are_retained() {
+        let source = r#"fn check_source(_: &str) {}
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn qualified_observer() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let _ = lib_a::check_source("tests/reads.rs");
+}
+#[test] fn generic_observer() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let _ = lib_a::check_source::<()>("tests/reads.rs");
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        for observer in ["qualified_observer", "generic_observer"] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn external_destructor_beside_fixture_is_retained() {
+        let source = r#"
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+}
+#[test] fn qualified_destructor_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _guard = lib_a::Guard;
+}
+#[test] fn imported_destructor_observer() {
+    use lib_a::Guard;
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _guard = Guard;
+}
+#[test] fn operator_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _ = 1 + 2;
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(\"fixture.txt\")")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        for observer in [
+            "qualified_destructor_observer",
+            "imported_destructor_observer",
+            "operator_observer",
+        ] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
 }
