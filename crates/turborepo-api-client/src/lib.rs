@@ -1241,7 +1241,7 @@ fn build_user_agent(version: &str) -> String {
     format!(
         "turbo {} {} {} {}",
         version,
-        rustc_version_runtime::version(),
+        env!("RUSTC_VERSION"),
         env::consts::OS,
         env::consts::ARCH
     )
