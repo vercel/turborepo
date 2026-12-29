@@ -39,6 +39,7 @@ pub struct Index {
     callers: HashMap<String, Vec<String>>,
     definitions: HashSet<String>,
     calls: HashSet<String>,
+    unresolved: HashSet<String>,
     changed: HashSet<String>,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
@@ -162,18 +163,36 @@ impl File {
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
-        for token in &file.tokens {
+        for (index, token) in file.tokens.iter().enumerate() {
             let offset = token.start as usize;
             while functions.peek().is_some_and(|f| f.body.end <= offset) {
                 functions.next();
             }
-            if functions.peek().is_some_and(|f| f.body.start <= offset)
-                && (token.is_punct(b'#')
-                    || ["impl", "macro_rules", "use", "unsafe"]
-                        .iter()
-                        .any(|word| token.is_ident(text.as_bytes(), word)))
+            if !functions.peek().is_some_and(|f| f.body.start <= offset) {
+                continue;
+            }
+            if token.is_punct(b'#')
+                || ["impl", "macro_rules", "use", "unsafe"]
+                    .iter()
+                    .any(|word| token.is_ident(text.as_bytes(), word))
             {
                 return None;
+            }
+            if matches!(token.kind, TokKind::Ident)
+                && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
+                && !file.tokens.get(index + 2).is_some_and(|t| t.is_punct(b'='))
+            {
+                let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
+                // An opaque macro can expand to a non-local implementation or
+                // otherwise reference code outside this function. Without
+                // expanding it, no exact test exclusion is safe.
+                if !builtin_macro(word)
+                    || index
+                        .checked_sub(1)
+                        .is_some_and(|n| file.tokens[n].is_punct(b':'))
+                {
+                    return None;
+                }
             }
         }
         Some(file)
@@ -353,15 +372,33 @@ impl Index {
                     .entry(word.into())
                     .or_default()
                     .push(name.clone());
-                if next.is_some_and(|t| t.is_punct(b'(')) {
+                let called = next.is_some_and(|t| t.is_punct(b'('));
+                let qualified = i.checked_sub(1).is_some_and(|n| body[n].is_punct(b':'))
+                    && i.checked_sub(2).is_some_and(|n| body[n].is_punct(b':'));
+                // Turbofish calls like `value::<u32>()` do not have `(` right
+                // after the identifier, so detect the `::<` spelling too.
+                let generic = next.is_some_and(|t| t.is_punct(b':'))
+                    && body.get(i + 2).is_some_and(|t| t.is_punct(b':'))
+                    && body.get(i + 3).is_some_and(|t| t.is_punct(b'<'));
+                let mut root = i;
+                while root >= 3
+                    && body[root - 1].is_punct(b':')
+                    && body[root - 2].is_punct(b':')
+                    && matches!(body[root - 3].kind, TokKind::Ident)
+                {
+                    root -= 3;
+                }
+                let local = root != i
+                    && ["crate", "self", "Self", "super"]
+                        .iter()
+                        .any(|keyword| body[root].is_ident(bytes, keyword));
+                if called {
                     self.calls.insert(word.into());
                 }
-                if next.is_some_and(|t| t.is_punct(b'!'))
-                    && !body.get(i + 2).is_some_and(|t| t.is_punct(b'='))
-                    && (i.checked_sub(1).is_some_and(|n| body[n].is_punct(b':'))
-                        || !builtin_macro(word))
-                {
-                    self.opaque.insert(name.clone());
+                // A qualified or generic call can target an unindexed crate even
+                // when an unrelated indexed file defines the same bare name.
+                if ((called && qualified) || generic) && !local {
+                    self.unresolved.insert(word.into());
                 }
             }
         }
@@ -395,6 +432,7 @@ impl Index {
         }
         live.extend(self.opaque);
         live.extend(self.calls.difference(&self.definitions).cloned());
+        live.extend(self.unresolved);
         close(&mut live);
         let mut result = Selection {
             harness_names: Some(
@@ -481,7 +519,7 @@ mod tests {
                 use super::*;
                 #[test] fn recursive() { assert_eq!(total(2), 1); }
                 #[test] fn callback() { let f = Price::tax; assert_eq!(f(&Price), 1); }
-                #[test] fn opaque() { external!(); }
+                #[test] fn opaque() { subtotal()(); }
                 #[test] fn independent() { assert_eq!("tax()", "tax()"); }
             }
         "#;
@@ -547,5 +585,52 @@ mod tests {
             "[[test]]\nname = 'custom'\nharness = false"
         ));
         assert!(!standard_harness("[package]\nbuild = 'custom.rs'"));
+    }
+
+    #[test]
+    fn unrecognized_and_qualified_macros_keep_the_original_plan() {
+        let source = "fn price() { 1; } #[test] fn one() { price(); } #[test] fn two() {}";
+        for macro_call in ["external!();", "custom::external!();"] {
+            let old = format!("{source} fn helper() {{ {macro_call} }}");
+            assert!(
+                edit(&old, &old.replace("1;", "2;")).is_none(),
+                "{macro_call}"
+            );
+            let with_macro = old.replace(macro_call, "assert_eq!(1, 1);");
+            assert!(edit(&old, &with_macro).is_none(), "adding {macro_call}");
+        }
+    }
+
+    #[test]
+    fn qualified_and_generic_calls_stay_unresolved_when_names_collide() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } #[test] fn direct() \
+                       { assert_eq!(tax(), 1); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            fn helper() {}
+            #[test] fn qualified() { assert_eq!(lib_b::value(), 1); }
+            #[test] fn generic() { assert_eq!(lib_b::value::<u32>(), 1); }
+            #[test] fn local() { assert_eq!(super::helper(), 0); }
+            #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(
+            plan.skip,
+            ["local".to_owned(), "unrelated".to_owned()].into()
+        );
+        assert_eq!(plan.selected["app.rs"], ["generic", "qualified"]);
     }
 }
