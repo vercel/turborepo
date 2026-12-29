@@ -3230,9 +3230,8 @@ mod test {
         rows: u16,
         cols: u16,
     ) -> Result<(App<()>, tempfile::TempDir), Error> {
-        let repo_root_tmp = tempdir().map_err(|source| {
-            crate::Error::Io(turbopath::IoError::new("test_app", source))
-        })?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_app", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let app = App::new_for_test(
@@ -3254,7 +3253,10 @@ mod test {
         app.resize(20, 100);
 
         assert!(app.task_list_scroll_detached);
-        assert_eq!(app.task_list_scroll.offset(), app.max_task_list_scroll_offset());
+        assert_eq!(
+            app.task_list_scroll.offset(),
+            app.max_task_list_scroll_offset()
+        );
         Ok(())
     }
 
@@ -3266,20 +3268,10 @@ mod test {
         app.resize(20, 100);
 
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20))
-            .map_err(|source| {
-                crate::Error::Io(turbopath::IoError::new(
-                    "resize_keeps_last_page_visible_in_detached_task_list",
-                    source,
-                ))
-            })?;
+            .expect("test terminal should initialize");
         terminal
             .draw(|frame| crate::view::view(&mut app, frame))
-            .map_err(|source| {
-                crate::Error::Io(turbopath::IoError::new(
-                    "resize_keeps_last_page_visible_in_detached_task_list",
-                    source,
-                ))
-            })?;
+            .expect("test terminal should draw");
         let buffer = terminal.backend().buffer();
         let rendered = (0..20)
             .map(|row| {
@@ -3337,8 +3329,7 @@ mod test {
 
     #[test]
     fn locked_search_selects_a_match_after_task_removal() -> Result<(), Error> {
-        let (mut app, _tmp) =
-            test_app(["a-other", "b-app", "z-app"].map(str::to_owned), 10, 100)?;
+        let (mut app, _tmp) = test_app(["a-other", "b-app", "z-app"].map(str::to_owned), 10, 100)?;
         app.enter_search()?;
         for c in "app".chars() {
             app.search_enter_char(c)?;
