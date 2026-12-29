@@ -127,26 +127,29 @@ describe("updateDependencies", () => {
   );
 
   it.each([
-    { from: "bun", range: "workspace:*", version: "4.5.0" },
-    { from: "bun", range: "workspace:^", version: "4.5.0" },
-    { from: "bun", range: "workspace:^1.0.0", version: "4.5.0" },
-    { from: "bun", range: "workspace:*", version: "2.0.0" },
-    { from: "bun", range: "workspace:*", version: "4.0.0-rc.1" },
-    { from: "pnpm", range: "workspace:*", version: "4.5.0" },
-    { from: "pnpm", range: "workspace:~", version: "4.5.0" }
+    { from: "bun", to: "yarn", range: "workspace:*", version: "4.5.0" },
+    { from: "bun", to: "yarn", range: "workspace:^", version: "4.5.0" },
+    { from: "bun", to: "yarn", range: "workspace:^1.0.0", version: "4.5.0" },
+    { from: "bun", to: "yarn", range: "workspace:*", version: "2.0.0" },
+    { from: "bun", to: "yarn", range: "workspace:*", version: "4.0.0-rc.1" },
+    { from: "pnpm", to: "yarn", range: "workspace:*", version: "4.5.0" },
+    { from: "pnpm", to: "yarn", range: "workspace:~", version: "4.5.0" },
+    { from: "pnpm", to: "bun", range: "workspace:*", version: "1.2.0" },
+    { from: "pnpm", to: "bun", range: "workspace:^", version: "1.2.0" },
+    { from: "yarn", to: "bun", range: "workspace:*", version: "1.2.0" }
   ] as const)(
-    "keeps $range when converting $from to yarn $version",
-    async ({ from, range, version }) => {
+    "keeps $range when converting $from to $to $version",
+    async ({ from, to, range, version }) => {
       const { root, ui, web } = makeProject({ from, range });
-      // without the protocol, `*` does not match a prerelease and yarn looks
-      // for the package in the registry instead
+      // without the protocol, `*` does not match a prerelease in yarn, which
+      // looks for the package in the registry instead
       fs.writeJsonSync(ui, {
         name: "ui",
         version: "1.0.0-beta.1",
         private: true
       });
 
-      await convert(root, from, "yarn", version);
+      await convert(root, from, to, version);
 
       expect((fs.readJsonSync(web) as PackageJson).dependencies).toEqual({
         ui: range,

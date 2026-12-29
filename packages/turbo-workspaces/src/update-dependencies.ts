@@ -28,13 +28,17 @@ const WORKSPACE_PROTOCOL = "workspace:";
 const INTERCHANGEABLE_MANAGERS: Array<PackageManager> = ["yarn", "npm", "bun"];
 
 /**
- * Yarn 2+ reads `workspace:`, unlike yarn 1, so it stays in place there. Removing
- * it would let yarn look in the registry when the local workspace doesn't match
- * the range, e.g. `*` does not match a prerelease.
+ * bun and yarn 2+ read `workspace:`, unlike npm and yarn 1, so it stays in place
+ * for them. Removing it would let them look in the registry when the local
+ * workspace doesn't match the range, e.g. `^1.0.0` and a local 2.0.0, or in yarn
+ * `*` and a local prerelease.
  */
-function isYarn2OrLater(to: AvailablePackageManagerDetails): boolean {
-  const version = semver.coerce(to.version);
-  return to.name === "yarn" && version !== null && version.major >= 2;
+function readsWorkspaceProtocol(to: AvailablePackageManagerDetails): boolean {
+  if (to.name === "yarn") {
+    const version = semver.coerce(to.version);
+    return version !== null && version.major >= 2;
+  }
+  return to.name === "bun";
 }
 
 /**
@@ -85,7 +89,7 @@ function updateDependencyList({
         updatedRange = range.startsWith(WORKSPACE_PROTOCOL)
           ? range
           : `${WORKSPACE_PROTOCOL}${range}`;
-      } else if (isYarn2OrLater(to)) {
+      } else if (readsWorkspaceProtocol(to)) {
         updatedRange = range;
       } else {
         updatedRange = removeWorkspaceProtocol({ range, workspace });
@@ -104,7 +108,7 @@ function updateDependencyList({
 /**
  * Convert workspace dependencies to the format that `to` requires.
  * pnpm requires `workspace:*`, vlt rewrites `*` to `workspace:*` on install, and all the rest support `*`.
- * npm and yarn 1 can't read `workspace:`, so it is removed for them and kept for yarn 2+.
+ * npm and yarn 1 can't read `workspace:`, so it is removed for them and kept for bun and yarn 2+.
  */
 export function updateDependencies({
   project,
@@ -124,9 +128,7 @@ export function updateDependencies({
   if (
     INTERCHANGEABLE_MANAGERS.includes(to.name) &&
     INTERCHANGEABLE_MANAGERS.includes(project.packageManager) &&
-    (to.name === "bun" ||
-      isYarn2OrLater(to) ||
-      to.name === project.packageManager)
+    (readsWorkspaceProtocol(to) || to.name === project.packageManager)
   ) {
     return;
   }
