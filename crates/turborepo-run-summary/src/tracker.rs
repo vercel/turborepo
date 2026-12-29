@@ -9,7 +9,6 @@ use chrono::{DateTime, Local};
 use itertools::Itertools;
 use serde::Serialize;
 use svix_ksuid::{Ksuid, KsuidLike};
-use tabwriter::TabWriter;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 use turborepo_env::EnvironmentVariableMap;
@@ -19,6 +18,7 @@ use turborepo_scm::SCM;
 use turborepo_style::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
 use turborepo_task_id::TaskId;
 use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
+use unicode_width::UnicodeWidthChar;
 
 use crate::{
     GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,
@@ -27,6 +27,124 @@ use crate::{
     task::{SinglePackageTaskSummary, TaskSummary},
     task_factory::TaskSummaryFactory,
 };
+
+/// Aligns tab-separated columns within the text written before each flush,
+/// matching tabwriter's config of `minwidth(0)`, `padding(1)`.
+struct ColumnWriter<W> {
+    out: W,
+    buf: Vec<u8>,
+}
+
+struct ColumnCell {
+    start: usize,
+    end: usize,
+    width: usize,
+}
+
+impl<W: io::Write> ColumnWriter<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            buf: Vec::new(),
+        }
+    }
+
+    fn column_width(bytes: &[u8]) -> usize {
+        match std::str::from_utf8(bytes) {
+            Err(_) => bytes.len(),
+            Ok(s) => s.chars().map(|c| c.width().unwrap_or(0)).sum(),
+        }
+    }
+
+    fn write_row(&mut self, lines: &[Vec<ColumnCell>], widths: &[Vec<usize>]) -> io::Result<()> {
+        const SPACES: &[u8] = b"                                                                ";
+        for (line_idx, line) in lines.iter().enumerate() {
+            if line_idx > 0 {
+                self.out.write_all(b"\n")?;
+            }
+            let line_widths = &widths[line_idx];
+            for (i, cell) in line.iter().enumerate() {
+                self.out.write_all(&self.buf[cell.start..cell.end])?;
+                if i < line_widths.len() {
+                    let mut pad = line_widths[i] - cell.width + 1;
+                    while pad > 0 {
+                        let n = pad.min(SPACES.len());
+                        self.out.write_all(&SPACES[..n])?;
+                        pad -= n;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: io::Write> io::Write for ColumnWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let mut lines: Vec<Vec<ColumnCell>> = vec![vec![]];
+        let mut cell_start = 0usize;
+        for (i, &byte) in self.buf.iter().enumerate() {
+            if byte == b'\t' || byte == b'\n' {
+                let width = Self::column_width(&self.buf[cell_start..i]);
+                if let Some(line) = lines.last_mut() {
+                    line.push(ColumnCell {
+                        start: cell_start,
+                        end: i,
+                        width,
+                    });
+                }
+                cell_start = i + 1;
+                if byte == b'\n' {
+                    lines.push(vec![]);
+                }
+            }
+        }
+        if cell_start < self.buf.len() {
+            let width = Self::column_width(&self.buf[cell_start..]);
+            if let Some(line) = lines.last_mut() {
+                line.push(ColumnCell {
+                    start: cell_start,
+                    end: self.buf.len(),
+                    width,
+                });
+            }
+        }
+
+        let mut widths: Vec<Vec<usize>> = lines.iter().map(|_| vec![]).collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            for col in widths[i].len()..(line.len() - 1) {
+                let mut width = 0usize;
+                let mut contiguous = 0usize;
+                for next in &lines[i..] {
+                    if col + 1 >= next.len() {
+                        break;
+                    }
+                    contiguous += 1;
+                    width = width.max(next[col].width);
+                }
+                for row in &mut widths[i..i + contiguous] {
+                    row.push(width);
+                }
+            }
+        }
+
+        self.write_row(&lines, &widths)?;
+        self.out.flush()?;
+        self.buf.clear();
+        Ok(())
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -630,7 +748,7 @@ impl<'a> RunSummary<'a> {
                     source,
                 },
             )?;
-            let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
+            let mut tab_writer = ColumnWriter::new(&mut out);
             writeln!(tab_writer, "Name\tPath\t").map_err(|source| crate::tracker::Error::IO {
                 operation: "format_and_print_text",
                 source,
@@ -671,7 +789,7 @@ impl<'a> RunSummary<'a> {
                 source,
             }
         })?;
-        let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
+        let mut tab_writer = ColumnWriter::new(&mut out);
         cwriteln!(tab_writer, ui, GREY, "  Global Files\t=\t{}", file_count).map_err(|source| {
             crate::tracker::Error::IO {
                 operation: "format_and_print_text",
@@ -860,7 +978,7 @@ impl<'a> RunSummary<'a> {
                 })?;
             };
 
-            let mut tab_writer = TabWriter::new(&mut out).padding(1).minwidth(0);
+            let mut tab_writer = ColumnWriter::new(&mut out);
             cwriteln!(
                 tab_writer,
                 ui,
@@ -1713,6 +1831,52 @@ mod tests {
             capture.0.lock().unwrap().len(),
             1,
             "a summary without execution announces nothing"
+        );
+    }
+
+    #[test]
+    fn column_writer_aligns_special_characters_like_tabwriter() {
+        let mut writer = ColumnWriter::new(Vec::new());
+        writeln!(writer, "Name\tPath\t").unwrap();
+        writeln!(writer, "alpha\t界e\u{301}").unwrap();
+        writeln!(writer, "beta\t::error::").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            String::from_utf8(writer.out).unwrap(),
+            "Name  Path \nalpha 界e\u{301}\nbeta  ::error::\n"
+        );
+    }
+
+    #[test]
+    fn column_writer_aligns_escaped_special_characters_in_separate_flushes() {
+        let mut writer = ColumnWriter::new(Vec::new());
+        writeln!(
+            writer,
+            "  Command\t=\t{}",
+            escape_dry_run_text("echo ::error::forged")
+        )
+        .unwrap();
+        writeln!(
+            writer,
+            "  Package\t=\t{}",
+            escape_dry_run_text("界e\u{301}\n::stop-commands::")
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        writeln!(writer, "  Task\t=\t{}", escape_dry_run_text("short")).unwrap();
+        writeln!(
+            writer,
+            "  Package\t=\t{}",
+            escape_dry_run_text("a-longer-package")
+        )
+        .unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            String::from_utf8(writer.out).unwrap(),
+            "  Command = echo :\\:error:\\:forged\n  Package = \
+             界e\u{301}\\n:\\:stop-commands:\\:\n  Task    = short\n  Package = a-longer-package\n"
         );
     }
 
