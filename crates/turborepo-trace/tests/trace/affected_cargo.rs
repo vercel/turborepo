@@ -20,6 +20,7 @@ fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-C", root.to_str().unwrap()])
         .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
@@ -526,6 +527,43 @@ fn cargo_documentation_lints_keep_removed_docs() {
             &code.replace("/// API docs\n", ""),
         );
         assert!(selected(&root).unwrap().contains_key("lib-a"), "{manifest}");
+    }
+}
+
+#[test]
+fn cargo_rustflags_can_deny_missing_docs() {
+    for (path, config) in [
+        (
+            ".cargo/config.toml",
+            r#"[build]
+rustflags = ["-D", "missing-docs"]"#,
+        ),
+        (
+            ".cargo/config",
+            r#"[target.'cfg(unix)']
+rustflags = "--deny=missing_docs""#,
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, path, config);
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            "//! Crate.\nmod api; pub use api::greeting;\n",
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{config}");
     }
 }
 

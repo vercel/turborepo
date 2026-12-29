@@ -26,7 +26,7 @@ bench = false
 [features]
 default = ["go", "rust"]
 go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
-rust = ["dep:turborepo-trace-lang-rust", "turborepo-trace-frameworks/rust"]
+rust = ["dep:turborepo-env", "dep:turborepo-trace-lang-rust", "turborepo-trace-frameworks/rust"]
 debug-knobs = ["turborepo-trace-core/debug-knobs"]
 lint-harness = ["dep:toml"]
 
@@ -57,6 +57,7 @@ turborepo-cache = { workspace = true }
 turborepo-ci = { workspace = true }
 turborepo-dirs = { workspace = true }
 turborepo-ecosystems = { workspace = true }
+turborepo-env = { workspace = true, optional = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { workspace = true }

@@ -67,6 +67,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     base.preload(&paths);
     let observations = Observations::new(graph, engine);
     let mut doc_lints = std::collections::HashMap::new();
+    let compiler_flags = std::cell::LazyCell::new(|| compiler_enforces_docs(root));
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -86,7 +87,8 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             let Some(dir) = crate_dir_of(g, n) else {
                 continue;
             };
-            if observations.docs.contains(&g.package(n))
+            if *compiler_flags
+                || observations.docs.contains(&g.package(n))
                 || *doc_lints
                     .entry(dir.clone())
                     .or_insert_with(|| cargo_enforces_docs(root, g, &dir))
@@ -160,6 +162,28 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             }
         }
     }
+}
+
+#[cfg(feature = "rust")]
+fn compiler_enforces_docs(root: &std::path::Path) -> bool {
+    use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+    use turborepo_trace_lang_rust::manifest::{config_enforces_docs, flags_enforce_docs};
+    turborepo_env::EnvironmentVariableMap::infer()
+        .iter()
+        .any(|(key, value)| {
+            (key.ends_with("RUSTFLAGS") || key.ends_with("RUSTDOCFLAGS"))
+                && flags_enforce_docs(value)
+        })
+        || [".cargo/config.toml", ".cargo/config"]
+            .iter()
+            .any(|config| {
+                let path = root.join(config);
+                if matches!(path.try_exists(), Ok(false)) {
+                    return false;
+                }
+                read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES)
+                    .map_or(true, |text| config_enforces_docs(&text))
+            })
 }
 
 #[cfg(feature = "rust")]

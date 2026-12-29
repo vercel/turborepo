@@ -235,6 +235,67 @@ pub struct Manifest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestError(pub String);
 
+/// Rustc accepts attached and separate lint names, long options, and
+/// response files. Cargo also uses unit separators for encoded flags.
+pub fn flags_enforce_docs(flags: &str) -> bool {
+    let mut level = false;
+    for arg in flags
+        .split(|c: char| c.is_whitespace() || c == '\x1f')
+        .filter(|arg| !arg.is_empty())
+    {
+        if arg.starts_with('@') {
+            return true;
+        }
+        let lint = if level {
+            level = false;
+            arg
+        } else if let Some(rest) = ["-D", "-F", "--deny", "--forbid"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+        {
+            if rest.is_empty() {
+                level = true;
+                continue;
+            }
+            rest.trim_start_matches('=')
+        } else {
+            continue;
+        };
+        if matches!(lint, "missing_docs" | "missing-docs" | "warnings")
+            || lint.starts_with("rustdoc::")
+        {
+            return true;
+        }
+    }
+    level
+}
+
+/// Check build, target and environment settings. A configuration include
+/// can supply flags outside the file being inspected, so keep the edit.
+pub fn config_enforces_docs(text: &str) -> bool {
+    fn check(table: &Table) -> bool {
+        table.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            if key == "include" {
+                return true;
+            }
+            if key.ends_with("rustflags") || key.ends_with("rustdocflags") {
+                return match value.get("value").unwrap_or(value) {
+                    Value::String(flags) => flags_enforce_docs(flags),
+                    Value::Array(args) => args
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .is_none_or(|args| flags_enforce_docs(&args.join("\x1f"))),
+                    _ => true,
+                };
+            }
+            value.as_table().is_some_and(check)
+        })
+    }
+    toml::from_str::<Table>(text).map_or(true, |table| check(&table))
+}
+
 /// Whether missing documentation can fail compilation. `None` requests the
 /// containing workspace manifest when the package inherits lint settings.
 pub fn enforces_docs(text: &str, workspace: bool) -> Option<bool> {
@@ -781,6 +842,31 @@ fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_doc_lint_settings() {
+        for flags in [
+            "-Dmissing_docs",
+            "--deny missing-docs",
+            "-F\x1fwarnings",
+            "--forbid=missing_docs",
+            "@flags",
+        ] {
+            assert!(flags_enforce_docs(flags), "{flags}");
+        }
+        assert!(config_enforces_docs(
+            r#"[env]
+RUSTFLAGS = { value = "-Dmissing\u005fdocs", force = true }"#
+        ));
+        assert!(config_enforces_docs(
+            r#"[build]
+rustdocflags = ["-D", "warnings"]"#
+        ));
+        assert!(!config_enforces_docs(
+            r#"[build]
+rustflags = ["--cfg", "tokio_unstable", "-D", "unused-imports"]"#
+        ));
+    }
 
     #[test]
     fn workspace_diff_only_accepts_plain_path_entries() {
