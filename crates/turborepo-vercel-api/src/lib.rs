@@ -38,13 +38,6 @@ pub struct CachingStatusResponse {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArtifactResponse {
-    pub duration: u64,
-    pub expected_tag: Option<String>,
-    pub body: Vec<u8>,
-}
-
 /// The `x-artifact-*` header names of the remote cache artifact protocol.
 ///
 /// The API client writes these and the cache reads them, so both take the names
@@ -80,7 +73,6 @@ impl Membership {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Role {
-    // ordered by access-level
     Owner,
     Admin,
     Member,

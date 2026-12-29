@@ -1,33 +1,10 @@
 use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 
-use globwalk::{PackageInput, fix_glob_pattern};
-use ignore::WalkBuilder;
 use tracing::info;
-use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix,
-};
-use wax::{Glob, Program, any};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 
-use crate::{Error, GitHashes, OidHash, package_deps::InputSelection};
+use crate::{Error, GitHashes, OidHash};
 
-fn to_glob(input: &str) -> Result<Glob<'static>, Error> {
-    let glob = fix_glob_pattern(input).into_unix();
-    // Walked paths are package-relative and never start with `./`. Native
-    // workspace contracts and authored inputs may include that prefix.
-    let g = Glob::new(glob.as_str().trim_start_matches("./")).map(|g| g.into_owned())?;
-
-    Ok(g)
-}
-
-/// Hash a set of files as git blob objects, applying CRLF→LF normalization
-/// when `.gitattributes` requires it.
-///
-/// `attrs_root` overrides where `.gitattributes` is loaded from (e.g. the
-/// git root when falling back from the git path). When `None`, uses
-/// `root_path`.
-///
-/// `cached_attrs` reuses a pre-loaded `GitAttrs` (e.g. from `GitRepo`'s
-/// `OnceLock`). When `None`, attrs are loaded from `attrs_root`.
 pub(crate) fn hash_files(
     root_path: &AbsoluteSystemPath,
     files: impl Iterator<Item = impl AsRef<AnchoredSystemPath>>,
@@ -46,12 +23,15 @@ pub(crate) fn hash_files(
         let attr_path = effective_attrs_root.anchor(&path)?.to_unix();
         match hash_file_with_attrs(&path, attr_path.as_str(), attrs) {
             Ok(hash) => hashes.insert(root_relative, hash),
-            Err(Error::Io(ref io_error, _))
-                if allow_missing && io_error.kind() == ErrorKind::NotFound =>
-            {
+            Err(Error::Io {
+                source: ref io_error,
+                ..
+            }) if allow_missing && io_error.kind() == ErrorKind::NotFound => {
                 continue;
             }
-            Err(Error::Io(io_error, _)) => {
+            Err(Error::Io {
+                source: io_error, ..
+            }) => {
                 return Err(Error::hash_file(path, io_error));
             }
             Err(e) => return Err(e),
@@ -60,13 +40,6 @@ pub(crate) fn hash_files(
     Ok(hashes)
 }
 
-/// Hash a file as a git blob, applying CRLF→LF normalization when
-/// `.gitattributes` requires it.
-///
-/// `attr_path` must be relative to the root where `GitAttrs` was loaded
-/// (typically turbo_root or git_root). This is NOT necessarily the same as
-/// the package-relative path used for hash map insertion — callers must
-/// compute the correct root-relative path.
 fn hash_file_with_attrs(
     path: &AbsoluteSystemPath,
     attr_path: &str,
@@ -123,18 +96,7 @@ pub(crate) fn hash_discovered_files(
     Ok(hashes)
 }
 
-/// Entry filter for the manual `ignore` walkers that bounds directory links
-/// the same way `globwalk::Settings::follow_links_within_base` does.
-///
-/// A directory link below the walk root is entered only when its logical path
-/// has no `node_modules` component (package managers own those links, and the
-/// lockfile and package graph already capture them), when it resolves inside
-/// the repository and outside Git metadata, and when the walk hasn't already
-/// entered the same target. Without this, pnpm's workspace links make the walk
-/// revisit each dependency once per path through the package graph.
-///
-/// `skipped_dir` is pruned along with its contents.
-fn bounded_entry_filter(
+pub(crate) fn bounded_entry_filter(
     walk_root: &AbsoluteSystemPath,
     repo_root: &AbsoluteSystemPath,
     skipped_dir: Option<AbsoluteSystemPathBuf>,
@@ -186,9 +148,7 @@ fn bounded_entry_filter(
     }
 }
 
-/// Whether a walk error is a directory link back to one of its ancestors.
-/// The bounded walk skips those links instead of failing.
-fn is_link_cycle(error: &ignore::Error) -> bool {
+pub(crate) fn is_link_cycle(error: &ignore::Error) -> bool {
     match error {
         ignore::Error::Loop { .. } => true,
         ignore::Error::WithPath { err, .. }
@@ -198,11 +158,7 @@ fn is_link_cycle(error: &ignore::Error) -> bool {
     }
 }
 
-/// Whether a walk error is an entry with nothing to hash. The walker follows
-/// links, so a dangling symlink is reported as a `NotFound` error instead of
-/// an entry, and a file deleted mid-walk surfaces the same way. Neither is a
-/// reason to fail the run.
-fn is_missing_entry(error: &ignore::Error) -> bool {
+pub(crate) fn is_missing_entry(error: &ignore::Error) -> bool {
     error
         .io_error()
         .is_some_and(|error| error.kind() == ErrorKind::NotFound)
@@ -217,217 +173,31 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
     git_root: Option<&AbsoluteSystemPath>,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
-    get_input_file_hashes_without_git(
+    let spec = crate::input_selection::InputSpec::for_package(
         turbo_root,
         package_path,
         inputs,
-        InputSelection::Package {
-            include_default_files,
-        },
-        git_root,
-        cached_attrs,
-    )
+        include_default_files,
+    )?;
+    get_input_file_hashes_without_git(&spec, git_root, cached_attrs)
 }
 
-pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
-    turbo_root: &AbsoluteSystemPath,
-    package_path: &AnchoredSystemPath,
-    inputs: &[S],
-    selection: InputSelection,
+pub(crate) fn get_input_file_hashes_without_git(
+    spec: &crate::input_selection::InputSpec,
     git_root: Option<&AbsoluteSystemPath>,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
-    let include_configs = matches!(selection, InputSelection::Package { .. });
-    // An empty input list selects the package's default files, the same way an
-    // explicit `$TURBO_DEFAULT$` does. The git hasher treats the two alike.
-    let include_default_files = match selection {
-        InputSelection::Package {
-            include_default_files,
-        } => include_default_files || inputs.is_empty(),
-        InputSelection::Exact => false,
-    };
-    let full_package_path = turbo_root.resolve(package_path);
-    let package_unix_path = package_path.to_unix();
-    let mut hashes = GitHashes::new();
-    let exact_exclusions = if include_configs {
-        Vec::new()
-    } else {
-        crate::package_deps::exact_input_exclusions(package_unix_path.as_str(), inputs)?
-    };
-
+    let turbo_root = spec.turbo_root();
     let effective_attrs_root = git_root.unwrap_or(turbo_root);
-    let git_metadata_path = effective_attrs_root.join_component(".git");
-    let mut owned_attrs = None;
-    let attrs = crate::crlf::resolve_or_load(cached_attrs, effective_attrs_root, &mut owned_attrs);
-
-    let mut local_inclusions: Vec<String> = Vec::new();
-    let mut local_exclusions: Vec<String> = Vec::new();
-    let mut external_inclusions = Vec::new();
-    let mut external_exclusions = Vec::new();
-    for pattern in inputs {
-        let input = PackageInput::resolve(package_unix_path.as_str(), pattern.as_ref())?;
-        match (input.package_relative(), input.is_exclusion()) {
-            (Some(relative), true) => local_exclusions.push(relative.to_owned()),
-            (Some(relative), false) => local_inclusions.push(relative.to_owned()),
-            (None, true) => external_exclusions.push(input.into_glob()),
-            (None, false) => external_inclusions.push(input.into_glob()),
-        }
-    }
-    for inclusion in &local_inclusions {
-        external_inclusions
-            .push(PackageInput::resolve(package_unix_path.as_str(), inclusion)?.into_glob());
-    }
-    for exclusion in &local_exclusions {
-        external_exclusions.push(
-            PackageInput::resolve(package_unix_path.as_str(), &format!("!{exclusion}"))?
-                .into_glob(),
-        );
-    }
-    // Config files join an explicit input walk. They are the whole input set
-    // when the list is exclusion-only and no default files are selected.
-    let has_explicit_inclusions = !external_inclusions.is_empty();
-    if include_configs && (has_explicit_inclusions || !include_default_files) {
-        for name in globwalk::PACKAGE_CONFIG_INPUTS {
-            external_inclusions
-                .push(PackageInput::resolve(package_unix_path.as_str(), name)?.into_glob());
-        }
-    }
-    if !external_inclusions.is_empty() {
-        let files = globwalk::globwalk_with_settings(
-            turbo_root,
-            &external_inclusions,
-            &external_exclusions,
-            globwalk::WalkType::Files,
-            globwalk::Settings::default().follow_links_within_base(),
-        )?;
-        for file_path in &files {
-            if !exact_exclusions.is_empty() {
-                let repo_relative =
-                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path).to_unix();
-                if exact_exclusions
-                    .iter()
-                    .any(|glob| glob.is_match(repo_relative.as_str()))
-                {
-                    continue;
-                }
-            }
-            let relative_path =
-                AnchoredSystemPathBuf::relative_path_between(&full_package_path, file_path)
-                    .to_unix();
-            // Use attrs-root-relative path for .gitattributes pattern matching.
-            let attr_path =
-                AnchoredSystemPathBuf::relative_path_between(effective_attrs_root, file_path)
-                    .to_unix();
-            if let Some(hash) =
-                hash_discovered_file(turbo_root, file_path, attr_path.as_str(), attrs)?
-            {
-                hashes.insert(relative_path, hash);
-            }
-        }
-    }
-
-    if !include_default_files {
-        return Ok(hashes);
-    }
-
-    let mut excludes = Vec::new();
-    for exclusion in &local_exclusions {
-        for pattern in globwalk::walk_exclusion_patterns(exclusion) {
-            excludes.push(to_glob(&pattern)?);
-        }
-    }
-
-    let exclude_pattern = if excludes.is_empty() {
-        None
-    } else {
-        Some(any(excludes)?)
-    };
-
-    // Exclusions apply to the union of default files and explicit inputs, the
-    // way the git hasher filters that union in memory: the glob walk never
-    // drops a literal include that an exclusion matches.
-    if let Some(exclude_pattern) = exclude_pattern.as_ref() {
-        hashes.retain(|key, _| !exclude_pattern.is_match(key.as_str()));
-    }
-
-    // Default files are the package's files that `.gitignore` doesn't hide, so
-    // this walk honors ignore files even when the task has inputs of its own:
-    // an exclusion is still an input. Files an explicit inclusion pulled out
-    // of an ignored path are already in `hashes` from the glob walk above.
-    let walker = WalkBuilder::new(&full_package_path)
-        .filter_entry(bounded_entry_filter(
-            &full_package_path,
-            turbo_root,
-            Some(git_metadata_path),
-        ))
-        .follow_links(true)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .git_ignore(true)
-        .require_git(false)
-        .hidden(false) // this results in yielding hidden files (e.g. .gitignore)
-        .build();
-
-    for dirent in walker {
-        let dirent = match dirent {
-            Err(error) if is_link_cycle(&error) => continue,
-            Err(error) if is_missing_entry(&error) => {
-                info!(error = %error, "skipping missing hash candidate");
-                continue;
-            }
-            dirent => dirent?,
-        };
-        let metadata = match dirent.metadata() {
-            Ok(metadata) => metadata,
-            Err(error)
-                if error
-                    .io_error()
-                    .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
-            {
-                info!(path = %dirent.path().display(), "discovered hash candidate disappeared");
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // Skip anything that isn't a regular file (directories, symlinks,
-        // sockets, FIFOs, device nodes). This must be here rather than as a
-        // walker filter because the root directory is always yielded.
-        if !metadata.is_file() {
-            continue;
-        }
-
-        let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        if !exact_exclusions.is_empty() {
-            let repo_relative =
-                AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
-            if exact_exclusions
-                .iter()
-                .any(|glob| glob.is_match(repo_relative.as_str()))
-            {
-                continue;
-            }
-        }
-        let relative_path = full_package_path.anchor(path)?;
-        let relative_path = relative_path.to_unix();
-
-        // if we have excludes, and this path matches one of them, skip it
-        if let Some(exclude_pattern) = exclude_pattern.as_ref()
-            && exclude_pattern.is_match(relative_path.as_str())
-        {
-            continue;
-        }
-
-        // Files the glob walk already hashed need no second read.
-        if hashes.contains_key(&relative_path) {
-            continue;
-        }
-
-        let attr_path = effective_attrs_root.anchor(path)?.to_unix();
-        if let Some(hash) = hash_discovered_file(turbo_root, path, attr_path.as_str(), attrs)? {
-            hashes.insert(relative_path, hash);
-        }
-    }
-
-    Ok(hashes)
+    let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
+    let policy = crate::input_selection::HashPolicy::with_attrs(
+        turbo_root,
+        effective_attrs_root,
+        cached_attrs,
+        None,
+    );
+    let files = crate::input_selection::select(spec, &view)?;
+    crate::input_selection::hash(&files, &view, &policy)
 }
 
 #[cfg(test)]
@@ -474,7 +244,7 @@ mod tests {
 
         let files = files
             .iter()
-            .map(|s| AnchoredSystemPathBuf::from_raw(s).unwrap());
+            .map(|s| AnchoredSystemPathBuf::try_from(*s).unwrap());
         match hash_files(&turbo_root, files, allow_missing, None, None) {
             Err(e) => assert!(want_err, "unexpected error {e}"),
             Ok(hashes) => assert_eq!(hashes, expected),
@@ -532,10 +302,9 @@ mod tests {
         from_to_dir.symlink_to_dir(to_dir.to_string()).unwrap();
         broken.symlink_to_file("does-not-exist").unwrap();
 
-        // Symlink to file.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-from-to-file").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-from-to-file").unwrap()].iter(),
             true,
             None,
             None,
@@ -549,12 +318,11 @@ mod tests {
             "0839b2e9412b314cb8bb9a20f587aa13752ae310"
         );
 
-        // Symlink to dir, allow_missing = true.
         #[cfg(not(windows))]
         {
             let out = hash_files(
                 &turbo_root,
-                [AnchoredSystemPathBuf::from_raw("symlink-from-to-dir").unwrap()].iter(),
+                [AnchoredSystemPathBuf::try_from("symlink-from-to-dir").unwrap()].iter(),
                 true,
                 None,
                 None,
@@ -568,10 +336,9 @@ mod tests {
             };
         }
 
-        // Symlink to dir, allow_missing = false.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-from-to-dir").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-from-to-dir").unwrap()].iter(),
             false,
             None,
             None,
@@ -586,10 +353,9 @@ mod tests {
                 if path == from_to_dir && source.kind() == expected_err_kind
         );
 
-        // Broken symlink with allow_missing = true.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-broken").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-broken").unwrap()].iter(),
             true,
             None,
             None,
@@ -598,10 +364,9 @@ mod tests {
         let broken_hash = out.get(&RelativeUnixPathBuf::new("symlink-broken").unwrap());
         assert_eq!(broken_hash, None);
 
-        // Broken symlink with allow_missing = false.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-broken").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-broken").unwrap()].iter(),
             false,
             None,
             None,
@@ -619,7 +384,7 @@ mod tests {
     #[test]
     fn test_external_recursive_input_skips_directory_symlink() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -658,7 +423,7 @@ mod tests {
     #[test]
     fn test_dangling_symlink_is_skipped_without_git() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -709,7 +474,7 @@ mod tests {
             .create_with_contents("lock")
             .unwrap();
         let turbo_root = repo_root.join_component("workspace");
-        let pkg_path = AnchoredSystemPathBuf::from_raw("app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -737,7 +502,7 @@ mod tests {
 
         let (_tmp, turbo_root) = tmp_dir();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("child-dir/libA").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("child-dir/libA").unwrap();
         let unix_pkg_path = pkg_path.to_unix();
         let mut file_hash: Vec<(&str, &str, Option<&str>)> = vec![
             ("turbo.json", "turbo.json-file-contents", None),
@@ -821,7 +586,6 @@ mod tests {
         .unwrap();
         assert_eq!(hashes, expected);
 
-        // set a hash for an ignored file
         for (raw_unix_path, _, expected_hash) in file_hash.iter_mut() {
             if *raw_unix_path == "child-dir/libA/pkgignorethisdir/file" {
                 *expected_hash = Some("67aed78ea231bdee3de45b6d47d8f32a0a792f6d");
@@ -861,15 +625,56 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_package_paths_in_parent_gitignore_are_applied() {
-        // A root .gitignore can ignore a path nested more than one level inside
-        // a package (e.g. "child-dir/libA/logs/exec"). Git-based hashing applies
-        // such patterns, and the manual walk must match: with ignore 0.4.22 they
-        // were silently dropped when the walk was rooted at the package
-        // directory, so per-run files under the "ignored" path leaked into the
-        // package's hashes and the affected tasks missed the cache on every run.
+    fn test_ignore_file_does_not_hide_manual_inputs() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("child-dir/libA").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
+        let pkg_dir = turbo_root.resolve(&pkg_path);
+        pkg_dir.create_dir_all().unwrap();
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+        pkg_dir
+            .join_component("visible.txt")
+            .create_with_contents("visible")
+            .unwrap();
+        pkg_dir
+            .join_component(".ignore")
+            .create_with_contents("visible.txt\nignored-by-git.txt\n")
+            .unwrap();
+        pkg_dir
+            .join_component("ignored-by-git.txt")
+            .create_with_contents("drop")
+            .unwrap();
+        turbo_root
+            .join_component(".gitignore")
+            .create_with_contents("ignored-by-git.txt\n")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &pkg_path,
+            &[],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("visible.txt").unwrap()),
+            ".ignore must not hide manual hashing inputs"
+        );
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("ignored-by-git.txt").unwrap()),
+            "git ignore rules still apply"
+        );
+    }
+
+    #[test]
+    fn test_nested_package_paths_in_parent_gitignore_are_applied() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let pkg_path = AnchoredSystemPathBuf::try_from("child-dir/libA").unwrap();
 
         turbo_root
             .join_component(".gitignore")
@@ -910,17 +715,11 @@ mod tests {
 
     #[test]
     fn test_include_default_files_deduplicates_with_explicit_includes() {
-        // When include_default_files=true AND explicit includes are provided,
-        // the first walk collects files matching the includes, and the second
-        // walk collects gitignore-respecting defaults. Files appearing in both
-        // walks should not be hashed twice — verify that the result is correct
-        // and contains each file exactly once.
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
-        // Create files: one matched by the explicit include, one only in defaults
         let shared_file = pkg_dir.join_component("shared.ts");
         shared_file.create_with_contents("shared content").unwrap();
 
@@ -935,9 +734,6 @@ mod tests {
         let turbo_json = pkg_dir.join_component("turbo.json");
         turbo_json.create_with_contents("{}").unwrap();
 
-        // "*.ts" matches both shared.ts and default-only.ts in the first walk
-        // (since git_ignore=false for explicit inputs). The second walk with
-        // git_ignore=true should not re-hash files already found.
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
             &pkg_path,
@@ -948,7 +744,6 @@ mod tests {
         )
         .unwrap();
 
-        // All four files should appear exactly once
         assert!(
             hashes.contains_key(&RelativeUnixPathBuf::new("shared.ts").unwrap()),
             "shared.ts should be present"
@@ -966,7 +761,6 @@ mod tests {
             "turbo.json should be present (added by include pattern augmentation)"
         );
 
-        // Verify the hash values are deterministic (same content = same hash)
         let hashes2 = get_package_file_hashes_without_git(
             &turbo_root,
             &pkg_path,
@@ -981,10 +775,8 @@ mod tests {
 
     #[test]
     fn test_include_default_files_with_exclusion() {
-        // Verify that exclusions work correctly when include_default_files=true:
-        // excluded files should not appear even if the default walk finds them.
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("lib").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("lib").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1014,17 +806,10 @@ mod tests {
         );
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/15059
-    ///
-    /// An exclusion is the only input in these task definitions, so the walk
-    /// has no inclusions to drive it. Without `.git` the manual walk is the
-    /// only hasher, and hashing the ignored files it used to visit makes a
-    /// task's own outputs inputs: the hash after a build differs from the one
-    /// before it.
     #[test]
     fn test_exclusion_only_inputs_respect_gitignore() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("apps/web").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("apps/web").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1050,8 +835,6 @@ mod tests {
             keys
         }
 
-        // `$TURBO_DEFAULT$` with an exclusion: the default files minus the
-        // exclusion, which leaves the ignored outputs out.
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
             &pkg_path,
@@ -1063,8 +846,6 @@ mod tests {
         .unwrap();
         assert_eq!(keys(&hashes), ["package.json", "src/index.ts"]);
 
-        // The same exclusion without `$TURBO_DEFAULT$` selects no package files
-        // beyond the config inputs, matching the git hasher.
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
             &pkg_path,
@@ -1077,12 +858,10 @@ mod tests {
         assert_eq!(keys(&hashes), ["package.json"]);
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/9574
-    /// Directory names as inputs (e.g. "src") should match all files inside.
     #[test]
     fn test_directory_input_matches_all_files_inside() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1099,7 +878,6 @@ mod tests {
             .create_with_contents("export const h = 2")
             .unwrap();
 
-        // A file outside "src" that should NOT be included
         pkg_dir
             .join_component("readme.md")
             .create_with_contents("readme")
@@ -1123,19 +901,16 @@ mod tests {
             hashes.contains_key(&RelativeUnixPathBuf::new("src/utils/helper.ts").unwrap()),
             "src/utils/helper.ts should be present"
         );
-        // package.json and turbo.json are auto-added when includes are specified
         assert!(
             !hashes.contains_key(&RelativeUnixPathBuf::new("readme.md").unwrap()),
             "readme.md should NOT be present"
         );
     }
 
-    /// Directory input combined with include_default_files should include
-    /// both the directory contents and default (gitignore-respecting) files.
     #[test]
     fn test_directory_input_with_default_files() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1173,17 +948,11 @@ mod tests {
         );
     }
 
-    /// Verify that the manual (non-git) hashing path produces OIDs identical
-    /// to `git hash-object`. This is the manual-path counterpart of
-    /// `hash_object::test::test_blob_hash_matches_git_hash_object` and
-    /// covers the streaming I/O boundary conditions.
     #[test]
     fn test_manual_hash_matches_git_hash_object() {
         let (_tmp, turbo_root) = tmp_dir();
 
-        // 128KB: spans multiple 64KB read buffers
         let multi_buf_content = vec![b'A'; 128 * 1024];
-        // Exactly 64KB: boundary where one read fills the buffer and the next returns 0
         let exact_buf_content = vec![b'B'; 64 * 1024];
 
         let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -1193,9 +962,6 @@ mod tests {
             ("small.txt", vec![b'x'; 10_000]),
             ("multi_buf.bin", multi_buf_content),
             ("exact_buf.bin", exact_buf_content),
-            // CRLF edge cases: without --filters, git hash-object hashes raw
-            // bytes. These must remain stable after CRLF normalization is added
-            // to ensure we only normalize when .gitattributes says to.
             ("lone-cr.txt", b"hello\rworld\n".to_vec()),
             ("mixed-eol.txt", b"line1\nline2\r\nline3\n".to_vec()),
             ("trailing-cr.bin", b"data\r".to_vec()),
@@ -1207,7 +973,6 @@ mod tests {
             std::fs::write(turbo_root.as_path().join(name), content).unwrap();
         }
 
-        // Use a temp git repo so we can call `git hash-object`
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(turbo_root.as_path())
@@ -1237,25 +1002,16 @@ mod tests {
         }
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/10485
-    //
-    // Inputs referencing parent directories (e.g. "../../root-file") should be
-    // included in the hash output, matching the behavior of the git path.
     #[test]
     fn test_parent_dir_inputs_are_hashed() {
         let (_tmp, turbo_root) = tmp_dir();
 
-        // turbo_root/
-        //   root-file
-        //   packages/
-        //     my-app/
-        //       package.json
         let root_file = turbo_root.join_component("root-file");
         root_file
             .create_with_contents("root file contents")
             .unwrap();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/my-app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/my-app").unwrap();
         let full_pkg_path = turbo_root.resolve(&pkg_path);
         full_pkg_path.create_dir_all().unwrap();
 
@@ -1279,12 +1035,6 @@ mod tests {
         );
     }
 
-    /// Regression test for https://github.com/vercel/turborepo/issues/15025
-    ///
-    /// A package-manager link must not be followed. A workspace where every
-    /// package links to all of its dependencies is a DAG of links, so following
-    /// them revisits each dependency once per path through the graph, which is
-    /// exponential in the number of packages.
     #[cfg(unix)]
     #[test]
     fn test_package_manager_links_are_not_walked() {
@@ -1323,7 +1073,7 @@ mod tests {
             .unwrap();
 
         let last =
-            AnchoredSystemPathBuf::from_raw(format!("packages/p{}", package_count - 1)).unwrap();
+            AnchoredSystemPathBuf::try_from(format!("packages/p{}", package_count - 1)).unwrap();
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
             &last,
@@ -1346,9 +1096,6 @@ mod tests {
         );
     }
 
-    /// Directory links inside the repository are still followed (the behavior
-    /// #14825 introduced), but each target is entered at most once per walk,
-    /// and links that leave the repository are pruned.
     #[cfg(unix)]
     #[test]
     fn test_in_repo_directory_links_are_followed_once() {
@@ -1378,7 +1125,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &["!**/*.md"],
             true,
             None,
@@ -1405,8 +1152,141 @@ mod tests {
         );
     }
 
-    /// A directory link back to an ancestor is skipped instead of failing the
-    /// walk.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_package_root_applies_logical_parent_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let target = turbo_root.join_components(&["submodules", "widget-a"]);
+        target.create_dir_all().unwrap();
+        target
+            .join_component("build.generated")
+            .create_with_contents("generated")
+            .unwrap();
+        target
+            .join_component("keep.txt")
+            .create_with_contents("keep")
+            .unwrap();
+        let widgets = turbo_root.join_component("widgets");
+        widgets.create_dir_all().unwrap();
+        widgets
+            .join_component(".gitignore")
+            .create_with_contents("*.generated\n")
+            .unwrap();
+        std::os::unix::fs::symlink("../submodules/widget-a", widgets.join_component("widget-a"))
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::try_from("widgets/widget-a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("build.generated").unwrap()),
+            "logical ancestors' ignore rules apply, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(hashes.contains_key(&RelativeUnixPathBuf::new("keep.txt").unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ignored_directory_link_does_not_consume_deduplication() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let shared = turbo_root.join_component("shared");
+        shared.join_component("file.txt").ensure_dir().unwrap();
+        shared
+            .join_component("file.txt")
+            .create_with_contents("shared")
+            .unwrap();
+        let src = package.join_component("src");
+        src.create_dir_all().unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("src/ignored-link\n")
+            .unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("ignored-link")).unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("visible-link")).unwrap();
+
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
+            &["!**/*.md"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("src/visible-link/file.txt").unwrap()),
+            "the visible link still hashes, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !hashes
+                .keys()
+                .any(|key| key.as_str().contains("ignored-link")),
+            "the ignored link is pruned, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_followed_directory_link_applies_its_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let shared = turbo_root.join_component("shared");
+        shared.create_dir_all().unwrap();
+        shared
+            .join_component(".gitignore")
+            .create_with_contents("generated/\n")
+            .unwrap();
+        shared
+            .join_component("kept.txt")
+            .create_with_contents("kept")
+            .unwrap();
+        shared
+            .join_components(&["generated", "out.txt"])
+            .ensure_dir()
+            .unwrap();
+        shared
+            .join_components(&["generated", "out.txt"])
+            .create_with_contents("generated")
+            .unwrap();
+        let src = package.join_component("src");
+        src.create_dir_all().unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("shared")).unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("src/shared/kept.txt").unwrap()),
+            "the linked directory is hashed, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !hashes
+                .contains_key(&RelativeUnixPathBuf::new("src/shared/generated/out.txt").unwrap()),
+            "the linked directory's .gitignore applies, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_directory_link_cycles_are_skipped() {
@@ -1419,7 +1299,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &["!**/*.md"],
             true,
             None,
@@ -1432,24 +1312,16 @@ mod tests {
         );
     }
 
-    // Regression test for https://github.com/vercel/turborepo/issues/10485
-    //
-    // Same as above but with a glob pattern that traverses parent directories.
     #[test]
     fn test_parent_dir_glob_inputs_are_hashed() {
         let (_tmp, turbo_root) = tmp_dir();
 
-        // turbo_root/
-        //   root-file
-        //   packages/
-        //     my-app/
-        //       package.json
         let root_file = turbo_root.join_component("root-file");
         root_file
             .create_with_contents("root file contents")
             .unwrap();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/my-app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/my-app").unwrap();
         let full_pkg_path = turbo_root.resolve(&pkg_path);
         full_pkg_path.create_dir_all().unwrap();
 

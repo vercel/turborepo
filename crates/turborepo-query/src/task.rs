@@ -1,13 +1,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
-use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskDefinitionExt};
+use turborepo_types::TaskCommandOverride;
 
 use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
 
 /// Configured environment patterns, without expanding names or reading values.
 #[derive(Default, SimpleObject)]
-pub struct Environment {
+pub(crate) struct Environment {
     pub env: Vec<String>,
     pub pass_through_env: Vec<String>,
 }
@@ -125,6 +125,10 @@ impl RepositoryTask {
         })
     }
 
+    pub(crate) fn full_name_string(&self) -> String {
+        format!("{}#{}", self.package.get_name(), self.name)
+    }
+
     pub fn get_tags(&self) -> Vec<String> {
         self.package
             .run()
@@ -163,11 +167,11 @@ impl RepositoryTask {
             .and_then(|definition| definition.command.as_ref())
         {
             Some(TaskCommandOverride::Argv(_)) => true,
-            Some(TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .is_some_and(|context| context.native_tasks().defines(&self.name)),
@@ -182,11 +186,11 @@ impl RepositoryTask {
             .and_then(|definition| definition.command.as_ref())
         {
             Some(TaskCommandOverride::Argv(argv)) => Some(argv.join(" ")),
-            Some(TaskCommandOverride::OptOut) => None,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => None,
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .and_then(|context| context.native_tasks().get(&self.name))
@@ -243,7 +247,7 @@ impl RepositoryTask {
     }
 
     async fn full_name(&self) -> String {
-        format!("{}#{}", self.package.get_name(), self.name)
+        self.full_name_string()
     }
 
     /// This task's resolved labels, excluding package labels. Package labels
@@ -274,20 +278,10 @@ impl RepositoryTask {
         }
 
         let package_context = run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_task_context(self.package.get_name())?;
-        let relative_log_file = TaskDefinition::workspace_relative_log_file(
-            &self.name,
-            package_context.log_namespace(),
-        );
-        Some(
-            package_context
-                .directory()
-                .to_owned()
-                .join(&relative_log_file)
-                .to_string(),
-        )
+        Some(package_context.task_log(&self.name).disk_path().to_string())
     }
 
     /// The hash this task contributes to cache lookups, matching the hash
@@ -361,8 +355,6 @@ impl RepositoryTask {
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
         let task_id = self.task_id();
-        // Preserve the existing query semantics: this exclusion set is the
-        // task's direct dependencies rather than its direct dependents.
         let direct_dependents: HashSet<_> = self
             .package
             .run()

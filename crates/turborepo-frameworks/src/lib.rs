@@ -87,7 +87,11 @@ fn get_frameworks() -> Result<&'static [Framework], &'static serde_json::Error> 
 }
 
 impl Matcher {
-    pub fn test(&self, declarations: PackageExternalDeclarations<'_>, is_monorepo: bool) -> bool {
+    pub(crate) fn test(
+        &self,
+        declarations: PackageExternalDeclarations<'_>,
+        is_monorepo: bool,
+    ) -> bool {
         let has_dep = |dep: &str| -> bool {
             declarations.iter().any(|declaration| {
                 let kind_matches = if is_monorepo {
@@ -429,28 +433,9 @@ mod tests {
         };
 
         use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_graph::{PackageGraph, PackageName},
-            package_manager::PackageManager,
+            package_graph::PackageName, package_manager::JsPackageManager,
+            test_support::StaticPackageDiscovery,
         };
-
-        struct Discovery;
-        impl PackageDiscovery for Discovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
-            }
-        }
 
         let root = Path::new(if cfg!(windows) { r"C:\repo" } else { "/repo" });
         let manifests = [
@@ -484,11 +469,11 @@ mod tests {
         })
         .collect();
         let mut build = std::pin::pin!(
-            PackageGraph::builder(
+            turborepo_javascript::graph_builder(
                 root.try_into().expect("absolute root"),
                 PackageJson::default()
             )
-            .with_package_discovery(Discovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(manifests))
             .without_external_dependencies()
             .build()

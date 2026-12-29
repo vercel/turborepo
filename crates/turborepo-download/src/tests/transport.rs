@@ -71,7 +71,7 @@ impl Local {
                 let mut stream: Box<dyn Socket> = if let Some(acceptor) = &acceptor {
                     match acceptor.accept(stream).await {
                         Ok(stream) => Box::new(stream),
-                        Err(_) => continue, // Untrusted/expired/hostname-negative cases.
+                        Err(_) => continue,
                     }
                 } else {
                     Box::new(stream)
@@ -82,8 +82,6 @@ impl Local {
                     .map_err(|_| io::Error::other("poisoned fixture"))?
                     .push(request.clone());
                 if let Some(upstream) = tunnel {
-                    // Never resolve or connect to the request's authority: this
-                    // proxy can only tunnel to its preselected loopback fixture.
                     if !request.starts_with(&format!(
                         "CONNECT localhost:{} HTTP/1.1\r\n",
                         upstream.port()
@@ -167,7 +165,6 @@ fn assert_private(error: &Error) {
     assert!(StdError::source(error).is_none());
 }
 
-// Child-only entry point. The ordinary test run performs no work here.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
 async fn environment_child() -> TestResult {
@@ -185,9 +182,6 @@ async fn environment_child() -> TestResult {
         ApprovedOrigin::https(&origin)?
     };
     if std::env::var_os("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS").is_some() {
-        // Prove this fixture triggers reqwest's native-root build failure even
-        // with webpki and an explicit valid custom CA. Injected trust must not
-        // be silently replaced by a fresh default builder on failure.
         let builder = Client::builder()
             .use_rustls_tls()
             .tls_built_in_native_certs(true)
@@ -204,8 +198,6 @@ async fn environment_child() -> TestResult {
             Err(Error::UnapprovedOrigin)
         );
     }
-    // This fresh subprocess has not constructed an API client or any rustls
-    // client. The default download bootstrap must install P-521 itself.
     if std::env::var_os("TURBO_DOWNLOAD_TEST_P521").is_some() {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     }
@@ -360,7 +352,6 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
         client.read_metadata(&url, limits(ABC_GZIP.len())?).await?,
         ABC_GZIP
     );
-    // The download asks for the bytes it will digest, and asks once.
     let requests = origin.requests()?;
     assert_eq!(requests.len(), 1);
     assert!(
@@ -369,8 +360,6 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
             .contains("accept-encoding: identity"),
         "the download asks for an undecoded body"
     );
-    // Control: the decoding feature is compiled into this test build, so a
-    // client left to decode gives back the artifact, not the wire bytes.
     let decoding = Client::builder().no_proxy().gzip(true).build()?;
     assert_eq!(
         decoding.get(&url).send().await?.bytes().await?.as_ref(),
@@ -383,7 +372,7 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
 #[tokio::test]
 async fn pem_valid_der_invalid_default_fallback_keeps_verification() -> TestResult {
     let der = CertificateDer::from_pem_slice(INVALID_DER)?;
-    assert_eq!(der.as_ref(), &[0x30]); // Valid PEM, truncated DER SEQUENCE.
+    assert_eq!(der.as_ref(), &[0x30]);
     assert!(rustls::RootCertStore::empty().add(der).is_err());
     let http = Local::listen(None, None, OK).await?;
     let https = Local::listen(Some(SERVER), None, OK).await?;
@@ -402,8 +391,6 @@ async fn pem_valid_der_invalid_default_fallback_keeps_verification() -> TestResu
         "success",
     )
     .await?;
-    // The fallback still rejects a CA absent from the bundled trust store;
-    // neither invalid-certificate nor hostname verification may be bypassed.
     environment(
         &format!("{}/artifact?token=private-query", https.https_origin()),
         &vars,
@@ -421,7 +408,6 @@ async fn p521_issuer_default_bootstrap_trust_and_proxy() -> TestResult {
     let origin = Local::listen(Some(P521_SERVER), None, OK).await?;
     let proxy = Local::listen(None, Some(origin.addr), "").await?;
     let url = format!("{}/artifact", origin.https_origin());
-    // Negative control: trusting this CA with unaugmented ring is insufficient.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(include_bytes!(
         "fixtures/p521-ca.pem"
@@ -469,8 +455,6 @@ async fn injected_root_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL") else {
         return Ok(());
     };
-    // No other client has been built in this process, so an injected builder
-    // has to leave behind a provider that can verify the roots it brought.
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     let builder = Client::builder()
         .use_rustls_tls()
@@ -583,8 +567,6 @@ async fn ca_environment_file_and_directory_and_untrusted_failure() -> TestResult
     let url = format!("{}/artifact?token=private-query", origin.https_origin());
     environment(&url, &[], "CertificateFailed").await?;
     environment(&url, &[("SSL_CERT_FILE", CA_PATH)], "success").await?;
-    // File and directory loading are separately exercised, not accidentally
-    // satisfied by the file setting or a machine's native trust store.
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     std::fs::write(dir.path().join("root.pem"), CA)?;
     let path = dir.path().to_str().ok_or("non-UTF8 fixture path")?;
@@ -732,7 +714,6 @@ async fn injected_builder_cannot_disable_certificate_or_hostname_verification() 
             assert_eq!(error, Error::CertificateFailed);
             assert_private(&error);
         }
-        // Explicitly trust the issuer: the expired leaf must still be rejected.
         if certificate == EXPIRED {
             let client = DownloadClient::with_http_builder(
                 custom_root_builder()?,

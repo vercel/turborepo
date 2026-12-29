@@ -2,6 +2,7 @@
 //! `turborepo-platform`; vendor artifact policy lives in each adapter.
 
 pub mod activation;
+mod adapter;
 pub mod artifact_provision;
 pub mod bun_provision;
 pub mod bundled_npm;
@@ -46,6 +47,7 @@ pub mod rust_provision;
 pub mod rust_resolution;
 pub mod rustup;
 pub mod rustup_provision;
+mod session;
 pub mod source_policy;
 mod staging;
 pub mod uv;
@@ -70,10 +72,12 @@ pub enum Preparation {
     Fresh,
 }
 
+pub use adapter::AdapterId;
 pub use node::{NodeArtifact, NodeArtifactError};
 pub use node_discovery::{
     NodeDiscoveryError, NodeRelease, NodeRequirements, NodeSource, ResolvedNode,
 };
+pub use session::SetupSession;
 #[cfg(feature = "test-support")]
 pub use source_policy::test_support;
 pub use version_request::{VersionRequest, VersionRequestError};

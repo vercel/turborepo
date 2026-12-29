@@ -1,7 +1,3 @@
-//! Parser tests: structure (via the canonical `Display` form) and error
-//! messages.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_graph::{ExprKind, parse};
@@ -66,7 +62,6 @@ fn let_bindings() {
 
 #[test]
 fn keywords_are_contextual() {
-    // `in`, `let`, `union` are literals where an expression is expected.
     assert_eq!(canon("deps(in)"), "deps(in)");
     assert_eq!(canon("let"), "let");
     assert_eq!(canon("union"), "union");

@@ -74,7 +74,6 @@ fn pnpm_native_settings_reach_the_installer_unchanged() {
 
 #[test]
 fn pnpm_lock_mismatch_and_missing_lock_fail_readably_and_recover() {
-    // pnpm rejects a lock that no longer matches; its status passes through.
     let f = installing("[ -f stale ] && exit 1\nmkdir -p node_modules");
     let u = Upstream::new(&f, false, None);
     fs::write(f.owned.root().join("stale"), "").unwrap();

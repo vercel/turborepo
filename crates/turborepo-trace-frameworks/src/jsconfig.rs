@@ -19,7 +19,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{
@@ -28,9 +28,8 @@ use turborepo_trace_lang_js::{
     },
 };
 
-use crate::{fsx, fsx::PathFsx, inputs::FrameworkUncertainty};
+use crate::inputs::FrameworkUncertainty;
 
-/// Extensions tried for local helper requests.
 const HELPER_EXTS: &[&str] = &["js", "cjs", "mjs", "ts", "cts", "mts", "json"];
 
 /// Options for [`load`].
@@ -124,27 +123,21 @@ struct State {
     code_files: Vec<PathBuf>,
     notes: Vec<(PathBuf, ConfigNote)>,
     escaped: Vec<String>,
-    /// The helper depth of the config file itself.
     top_depth: u32,
-    /// What each local module the config file loads added to `files`.
     helper_loads: Vec<(String, Vec<PathBuf>)>,
-    /// Calls of helper functions made so far ([`MAX_FACTORY_CALLS`]).
     factory_calls: u32,
-    /// Helper modules already evaluated, by canonical path.
     modules: HashMap<PathBuf, Rc<ConfigModule>>,
-    /// Helpers read in this load ([`MAX_HELPER_READS`], [`MAX_HELPER_BYTES`]).
     helper_reads: u32,
     helper_bytes: usize,
-    /// The repository root ([`repo_root`]) of the config, once asked for.
     root: Option<Option<PathBuf>>,
 }
 
-/// What is the same for every module of one [`load`].
 #[derive(Clone, Copy)]
 struct Cx<'a> {
     state: &'a RefCell<State>,
     externals: &'a dyn Fn(&str, &[String]) -> Option<ConfigVal>,
     follow_factories: bool,
+    fs: &'a Fsx,
 }
 
 struct FsHost<'a> {
@@ -155,7 +148,7 @@ struct FsHost<'a> {
 
 impl ConfigHost for FsHost<'_> {
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
-        let file = resolve_local(&real(&fsx::join(&self.dir, spec)));
+        let file = resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)));
         self.load_recorded(spec, file.ok_or_else(|| "not found".to_string()))
     }
 
@@ -164,7 +157,10 @@ impl ConfigHost for FsHost<'_> {
     }
 
     fn realpath(&mut self, path: &str) -> Option<String> {
-        fsx::realpath(&real(Path::new(path))).map(|p| seen(&p).to_string_lossy().into_owned())
+        self.cx
+            .fs
+            .realpath(&real(Path::new(path)))
+            .map(|p| seen(&p).to_string_lossy().into_owned())
     }
 
     fn load_package(&mut self, spec: &str) -> Option<Result<ConfigModule, String>> {
@@ -181,7 +177,7 @@ impl ConfigHost for FsHost<'_> {
 
     fn module_id(&mut self, spec: &str) -> Option<String> {
         let path = if crate::common::is_path_request(spec) {
-            resolve_local(&real(&fsx::join(&self.dir, spec)))?
+            resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)))?
         } else if self.cx.follow_factories {
             self.workspace_module(spec)?.ok()?
         } else {
@@ -195,7 +191,7 @@ impl ConfigHost for FsHost<'_> {
             return None;
         }
         let file = if crate::common::is_path_request(spec) {
-            resolve_local(&real(&fsx::join(&self.dir, spec)))?
+            resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)))?
         } else {
             self.workspace_module(spec)?.ok()?
         };
@@ -206,9 +202,7 @@ impl ConfigHost for FsHost<'_> {
             }
             st.factory_calls += 1;
         }
-        let src = fsx::read(&file).ok()?;
-        // The module is evaluated again, with the call: its values are not kept between
-        // evaluations, and its notes are the same ones.
+        let src = self.cx.fs.read(&file).ok()?;
         let mut host = FsHost {
             dir: file.parent().unwrap_or(Path::new("/")).to_path_buf(),
             depth_left: self.depth_left - 1,
@@ -235,8 +229,6 @@ impl ConfigHost for FsHost<'_> {
 }
 
 impl FsHost<'_> {
-    /// Loads the helper `file` that `spec` names, recording what the config
-    /// file itself loads ([`Loaded::helper_loads`]).
     fn load_recorded(
         &mut self,
         spec: &str,
@@ -258,7 +250,6 @@ impl FsHost<'_> {
             return Ok((*hit).clone());
         }
         if self.depth_left == 0 {
-            // Still an input: editing it affects the config.
             self.cx.state.borrow_mut().files.push(file);
             return Err("helper depth limit".into());
         }
@@ -266,7 +257,11 @@ impl FsHost<'_> {
             self.cx.state.borrow_mut().files.push(file);
             return Err("helper evaluation budget".into());
         }
-        let src = fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
+        let src = self
+            .cx
+            .fs
+            .read(&file)
+            .map_err(|e| format!("unreadable: {e}"))?;
         if self
             .cx
             .state
@@ -297,20 +292,18 @@ impl FsHost<'_> {
         st.helper_reads >= MAX_HELPER_READS || st.helper_bytes >= MAX_HELPER_BYTES
     }
 
-    /// [`workspace_module`] of `spec` from this module's directory.
     fn workspace_module(&self, spec: &str) -> Option<Result<PathBuf, String>> {
         let root = {
             let mut st = self.cx.state.borrow_mut();
             st.root
-                .get_or_insert_with(|| repo_root(&self.dir))
+                .get_or_insert_with(|| repo_root(self.cx.fs, &self.dir))
                 .clone()?
         };
-        workspace_module(&self.dir, spec, &root)
+        workspace_module(self.cx.fs, &self.dir, spec, &root)
     }
 }
 
 thread_local! {
-    /// The repository root and the place it is taken to be at ([`as_if`]).
     static AS_IF: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
 }
 
@@ -340,8 +333,6 @@ pub fn as_if<R>(repo: &Path, place: &Path, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// `p` moved from below `from` to below `to`; `p` itself when it is not below
-/// `from`.
 fn moved(p: &Path, from: &Path, to: &Path) -> PathBuf {
     match p.strip_prefix(from) {
         Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
@@ -350,7 +341,6 @@ fn moved(p: &Path, from: &Path, to: &Path) -> PathBuf {
     }
 }
 
-/// The path of the file `p` as a config module sees it ([`as_if`]).
 fn seen(p: &Path) -> PathBuf {
     AS_IF.with(|a| match &*a.borrow() {
         Some((repo, place)) => moved(p, repo, place),
@@ -358,7 +348,6 @@ fn seen(p: &Path) -> PathBuf {
     })
 }
 
-/// The file that a path a config module hands back names ([`as_if`]).
 fn real(p: &Path) -> PathBuf {
     AS_IF.with(|a| match &*a.borrow() {
         Some((repo, place)) => moved(p, place, repo),
@@ -367,7 +356,6 @@ fn real(p: &Path) -> PathBuf {
 }
 
 thread_local! {
-    /// The configs whose projects are being loaded on this thread ([`listing_projects`]).
     static LISTING: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -394,10 +382,7 @@ pub fn listing_projects<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
     Some(f())
 }
 
-/// How many calls of helper functions one [`load`] evaluates (each evaluates
-/// the helper module again); further calls are unknown.
 const MAX_FACTORY_CALLS: u32 = 64;
-/// Helper files one [`load`] evaluates, and the bytes read from them.
 const MAX_HELPER_READS: u32 = 64;
 const MAX_HELPER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -405,26 +390,21 @@ fn module_key(file: &Path) -> PathBuf {
     fsx::normalize(&real(file))
 }
 
-/// Directories of build output whose source is conventionally in `src/`.
 const OUTPUT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
 
-/// The repository of `dir`: the nearest ancestor with a `.git` entry, else the
-/// outermost ancestor with a `package.json`.
-pub(crate) fn repo_root(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn repo_root(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
     let mut outermost = None;
     for d in dir.ancestors() {
-        if d.join(".git").fx_exists() {
+        if fs.exists(&d.join(".git")) {
             return Some(d.to_path_buf());
         }
-        if d.join("package.json").fx_is_file() {
+        if fs.is_file(&d.join("package.json")) {
             outermost = Some(d.to_path_buf());
         }
     }
     outermost
 }
 
-/// The package name and the subpath (`""` for the package itself) of a bare
-/// specifier.
 fn split_package_spec(spec: &str) -> Option<(&str, &str)> {
     if spec.is_empty()
         || spec.starts_with(['.', '/', '#'])
@@ -457,16 +437,17 @@ fn split_package_spec(spec: &str) -> Option<(&str, &str)> {
 /// else the conventional source of a missing build output (`./dist/a/b.js` is
 /// `./src/a/b.ts`): a checkout has no `dist/`.
 pub fn workspace_module(
+    fs: &Fsx,
     from_dir: &Path,
     spec: &str,
     root: &Path,
 ) -> Option<Result<PathBuf, String>> {
     let (name, subpath) = split_package_spec(spec)?;
-    let real_root = fsx::realpath(root)?;
+    let real_root = fs.realpath(root)?;
     let mut found = None;
     for d in from_dir.ancestors() {
         let cand = d.join("node_modules").join(name);
-        if cand.fx_is_dir() {
+        if fs.is_dir(&cand) {
             found = Some(cand);
             break;
         }
@@ -474,14 +455,12 @@ pub fn workspace_module(
             break;
         }
     }
-    let real = fsx::realpath(&found?)?;
-    if fsx::in_node_modules(&real) {
+    let real = fs.realpath(&found?)?;
+    if fs.in_node_modules(&real) {
         return None;
     }
-    // In terms of `root` as the caller names it (it may itself be reached through a
-    // link).
     let pkg = root.join(real.strip_prefix(&real_root).ok()?);
-    Some(package_source(&pkg, subpath).ok_or_else(|| {
+    Some(package_source(fs, &pkg, subpath).ok_or_else(|| {
         format!(
             "no source file in the workspace package {}",
             pkg.strip_prefix(root).unwrap_or(&pkg).display()
@@ -489,16 +468,12 @@ pub fn workspace_module(
     }))
 }
 
-/// The file of `subpath` (`""`: the package itself) in the package directory
-/// `pkg`; see [`workspace_module`].
-fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
-    // The entry points are fields of the manifest's resolution view.
-    let json: serde_json::Value = fsx::read_manifest(pkg.join("package.json"))
+fn package_source(fs: &Fsx, pkg: &Path, subpath: &str) -> Option<PathBuf> {
+    let json: serde_json::Value = fs
+        .read_manifest(pkg.join("package.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(serde_json::Value::Null);
-    // Targets as written (`./dist/config/index.js`), and whether a `types`
-    // condition names it.
     let mut targets: Vec<(String, bool)> = Vec::new();
     if let Some(exports) = json.get("exports") {
         let key = if subpath.is_empty() {
@@ -525,7 +500,6 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
             targets.push((format!("./{subpath}"), false));
         }
     }
-    // Only files of the package.
     targets.retain(|(t, _)| !t.starts_with('/') && !t.split('/').any(|s| s == ".."));
     let is_declaration = |t: &str| [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| t.ends_with(e));
     let is_ts = |t: &str| {
@@ -533,20 +507,17 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
             .iter()
             .any(|e| t.ends_with(e))
     };
-    // A runtime target that exists.
     for (t, _) in targets.iter().filter(|(_, types)| !types) {
-        if let Some(f) = resolve_local(&fsx::join(pkg, t)) {
+        if let Some(f) = resolve_local(fs, &fsx::join(pkg, t)) {
             return Some(f);
         }
     }
-    // A `types` target that is source.
     for (t, _) in targets.iter().filter(|(_, types)| *types) {
         let f = fsx::join(pkg, t);
-        if is_ts(t) && !is_declaration(t) && f.fx_is_file() {
+        if is_ts(t) && !is_declaration(t) && fs.is_file(&f) {
             return Some(f);
         }
     }
-    // The source of a build output that is not there.
     for (t, _) in &targets {
         let parts: Vec<&str> = t
             .split('/')
@@ -562,7 +533,6 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
             .iter()
             .find_map(|e| file.strip_suffix(e))
             .unwrap_or(file);
-        // `dist/` replaced by `src/`, or dropped.
         for src_dir in [Some("src"), None] {
             let mut dir = pkg.to_path_buf();
             for (i, s) in dirs.iter().enumerate() {
@@ -574,7 +544,7 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
             }
             for ext in ["ts", "tsx", "mts", "cts"] {
                 let f = dir.join(format!("{stem}.{ext}"));
-                if f.fx_is_file() {
+                if fs.is_file(&f) {
                     return Some(f);
                 }
             }
@@ -583,8 +553,6 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
     None
 }
 
-/// The targets `exports` gives for the subpath `key` (`.` or `./x`), from every
-/// condition.
 fn export_targets(exports: &serde_json::Value, key: &str, out: &mut Vec<(String, bool)>) {
     fn leaves(
         v: &serde_json::Value,
@@ -617,7 +585,6 @@ fn export_targets(exports: &serde_json::Value, key: &str, out: &mut Vec<(String,
     }
     let subpaths = match exports {
         serde_json::Value::Object(o) if o.keys().any(|k| k.starts_with('.')) => o,
-        // A string, an array, or conditions: the package itself.
         v => {
             if key == "." {
                 leaves(v, None, false, 0, out);
@@ -647,20 +614,20 @@ fn export_targets(exports: &serde_json::Value, key: &str, out: &mut Vec<(String,
 }
 
 /// `base` as a file: exact, with an extension, or `index.<ext>`.
-pub fn resolve_local(base: &Path) -> Option<PathBuf> {
-    if base.fx_is_file() {
+pub fn resolve_local(fs: &Fsx, base: &Path) -> Option<PathBuf> {
+    if fs.is_file(base) {
         return Some(base.to_path_buf());
     }
     let s = base.to_string_lossy();
     for e in HELPER_EXTS {
         let p = PathBuf::from(format!("{s}.{e}"));
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return Some(p);
         }
     }
     for e in HELPER_EXTS {
         let p = base.join(format!("index.{e}"));
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return Some(p);
         }
     }
@@ -704,7 +671,6 @@ fn eval_file(
     let notes = std::mem::take(&mut m.notes);
     let mut st = state.borrow_mut();
     for n in notes.into_iter().map(|n| (file.to_path_buf(), n)) {
-        // A factory is evaluated once per call, and loads its helpers each time.
         if !(cx.follow_factories && st.notes.contains(&n)) {
             st.notes.push(n);
         }
@@ -715,8 +681,8 @@ fn eval_file(
 }
 
 /// Loads the config file `path`.
-pub fn load(path: &Path, opts: LoadOptions<'_>) -> Loaded {
-    let src = match fsx::read(path) {
+pub fn load(fs: &Fsx, path: &Path, opts: LoadOptions<'_>) -> Loaded {
+    let src = match fs.read(path) {
         Ok(s) => s,
         Err(e) => {
             return Loaded {
@@ -746,6 +712,7 @@ pub fn load(path: &Path, opts: LoadOptions<'_>) -> Loaded {
                 state: &state,
                 externals: opts.externals,
                 follow_factories: opts.follow_factories,
+                fs,
             },
         )
     });
@@ -814,11 +781,10 @@ fn dedup(v: Vec<PathBuf>) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Two spellings of one helper keep the shared fields and stay under the
-    /// helper budget.
     #[test]
     fn repeated_helper_spellings_keep_the_value() {
         let d = tempfile::tempdir().unwrap();
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
         let dir = d.path();
         std::fs::write(
             dir.join("base.js"),
@@ -831,7 +797,7 @@ mod tests {
              ...a, ...b, displayName: 'n' };",
         )
         .unwrap();
-        let loaded = load(&dir.join("jest.config.js"), LoadOptions::default());
+        let loaded = load(&fs, &dir.join("jest.config.js"), LoadOptions::default());
         let v = loaded.value.expect("config");
         assert_eq!(
             v.field("displayName")

@@ -191,9 +191,20 @@ fn telemetry_counts_downloaded_uv_bytes() {
                 go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(origin)
                     .unwrap(),
             };
-            run_reporting(args, setup_args, Some(transports), turborepo_setup::git::FakeGit::shared(), &mut report, &output::Console::capture(output::Mode::Plain).0, || {
-                Ok(owned.policy_at(&cwd)?)
-            })
+            let session = turborepo_setup::SetupSession::new();
+            run_reporting(
+                args,
+                setup_args,
+                SetupServices {
+                    git: turborepo_setup::git::FakeGit::shared(),
+                    transports: Some(transports),
+                    host_config: None,
+                },
+                &mut report,
+                &output::Console::capture(output::Mode::Plain).0,
+                &session,
+                || Ok(owned.policy_at(&cwd)?),
+            )
             .map(|completed| completed.exit_code())
         })
         .unwrap()
@@ -205,7 +216,6 @@ fn telemetry_counts_downloaded_uv_bytes() {
             report.tools_reused,
         )
     };
-    // A uv-only repository transfers its verified archive once, then reuses it.
     assert_eq!(report(LOCAL), (artifact, 1, 0));
     assert_eq!(report(LOCAL), (0, 0, 1));
 }
@@ -227,8 +237,6 @@ fn declaration_changes_update_locally_and_frozen_names_uv() {
     assert_eq!(fs::read(owned.root().join("turbo.lock")).unwrap(), bytes);
     assert_eq!(run(&owned, &upstream, LOCAL).unwrap(), 0);
     assert_eq!(uv_version(&owned), "0.12.24");
-    // With no remaining declaration, local setup fails closed instead of
-    // publishing an empty lock.
     fs::write(
         owned.root().join("pyproject.toml"),
         "[project]\nname = \"app\"\n[tool.uv.workspace]\nmembers = []\n",
@@ -258,11 +266,12 @@ fn disabled_python_flag_ignores_uv_declarations() {
     let before = publication_guards::state(owned.root());
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
-        Err(Error::Unsupported("a native Node declaration is required"))
+        Err(Error::Unsupported(
+            Unsupported::NativeNodeDeclarationRequired
+        ))
     ));
     assert_eq!(publication_guards::state(owned.root()), before);
     assert_eq!(upstream.hits(), 0);
-    // A uv-only repository with Python enabled but no request has nothing to lock.
     let owned = fixture(PYTHON, ">=0.12");
     fs::write(
         owned.root().join("pyproject.toml"),
@@ -272,7 +281,7 @@ fn disabled_python_flag_ignores_uv_declarations() {
     assert!(matches!(
         run(&owned, &upstream, LOCAL),
         Err(Error::Unsupported(
-            "a native Node or uv declaration is required"
+            Unsupported::NativeNodeOrUvDeclarationRequired
         ))
     ));
     assert!(locked(&owned).is_none());
@@ -339,7 +348,6 @@ fn managed_run_keeps_uv_on_the_locked_python_and_follows_the_workspace_flag() {
     assert_eq!(env["UV_PYTHON_DOWNLOADS"], "never");
     assert_eq!(env["UV_PYTHON_PREFERENCE"], "only-managed");
     assert!(env["UV_PYTHON"].starts_with("cpython-3.12.12-"), "{env:?}");
-    // Without the flag setup never reads uv declarations, so run rejects them.
     fs::write(owned.root().join("turbo.json"), ENABLED).unwrap();
     let error = run_overrides(&owned).unwrap_err();
     assert!(error.contains("experimentalPythonWorkspaces"), "{error}");
@@ -368,8 +376,6 @@ fn python_and_uv_lock_together_and_launchers_use_only_managed_python() {
         format!("{}|only-managed|run app", python.display())
     );
     assert!(current.bin.join("python3").exists());
-    // Resolution lists through a verified scratch uv whose archive provisioning
-    // then reuses, so it is fetched once.
     let archive = UvArtifact::for_platform(
         &semver::Version::new(0, 13, 0),
         provision::platform().unwrap(),
@@ -387,7 +393,6 @@ fn python_and_uv_lock_together_and_launchers_use_only_managed_python() {
     }
     assert_eq!(upstream.hits(), hits);
     let committed = fs::read(owned.root().join("turbo.lock")).unwrap();
-    // Readiness follows the same workspace-flag gating as setup.
     fs::write(owned.root().join("turbo.json"), ENABLED).unwrap();
     assert!(matches!(
         run(&owned, &upstream, CHECK),
@@ -418,8 +423,6 @@ fn python_and_uv_lock_together_and_launchers_use_only_managed_python() {
     let lock = locked(&owned).unwrap();
     assert_eq!(lock.tools()["python"].version, "3.13.1");
     assert_eq!(uv_version(&owned), "0.13.0");
-    // Resolving Python again lists through the installed uv instead of
-    // downloading its archive.
     assert_eq!(fetched(&archive), 1);
 }
 
@@ -453,13 +456,10 @@ fn plans_list_python_through_an_installed_uv_only() {
     );
     assert_eq!(served(&archive), 0, "{:?}", u.requests());
     assert!(locked(&owned).is_none());
-    // Setup installs uv, and the same plan then lists through the store.
     assert_eq!(run(&owned, &u, LOCAL).unwrap(), 0);
     assert_eq!(served(&archive), 1);
     let checksums = served("SHA256SUMS");
     assert_eq!(run(&owned, &u, plan).unwrap(), 0);
-    // The plan resolved Python again from the mirror's metadata, and listed
-    // its downloads without fetching the uv archive a second time.
     assert!(served("SHA256SUMS") > checksums);
     assert_eq!(served(&archive), 1, "{:?}", u.requests());
 }
@@ -469,7 +469,6 @@ fn locked_uv_workspaces_sync_with_the_managed_uv_and_its_environment() {
     let owned = fixture(PYTHON, ">=0.12");
     let root = owned.root();
     fs::write(root.join("uv.lock"), UV_LOCK).unwrap();
-    // Records its arguments and an activation variable, then syncs.
     let uv = "#!/bin/sh\necho \"$* $UV_PYTHON_DOWNLOADS\" >> uv-args\n[ -f stale ] && exit \
               2\nmkdir -p .venv\n";
     let u = upstream_with(&["0.12.24"], uv, Vec::new());
@@ -478,8 +477,6 @@ fn locked_uv_workspaces_sync_with_the_managed_uv_and_its_environment() {
     fs::remove_dir_all(root.join(".venv")).unwrap();
     assert_eq!(run(&owned, &u, &["--frozen"]).unwrap(), 0);
     assert!(root.join(".venv").exists());
-    // uv's refusal of a stale lock passes its exit status through, and
-    // tools-only setup never syncs.
     fs::write(root.join("stale"), "").unwrap();
     assert_eq!(run(&owned, &u, &["--frozen"]).unwrap(), 2);
     assert_eq!(run(&owned, &u, &["--frozen", "--tools-only"]).unwrap(), 0);

@@ -1,11 +1,3 @@
-//! `affected` end to end for the working directories of a test file that two
-//! frameworks take for a test: a jest project in a package, and a vitest
-//! project at the repository root (a `vite.config.js` there) whose default
-//! patterns match the same file. A file that hands the working directory to
-//! code that is not followed names everything below the directory the runner
-//! is started in, and that directory is the run's: the jest run of the package
-//! is started in the package, the vitest run of the root project in the root.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -18,7 +10,6 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// The tests of `frameworks` that a change of `changed` selects.
 fn affected(root: &Path, frameworks: &[&str], changed: &str) -> Vec<String> {
     let mut c = Command::new(support::harness());
     c.arg("affected");
@@ -41,15 +32,6 @@ fn affected(root: &Path, frameworks: &[&str], changed: &str) -> Vec<String> {
     out
 }
 
-/// ```text
-/// vite.config.js                  a vitest project at the root: every test file below is one of its tests
-/// packages/tools/index.js         locate(): find(process.cwd()), find is not followed; load(p): fs.readFileSync(p)
-/// packages/math/src/add.js        a file nothing imports
-/// services/web/jest.config.js     a jest project
-/// services/web/test/web.test.js   loads packages/tools: a jest test of services/web, a vitest test of the root
-/// services/web/data/a.json
-/// tests/root.test.js              loads packages/tools: a vitest test of the root only
-/// ```
 fn repo(root_runner: bool) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -114,10 +96,7 @@ const ELSEWHERE: &str = "packages/math/src/add.js";
 fn a_jest_run_does_not_take_the_working_directory_of_another_frameworks_project() {
     let d = repo(true);
     let r = d.path();
-    // The jest run of the package's test is started in the package: a file of
-    // another package is not below its working directory.
     assert_eq!(affected(r, &["jest"], ELSEWHERE), Vec::<String>::new());
-    // What is below the package still is.
     assert_eq!(affected(r, &["jest"], "services/web/data/a.json"), [WEB]);
 }
 
@@ -125,10 +104,7 @@ fn a_jest_run_does_not_take_the_working_directory_of_another_frameworks_project(
 fn the_run_of_the_root_project_names_everything_below_the_root() {
     let d = repo(true);
     let r = d.path();
-    // The vitest project at the root runs both files in the root: the escaping
-    // working directory names every file of the repository.
     assert_eq!(affected(r, &["vitest"], ELSEWHERE), [WEB, ROOT]);
-    // With every framework asked for, a file is selected when one of its runs is.
     assert_eq!(affected(r, &["all"], ELSEWHERE), [WEB, ROOT]);
     assert_eq!(affected(r, &["jest", "vitest"], ELSEWHERE), [WEB, ROOT]);
 }

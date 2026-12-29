@@ -68,7 +68,6 @@ fn declarations_lock_as_portable_exact_entries() {
             "format": "tar-gz", "rootPrefix": "fixture-1.2.3",
             "executables": {"fixture": "bin/fixture"}})
     );
-    // Exactly the declared platforms; nothing is added for the current host.
     let platforms: BTreeSet<_> = artifacts
         .as_object()
         .unwrap()
@@ -80,7 +79,6 @@ fn declarations_lock_as_portable_exact_entries() {
         BTreeSet::from(["linux-x64-gnu", "macos-arm64", "windows-x64"])
     );
 
-    // Repeats are no-ops, and a clone elsewhere locks byte-identical entries.
     assert_eq!(local(root.path()), Some(WriteOutcome::Unchanged));
     let elsewhere = repo(&json!({"fixture": tool()}));
     local(elsewhere.path());
@@ -99,7 +97,6 @@ fn frozen_and_no_lock_report_drift_without_writing() {
         tool()["artifacts"]["linux-x64-gnu"].clone();
     let mut layout = json!({"fixture": tool()});
     layout["fixture"]["artifacts"]["linux-x64-gnu"]["executables"]["fixture"] = json!("fixture");
-    // The version text is unchanged in every case.
     for changed in [digest, platform, layout, json!({})] {
         config(root.path(), "turbo.json", &changed);
         let snapshot = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
@@ -113,7 +110,6 @@ fn frozen_and_no_lock_report_drift_without_writing() {
         }
         assert_eq!(lock_bytes(root.path()), locked);
     }
-    // Unchanged declarations freeze without touching the lock.
     config(root.path(), "turbo.json", &json!({"fixture": tool()}));
     let snapshot = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
     for mode in [Mode::Frozen, Mode::NoLock] {
@@ -143,12 +139,10 @@ fn local_and_refresh_rewrite_only_changed_declarations() {
     assert_eq!(after.tools()["other"], before.tools()["other"]);
     assert_ne!(after.tools()["fixture"], before.tools()["fixture"]);
 
-    // An explicit refresh has nothing to resolve for exact declarations.
     let snapshot = Snapshot::capture_with(root.path(), Ecosystems::default()).unwrap();
     let refreshed = reconcile(&snapshot, Mode::Refresh, false, never).unwrap();
     assert_eq!(refreshed.publication, Some(WriteOutcome::Unchanged));
 
-    // Removing a declaration removes its entry.
     tools.as_object_mut().unwrap().remove("other");
     config(root.path(), "turbo.json", &tools);
     assert_eq!(local(root.path()), Some(WriteOutcome::Written));
@@ -177,7 +171,6 @@ fn native_selections_are_preserved_when_additional_tools_change() {
     })
     .unwrap();
     let first = reconcile(&snapshot, Mode::Local, false, |request| {
-        // Only the native declaration is resolved.
         assert_eq!(request.version_ids(), &BTreeSet::from(["node".into()]));
         Ok(resolved)
     })
@@ -197,7 +190,6 @@ fn native_selections_are_preserved_when_additional_tools_change() {
 fn foreign_or_ambiguous_entries_fail_closed() {
     let root = repo(&json!({"fixture": tool()}));
     local(root.path());
-    // A hand-written entry that claims another source is not covered.
     let mut document: Document = serde_json::from_slice(&lock_bytes(root.path())).unwrap();
     let fixture = document.tools.get_mut("fixture").unwrap();
     fixture.declarations[0].field = Some("/setup/additionalTools/other".into());
@@ -212,7 +204,6 @@ fn foreign_or_ambiguous_entries_fail_closed() {
         Err(Error::Storage(StorageError::Lock(_)))
     ));
 
-    // Both root configurations, or an unparsable one, are never guessed at.
     config(root.path(), "turbo.jsonc", &json!({}));
     assert!(matches!(
         Snapshot::capture_with(root.path(), Ecosystems::default()),

@@ -8,6 +8,7 @@ pub use crate::registry_provision::{
     Error, NodeBinding, PreparedRegistry as PreparedNpm, RegistryTransport as NpmTransport,
 };
 use crate::{
+    AdapterId,
     lock::{Lock, Platform},
     node_provision::NodePlan,
     package_manager::{CorepackIntegrity, Manager},
@@ -53,7 +54,10 @@ impl NpmPlan {
         node: NodeBinding<'_>,
         declaration: &crate::package_manager::Declaration,
     ) -> Result<Option<Self>, Error> {
-        let tool = lock.tools().get("npm").ok_or(Error::InvalidLock)?;
+        let tool = lock
+            .tools()
+            .get(AdapterId::Npm.as_str())
+            .ok_or(Error::InvalidLock)?;
         if declaration.manager != Manager::Npm
             || crate::js_resolution::exact_manager(declaration).map_err(|_| Error::InvalidLock)?
                 != tool.version
@@ -61,8 +65,6 @@ impl NpmPlan {
             return Err(Error::InvalidLock);
         }
         if matches!(tool.installation, crate::lock::Installation::Bundled { .. }) {
-            // Lock validation binds npm's version and exports to Node. Do not
-            // interpret an authored registry digest as evidence for Node bytes.
             if declaration
                 .package_manager
                 .iter()
@@ -81,8 +83,6 @@ impl NpmPlan {
             }
             return Ok(None);
         }
-        // Reject malformed portable variants and contradictory authored SHA-256
-        // before selecting the host artifact, inventory reuse or any transport.
         crate::js_resolution::validate_registry(tool, declaration)
             .map_err(|_| Error::InvalidLock)?;
         let plan = Self::from_lock_with_node(lock, platform, node, None)?;

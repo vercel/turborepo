@@ -8,13 +8,11 @@ describe("getNewPkgName", () => {
       pkgName: "old-name",
       expected: "ui-old-name"
     },
-    // scoped
     {
       pkgPath: "/packages/ui/package.json",
       pkgName: "@acme/name",
       expected: "@acme/ui-name"
     },
-    // no name
     {
       pkgPath: "/packages/ui/package.json",
       pkgName: undefined,

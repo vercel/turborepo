@@ -11,7 +11,6 @@ use crate::{
 };
 
 const TARGET: Platform = Platform::LinuxX64Gnu;
-// Never the real installer: it reports the multicall name and its homes.
 const RUSTUP: &str =
     "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"${0##*/}\" \"$RUSTUP_HOME\" \"$CARGO_HOME\" \"$*\"\n";
 
@@ -90,7 +89,6 @@ async fn resolution_records_every_native_platform_from_official_checksums() {
             .ends_with("/1.29.1/aarch64-pc-windows-msvc/rustup-init.exe")
     );
     assert_eq!(windows.executables["rustup"], "bin/rustup.exe");
-    // Metadata only: resolution never downloads or runs an installer.
     assert!(
         server
             .requests()
@@ -194,7 +192,6 @@ async fn verified_bootstrap_publishes_one_shim_and_failures_keep_the_prior_gener
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o555);
-    // Only the binary: no homes, proxies or toolchains.
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 1);
     assert_eq!(fs::read_dir(tree.join("bin")).unwrap().count(), 1);
     let output = Command::new(&shim).output().unwrap();

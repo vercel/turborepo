@@ -6,35 +6,26 @@ use std::{
 use std::{io, io::Read};
 
 use tar::Entry;
-#[cfg(not(any(unix, windows)))]
-use turbopath::AnchoredSystemPath;
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use super::Error;
 use crate::cache_archive::restore_directory::CachedDirTree;
 
-/// The outcome of restoring one regular file.
-pub enum RegularRestore {
-    /// The file on disk matched the manifest and was not rewritten.
+pub(crate) enum RegularRestore {
     Skipped,
-    /// The file was written to disk. Carries its metadata when the writer
-    /// already had it, so callers need not stat the path again.
     Written(Option<std::fs::Metadata>),
 }
 
-pub fn restore_regular(
+pub(crate) fn restore_regular(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<impl Read>,
+    dest_path: &AnchoredSystemPath,
     manifest: Option<&super::restore_manifest::RestoreManifest>,
 ) -> Result<(AnchoredSystemPathBuf, RegularRestore), Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
-    let resolved_path = anchor.resolve(&processed_name);
+    let resolved_path = anchor.resolve(dest_path);
 
-    // Check if the file on disk already matches the manifest entry.
-    // If so, skip the write and just advance the tar stream. Only a regular
-    // file entry can vouch for a regular file in the archive.
-    let key = processed_name.to_unix();
+    let key = dest_path.to_unix();
     if let Some(manifest) = manifest
         && manifest
             .files
@@ -42,22 +33,32 @@ pub fn restore_regular(
             .is_some_and(|expected| !expected.is_dir && !expected.is_symlink)
         && manifest.file_matches(key.as_str(), &resolved_path)
     {
-        io::copy(entry, &mut io::sink())?;
-        return Ok((processed_name, RegularRestore::Skipped));
+        io::copy(entry, &mut io::sink()).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_regular",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        return Ok((dest_path.to_owned(), RegularRestore::Skipped));
     }
 
     #[cfg(any(unix, windows))]
     let metadata = {
-        let mode = sanitized_mode(entry.header().mode()?);
-        let destination = dir_cache.destination(&processed_name)?;
+        let mode = sanitized_mode(entry.header().mode().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_regular",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?);
+        let destination = dir_cache.destination(dest_path)?;
         let metadata = destination.write_regular(entry, mode)?;
-        dir_cache.forget_symlink(&processed_name)?;
+        dir_cache.forget_symlink(dest_path)?;
         metadata
     };
 
     #[cfg(not(any(unix, windows)))]
     {
-        dir_cache.safe_mkdir_file(anchor, &processed_name)?;
+        dir_cache.safe_mkdir_file(anchor, dest_path)?;
         if let Ok(metadata) = resolved_path.symlink_metadata()
             && metadata.is_symlink()
         {
@@ -70,7 +71,7 @@ pub fn restore_regular(
     #[cfg(not(any(unix, windows)))]
     let metadata = None;
 
-    Ok((processed_name, RegularRestore::Written(metadata)))
+    Ok((dest_path.to_owned(), RegularRestore::Written(metadata)))
 }
 
 #[cfg(unix)]
@@ -96,8 +97,6 @@ fn open_for_restore(
         use std::os::unix::fs::OpenOptionsExt;
 
         open_options.mode(mode);
-        // If a symlink appears after the pre-open check/removal, refuse to
-        // follow it instead of writing restored bytes through it.
         open_options.custom_flags(libc::O_NOFOLLOW);
     }
 
@@ -162,7 +161,7 @@ mod tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -198,7 +197,7 @@ mod tests {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
         std::fs::hard_link(&outside_target, anchor.join_component("index.js").as_path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         dir_cache
@@ -214,14 +213,12 @@ mod tests {
         Ok(())
     }
 
-    // Any entry besides the destination would be archived as an output by the
-    // next cache save if a restore were killed before removing it.
     #[test]
     fn restore_destination_creates_no_other_entries() -> Result<()> {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
         std::fs::write(anchor.join_component("index.js").as_path(), b"stale")?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         dir_cache
@@ -247,7 +244,7 @@ mod tests {
         let directory = anchor.join_component("folder");
         directory.create_dir_all()?;
         std::fs::write(directory.join_component("child").as_path(), b"keep")?;
-        let path = AnchoredSystemPathBuf::from_raw("folder")?;
+        let path = AnchoredSystemPathBuf::try_from("folder")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         let error = dir_cache
@@ -274,7 +271,7 @@ mod tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         assert!(
@@ -300,7 +297,7 @@ mod tests {
             ("large", 700_001),
         ] {
             let contents: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let path = AnchoredSystemPathBuf::from_raw(format!("nested/dir/{name}"))?;
+            let path = AnchoredSystemPathBuf::try_from(format!("nested/dir/{name}"))?;
             let metadata = dir_cache
                 .destination(&path)?
                 .write_regular(&mut contents.as_slice(), 0o644)?
@@ -322,7 +319,7 @@ mod tests {
         let outside_dir = tempdir()?;
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("escape/payload")?;
+        let path = AnchoredSystemPathBuf::try_from("escape/payload")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
 
@@ -374,7 +371,7 @@ mod windows_tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -402,7 +399,7 @@ mod windows_tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -427,7 +424,7 @@ mod windows_tests {
         let directory = anchor.join_component("folder");
         directory.create_dir_all()?;
         std::fs::write(directory.join_component("child").as_path(), b"keep")?;
-        let path = AnchoredSystemPathBuf::from_raw("folder")?;
+        let path = AnchoredSystemPathBuf::try_from("folder")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         assert!(
@@ -448,7 +445,7 @@ mod windows_tests {
     fn restore_destination_locks_intermediate_directory() -> Result<()> {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("escape/payload")?;
+        let path = AnchoredSystemPathBuf::try_from("escape/payload")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
 
@@ -474,7 +471,6 @@ impl CachedDirTree {
         processed_name: &AnchoredSystemPath,
     ) -> Result<(), Error> {
         let parent = processed_name.as_path().parent();
-        // Handles ./foo and foo
         let is_root_file = parent == Some(Path::new(".")) || parent == Some(Path::new(""));
         if !is_root_file && let Some(dir) = processed_name.parent() {
             self.safe_mkdir_all(anchor, dir, 0o755)?;

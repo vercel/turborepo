@@ -13,10 +13,8 @@ use url::Url;
 use crate::Error;
 
 const DEFAULT_VERCEL_ISSUER: &str = "https://vercel.com";
-pub const TURBOREPO_CLIENT_ID: &str = "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD";
+pub(crate) const TURBOREPO_CLIENT_ID: &str = "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD";
 const DEVICE_FLOW_SCOPE: &str = "openid profile email offline_access";
-// Per-request timeout for token polling. If the server doesn't respond
-// within this window, we back off (doubling the interval).
 const DEVICE_TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -24,7 +22,7 @@ const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// Fetched from the issuer's `.well-known/openid-configuration` endpoint.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuthorizationServerMetadata {
+pub(crate) struct AuthorizationServerMetadata {
     pub issuer: String,
     pub device_authorization_endpoint: String,
     pub token_endpoint: String,
@@ -35,7 +33,7 @@ pub struct AuthorizationServerMetadata {
 /// Response from the device authorization endpoint (RFC 8628 §3.2).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct DeviceAuthorizationResponse {
+pub(crate) struct DeviceAuthorizationResponse {
     pub device_code: String,
     /// The short code the user must confirm at the verification URI.
     /// Per RFC 8628 §3.3 the user code MUST be displayed so users can verify
@@ -112,7 +110,7 @@ fn truncate(s: &str, max: usize) -> &str {
 /// self-hosted/enterprise deployments.
 /// Non-HTTPS schemes are rejected to prevent token exchange over plaintext.
 fn issuer_from_login_url(login_url: &str) -> Result<String, Error> {
-    if crate::auth::is_vercel(login_url) {
+    if turborepo_api_client::is_vercel_url(login_url) {
         return Ok(DEFAULT_VERCEL_ISSUER.to_string());
     }
     if let Ok(parsed) = Url::parse(login_url) {
@@ -143,6 +141,7 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
     })?;
     let issuer_host = issuer_url.host_str().unwrap_or("");
     let issuer_scheme = issuer_url.scheme();
+    let vercel_issuer = turborepo_api_client::is_vercel_origin(&issuer_url);
 
     for (name, endpoint) in [
         (
@@ -156,10 +155,18 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
         let endpoint_url = Url::parse(endpoint).map_err(|_| Error::DiscoveryFailed {
             message: format!("invalid {name} URL: {endpoint}"),
         })?;
-        let ep_host = endpoint_url.host_str().unwrap_or("");
-        let host_ok = ep_host == issuer_host || ep_host.ends_with(&format!(".{issuer_host}"));
+        let origin_ok = if vercel_issuer {
+            turborepo_api_client::is_vercel_origin(&endpoint_url)
+        } else {
+            endpoint_url.scheme() == issuer_scheme
+                && endpoint_url.username().is_empty()
+                && endpoint_url.password().is_none()
+                && endpoint_url.host_str().is_some_and(|ep_host| {
+                    ep_host == issuer_host || ep_host.ends_with(&format!(".{issuer_host}"))
+                })
+        };
 
-        if endpoint_url.scheme() != issuer_scheme || !host_ok {
+        if !origin_ok {
             return Err(Error::DiscoveryFailed {
                 message: format!(
                     "{name} origin mismatch: expected {issuer_scheme}://*{issuer_host}, got \
@@ -175,7 +182,7 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
 ///
 /// The issuer is derived from `login_url`: Vercel-hosted URLs use
 /// `https://vercel.com`, other URLs use their own scheme + host.
-pub async fn discover(
+pub(crate) async fn discover(
     client: &reqwest::Client,
     login_url: &str,
 ) -> Result<AuthorizationServerMetadata, Error> {
@@ -217,7 +224,7 @@ pub async fn discover(
 }
 
 /// Request device authorization (RFC 8628 §3.1).
-pub async fn device_authorization_request(
+pub(crate) async fn device_authorization_request(
     client: &reqwest::Client,
     metadata: &AuthorizationServerMetadata,
 ) -> Result<DeviceAuthorizationResponse, Error> {
@@ -256,7 +263,7 @@ pub async fn device_authorization_request(
 /// expires, or the user denies access. The polling interval is increased
 /// on `slow_down` errors (+5s per RFC) and doubled on connection timeouts,
 /// capped at [`MAX_POLL_INTERVAL`].
-pub async fn poll_for_token(
+pub(crate) async fn poll_for_token(
     client: &reqwest::Client,
     metadata: &AuthorizationServerMetadata,
     device_code: &str,
@@ -467,7 +474,7 @@ mod tests {
         let resp: DeviceAuthorizationResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.device_code, "dc_abc");
         assert!(resp.verification_uri_complete.is_none());
-        assert_eq!(resp.interval, 5); // default
+        assert_eq!(resp.interval, 5);
     }
 
     #[test]
@@ -484,7 +491,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_origins_subdomain() {
-        // Vercel's real setup: issuer is vercel.com, endpoints on api.vercel.com
         let metadata = AuthorizationServerMetadata {
             issuer: "https://vercel.com".to_string(),
             device_authorization_endpoint:
@@ -511,9 +517,6 @@ mod tests {
 
     #[test]
     fn test_validate_endpoint_origins_rejects_suffix_match() {
-        // Verify that the subdomain check uses a proper domain boundary (the
-        // leading `.`), so `el.com` and `notvercel.com` don't pass for issuer
-        // `vercel.com`.
         let make = |ep_host: &str| AuthorizationServerMetadata {
             issuer: "https://vercel.com".to_string(),
             device_authorization_endpoint: format!("https://{ep_host}/api/device"),
@@ -524,7 +527,6 @@ mod tests {
         assert!(validate_endpoint_origins(&make("el.com")).is_err());
         assert!(validate_endpoint_origins(&make("notvercel.com")).is_err());
         assert!(validate_endpoint_origins(&make("evil-vercel.com")).is_err());
-        // But a proper subdomain should pass
         assert!(validate_endpoint_origins(&make("api.vercel.com")).is_ok());
     }
 
@@ -538,5 +540,22 @@ mod tests {
             introspection_endpoint: "https://vercel.com/api/introspect".to_string(),
         };
         assert!(validate_endpoint_origins(&metadata).is_err());
+    }
+
+    #[test]
+    fn test_validate_endpoint_origins_applies_the_vercel_origin_policy() {
+        let make = |endpoint: &str| AuthorizationServerMetadata {
+            issuer: "https://vercel.com".to_string(),
+            device_authorization_endpoint: endpoint.to_string(),
+            token_endpoint: "https://api.vercel.com/login/oauth/token".to_string(),
+            revocation_endpoint: "https://api.vercel.com/login/oauth/token/revoke".to_string(),
+            introspection_endpoint: "https://api.vercel.com/login/oauth/token/introspect"
+                .to_string(),
+        };
+        assert!(validate_endpoint_origins(&make("https://api.vercel.com/api/device")).is_ok());
+        assert!(
+            validate_endpoint_origins(&make("https://token@api.vercel.com/api/device")).is_err()
+        );
+        assert!(validate_endpoint_origins(&make("https://api.vercel.com:444/api/device")).is_err());
     }
 }

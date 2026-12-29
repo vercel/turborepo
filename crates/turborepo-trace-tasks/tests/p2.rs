@@ -1,10 +1,6 @@
-//! P2 task sources: nx, justfile, Taskfile, tox/nox, cargo
-//! aliases/xtask, GitHub Actions (with the paths-filter lint) and Python
-//! packaging, each over a fixture in `fixtures/tasks/<source>/`. Paths are
-//! shown relative to the fixture root.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::{
     fmt::Write,
@@ -15,6 +11,10 @@ use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::{Workspace, gha::lint::lint_paths},
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,7 +29,6 @@ fn rel(s: String, root: &Path) -> String {
         .replace(&root.display().to_string(), ".")
 }
 
-/// Renders the tasks of `set` whose kind is in `kinds`.
 fn render(set: &TaskSet, root: &Path, kinds: &[&str]) -> String {
     let mut out = String::new();
     for t in set.tasks.iter().filter(|t| kinds.contains(&t.id.kind())) {
@@ -71,7 +70,7 @@ fn deps_of(set: &TaskSet, id: &str) -> Vec<String> {
 #[test]
 fn nx_workspace() {
     let root = fixture("nx");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("nx", render(&set, &root, &["nx", "task"]));
     assert_eq!(
@@ -87,24 +86,15 @@ fn nx_workspace() {
             "nx:web:test",
         ]
     );
-    // `^build` reaches the dependency's build; `dependsOn: ["build"]` the own
-    // build.
     assert!(deps_of(&set, "nx:web:build").contains(&"nx:ui:build".to_string()));
     assert_eq!(deps_of(&set, "nx:web:deploy"), ["nx:web:build"]);
-    // `nx:run-script` depends on the package script.
     assert_eq!(deps_of(&set, "nx:ui:test"), ["task:libs/ui#test"]);
-    // The legacy lib (no package.json) depends on every project's build for
-    // `^build`.
     assert!(deps_of(&set, "nx:legacy:build").contains(&"nx:ui:build".to_string()));
-    // Recognized nx CLI calls in package scripts.
     assert!(deps_of(&set, "task:.#web").contains(&"nx:web:build".to_string()));
     let all = deps_of(&set, "task:.#build:all");
     assert!(all.contains(&"nx:ui:build".to_string()) && all.contains(&"nx:web:build".to_string()));
-    // An unknown executor is uncertain.
     let e2e = set.get(&"nx:web:e2e".parse().unwrap()).unwrap();
     assert!(!e2e.spec.uncertainties.is_empty());
-    // The vite config is an entry of the vite build; the ui build outputs to
-    // dist/libs/ui.
     let web = set.get(&"nx:web:build".parse().unwrap()).unwrap();
     assert!(
         web.spec
@@ -132,8 +122,6 @@ fn justfile() {
     assert!(ids(&set, "just").contains(&"just:.:lint".to_string()));
     assert_eq!(deps_of(&set, "just:.:build"), ["just:.:gen"]);
     assert_eq!(deps_of(&set, "just:.:b"), ["just:.:build"]);
-    // A parameter makes the recipe uncertain; the release script is inlined (it
-    // sources lib.sh and runs gen.js).
     let release = set.get(&"just:.:release".parse().unwrap()).unwrap();
     assert!(!release.spec.uncertainties.is_empty());
     assert!(
@@ -162,8 +150,6 @@ fn taskfile() {
         deps_of(&set, "taskfile:.:build"),
         ["taskfile:.:gen", "taskfile:.:lib:compile"]
     );
-    // `sources`/`generates` are declared inputs and outputs: the generated client
-    // links back.
     let generator = set.get(&"taskfile:.:gen".parse().unwrap()).unwrap();
     assert!(
         generator
@@ -181,7 +167,6 @@ fn taskfile() {
             .collect::<Vec<_>>(),
         ["taskfile:.:gen"]
     );
-    // The included task runs in its `dir`.
     let compile = set.get(&"taskfile:.:lib:compile".parse().unwrap()).unwrap();
     assert!(
         compile
@@ -221,7 +206,7 @@ fn tox_and_nox() {
 #[test]
 fn cargo_aliases() {
     let root = fixture("cargo");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("cargo", render(&set, &root, &["cargo", "task"]));
     let x = set.get(&"cargo:.:xtask".parse().unwrap()).unwrap();
@@ -232,7 +217,6 @@ fn cargo_aliases() {
             .any(|e| e.path == root.join("xtask/src/main.rs"))
     );
     assert!(x.spec.inputs.contains(&root.join("rust-toolchain.toml")));
-    // `cargo xtask codegen` in a package script expands the alias.
     let cg = set.get(&"task:.#codegen".parse().unwrap()).unwrap();
     assert!(cg.deps.iter().any(|d| d.to_string() == "cargo:.:xtask"));
     assert!(
@@ -241,14 +225,13 @@ fn cargo_aliases() {
             .iter()
             .any(|e| e.path == root.join("xtask/src/main.rs"))
     );
-    // An alias of an alias.
     assert!(deps_of(&set, "cargo:.:gen").contains(&"cargo:.:xtask".to_string()));
 }
 
 #[test]
 fn github_actions() {
     let root = fixture("gha");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("gha", render(&set, &root, &["gha"]));
     let ci = ".github/workflows/ci.yml";
@@ -260,7 +243,6 @@ fn github_actions() {
         deps_of(&set, &format!("gha:{ci}#reuse")),
         ["gha:.github/workflows/release.yml#publish"]
     );
-    // The composite action's step and the JS action's entry.
     let setup = set
         .get(&format!("gha:{ci}#setup").parse().unwrap())
         .unwrap();
@@ -279,7 +261,6 @@ fn github_actions() {
             .any(|e| e.path == root.join(".github/actions/js-action/dist/index.js"))
     );
     assert!(setup.spec.inputs.contains(&root.join(".nvmrc")));
-    // The script run by the test job is inlined: it sources lib.sh.
     let test = set.get(&format!("gha:{ci}#test").parse().unwrap()).unwrap();
     assert!(
         test.spec
@@ -287,10 +268,7 @@ fn github_actions() {
             .iter()
             .any(|e| e.path == root.join("tools/lib.sh"))
     );
-    // On push (paths: src/**, package.json) the filter misses lib/ (tsc include,
-    // via `turbo run build`) and tools/; on pull_request (paths-ignore:
-    // docs/**) nothing.
-    let lint = lint_paths(&set);
+    let lint = lint_paths(test_fs(), &set);
     let mut out = String::new();
     for f in &lint {
         writeln!(
@@ -341,8 +319,6 @@ fn python_packaging() {
     let ws = Workspace::from_roots(&root, Vec::<String>::new());
     let set = discover(&ws, &Options::default());
     let t = set.get(&"py-dist:.".parse().unwrap()).unwrap();
-    // package_data, data_files, py_modules, MANIFEST.in; a computed `package_data=`
-    // argument (a computed `version=` does not change what ships).
     assert!(
         t.spec
             .memberships
@@ -366,4 +342,24 @@ fn python_packaging() {
             .iter()
             .any(|u| u.detail.contains("version"))
     );
+}
+
+#[test]
+fn python_support_follows_the_feature() {
+    let python = usize::from(cfg!(feature = "python"));
+    for id in ["tox", "nox", "pypackaging"] {
+        let n = turborepo_trace_tasks::sources::sources()
+            .iter()
+            .filter(|s| s.id() == id)
+            .count();
+        assert_eq!(n, python, "task source `{id}`");
+    }
+    for id in ["tox", "nox", "datamodel-codegen", "strawberry"] {
+        let n = turborepo_trace_tasks::registry::registry()
+            .recognizers()
+            .iter()
+            .filter(|r| r.id() == id)
+            .count();
+        assert_eq!(n, python, "recognizer `{id}`");
+    }
 }

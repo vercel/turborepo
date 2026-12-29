@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use turborepo_tool_install::{Export, Launch, LaunchProgram, ManagedVar, Staging, Tool, VarValue};
 
 use crate::{
+    AdapterId,
     go_discovery::GoVersion,
     lock::{Installation, Lock, Platform, Snapshot},
     rust_discovery::Channel,
@@ -34,7 +35,12 @@ use crate::{
 pub const HOST_TOOLS_ENV: &str = "TURBO_SETUP_HOST_TOOLS";
 
 /// Supported canonical IDs for `TURBO_SETUP_HOST_TOOLS`.
-pub const SUPPORTED_HOST_TOOL_IDS: [&str; 4] = ["node", "python", "go", "rust"];
+pub const SUPPORTED_HOST_TOOL_IDS: [&str; 4] = [
+    AdapterId::Node.as_str(),
+    AdapterId::Python.as_str(),
+    AdapterId::Go.as_str(),
+    AdapterId::Rust.as_str(),
+];
 
 /// Canonical tool IDs that may be provided by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -51,19 +57,19 @@ impl HostTool {
 
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Node => "node",
-            Self::Python => "python",
-            Self::Go => "go",
-            Self::Rust => "rust",
+            Self::Node => AdapterId::Node.as_str(),
+            Self::Python => AdapterId::Python.as_str(),
+            Self::Go => AdapterId::Go.as_str(),
+            Self::Rust => AdapterId::Rust.as_str(),
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, Error> {
-        match raw {
-            "node" => Ok(Self::Node),
-            "python" => Ok(Self::Python),
-            "go" => Ok(Self::Go),
-            "rust" => Ok(Self::Rust),
+        match AdapterId::parse(raw) {
+            Some(AdapterId::Node) => Ok(Self::Node),
+            Some(AdapterId::Python) => Ok(Self::Python),
+            Some(AdapterId::Go) => Ok(Self::Go),
+            Some(AdapterId::Rust) => Ok(Self::Rust),
             _ => Err(Error::UnknownTool { id: raw.to_owned() }),
         }
     }
@@ -305,9 +311,6 @@ impl HostToolRecord {
             HostTool::Go => {
                 BTreeMap::from([(ManagedVar::Gotoolchain, VarValue::Word("local".into()))])
             }
-            // Host `rust` uses the repository's private `CARGO_HOME` for
-            // `cargo fetch --locked`, and must NOT set `RUSTUP_TOOLCHAIN` or
-            // `RUSTUP_HOME` to an uninstalled managed toolchain.
             HostTool::Rust => BTreeMap::from([(ManagedVar::CargoHome, VarValue::RepoCargoHome)]),
             HostTool::Node | HostTool::Python => BTreeMap::new(),
         };
@@ -483,12 +486,8 @@ fn probe_node(
     let version = probe_node_version(&executable)?;
     let mut executables = BTreeMap::from([("node".to_owned(), executable.clone())]);
     let mut bundled_npm_version = None;
-    // If npm is locked as bundled with Node, locate sibling host `npm` (and
-    // optional `npx`) so bundled npm commands keep working through `.turbo/bin`,
-    // and record the npm that will actually run. `validate_node` checks it
-    // against the lock.
-    if let Some(npm) = lock.tools().get("npm")
-        && matches!(npm.installation, Installation::Bundled { ref owner } if owner == "node")
+    if let Some(npm) = lock.tools().get(AdapterId::Npm.as_str())
+        && matches!(npm.installation, Installation::Bundled { ref owner } if owner == AdapterId::Node.as_str())
     {
         let npm_bin =
             find_sibling_or_path(&executable, "npm", path, exclude_dirs).ok_or(Error::Missing {
@@ -627,8 +626,6 @@ pub fn verify_recorded(tool: HostTool, record: &HostToolRecord) -> Result<(), Er
             actual,
         });
     }
-    // `npm --version` is bundled with Node but is its own binary, so a host npm
-    // upgraded in place would otherwise escape re-verification.
     if let Some(recorded) = &record.bundled_npm_version {
         let npm = record
             .executables
@@ -696,9 +693,12 @@ pub fn validate_compatibility(
 }
 
 fn validate_node(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Result<(), Error> {
-    let locked = lock.tools().get("node").ok_or(Error::InactiveTool {
-        tool: HostTool::Node,
-    })?;
+    let locked = lock
+        .tools()
+        .get(AdapterId::Node.as_str())
+        .ok_or(Error::InactiveTool {
+            tool: HostTool::Node,
+        })?;
     let locked_version = Version::parse(&locked.version).map_err(|_| {
         Error::InvalidSelection(format!("invalid locked Node version {:?}", locked.version))
     })?;
@@ -721,10 +721,8 @@ fn validate_node(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
             ),
         });
     }
-    // A bundled npm is part of the locked Node identity: accepting a host Node
-    // in the same major only works if the npm it carries is the locked one.
-    if let Some(npm) = lock.tools().get("npm")
-        && matches!(npm.installation, Installation::Bundled { ref owner } if owner == "node")
+    if let Some(npm) = lock.tools().get(AdapterId::Npm.as_str())
+        && matches!(npm.installation, Installation::Bundled { ref owner } if owner == AdapterId::Node.as_str())
     {
         let expected = Version::parse(&npm.version).map_err(|_| {
             Error::InvalidSelection(format!("invalid locked npm version {:?}", npm.version))
@@ -760,9 +758,12 @@ fn validate_node(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
 }
 
 fn validate_python(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Result<(), Error> {
-    let locked = lock.tools().get("python").ok_or(Error::InactiveTool {
-        tool: HostTool::Python,
-    })?;
+    let locked = lock
+        .tools()
+        .get(AdapterId::Python.as_str())
+        .ok_or(Error::InactiveTool {
+            tool: HostTool::Python,
+        })?;
     let locked_version = Version::parse(&locked.version).map_err(|_| {
         Error::InvalidSelection(format!(
             "invalid locked Python version {:?}",
@@ -805,7 +806,7 @@ fn validate_python(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> 
 fn validate_go(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Result<(), Error> {
     let locked = lock
         .tools()
-        .get("go")
+        .get(AdapterId::Go.as_str())
         .ok_or(Error::InactiveTool { tool: HostTool::Go })?;
     let locked_version = GoVersion::parse(&locked.version).ok_or_else(|| {
         Error::InvalidSelection(format!("invalid locked Go version {:?}", locked.version))
@@ -841,9 +842,12 @@ fn validate_go(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Resu
 }
 
 fn validate_rust(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Result<(), Error> {
-    let locked = lock.tools().get("rust").ok_or(Error::InactiveTool {
-        tool: HostTool::Rust,
-    })?;
+    let locked = lock
+        .tools()
+        .get(AdapterId::Rust.as_str())
+        .ok_or(Error::InactiveTool {
+            tool: HostTool::Rust,
+        })?;
     let version = Version::parse(&record.version).map_err(|_| Error::ProbeFailed {
         tool: HostTool::Rust,
         path: record.executable.clone(),
@@ -977,14 +981,24 @@ fn run_probe_with_env(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<String, String> {
-    let output = Command::new(executable)
-        .args(args)
-        .envs(envs.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to execute: {e}"))?;
+    let mut attempts = 0u32;
+    let output = loop {
+        match Command::new(executable)
+            .args(args)
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => break output,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempts)));
+            }
+            Err(e) => return Err(format!("failed to execute: {e}")),
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -1079,8 +1093,6 @@ fn probe_rustc_version(executable: &Path) -> Result<String, Error> {
     }
     probed.version.build = semver::BuildMetadata::EMPTY;
     let mut version = probed.display_version();
-    // Keep the commit date and rustup distribution separate. Ask this compiler
-    // for its sysroot, not a possibly unrelated rustup on PATH.
     if let Some(host) = out.lines().find_map(|line| line.strip_prefix("host: "))
         && let Ok(sysroot) = probe(&["--print", "sysroot"])
         && let Some(channel) = dated_rustup_channel(Path::new(sysroot.trim()), host)

@@ -1,0 +1,12 @@
+---
+source: crates/turborepo-turbo-json/src/validator.rs
+expression: rendered
+---
+The "extends" key on task "build" can only be used in Package Configurations.
+    Diagnostic severity: error
+Begin snippet for turbo.json starting at line 3, column 1
+
+snippet line 3:     "build": {
+snippet line 4:       "extends": true
+    label at line 4, columns 18 to 21: "extends" found here
+snippet line 5:     }

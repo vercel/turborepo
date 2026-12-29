@@ -114,7 +114,10 @@ impl ProxyServer {
 
     #[doc(hidden)]
     pub async fn run_with_listener(self, listener: TcpListener) -> Result<(), ProxyError> {
-        let addr = listener.local_addr()?;
+        let addr = listener.local_addr().map_err(|source| ProxyError::Io {
+            operation: "run_with_listener",
+            source,
+        })?;
 
         info!(
             "Turborepo microfrontends proxy listening on http://{}",
@@ -149,7 +152,23 @@ impl ProxyServer {
                     return Ok(());
                 }
                 result = listener.accept() => {
-                    let (stream, remote_addr) = result?;
+                    let (stream, remote_addr) = match result {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            error!("Failed to accept connection: {}", err);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+
+                    let Ok(permit) = connection_semaphore.clone().try_acquire_owned() else {
+                        debug!(
+                            "Connection limit ({MAX_CONCURRENT_CONNECTIONS}) reached, rejecting connection from {}",
+                            remote_addr
+                        );
+                        drop(stream);
+                        continue;
+                    };
                     let io = TokioIo::new(stream);
 
                     let router = self.router.clone();
@@ -157,10 +176,9 @@ impl ProxyServer {
                     let ws_id_counter_clone = self.ws_id_counter.clone();
                     let ws_connection_count_clone = self.ws_connection_count.clone();
                     let http_client = self.http_client.clone();
-                    let semaphore = connection_semaphore.clone();
 
                     tokio::task::spawn(async move {
-                        let _permit = semaphore.acquire().await.ok()?;
+                        let _permit = permit;
 
                         debug!("New connection from {}", remote_addr);
 
@@ -199,7 +217,6 @@ impl ProxyServer {
                                 }
                             }
                         }
-                        Some(())
                     });
                 }
             }
@@ -230,7 +247,11 @@ impl ProxyServer {
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
     use turborepo_microfrontends::Config;
 
     use super::*;
@@ -499,5 +520,81 @@ mod tests {
         assert!(result1.is_ok());
         assert!(result2.is_ok());
         assert!(result3.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_connection_limit_rejects_excess_and_recovers() {
+        let upstream = (3000..=9999)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for mut stream in upstream.incoming().flatten() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let config_json = format!(
+            r#"{{
+            "options": {{ "localProxyPort": {DEFAULT_PROXY_PORT} }},
+            "applications": {{
+                "web": {{
+                    "development": {{
+                        "local": {{ "port": {upstream_port} }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
+        let config = Config::from_str(&config_json, "test.json").unwrap();
+
+        let mut server = ProxyServer::new(config).unwrap();
+        server.connection_semaphore = Arc::new(Semaphore::new(1));
+        let shutdown_handle = server.shutdown_handle();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let permit = server
+            .connection_semaphore
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let server_handle = tokio::spawn(async move { server.run_with_listener(listener).await });
+
+        let mut rejected = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            rejected.read(&mut byte),
+        )
+        .await
+        .expect("excess connection should be closed, not queued");
+        match read {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected excess connection to be closed, got {other:?}"),
+        }
+
+        drop(permit);
+
+        let mut accepted = TcpStream::connect(addr).await.unwrap();
+        accepted
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0u8; 9];
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            accepted.read_exact(&mut status),
+        )
+        .await
+        .expect("proxy should still serve connections after rejecting excess")
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 ");
+
+        let _ = shutdown_handle.send(());
+        assert!(server_handle.await.unwrap().is_ok());
     }
 }

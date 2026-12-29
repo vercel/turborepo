@@ -1,0 +1,9 @@
+{
+  // Workspace without a pipeline key
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": ["**md"]
+    }
+  }
+}

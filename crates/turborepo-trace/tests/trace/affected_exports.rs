@@ -1,9 +1,3 @@
-//! `affected --since`: the resolution fields of a `package.json`
-//! (`exports`, `imports`, `main`, `types`, `typesVersions`, ...) are applied
-//! entry by entry. A changed, added or removed entry selects the importers
-//! whose requests it answers, and nothing else; shapes outside the model keep
-//! the whole-file treatment.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -69,24 +63,17 @@ const LIB: &str = r##"{
 }
 "##;
 
-// The tests of the importing package, one per request it makes of `@acme/lib`.
 const ROOT: &str = "packages/app/test/root.test.js";
 const UTIL: &str = "packages/app/test/util.test.js";
 const FEAT: &str = "packages/app/test/feat.test.js";
 const EXTRA: &str = "packages/app/test/extra.test.js";
 const NONE: &str = "packages/app/test/none.test.js";
 const VEND: &str = "packages/app/test/vend.test.js";
-// The tests of the package itself.
 const OWN_CFG: &str = "packages/lib/test/own-cfg.test.js";
 const OWN_GEN: &str = "packages/lib/test/own-gen.test.js";
 const PLAIN: &str = "packages/lib/test/plain.test.js";
 const ENTRIES: [&str; 9] = [ROOT, UTIL, FEAT, EXTRA, NONE, VEND, OWN_CFG, OWN_GEN, PLAIN];
 
-/// `@acme/lib` exports its root, `./util`, a `./feature/*` pattern and excludes
-/// `./internal/*`; its own files use `#cfg` and `#gen/*`. `@acme/app` requires
-/// the root, the subpath, a pattern match and `@acme/lib/extra`, which is not
-/// exported; one of its files requires a vendored directory with its own
-/// manifest.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -191,7 +178,6 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
-/// The affected entries among [`ENTRIES`] against `HEAD`, ignoring uncertainty.
 fn since_env(r: &Path, env: &[(&str, &str)]) -> Vec<String> {
     let mut args = vec!["affected", "--since", "HEAD", "--on-uncertain", "ignore"];
     args.extend(ENTRIES);
@@ -202,8 +188,6 @@ fn since(r: &Path) -> Vec<String> {
     since_env(r, &[])
 }
 
-/// Replaces `from` by `to` in the library's manifest (starting from the
-/// committed text).
 fn edit(r: &Path, from: &str, to: &str) {
     assert!(LIB.contains(from), "{from}");
     write(r, "packages/lib/package.json", &LIB.replace(from, to));
@@ -223,8 +207,6 @@ fn stats(r: &Path) -> String {
 }
 
 const OFF: [(&str, &str); 1] = [("TURBO_TRACE_DEBUG_CONFIG_FIELDS", "0")];
-/// The plain file of the importing package that requests `./util` (not a test:
-/// every edge counts for it, type-only ones included).
 const UTIL_SRC: &str = "packages/app/src/util.js";
 const ROOT_SRC: &str = "packages/app/src/root.js";
 const FEAT_SRC: &str = "packages/app/src/feat.js";
@@ -233,15 +215,11 @@ const FEAT_SRC: &str = "packages/app/src/feat.js";
 fn a_changed_entry_selects_the_importers_that_request_it() {
     let d = repo();
     let r = d.path();
-    // An exact subpath: its importer, not the importers of the root or of other
-    // subpaths, and not the package's own files.
     edit(
         r,
         r#""default": "./src/util.js""#,
         r#""default": "./src/util2.js""#,
     );
-    // (As a whole-file change: everything that asked the manifest, the refused
-    // request included.)
     assert_eq!(
         since_env(r, &OFF),
         [EXTRA, FEAT, ROOT, UTIL, OWN_CFG, OWN_GEN, PLAIN]
@@ -260,8 +238,6 @@ fn a_changed_entry_selects_the_importers_that_request_it() {
         "{err}"
     );
 
-    // An exact key's target is taken as written: a literal `*` added to it is a
-    // different path, even though Node finds no file there.
     edit(
         r,
         r#""default": "./src/util.js""#,
@@ -277,14 +253,12 @@ fn a_changed_entry_selects_the_importers_that_request_it() {
         "{err}"
     );
 
-    // A `null` target takes the subpath away.
     edit(
         r,
         r#""./util": { "types": "./src/util.d.ts", "default": "./src/util.js" }"#,
         r#""./util": null"#,
     );
     assert_eq!(since(r), [UTIL]);
-    // An exclusion that nobody requests.
     edit(
         r,
         r#""./internal/*": null"#,
@@ -292,14 +266,12 @@ fn a_changed_entry_selects_the_importers_that_request_it() {
     );
     assert!(since(r).is_empty());
 
-    // An added subpath captures the request that failed to resolve before.
     edit(
         r,
         r#""./internal/*": null"#,
         r#""./internal/*": null, "./extra": "./src/extra.js""#,
     );
     assert_eq!(since(r), [EXTRA]);
-    // One that nobody requests.
     edit(
         r,
         r#""./internal/*": null"#,
@@ -312,29 +284,24 @@ fn a_changed_entry_selects_the_importers_that_request_it() {
 fn patterns_conditions_and_entry_fields() {
     let d = repo();
     let r = d.path();
-    // A changed pattern target: the requests the pattern answers.
     edit(
         r,
         r#""./feature/*": "./src/feature/*.js""#,
         r#""./feature/*": "./src/feat2/*.js""#,
     );
     assert_eq!(since(r), [FEAT]);
-    // An added pattern captures the unexported request.
     edit(
         r,
         r#""./internal/*": null"#,
         r#""./internal/*": null, "./*": "./src/*.js""#,
     );
     assert_eq!(since(r), [EXTRA]);
-    // A more specific pattern takes over what it matches.
     edit(
         r,
         r#""./internal/*": null"#,
         r#""./internal/*": null, "./feature/a": "./src/feat2/a.js""#,
     );
     assert_eq!(since(r), [FEAT]);
-    // (`*` matches at least one character: `./feature/a*` does not answer
-    // `./feature/a`.)
     edit(
         r,
         r#""./internal/*": null"#,
@@ -342,21 +309,18 @@ fn patterns_conditions_and_entry_fields() {
     );
     assert!(since(r).is_empty());
 
-    // The order of conditions decides which one matches.
     edit(
         r,
         r#"{ "require": "./src/index.js", "default": "./src/index.js" }"#,
         r#"{ "default": "./src/index.js", "require": "./src/index.js" }"#,
     );
     assert_eq!(since(r), [ROOT]);
-    // Nested conditions.
     edit(
         r,
         r#"{ "require": "./src/index.js", "default": "./src/index.js" }"#,
         r#"{ "require": { "node": "./src/index.js", "default": "./src/alt.js" }, "default": "./src/index.js" }"#,
     );
     assert_eq!(since(r), [ROOT]);
-    // `main` is the root request.
     edit(
         r,
         r#""main": "./src/index.js""#,
@@ -364,7 +328,6 @@ fn patterns_conditions_and_entry_fields() {
     );
     assert_eq!(since(r), [ROOT]);
 
-    // The manifest of a directory that a relative specifier names.
     git(r, &["checkout", "-q", "--", "."]);
     write(
         r,
@@ -390,7 +353,6 @@ fn imports_select_the_packages_own_files() {
         r##""#cfg": "./src/cfg2.js""##,
     );
     assert_eq!(since(r), [OWN_CFG]);
-    // An exact `imports` key's target keeps its literal `*`.
     edit(
         r,
         r##""#cfg": "./src/cfg.js""##,
@@ -403,7 +365,6 @@ fn imports_select_the_packages_own_files() {
         r##""#gen/*": "./src/gen2/*.js""##,
     );
     assert_eq!(since(r), [OWN_GEN]);
-    // An added specifier nobody uses.
     edit(
         r,
         r##""#cfg": "./src/cfg.js""##,
@@ -421,9 +382,6 @@ fn type_entries_reach_only_entries_that_type_check() {
         args.extend(entries);
         ok_env(r, &args, &[]).lines().map(str::to_owned).collect()
     };
-    // What type resolution finds for `./util` changes. The importing package's
-    // tests run under jest, which transpiles file by file: they cannot observe
-    // it. A plain entry (type-checked as far as the trace knows) is selected.
     edit(
         r,
         r#""types": "./src/util.d.ts", "default""#,
@@ -436,8 +394,6 @@ fn type_entries_reach_only_entries_that_type_check() {
         err.contains("0 importer(s) (+1 for type-checking entries only)"),
         "{err}"
     );
-    // `typesVersions`: the subpath it maps, and the root request (its types entry
-    // is mapped through all of it); not other subpaths.
     edit(
         r,
         r#""util": ["src/util.d.ts"]"#,
@@ -445,7 +401,6 @@ fn type_entries_reach_only_entries_that_type_check() {
     );
     assert!(since(r).is_empty());
     assert_eq!(of(&[UTIL_SRC, ROOT_SRC, FEAT_SRC]), [ROOT_SRC, UTIL_SRC]);
-    // The root's `types`: the importer of the root.
     edit(
         r,
         r#""types": "./src/index.d.ts""#,
@@ -453,7 +408,6 @@ fn type_entries_reach_only_entries_that_type_check() {
     );
     assert!(since(r).is_empty());
     assert_eq!(of(&[UTIL_SRC, ROOT_SRC, FEAT_SRC]), [ROOT_SRC]);
-    // A runtime entry selects the jest test.
     edit(
         r,
         r#""default": "./src/util.js""#,
@@ -477,8 +431,6 @@ fn shapes_outside_the_model_are_whole_file_changes() {
         "",
     );
     assert_ne!(no_exports, LIB);
-    // `exports` removed: every deep import changes meaning. The whole file counts,
-    // and so do the requests that no longer resolve.
     write(r, "packages/lib/package.json", &no_exports);
     assert_eq!(since(r), [EXTRA, FEAT, ROOT, UTIL, OWN_CFG, OWN_GEN, PLAIN]);
     let err = stats(r);
@@ -490,17 +442,14 @@ fn shapes_outside_the_model_are_whole_file_changes() {
         "{err}"
     );
     for (from, to) in [
-        // A `browser` object remaps files.
         (
             r#""version": "1.0.0""#,
             r#""version": "1.0.0", "browser": {"./src/util.js": false}"#,
         ),
-        // Subpaths and conditions mixed.
         (
             r#""./internal/*": null"#,
             r#""./internal/*": null, "import": "./src/alt.js""#,
         ),
-        // Fields that are not resolution entries.
         (
             r#""version": "1.0.0""#,
             r#""version": "1.0.0", "type": "commonjs""#,

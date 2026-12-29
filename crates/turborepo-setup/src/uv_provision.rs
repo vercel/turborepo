@@ -18,6 +18,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     host_tools::HostToolRecord,
     lock::{self, Installation, Lock, Platform},
     node_provision::move_tree,
@@ -41,7 +42,7 @@ pub(crate) fn interpreter_vars(python: Option<String>) -> BTreeMap<ManagedVar, V
         ),
         (
             ManagedVar::UvPythonInstallDir,
-            VarValue::Tree(TreeRef::new("python", "")),
+            VarValue::Tree(TreeRef::new(AdapterId::Python.as_str(), "")),
         ),
     ]);
     if let Some(key) = python {
@@ -98,7 +99,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("uv staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct UvPlan {
@@ -129,9 +134,12 @@ impl UvPlan {
             Platform::WindowsX64 => true,
             _ => return Err(Error::UnsupportedTarget),
         };
-        let locked = lock.tools().get("uv").ok_or(Error::InvalidLock)?;
+        let locked = lock
+            .tools()
+            .get(AdapterId::Uv.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = uv::exact_release(&locked.version).ok_or(Error::InvalidLock)?;
-        if locked.adapter != "uv" || !locked.options.is_empty() {
+        if locked.adapter != AdapterId::Uv.as_str() || !locked.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let Installation::Managed { artifacts } = &locked.installation else {
@@ -156,7 +164,8 @@ impl UvPlan {
                 .executables
                 .iter()
                 .map(|(name, path)| {
-                    let program = LaunchProgram::Tree(TreeRef::new("uv", path.clone()));
+                    let program =
+                        LaunchProgram::Tree(TreeRef::new(AdapterId::Uv.as_str(), path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),
@@ -175,7 +184,7 @@ impl UvPlan {
             None => {
                 let python = lock
                     .tools()
-                    .get("python")
+                    .get(AdapterId::Python.as_str())
                     .map(|python| {
                         crate::python_resolution::installed_key(&python.version, &spelling)
                             .ok_or(Error::InvalidLock)
@@ -186,7 +195,7 @@ impl UvPlan {
         };
         Ok(Self {
             tool: Tool {
-                id: "uv".into(),
+                id: AdapterId::Uv.as_str().into(),
                 version: locked.version.clone(),
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
@@ -277,7 +286,6 @@ impl UvPlan {
         let sha256 = self.artifact.sha256_or(Error::InvalidLock)?;
         let expected = || ExpectedSha256::from_hex(sha256);
         let retained = transport.retained.lock().ok().and_then(|mut r| r.take());
-        // Bytes kept for another selection fail verification and are dropped.
         if let Some(bytes) = retained
             && let Ok(verified) = VerifiedArtifact::verify_bytes(bytes, expected()?)
         {
@@ -324,8 +332,6 @@ impl UvPlan {
         Ok(PreparedUv {
             tree,
             tool: self.tool.clone(),
-            // Archive bytes retained from resolution were still transferred
-            // during this setup run.
             downloaded_bytes: bytes.as_bytes().len() as u64,
             windows: self.windows,
             entrypoints: self.artifact.executables.clone(),
@@ -366,12 +372,29 @@ impl PreparedUv {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        Ok(move_tree(&self.tree.root_path(), destination)?)
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })
     }
 }
 

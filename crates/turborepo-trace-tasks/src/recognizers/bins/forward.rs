@@ -49,7 +49,6 @@
 
 use super::wrapper::Lexed;
 
-/// Calls that start a process with a program and an argument list.
 const SPAWNS: &[&str] = &[
     "spawn(",
     "spawnSync(",
@@ -62,7 +61,6 @@ const SPAWNS: &[&str] = &[
     "crossSpawn.sync(",
 ];
 
-/// Calls that start a process in another way.
 const OTHER_STARTS: &[&str] = &[
     "exec(",
     "execSync(",
@@ -74,8 +72,6 @@ const OTHER_STARTS: &[&str] = &[
     "Bun.spawnSync(",
 ];
 
-/// The keys an options object of the call may have: none of them changes the
-/// program, its arguments, its environment or where it runs.
 const OPTION_KEYS: &[&str] = &[
     "stdio",
     "windowsHide",
@@ -85,7 +81,6 @@ const OPTION_KEYS: &[&str] = &[
     "maxBuffer",
 ];
 
-/// The modules the file may load: the ones that start the process.
 const MODULES: &[&str] = &[
     "child_process",
     "node:child_process",
@@ -95,10 +90,8 @@ const MODULES: &[&str] = &[
     "node:process",
 ];
 
-/// The modules of [`MODULES`] that are the `process` object.
 const PROCESS_MODULES: &[&str] = &["process", "node:process"];
 
-/// What may follow the name `process`: its arguments, and how the bin ends.
 const PROCESS_USES: &[&str] = &[
     ".argv",
     ".exit(",
@@ -112,16 +105,12 @@ const PROCESS_USES: &[&str] = &[
     ".stdin",
 ];
 
-/// The ways the `process` module is loaded as the object of that name (in
-/// the code without whitespace, a string literal is `""`).
 const PROCESS_LOADS: &[&str] = &["import process from\"\"", "process=require(\"\")"];
 
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
-/// The positions in `code` where `word` starts as a whole name (a call such as
-/// `spawn(` may follow a `.`).
 fn occurrences(code: &str, word: &str) -> Vec<usize> {
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -140,8 +129,6 @@ fn occurrences(code: &str, word: &str) -> Vec<usize> {
     out
 }
 
-/// The arguments of the call whose `(` is at `open`: their texts, split at the
-/// commas of the call itself.
 fn call_args(code: &str, open: usize) -> Option<Vec<&str>> {
     let b = code.as_bytes();
     let mut depth = 0usize;
@@ -177,8 +164,6 @@ fn is_name(s: &str) -> bool {
 /// Whether the lexed entry file of a bin forwards its arguments to the
 /// program named by the first one (module docs).
 pub fn forwards(lx: &Lexed) -> bool {
-    // (String contents are gone from `code`, comments too.)
-    // Whitespace goes, except between two names (`const args`).
     let mut code = String::with_capacity(lx.code.len());
     let mut gap = false;
     for c in lx.code.chars() {
@@ -196,8 +181,6 @@ pub fn forwards(lx: &Lexed) -> bool {
     if code.contains("process.chdir(") {
         return false;
     }
-    // `process` is the global object, used for what the shape needs: no part
-    // of it has another name.
     let loads: usize = PROCESS_LOADS.iter().map(|l| code.matches(l).count()).sum();
     let process_modules = lx
         .lits
@@ -221,7 +204,6 @@ pub fn forwards(lx: &Lexed) -> bool {
     }
     let mut calls: Vec<usize> = Vec::new();
     for s in SPAWNS {
-        // `spawn.sync(` is no call of `spawn(`; `x.spawn(` is one.
         calls.extend(occurrences(&code, s).into_iter().map(|at| at + s.len() - 1));
     }
     let others = OTHER_STARTS
@@ -236,9 +218,6 @@ pub fn forwards(lx: &Lexed) -> bool {
     let [program, rest, options @ ..] = args.as_slice() else {
         return false;
     };
-    // The options: none, or an object written in the call whose keys are all
-    // known to leave the command alone (no `cwd`, no `env`, no spread, no name
-    // whose value is set elsewhere).
     match options {
         [] => {}
         [object] => {
@@ -256,9 +235,6 @@ pub fn forwards(lx: &Lexed) -> bool {
         }
         _ => return false,
     }
-    // The file reads nothing and loads nothing of its own: an env file it
-    // reads, or a module of its package that it imports, can change what the
-    // program loads.
     if lx.lits.iter().any(|l| {
         !MODULES.contains(&l.value.as_str())
             && (l.ctx.ends_with("from")
@@ -275,8 +251,6 @@ pub fn forwards(lx: &Lexed) -> bool {
         return false;
     }
     let count = |name: &str| occurrences(&code, name).len();
-    // `process.argv` is named by the shape alone: nothing else reads or changes
-    // it.
     let argv = count("process.argv");
     if *program == "process.argv[2]" && *rest == "process.argv.slice(3)" {
         return argv == 2;
@@ -290,7 +264,6 @@ pub fn forwards(lx: &Lexed) -> bool {
         .any(|d| code.contains(d.as_str()));
         let apart = code.contains(&format!("{program}=process.argv[2]"))
             && code.contains(&format!("{rest}=process.argv.slice(3)"));
-        // The program and the rest: the declaration and the call.
         return (together && argv == 1 || apart && argv == 2)
             && count(program) == 2
             && count(rest) == 2;
@@ -299,7 +272,6 @@ pub fn forwards(lx: &Lexed) -> bool {
         && is_name(list)
         && *rest == format!("{list}.slice(1)")
     {
-        // The list: its declaration and the two uses in the call.
         return code.contains(&format!("{list}=process.argv.slice(2)"))
             && count(list) == 3
             && argv == 1;
@@ -335,7 +307,6 @@ mod tests {
     #[test]
     fn what_is_not_a_forwarder() {
         for src in [
-            // An environment of its own, a module of its package, the program used again.
             "const [program, ...rest] = process.argv.slice(2);\nspawn(program, rest, { stdio: \
              'inherit', env: { ...process.env, CI: '1' } });",
             "import { environment } from '../src/environment.mjs';\nconst [program, ...rest] = \
@@ -345,30 +316,23 @@ mod tests {
              process.argv.slice(2);\nconsole.log(program);\nspawnSync(program, rest);",
             "import fs from 'node:fs';\nspawnSync(process.argv[2], process.argv.slice(3), { \
              stdio: 'inherit' });",
-            // A tool of its own.
             "spawnSync('jest', process.argv.slice(2), { stdio: 'inherit' });",
-            // A second process.
             "const [program, ...rest] = process.argv.slice(2);\nspawnSync('tsc', \
              ['-b']);\nspawnSync(program, rest);",
             "execSync('pnpm build');\nspawnSync(process.argv[2], process.argv.slice(3));",
-            // The arguments are changed.
             "const [program, ...rest] = \
              process.argv.slice(2);\nrest.push('--ci');\nspawnSync(program, rest);",
             "const args = process.argv.slice(2);\nargs.unshift('x');\nspawn(args[0], \
              args.slice(1));",
             "const [program, ...rest] = process.argv.slice(2);\nspawnSync(program, ['--ci', \
              ...rest]);",
-            // Another directory.
             "spawnSync(process.argv[2], process.argv.slice(3), { cwd: root });",
             "process.chdir(root);\nspawnSync(process.argv[2], process.argv.slice(3));",
-            // The program is picked from a table, or is not the first argument.
             "const [name, ...rest] = process.argv.slice(2);\nspawnSync(tools[name], rest);",
             "spawnSync(process.argv[3], process.argv.slice(4));",
             "const [program, ...rest] = process.argv.slice(3);\nspawnSync(program, rest);",
-            // A shell string.
             "const [program, ...rest] = process.argv.slice(2);\nexecSync(`${program} \
              ${rest.join(' ')}`);",
-            // Nothing is started.
             "console.log(process.argv[2], process.argv.slice(3));",
         ] {
             assert!(!forwards(&lex(src)), "{src}");
@@ -378,17 +342,13 @@ mod tests {
     #[test]
     fn bins_that_change_what_they_forward() {
         for src in [
-            // The options are a name: its `cwd` is not seen.
             "const options = { stdio: 'inherit', cwd: path.resolve(__dirname, '../../..') \
              };\nconst [program, ...rest] = process.argv.slice(2);\nspawnSync(program, rest, \
              options);",
-            // The program is replaced after it is read.
             "let program = process.argv[2];\nconst rest = process.argv.slice(3);\nif (program === \
              'node') program = 'jest';\nspawnSync(program, rest, { stdio: 'inherit' });",
-            // An argument is added to `process.argv` itself.
             "process.argv.push('extra/smoke.js');\nspawnSync(process.argv[2], \
              process.argv.slice(3), { stdio: 'inherit' });",
-            // The environment gets a preload.
             "process.env.NODE_OPTIONS = '--import ' + hook;\nspawnSync(process.argv[2], \
              process.argv.slice(3), { stdio: 'inherit' });",
         ] {
@@ -414,7 +374,6 @@ mod tests {
     #[test]
     fn parts_of_process_under_other_names_are_no_forwarder() {
         for src in [
-            // Named imports change the environment and the directory.
             "import { env, chdir } from 'node:process';\nimport { spawnSync } from \
              'node:child_process';\nenv.NODE_OPTIONS = '--import \
              ./hook.mjs';\nchdir('..');\nspawnSync(process.argv[2], process.argv.slice(3), { \
@@ -427,7 +386,6 @@ mod tests {
             "const { env, chdir } = \
              require('node:process');\nchdir('..');\nspawnSync(process.argv[2], \
              process.argv.slice(3));",
-            // The object is taken apart, or has another name.
             "const { env } = process;\nenv.NODE_OPTIONS = '--import \
              ./hook.mjs';\nspawnSync(process.argv[2], process.argv.slice(3));",
             "const p = process;\np.chdir('..');\nspawnSync(process.argv[2], \

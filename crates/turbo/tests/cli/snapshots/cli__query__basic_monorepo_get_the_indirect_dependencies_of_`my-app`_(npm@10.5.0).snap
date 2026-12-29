@@ -1,0 +1,18 @@
+---
+source: crates/turborepo/tests/cli/query.rs
+assertion_line: 9
+expression: query_output
+---
+{
+  "data": {
+    "packages": {
+      "items": [
+        {
+          "indirectDependencies": {
+            "items": []
+          }
+        }
+      ]
+    }
+  }
+}

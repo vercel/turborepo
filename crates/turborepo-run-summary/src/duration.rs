@@ -25,7 +25,6 @@ impl fmt::Display for TurboDuration {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let duration = &self.0;
 
-        // If duration is less than a second, we print milliseconds
         if duration.num_seconds() <= 0 {
             let milliseconds = duration.num_milliseconds() - duration.num_seconds() * 1000;
             return write!(f, "{milliseconds}ms");

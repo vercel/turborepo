@@ -44,7 +44,6 @@ impl fmt::Display for Yarn1Lockfile {
              v1\n\n",
         )?;
         let seen_keys = self.seen_keys();
-        // A map from seen_keys to keys
         let reverse_lookup = reverse_seen_keys(&seen_keys);
         let mut added_keys: HashSet<&str> = HashSet::with_capacity(self.inner.len());
         for (key, entry) in self.inner.iter() {
@@ -63,12 +62,9 @@ impl fmt::Display for Yarn1Lockfile {
                     all_keys.iter().copied().collect::<Vec<_>>()
                 }
                 None => {
-                    // If there isn't a seen key, then there won't be any merged entries so we can
-                    // just add the key as is
                     vec![key.as_str()]
                 }
             };
-            // Keys must be sorted before they get wrapped
             keys.sort();
 
             let wrapped_keys = keys.into_iter().map(maybe_wrap).collect::<Vec<_>>();
@@ -123,7 +119,6 @@ impl fmt::Display for Entry {
                 maybe_wrap(registry)
             ))?;
         }
-        // encode deps and optional deps
         if let Some(deps) = &self.dependencies {
             f.write_fmt(format_args!("{}{INDENT}dependencies:", leading.leading()))?;
             encode_map(deps.iter().map(|(k, v)| (k.as_ref(), v.as_ref())), f)?;
@@ -142,11 +137,8 @@ impl fmt::Display for Entry {
     }
 }
 
-#[allow(dead_code)]
 struct Pattern {
     name: String,
-    range: String,
-    has_version: bool,
 }
 
 impl Pattern {
@@ -154,8 +146,6 @@ impl Pattern {
     // patching easier in the future https://github.com/yarnpkg/yarn/blob/3c3ef8278121c0598c61caf8023d9bb2af888152/src/util/normalize-pattern.js
     fn new(pattern: &str) -> Self {
         let mut name = pattern;
-        let mut range = "latest".to_owned();
-        let mut has_version = false;
         let mut is_scoped = false;
         if name.starts_with('@') {
             is_scoped = true;
@@ -165,13 +155,6 @@ impl Pattern {
         let mut parts: Vec<_> = name.split('@').collect();
         if parts.len() > 1 {
             name = parts.remove(0);
-            range = parts.join("@");
-
-            if !range.is_empty() {
-                has_version = true;
-            } else {
-                range = "*".to_owned();
-            }
         }
 
         let name = if is_scoped {
@@ -180,11 +163,7 @@ impl Pattern {
             name.to_owned()
         };
 
-        Self {
-            name,
-            range,
-            has_version,
-        }
+        Self { name }
     }
 }
 
@@ -217,8 +196,6 @@ fn encode_map<'a, I: Iterator<Item = (&'a str, &'a str)>>(
         .map(|(k, v)| (maybe_wrap(k), maybe_wrap(v)))
         .collect::<Vec<_>>();
     wrapped_entries.sort_unstable_by(|(k1, _), (k2, _)| k1.cmp(k2));
-    // we sort the via wrapped keys
-    // then we write each line with the value wrapped as well
     for (key, value) in wrapped_entries {
         f.write_fmt(format_args!("\n{INDENT}{INDENT}{key} {value}"))?;
     }
@@ -237,18 +214,26 @@ fn maybe_wrap(s: &str) -> Cow<'_, str> {
     }
 }
 
-// Determines if we need to wrap a key
 fn should_wrap_key(s: &str) -> bool {
-    // Wrap if it starts with a syml keyword
-    s.starts_with("true") ||
-    s.starts_with("false") ||
-    // Wrap if it doesn't start with a-zA-Z
-    s.chars().next().is_some_and(|c| !c.is_ascii_alphabetic()) ||
-    // Wrap if it contains any unwanted chars
-    s.chars().any(|c| matches!(
-        c,
-        ' ' | ':' | '\t' | '\r' | '\u{000B}' | '\u{000C}' | '\n' | '\\' | '"' | ',' | '[' | ']'
-    ))
+    s.starts_with("true")
+        || s.starts_with("false")
+        || s.chars().next().is_some_and(|c| !c.is_ascii_alphabetic())
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | ':'
+                    | '\t'
+                    | '\r'
+                    | '\u{000B}'
+                    | '\u{000C}'
+                    | '\n'
+                    | '\\'
+                    | '"'
+                    | ','
+                    | '['
+                    | ']'
+            )
+        })
 }
 
 #[cfg(test)]

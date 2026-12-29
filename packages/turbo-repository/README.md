@@ -3,7 +3,7 @@
 This package builds `@turbo/repository`, which in turn packages up some of Turborepo's repository analysis functionality
 for use in a javascript context.
 
-The `rust/` folder contains the wrapper around core Turborepo Rust code, and should limit
+The `crates/turborepo-napi` crate contains the wrapper around core Turborepo Rust code, and should limit
 itself to basic data transformations to match JS APIs. Any logic updates should preferably land in core Turborepo.
 
 The `js/` folder contains the meta package to handle importing platform-specific native libraries, as well as the type definitions

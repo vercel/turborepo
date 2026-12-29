@@ -123,7 +123,6 @@ fn first_lock_repeat_force_is_not_a_resolution_control_and_offline_reuse() {
     let before = bytes(root.path());
     let source = snapshot(root.path());
     for mode in [Mode::Local, Mode::Frozen, Mode::NoLock] {
-        // Reinstallation/force is deliberately outside this API: it uses Local.
         let result = reconcile(&source, mode, true, never).unwrap();
         assert_eq!(result.lock, lock);
         assert_eq!(
@@ -227,7 +226,6 @@ fn proposals_select_like_local_and_refresh_but_never_write() {
     )
     .unwrap();
     assert_eq!((refreshed.lock, refreshed.publication), (newer, None));
-    // Targeted drift keeps unaffected bytes, and validation still gates.
     fs::write(root.path().join(".nvmrc"), "25.x").unwrap();
     let source = snapshot(root.path());
     let mut candidate = selection(&source, "25.0.0").document().clone();
@@ -343,7 +341,6 @@ fn bundled_node_to_pinned_npm_requires_complete_noncolliding_cohort_without_new_
         exports(doc.tools.get_mut("node").unwrap(), true)
     });
     source.commit(&old).unwrap();
-    // Even a matching bundled version requires an npm Tool in the native map.
     manifest(root.path(), Some("npm@11.0.0"));
     let source = snapshot(root.path());
     let candidate = edit(&selection(&source, "11.0.0"), |doc| {
@@ -497,7 +494,6 @@ fn reordered_provenance_preserves_pins_and_native_removal_preserves_other_tool()
     for mode in [Mode::Frozen, Mode::NoLock, Mode::Local] {
         let result = reconcile(&snapshot(root.path()), mode, true, never).unwrap();
         assert_eq!(result.lock.tools()["node"].version, "24.0.0");
-        // An equivalent compact lock is never rewritten for formatting alone.
         assert_eq!(bytes(root.path()), compact);
     }
     fs::remove_file(root.path().join(".nvmrc")).unwrap();

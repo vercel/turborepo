@@ -1,48 +1,15 @@
-//! A synthetic large pnpm/turbo monorepo for graph-store scale benchmarks.
-//!
-//! [`Monorepo::generate_in`] writes a deterministic tree shaped like a big JS
-//! monorepo:
-//!
-//! - `packages/pNNNN` and `apps/aNNNN` workspace packages (`@syn/…`), each with
-//!   a `package.json` (scripts: `build`, `test`, `typecheck`, some `codegen`
-//!   and `prisma generate`), a `jest.config.js` that requires the root config,
-//!   a `tsconfig.json`, `src/*.ts` sources with relative, workspace (`@syn/pX`,
-//!   `@syn/pX/src/fK`) and third-party imports, `src/__tests__/*.test.ts` jest
-//!   tests with `jest.mock`, and some `__mocks__`;
-//! - a root package with `turbo.json` (outputs `dist/**` and
-//!   `src/generated/**`), the root `jest.config.js`, `tsconfig.base.json`,
-//!   `pnpm-workspace.yaml`, root `__mocks__/` and `scripts/`;
-//! - a `pnpm-lock.yaml` with every importer, and an installed pnpm layout
-//!   (`node_modules/.pnpm/<name>@<version>/node_modules/<name>` plus
-//!   per-importer symlinks) for the third-party packages, `@prisma/client`
-//!   included (an output package of `prisma generate`);
-//! - imports of `./generated/schema` in `codegen` packages: gitignored
-//!   generated files that a task output covers.
-//!
-//! The defaults describe a big workspace at full scale (1500 packages, about
-//! 50k files); [`Monorepo::scaled`] divides that.
-
 use std::{fmt::Write as _, fs, io, path::Path};
 
 use super::Rng;
 
-/// Shape of the generated monorepo.
 #[derive(Clone, Debug)]
-pub struct Monorepo {
-    /// Workspace packages (about 10% are apps).
+pub(crate) struct Monorepo {
     pub packages: usize,
-    /// Source files per package (tests included).
     pub files_per_package: usize,
-    /// Third-party packages in the lockfile.
     pub third_party: usize,
-    /// Write the installed `node_modules` layout (otherwise lockfile only).
     pub install: bool,
-    /// Gitignored build-output directories per package (`dist/chunks/c<k>/`).
     pub dist_dirs: usize,
-    /// Give about one package in 15 a `knip --directory ../..` script: the same
-    /// repo-wide membership hub in many packages.
     pub hubs: bool,
-    /// Seed.
     pub seed: u64,
 }
 
@@ -60,10 +27,7 @@ impl Default for Monorepo {
     }
 }
 
-/// Sets the mtime of every file and directory below `root` (symlinks excluded)
-/// to `secs` seconds ago, so a freshly generated tree is not too recent to
-/// trust for reuse.
-pub fn backdate(root: &Path, secs: u64) -> io::Result<()> {
+pub(crate) fn backdate(root: &Path, secs: u64) -> io::Result<()> {
     let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
     fn walk(p: &Path, t: std::time::SystemTime) -> io::Result<()> {
         let md = fs::symlink_metadata(p)?;
@@ -75,29 +39,20 @@ pub fn backdate(root: &Path, secs: u64) -> io::Result<()> {
                 walk(&e?.path(), t)?;
             }
         }
-        // Directories last: listing them does not change their mtime, setting children
-        // does not either, but keep the order obvious.
         fs::File::open(p)?.set_modified(t)
     }
     walk(root, t)
 }
 
-/// What was generated.
 #[derive(Clone, Debug, Default)]
-pub struct MonorepoStats {
-    /// Files written (symlinks excluded).
+pub(crate) struct MonorepoStats {
     pub files: usize,
-    /// Source files (`.ts`) in workspace packages.
     pub sources: usize,
-    /// Jest test files.
     pub tests: usize,
-    /// Repo-relative path of one source file, a good single-file edit.
     pub sample_source: String,
-    /// Repo-relative paths of source files spread over the repository.
     pub spread_sources: Vec<String>,
 }
 
-/// One workspace package.
 struct Pkg {
     dir: String,
     name: String,
@@ -110,9 +65,7 @@ struct Pkg {
 }
 
 impl Monorepo {
-    /// The default shape divided by `div` (at least 4 packages and 4 files per
-    /// package).
-    pub fn scaled(div: usize) -> Self {
+    pub(crate) fn scaled(div: usize) -> Self {
         let d = Monorepo::default();
         let div = div.max(1);
         Monorepo {
@@ -155,7 +108,6 @@ impl Monorepo {
                 let mut ws_deps: Vec<usize> = if i == 0 {
                     Vec::new()
                 } else {
-                    // Mostly nearby lower packages, sometimes a popular low-index one.
                     (0..1 + rng.below(4))
                         .map(|_| {
                             if rng.below(3) == 0 {
@@ -193,9 +145,7 @@ impl Monorepo {
             .collect()
     }
 
-    /// The workspace packages (directory) with the directories of their
-    /// workspace dependencies, as generated.
-    pub fn workspace_deps(&self) -> Vec<(String, Vec<String>)> {
+    pub(crate) fn workspace_deps(&self) -> Vec<(String, Vec<String>)> {
         let pkgs = self.plan();
         pkgs.iter()
             .map(|p| {
@@ -207,8 +157,7 @@ impl Monorepo {
             .collect()
     }
 
-    /// Generates the monorepo into the empty directory `root`.
-    pub fn generate_in(&self, root: &Path) -> io::Result<MonorepoStats> {
+    pub(crate) fn generate_in(&self, root: &Path) -> io::Result<MonorepoStats> {
         let pkgs = self.plan();
         let mut st = MonorepoStats::default();
         let mut rng = Rng::new(self.seed ^ 0xA5A5);
@@ -221,7 +170,6 @@ impl Monorepo {
             fs::write(p, body)
         };
 
-        // Root package.
         put(
             ".gitignore",
             "node_modules\n.turbotrace\ndist\ngenerated/\n",
@@ -287,7 +235,6 @@ impl Monorepo {
         }
         put("scripts/lint.js", "require('./s0');\n", &mut st)?;
 
-        // Workspace packages.
         for (i, p) in pkgs.iter().enumerate() {
             let up = "../..";
             let mut deps = String::new();
@@ -314,8 +261,6 @@ impl Monorepo {
                 scripts.push_str(",\n    \"generate\": \"prisma generate\"");
             }
             if self.hubs && i % 15 == 6 {
-                // A repo-wide membership hub repeated across packages (knip lists the whole
-                // repository from every package that runs it).
                 scripts.push_str(&format!(
                     ",\n    \"lint:unused\": \"knip --directory {up} --workspace {}\"",
                     p.dir
@@ -347,7 +292,6 @@ impl Monorepo {
                 ),
                 &mut st,
             )?;
-            // Build output (gitignored, outside the walk): what a deep listing enters.
             for c in 0..self.dist_dirs {
                 put(
                     &format!("{}/dist/chunks/c{c}/index.js", p.dir),
@@ -385,7 +329,6 @@ impl Monorepo {
                     &mut st,
                 )?;
             }
-            // Sources.
             let mut index = String::new();
             for k in 0..p.sources.min(6) {
                 let _ = writeln!(index, "export * from './f{k}';");
@@ -457,7 +400,6 @@ impl Monorepo {
             }
         }
 
-        // Lockfile.
         let mut lock = String::from(
             "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
              excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    devDependencies:\n      \
@@ -506,7 +448,6 @@ impl Monorepo {
         }
         put("pnpm-lock.yaml", &lock, &mut st)?;
 
-        // Installed layout.
         if self.install {
             let store_dir = |k: usize| {
                 format!(

@@ -1,14 +1,9 @@
-//! Lazily built secondary indexes: probe paths and directory memberships.
-
 use std::collections::HashMap;
 
-use crate::{
-    glob::Glob,
-    view::{GraphView, NodeId},
-};
+use turborepo_trace_core::glob::Glob;
 
-/// Every way of reading `path` as "something at or below a directory": `(dir,
-/// rest)` pairs from the deepest directory up to the root (`""`).
+use crate::view::{GraphView, NodeId};
+
 pub(crate) fn dir_splits(path: &str) -> impl Iterator<Item = (&str, &str)> {
     let slashes = path.rmatch_indices('/').map(|(i, _)| i);
     slashes
@@ -16,9 +11,6 @@ pub(crate) fn dir_splits(path: &str) -> impl Iterator<Item = (&str, &str)> {
         .chain(std::iter::once(("", path)))
 }
 
-/// Sorted `(probe path, node)` pairs. A probe matches an added path when it
-/// equals the path or is one of its ancestor directories (a missing directory
-/// that the add creates), so a lookup is one binary search per path component.
 pub(crate) struct ProbeIndex<'g> {
     entries: Vec<(&'g str, NodeId)>,
 }
@@ -37,7 +29,6 @@ impl<'g> ProbeIndex<'g> {
         ProbeIndex { entries }
     }
 
-    /// Calls `f(node, probe)` for every probe matched by adding `path`.
     pub(crate) fn matches(&self, path: &str, mut f: impl FnMut(NodeId, &'g str)) {
         let candidates = std::iter::once(path).chain(dir_splits(path).map(|(d, _)| d));
         for c in candidates {
@@ -54,7 +45,6 @@ impl<'g> ProbeIndex<'g> {
         }
     }
 
-    /// Calls `f(node, probe)` for every probe below `path` (`path/…`).
     pub(crate) fn below(&self, path: &str, mut f: impl FnMut(NodeId, &'g str)) {
         let prefix = format!("{path}/");
         let lo = self.entries.partition_point(|(p, _)| *p < prefix.as_str());
@@ -71,8 +61,6 @@ impl<'g> ProbeIndex<'g> {
     }
 }
 
-/// Sorted `(input path, node)` pairs ([`GraphView::inputs`]): an exact lookup
-/// per changed path.
 pub(crate) struct InputIndex<'g> {
     entries: Vec<(&'g str, NodeId)>,
 }
@@ -91,7 +79,6 @@ impl<'g> InputIndex<'g> {
         InputIndex { entries }
     }
 
-    /// Calls `f(node)` for every node with `path` as an input.
     pub(crate) fn matches(&self, path: &str, mut f: impl FnMut(NodeId)) {
         let lo = self.entries.partition_point(|(p, _)| *p < path);
         for &(p, n) in &self.entries[lo..] {
@@ -107,10 +94,6 @@ impl<'g> InputIndex<'g> {
     }
 }
 
-/// Directory → `(pattern id, node)` memberships. A changed path is tested
-/// against the memberships of each of its ancestor directories, with the
-/// remainder of the path matched against the pattern. Invalid patterns match
-/// everything below their directory (conservative).
 pub(crate) struct MembershipIndex<'g> {
     by_dir: HashMap<&'g str, Vec<(u32, NodeId)>>,
     patterns: Vec<(&'g str, Option<Glob>)>,
@@ -134,8 +117,6 @@ impl<'g> MembershipIndex<'g> {
         MembershipIndex { by_dir, patterns }
     }
 
-    /// Calls `f(node, dir, pattern)` for every membership matched by adding or
-    /// deleting `path`.
     pub(crate) fn matches(&self, path: &str, mut f: impl FnMut(NodeId, &'g str, &'g str)) {
         if self.by_dir.is_empty() {
             return;

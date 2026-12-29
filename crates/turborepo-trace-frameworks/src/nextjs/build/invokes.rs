@@ -92,9 +92,6 @@ pub enum InvokeTarget {
     Unknown(String),
 }
 
-/// The JSON shape of a target: an object with one of `route`, `action`,
-/// `procedure` (+ `file`), `external` (a string, or `{origin, pattern}`),
-/// `unknown`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TargetRepr {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,7 +287,6 @@ pub struct ApplyReport {
     pub open_routes: Vec<String>,
 }
 
-/// Resolves a relation key or route target to a pathname of `fp`.
 fn resolve(fp: &Fingerprint, name: &str) -> Option<String> {
     if name.starts_with('/') {
         return fp.routes.contains_key(name).then(|| name.to_string());
@@ -317,7 +313,6 @@ pub fn apply(fp: &mut Fingerprint, relation: &InvokeRelation) -> ApplyReport {
         .filter(|(_, r)| r.kind == BuildRouteKind::Handler)
         .map(|(p, _)| p.clone())
         .collect();
-    // Direct edges.
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, invs) in &relation.routes {
         let Some(from) = resolve(fp, key) else {
@@ -366,7 +361,6 @@ pub fn apply(fp: &mut Fingerprint, relation: &InvokeRelation) -> ApplyReport {
             r.invokes = list;
         }
     }
-    // Effective = own + everything reachable.
     let own: BTreeMap<String, String> = fp
         .routes
         .iter()
@@ -477,7 +471,6 @@ mod tests {
 
     #[test]
     fn relation_json_shape() {
-        // The shape agreed with the static extraction (extra fields are ignored).
         let json = r#"{"version":1,"stats":{"sites":3},"sites":{},"routes":{"app/report/page":[
             {"kind":"fetch","target":{"route":"app/api/report-data/route"},"file":"app/report/page.tsx","line":4,"method":"GET","via":["fetch"]},
             {"kind":"swr","target":{"external":{"origin":"https://api.example.com","pattern":"/v1/x"}},"file":"a.ts","line":1},

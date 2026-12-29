@@ -1,5 +1,3 @@
-//! Lexer unit tests.
-
 use super::*;
 
 fn lex_all(src: &str, dialect: Dialect) -> (Vec<(TokKind, String)>, Lexer<'_>) {
@@ -22,12 +20,10 @@ fn toks(src: &str, dialect: Dialect) -> Vec<(TokKind, String)> {
     lex_all(src, dialect).0
 }
 
-/// Kinds of all tokens.
 fn kinds(src: &str, dialect: Dialect) -> Vec<TokKind> {
     toks(src, dialect).into_iter().map(|(k, _)| k).collect()
 }
 
-/// Texts of tokens of `kind`.
 fn of(src: &str, dialect: Dialect, kind: TokKind) -> Vec<String> {
     toks(src, dialect)
         .into_iter()
@@ -127,20 +123,16 @@ fn comments_and_hashbang() {
         ),
         vec![K::Ident, K::Ident]
     );
-    // BOM then hashbang.
     assert_eq!(
         kinds("\u{feff}#!/usr/bin/env node\nx", Dialect::JS),
         vec![K::Ident]
     );
-    // `#!` later is not a hashbang.
     assert_eq!(kinds("x\n#!y", Dialect::JS)[0], K::Ident);
-    // Comments ended by a lone CR, U+2028, or U+2029.
     assert_eq!(kinds("// c\rx", Dialect::JS), vec![K::Ident]);
     assert_eq!(kinds("// c\u{2028}x", Dialect::JS), vec![K::Ident]);
     assert_eq!(kinds("// c\u{2029}x", Dialect::JS), vec![K::Ident]);
     assert_eq!(kinds("#!node\u{2028}x", Dialect::JS), vec![K::Ident]);
     assert_eq!(kinds("#!node\u{2029}x", Dialect::JS), vec![K::Ident]);
-    // A unicode line terminator sets the newline flag, like `\n`.
     let (t, _) = lex_all("/*\u{2028}*/x", Dialect::JS);
     assert_eq!(t, vec![(K::Ident, "x".into())]);
     let mut lx = Lexer::new("/*\u{2028}*/x".as_bytes(), Dialect::JS);
@@ -148,9 +140,6 @@ fn comments_and_hashbang() {
     assert_eq!(tok.flags & NEWLINE_BEFORE, NEWLINE_BEFORE);
 }
 
-/// Statement starts from the lexer match the parser's, including a real load
-/// after U+2028 and U+2029 (those end a line comment; they are not comment
-/// text).
 #[test]
 fn unicode_line_terminators_match_the_parser() {
     let src = "// hidden\u{2028}require('dep');\u{2029}// also\u{2029}require('other');\n";
@@ -195,7 +184,6 @@ fn strings_with_escapes() {
         strings(r#"'a\'b' "c\"d" 'e\\' "f'g""#, Dialect::JS),
         vec![r"'a\'b'", r#""c\"d""#, r"'e\\'", r#""f'g""#]
     );
-    // Line continuation.
     assert_eq!(strings("'a\\\nb' x", Dialect::JS), vec!["'a\\\nb'"]);
     assert_eq!(strings("'a\\\r\nb' x", Dialect::JS), vec!["'a\\\r\nb'"]);
 }
@@ -225,7 +213,6 @@ fn template_literals() {
             (K::Ident, "g".into()),
         ]
     );
-    // Objects and blocks inside substitutions, strings with backticks and braces.
     assert_eq!(
         of(
             "`${ {a: '}`'} }${ function() { return '`' } }` x",
@@ -234,13 +221,11 @@ fn template_literals() {
         ),
         vec!["a", "function", "return", "x"]
     );
-    // Escapes, `$` without `{`, multi-line.
     assert_eq!(
         kinds("`\\` $ \\${a}\n` x", Dialect::JS),
         vec![K::Template, K::Ident]
     );
     no_error("`${`${`${a}`}`}`", Dialect::JS);
-    // Regex after a substitution start.
     assert_eq!(regexes("`${/}/.source}`"), vec!["/}/"]);
 }
 
@@ -292,25 +277,20 @@ fn regex_after_keywords() {
         "default",
     ] {
         assert_eq!(regexes(&format!("{kw} /a'/g")), vec!["/a'/g"], "after {kw}");
-        // As property names they are identifiers.
         assert_eq!(
             regexes(&format!("x.{kw} / 2 / 3")),
             Vec::<String>::new(),
             "after .{kw}"
         );
     }
-    // `of` is an identifier outside a for-of head, so the slash is division.
     assert!(regexes("of /a'/g").is_empty());
     assert_eq!(regexes("for (const x of /a'/g) y"), vec!["/a'/g"]);
     assert_eq!(regexes("for (x of /a'/g) y"), vec!["/a'/g"]);
     assert_eq!(regexes("for await (const x of /a'/g) y"), vec!["/a'/g"]);
-    // `await` / `yield` allow a regex only in the function that makes them
-    // keywords.
     assert_eq!(regexes("async function f() { await /a'/g }"), vec!["/a'/g"]);
     assert!(regexes("function f() { await /a'/g }").is_empty());
     assert_eq!(regexes("function* g() { yield /a'/g }"), vec!["/a'/g"]);
     assert!(regexes("function g() { yield /a'/g }").is_empty());
-    // Top-level `await` is ambiguous: division, and an uncertainty, not a regex.
     let (t, mut lx) = lex_all("await /a'/g", Dialect::JS);
     assert!(t.iter().all(|(k, _)| *k != K::Regex));
     assert!(lx.take_error().is_some());
@@ -326,7 +306,6 @@ fn regex_after_paren_and_brace() {
     assert_eq!(regexes("if ((a)) /b/.exec(c)"), vec!["/b/"]);
     assert_eq!(regexes("f(a) / 2 / 3"), Vec::<String>::new());
     assert_eq!(regexes("x.if(a) / 2 / 3"), Vec::<String>::new());
-    // `}` closing a block vs an object literal / template substitution.
     assert_eq!(regexes("function f() {}\n/a'/.test(b)"), vec!["/a'/"]);
     assert_eq!(regexes("{}\n/a/.test(b)"), vec!["/a/"]);
     assert_eq!(regexes("if (x) {} /a/.test(b)"), vec!["/a/"]);
@@ -348,13 +327,10 @@ fn regex_after_paren_and_brace() {
 
 #[test]
 fn regex_bodies() {
-    // Classes may contain unescaped `/`; escapes; quotes and backticks are plain
-    // bytes.
     assert_eq!(regexes("x = /[/]'\"`/ + 1"), vec!["/[/]'\"`/"]);
     assert_eq!(regexes(r"x = /a\/b/ + 1"), vec![r"/a\/b/"]);
     assert_eq!(regexes(r"x = /[\]/]/ + 1"), vec![r"/[\]/]/"]);
     assert_eq!(regexes("x = /a/dgimsuyv.x"), vec!["/a/dgimsuyv"]);
-    // Comments are not regexes.
     assert_eq!(regexes("x = 1 // a / b\n/* / */ y"), Vec::<String>::new());
 }
 
@@ -373,13 +349,11 @@ fn ts_non_null_assertion() {
     assert_eq!(regexes_ts("x = !/a/.test(b)"), vec!["/a/"]);
     assert_eq!(regexes_ts("x = a !/b/"), vec!["/b/"]);
     assert_eq!(regexes_ts("return!/a/.test(b)"), vec!["/a/"]);
-    // In JS `!` is always prefix.
     assert_eq!(regexes("a\n!/b/.test(c)"), vec!["/b/"]);
 }
 
 #[test]
 fn ts_braces_after_types() {
-    // Return type annotations: the body is a block, a regex may follow it.
     assert_eq!(
         regexes_ts("function f(): void {}\n/a/.test(b)"),
         vec!["/a/"]
@@ -393,7 +367,6 @@ fn ts_braces_after_types() {
         "function f<T extends {a: string}>(x: {b: T}): {c: T} { return {c: x.b} }",
         Dialect::TS,
     );
-    // Optional parameters and conditional types keep `?`/`:` balanced.
     assert_eq!(
         regexes_ts("function f(a?: string, b?: {x: number}) { return a ? /x/ : {} }"),
         vec!["/x/"]
@@ -424,7 +397,6 @@ fn numbers() {
             "1."
         ]
     );
-    // `0x1e-5` is hex `0x1e` minus 5.
     assert_eq!(of("0x1e-5", Dialect::JS, K::Number), vec!["0x1e", "5"]);
     assert_eq!(regexes("1 / 2 / 3"), Vec::<String>::new());
 }
@@ -435,7 +407,6 @@ fn identifiers_non_ascii() {
         of("const café = ŝ; ünïcödé_$1 \\u0061b", Dialect::JS, K::Ident),
         vec!["const", "café", "ŝ", "ünïcödé_$1", "\\u0061b"]
     );
-    // Non-ASCII whitespace separates tokens.
     assert_eq!(
         of(
             "import\u{a0}x\u{2028}from\u{feff}y\u{3000}z",
@@ -444,7 +415,6 @@ fn identifiers_non_ascii() {
         ),
         vec!["import", "x", "from", "y", "z"]
     );
-    // Non-ASCII identifiers before `/` are values.
     assert_eq!(regexes("ü / 2 / 3"), Vec::<String>::new());
 }
 
@@ -496,7 +466,6 @@ fn jsx_nesting_fragments_and_self_closing() {
         "the outer fragment, <e> and <f/> (both inside containers): {t:?}"
     );
     no_error(src, Dialect::JSX);
-    // Element as attribute value; comment in a tag.
     no_error("x = <a b=<c/> /* c */ // d\n d />", Dialect::JSX);
 }
 
@@ -509,12 +478,9 @@ fn jsx_regex_and_arrows_in_containers() {
 
 #[test]
 fn jsx_vs_less_than() {
-    // Operators: no JSX.
     assert!(of("a < b; c << d; e <= f; x = y < z > w", Dialect::JSX, K::Jsx).is_empty());
     assert_eq!(of("a < b", Dialect::JSX, K::Lt), vec!["<"]);
-    // `<` followed by a non-identifier in expression position is not JSX.
     assert!(of("x = < 1", Dialect::JSX, K::Jsx).is_empty());
-    // After `return`, `(`, `=>`, `?`, `:`, `&&` JSX starts.
     for prefix in [
         "return ", "f(", "() => ", "a ? ", "a ? b : ", "a && ", "[", "x = ",
     ] {
@@ -530,7 +496,6 @@ fn tsx_generics_vs_jsx() {
         "const f = <T extends object>(x: T) => x; y / 2 / 3",
         "const f = <const T,>(x: T) => x",
         "const f = <T extends unknown,>(x: T) => x",
-        // A default: `<T = D` is a type parameter list, as in TypeScript's own lookahead.
         "const f = <A = any,>(x: A) => x; y / 2 / 3",
         "const f = <A = any>(x: A) => x; y / 2 / 3",
         "const f = <const A = any,>(x: A) => x",
@@ -539,7 +504,6 @@ fn tsx_generics_vs_jsx() {
         assert!(of(src, Dialect::TSX, K::Regex).is_empty(), "{src}");
         no_error(src, Dialect::TSX);
     }
-    // `extends` as a JSX attribute.
     for src in [
         "x = <T extends>it's</T>",
         "x = <T extends='a' />",
@@ -547,18 +511,14 @@ fn tsx_generics_vs_jsx() {
     ] {
         assert_eq!(of(src, Dialect::TSX, K::Jsx).len(), 1, "{src}");
     }
-    // `<T>` in .tsx is JSX; in .ts it is a type assertion.
     assert_eq!(of("x = <T>y</T>", Dialect::TSX, K::Jsx).len(), 1);
     assert!(of("x = <T>y; z / 2 / 3", Dialect::TS, K::Jsx).is_empty());
     assert!(of("x = <T>y; z / 2 / 3", Dialect::TS, K::Regex).is_empty());
 }
 
-/// `<T>(...) => R` in a `.tsx` file is a generic function type, wherever it
-/// stands: JSX text cannot contain a raw `>`.
 #[test]
 fn tsx_generic_function_types_are_not_jsx() {
     for src in [
-        // An interface member, a type-literal member, an annotation, an alias, a union.
         "interface S { sync: <T>(refresh: () => Promise<T>) => Promise<T>; }\nconst c = make<S | \
          null>(null); y / 2 / 3",
         "type S = { run?: <T>(\n  fn: (signal?: Sig) => Promise<T>,\n  o?: O,\n) => \
@@ -572,7 +532,6 @@ fn tsx_generic_function_types_are_not_jsx() {
         assert!(of(src, Dialect::TSX, K::Regex).is_empty(), "{src}");
         no_error(src, Dialect::TSX);
     }
-    // Elements whose text starts with a parenthesis stay elements.
     for src in [
         "x = <b>(optional)</b>; y / 2",
         "x = <b>(don't {v})</b>; y / 2",
@@ -587,8 +546,6 @@ fn tsx_generic_function_types_are_not_jsx() {
     }
 }
 
-/// Type arguments of a JSX element (`<Tag<A, B> ...>`, TypeScript only) produce
-/// no tokens: the element lexes exactly like the same element without them.
 #[test]
 fn tsx_element_type_arguments() {
     for (generic, plain) in [
@@ -625,13 +582,10 @@ fn tsx_element_type_arguments() {
             "x = <Table<\n  Row,\n  Ctx\n> data={d} />; y / 2",
             "x = <Table data={d} />; y / 2",
         ),
-        // In children, and as an attribute value.
         (
             "x = <div a=<I<T> /> ><Ctl<V, typeof k> name={k} /></div>; y / 2",
             "x = <div a=<I /> ><Ctl name={k} /></div>; y / 2",
         ),
-        // The shape of a test file: the element is a call argument, its closer is followed
-        // by `,` and `)`.
         (
             "f(\n  <Field<V> name=\"a\">\n    {(f) => <In field={f} />}\n  </Field>,\n)",
             "f(\n  <Field name=\"a\">\n    {(f) => <In field={f} />}\n  </Field>,\n)",
@@ -652,18 +606,12 @@ fn tsx_element_type_arguments() {
         assert!(of(generic, Dialect::TSX, K::Regex).is_empty(), "{generic}");
         no_error(generic, Dialect::TSX);
     }
-    // Not TypeScript: a `<` after the tag name is not a type argument list.
     let (_, mut lx) = lex_all("x = <A<B> c />; y", Dialect::JSX);
     assert!(lx.take_error().is_some());
-    // Unbalanced: still an error, and the scan is not repeated for later tags.
     let (_, mut lx) = lex_all("x = <A<B c />; y = <D<E c />; z", Dialect::TSX);
     assert!(lx.take_error().is_some());
 }
 
-/// The two TSX lookaheads stay linear on input built to repeat them: a type
-/// argument scan that fails is not tried again, and the parameter-list
-/// lookahead is bounded. A quadratic scan of these 2 MB inputs would run for
-/// minutes.
 #[test]
 fn tsx_lookaheads_stay_linear() {
     for unit in [
@@ -696,14 +644,11 @@ fn ts_never_lexes_jsx() {
 
 #[test]
 fn js_jsx_heuristic() {
-    // JSX in a .js file.
     let src = "export default () => <div className='x'>it's {name}</div>; y / 2";
     assert_eq!(of(src, Dialect::JS, K::Jsx).len(), 1);
     no_error(src, Dialect::JS);
-    // Flow-style generic arrow: JSX never closes, the heuristic reports failure.
     let (_, lx) = lex_all("const f = <T>(x: T): T => x;\nimport 'a'", Dialect::JS);
     assert!(lx.jsx_failed());
-    // With JSX off, it lexes as plain tokens.
     let off = Dialect {
         jsx: Jsx::Off,
         ..Dialect::JS
@@ -841,9 +786,6 @@ fn block_comment_edges() {
     assert!(lx.take_error().is_some());
 }
 
-// ---- skim (`next_matching_top`) equivalence ----
-
-/// The token predicate `next_matching_top(mask, top_mask)` must implement.
 fn reference_match(lx: &Lexer<'_>, t: &Token, mask: u64, top_mask: u64) -> bool {
     match t.kind {
         TokKind::Ident => {
@@ -857,9 +799,6 @@ fn reference_match(lx: &Lexer<'_>, t: &Token, mask: u64, top_mask: u64) -> bool 
     }
 }
 
-/// Interleaves `next_token` and `next_matching_top` (as the recognizer does,
-/// choosing by `seed`) and checks every returned token against the full token
-/// stream.
 fn check_skim(src: &[u8], dialect: Dialect, seed: u64, dyn_words: &[&str]) {
     let mask = (1u64 << Kw::Import as u8)
         | (1u64 << Kw::Require as u8)
@@ -878,8 +817,6 @@ fn check_skim(src: &[u8], dialect: Dialect, seed: u64, dyn_words: &[&str]) {
             break;
         }
     }
-    // The block skim (`lx`) and the per-token reference skim (`rf`) run in
-    // lockstep.
     let mut lx = Lexer::new(src, dialect);
     lx.set_reference_skim(false);
     let mut rf = Lexer::new(src, dialect);
@@ -921,7 +858,6 @@ fn check_skim(src: &[u8], dialect: Dialect, seed: u64, dyn_words: &[&str]) {
         if t.kind == TokKind::Eof {
             break;
         }
-        // The recognizer registers dynamic words as it goes.
         if state & 0xff == 7 {
             lx.add_trigger_word(b"x1");
             rf.add_trigger_word(b"x1");
@@ -996,8 +932,6 @@ fn skim_matches_full_lexer_on_generated_input() {
     }
 }
 
-// ---- block skim vs per-token skim: random, mutated and real inputs ----
-
 struct Rng(u64);
 
 impl Rng {
@@ -1012,7 +946,6 @@ impl Rng {
     }
 }
 
-/// Fragments that exercise the skim's reconstruction of the previous token.
 const TRICKY: &[&str] = &[
     "1.", "1.e", "1e+", "1e-", "0x1", ".5", "...", "..", "?.", "?.5", "#", "#a", "a.", "x. ", "\n",
     "\r\n", " ", "\t", "\u{2028}", "\u{a0}", "é", "π", "$", "_", "\\u0061", "if", "for", "await",
@@ -1039,8 +972,6 @@ fn random_source(rng: &mut Rng, max_pieces: usize) -> Vec<u8> {
     s
 }
 
-/// Byte-level mutations of a real file: flips, insertions of tricky fragments,
-/// deletions and duplications of ranges.
 fn mutate(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
     let mut s = src.to_vec();
     for _ in 0..1 + rng.below(8) {
@@ -1074,8 +1005,6 @@ const DIALECTS: [Dialect; 5] = [
     Dialect::DTS,
 ];
 
-/// `scan` with the block skim and with the per-token skim produce identical
-/// extractions.
 fn check_scan(src: &[u8], dialect: Dialect) {
     let fast = crate::scan(
         src,
@@ -1143,10 +1072,6 @@ fn block_skim_matches_on_mutated_fixtures() {
     }
 }
 
-/// Real trees: `TURBO_TRACE_DEBUG_SKIM_DIR=<node_modules> cargo test --release
-/// -p turborepo-trace-lang-js block_skim_matches_on_real_tree -- --ignored
-/// --nocapture`. Every file is checked as is
-/// and with `TURBO_TRACE_DEBUG_SKIM_MUTATIONS` (default 2) mutations.
 #[test]
 #[ignore = "needs TURBO_TRACE_DEBUG_SKIM_DIR"]
 fn block_skim_matches_on_real_tree() {

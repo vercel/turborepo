@@ -48,8 +48,6 @@ fn every_bundled_name_is_a_tool_id_for_a_bundled_recipe() {
 fn every_bundled_recipe_plans_without_panicking_into_artifacts_the_lock_accepts() {
     use turborepo_setup::lock::{Artifact, Document, Lock, SCHEMA_VERSION};
 
-    // Planning one version renders only that version's templates. The limits
-    // that loading checks are what cover the rest.
     let registry = Registry::aqua();
     let recipes = registry.recipes().unwrap();
     assert!(recipes.all().count() > 2000, "{}", recipes.all().count());
@@ -309,7 +307,6 @@ fn a_lookup_by_name_records_the_package_that_answered_and_from_is_recorded_as_wr
         assert_eq!(named.releases, canonical.releases);
     }
 
-    // A short name of the built-in registry can stand for an alias.
     let names = "old\telsewhere/old-name\n";
     let built_in = Catalog::new(vec![Registry::aqua_for_tests(names, plan::tests::REGISTRY)]);
     let moved = built_in.plan(&request("old", "1.0.0", None)).unwrap();
@@ -491,8 +488,6 @@ fn a_lookup_reads_only_the_registries_it_asks_and_each_at_most_once() {
     assert!(plan(&working, "nothing", None).is_err());
     assert_eq!(reads.get(), 1);
 
-    // The built-in registry is read when its short names know the tool or
-    // `from` names it, and not before.
     let unreadable = || Registry::aqua_for_tests("raw\texample/raw\n", "packages: [");
     let names_aqua = |error: Error| {
         let message = error.to_string();
@@ -666,7 +661,6 @@ fn text_the_recipe_reader_never_renders_can_be_any_text() {
     let plan = planned(&tool(fields));
     assert_eq!(linux_url(&plan), "https://e.test/linux/tool");
 
-    // A tag that is opened and never closed ends with its own text.
     let unclosed = "    url: https://e.test/{{.OS\n    description: \"\u{e9} }}\"\n";
     let plan = planned(&tool(unclosed));
     let linux = &plan.releases[0].platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu];
@@ -768,7 +762,6 @@ fn version_expressions_use_only_the_vocabulary_of_the_bundled_registry() {
 
     let encoded = tool("    url: https://e.test/tool\n    version_constraint: !!binary MC4uOQ==\n");
     assert_eq!(limit(&encoded), Limit::ExpressionVocabulary);
-    // An alias or a merge puts text under a key that it was not written under.
     let aliased = format!(
         "range: &range 0..9\n{}",
         tool("    url: https://e.test/tool\n    version_constraint: *range\n")
@@ -827,7 +820,6 @@ fn version_expressions_use_only_the_vocabulary_of_the_bundled_registry() {
         assert_eq!(linux_url(&plan), expected, "{constraint}");
     }
 
-    // The filter of the bundled `denoland/deno`, which a constraint cannot use.
     let filter = "let words = [\"lsp\", \"nightly\"];\nnot any(words, {Version matches #})\n";
     planned(&constrained("version_filter", filter));
 }
@@ -856,7 +848,6 @@ fn a_package_has_at_most_32_version_prefixes() {
     let plan = planned(&prefixed(32));
     assert_eq!(plan.releases.len(), 32 * 2 + 2);
 
-    // Prefixes count for the package that an alias puts them in.
     let aliased = |prefixes: usize| {
         let shared: String = (0..prefixes)
             .map(|prefix| format!("  - &p{prefix}\n    version_prefix: p{prefix}-\n"))
@@ -886,12 +877,81 @@ fn a_version_prefix_is_a_release_name_prefix() {
 }
 
 #[test]
+fn package_ids_are_bounded_before_the_alias_index_is_built() {
+    use turborepo_turbo_json::MAX_PACKAGE_ID_BYTES;
+
+    let registry = |name: &str| {
+        format!(
+            "packages:\n  - name: {name}\n    type: http\n    url: https://e.test/tool\n    \
+             format: raw\n    aliases:\n      - name: old\n"
+        )
+    };
+    let longest = "a".repeat(MAX_PACKAGE_ID_BYTES);
+    let accepted = registry(&longest);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+
+    let too_long = "a".repeat(MAX_PACKAGE_ID_BYTES + 1);
+    let rejected = registry(&too_long);
+    assert_eq!(
+        problem(rejected.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+
+    let repository = format!(
+        "packages:\n  - type: http\n    repo_owner: {}\n    repo_name: {}\n    url: https://e.test/tool\n    format: raw\n",
+        "o".repeat(200),
+        "n".repeat(100),
+    );
+    assert_eq!(
+        problem(repository.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+}
+
+#[test]
+fn a_registry_has_at_most_4096_aliases() {
+    let aliases = |count: usize| {
+        let entries: String = (0..count)
+            .map(|i| format!("      - name: a{i}\n"))
+            .collect();
+        format!(
+            "packages:\n  - name: tool\n    type: http\n    url: https://e.test/tool\n    format: \
+             raw\n    aliases:\n{entries}"
+        )
+    };
+    assert_eq!(limit(&aliases(4097)), Limit::AliasesTooMany);
+    let accepted = aliases(4096);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+}
+
+#[test]
+fn aliases_from_anchors_count_toward_the_limit() {
+    let shared: String = (0..64).map(|i| format!("      - name: a{i}\n")).collect();
+    let mut yaml = format!(
+        "packages:\n  - name: first\n    type: http\n    url: https://e.test/tool\n    format: \
+         raw\n    aliases: &shared\n{shared}"
+    );
+    for i in 0..65 {
+        yaml.push_str(&format!(
+            "  - name: p{i}\n    type: http\n    url: https://e.test/tool\n    format: raw\n    \
+             aliases: *shared\n"
+        ));
+    }
+    assert_eq!(limit(&yaml), Limit::AliasesTooMany);
+}
+
+#[test]
 fn the_bundled_registry_is_within_the_limits_that_loading_checks() {
     let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
     assert!(yaml.len() > 1 << 20, "{}", yaml.len());
-    // A refresh of the bundled registry that fails here uses a word or
-    // operator that is new. Add it to the vocabulary in `registry/limits.rs`
-    // once it is known that evaluating it is bounded.
     if let Err(error) = Registry::aqua().recipes() {
         panic!("{error}");
     }

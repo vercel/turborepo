@@ -14,8 +14,6 @@ use crate::Error;
 const MIN_SLEEP_TIME_SECS: u64 = 2;
 const MAX_SLEEP_TIME_SECS: u64 = 10;
 const RETRY_MAX: u32 = 2;
-// Allow a full capped Retry-After (10s) after the first attempt while still
-// bounding the total time spent waiting for the coordinator and retry backoff.
 const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(20);
 
 /// Shared cooldown for artifact requests from one APIClient/team/token.
@@ -37,70 +35,117 @@ fn retry_after(response: &Response, now: SystemTime) -> Option<Duration> {
     Some(duration.min(Duration::from_secs(MAX_SLEEP_TIME_SECS)))
 }
 
-/// Artifact-only retry path. Requests check the shared cooldown before each
-/// send; an already-in-flight request may still complete after a 429. A 429
-/// publishes its cooldown even for non-replayable bodies. 5xx and transport
-/// errors use ordinary backoff and never extend the shared cooldown.
-/// The elapsed budget bounds waiting and retries, not an in-flight HTTP send;
-/// that is subject to the request's timeout, if one was configured.
-pub(crate) async fn make_rate_limited_request(
+fn backoff(retry_count: u32) -> Duration {
+    Duration::from_secs(
+        2_u64
+            .pow(retry_count)
+            .clamp(MIN_SLEEP_TIME_SECS, MAX_SLEEP_TIME_SECS),
+    )
+}
+
+/// A request's place in one team's artifact cooldown: the cooldown it checks
+/// before every send, and the point at which waiting for it stops being worth
+/// the delay.
+struct Cooldown {
+    rate_limit: RateLimit,
+    deadline: Instant,
+}
+
+impl Cooldown {
+    fn new(rate_limit: RateLimit) -> Self {
+        let deadline = Instant::now() + MAX_RETRY_ELAPSED;
+        Self {
+            rate_limit,
+            deadline,
+        }
+    }
+
+    /// Waits out a cooldown another request published, and reports false when
+    /// the cooldown outlasts the deadline. The lock is released before the next
+    /// send, so a request already in flight when a 429 arrives cannot be
+    /// recalled.
+    async fn wait(&self) -> bool {
+        loop {
+            let Ok(gate) = timeout_at(self.deadline, self.rate_limit.0.lock()).await else {
+                return false;
+            };
+            let Some(until) = *gate else {
+                return true;
+            };
+            if until <= Instant::now() {
+                return true;
+            }
+            drop(gate);
+            if until >= self.deadline {
+                return false;
+            }
+            sleep(until.saturating_duration_since(Instant::now())).await;
+        }
+    }
+
+    /// Publishes a cooldown for every request that shares this one.
+    async fn publish(&self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut gate = self.rate_limit.0.lock().await;
+        *gate = Some(gate.map_or(until, |previous| previous.max(until)));
+    }
+}
+
+/// Sends a request and retries it until `RETRY_MAX` attempts are spent or the
+/// answer is not retryable. Transport errors retry as `strategy` allows.
+///
+/// A request that passes a `RateLimit` belongs to one team's artifact traffic.
+/// It checks the shared cooldown before each send and publishes a 429's own
+/// cooldown for the requests that follow. A request already in flight when a
+/// 429 arrives cannot be recalled, and a 429 publishes its cooldown even for a
+/// body that cannot be replayed. 5xx and transport errors use ordinary backoff
+/// and never extend a shared cooldown. The elapsed budget bounds that waiting
+/// and the retries after it, not an in-flight HTTP send, which is subject to
+/// the request's timeout, if one was configured. A request without a
+/// `RateLimit` shares every other rule and has no cooldown wait to bound.
+///
+/// A builder that cannot be cloned, because its body is a stream, is sent once.
+pub(crate) async fn make_request(
     request_builder: RequestBuilder,
     strategy: RetryStrategy,
-    rate_limit: RateLimit,
-) -> Result<Retry, Error> {
-    let deadline = Instant::now() + MAX_RETRY_ELAPSED;
+    rate_limit: Option<RateLimit>,
+) -> Result<Response, Error> {
+    let cooldown = rate_limit.map(Cooldown::new);
     let mut request_builder = Some(request_builder);
     let mut last_response = None;
     let mut last_error = None;
 
     for retry_count in 0..RETRY_MAX {
-        // Check immediately before sending. The lock is released before HTTP I/O:
-        // requests already in flight when a 429 arrives cannot be recalled.
-        loop {
-            let gate = match timeout_at(deadline, rate_limit.0.lock()).await {
-                Ok(gate) => gate,
-                Err(_) => return exhausted(last_response, last_error, retry_count),
-            };
-            let until = *gate;
-            if let Some(until) = until
-                && until > Instant::now()
-            {
-                drop(gate);
-                if until >= deadline {
-                    return exhausted(last_response, last_error, retry_count);
-                }
-                sleep(until.saturating_duration_since(Instant::now())).await;
-                continue;
-            }
-            break;
+        if let Some(cooldown) = &cooldown
+            && !cooldown.wait().await
+        {
+            return exhausted(last_response, last_error);
         }
 
+        // A request builder can fail to clone for two reasons:
+        // - the URL given was given as a string and isn't a valid URL this can be
+        //   mitigated by constructing requests with pre-parsed URLs via Url::parse
+        // - the request body is a stream, in this case we'll just send the one request
+        //   we have
         let builder = request_builder.as_ref().and_then(RequestBuilder::try_clone);
         let can_retry = builder.is_some();
         let response = match builder {
             Some(builder) => builder.send().await,
             None => {
                 let Some(builder) = request_builder.take() else {
-                    return exhausted(last_response, last_error, retry_count);
+                    return exhausted(last_response, last_error);
                 };
                 builder.send().await
             }
         };
-        if let Ok(ref response) = response
+
+        if let (Some(cooldown), Ok(response)) = (&cooldown, &response)
             && response.status() == StatusCode::TOO_MANY_REQUESTS
         {
-            let backoff = Duration::from_secs(
-                2_u64
-                    .pow(retry_count)
-                    .clamp(MIN_SLEEP_TIME_SECS, MAX_SLEEP_TIME_SECS),
-            );
-            let delay = retry_after(response, SystemTime::now()).unwrap_or(backoff);
-            let until = Instant::now() + delay;
-            let mut gate = rate_limit.0.lock().await;
-            // Concurrent 429s can arrive out of order; never shorten a
-            // cooldown already published by another request.
-            *gate = Some(gate.map_or(until, |previous| previous.max(until)));
+            let delay = retry_after(response, SystemTime::now()).unwrap_or(backoff(retry_count));
+            cooldown.publish(delay).await;
         }
+
         match response {
             Ok(response) => {
                 let status = response.status();
@@ -108,14 +153,13 @@ pub(crate) async fn make_rate_limited_request(
                     || retry_count + 1 == RETRY_MAX
                     || !RetryStrategy::should_retry_status(status)
                 {
-                    return Ok(Retry::Retried(response, retry_count));
-                }
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    last_response = Some(response);
-                    continue;
+                    return Ok(response);
                 }
                 last_response = Some(response);
                 last_error = None;
+                if status == StatusCode::TOO_MANY_REQUESTS && cooldown.is_some() {
+                    continue;
+                }
             }
             Err(err) => {
                 if !can_retry || !strategy.should_retry(&err) {
@@ -125,26 +169,25 @@ pub(crate) async fn make_rate_limited_request(
                 last_response = None;
             }
         }
-        let backoff = Duration::from_secs(
-            2_u64
-                .pow(retry_count)
-                .clamp(MIN_SLEEP_TIME_SECS, MAX_SLEEP_TIME_SECS),
-        );
-        if Instant::now() + backoff >= deadline {
-            return exhausted(last_response, last_error, retry_count + 1);
+
+        let sleep_for = backoff(retry_count);
+        if let Some(cooldown) = &cooldown
+            && Instant::now() + sleep_for >= cooldown.deadline
+        {
+            return exhausted(last_response, last_error);
         }
-        sleep(backoff).await;
+        sleep(sleep_for).await;
     }
-    exhausted(last_response, last_error, RETRY_MAX)
+
+    exhausted(last_response, last_error)
 }
 
-fn exhausted(
-    response: Option<Response>,
-    error: Option<reqwest::Error>,
-    count: u32,
-) -> Result<Retry, Error> {
+/// The answer to give when the attempts or the wait budget run out: the last
+/// response the server sent, the last transport error, or, for a request that
+/// waited on a cooldown, the fact that the wait outlasted the budget.
+fn exhausted(response: Option<Response>, error: Option<reqwest::Error>) -> Result<Response, Error> {
     if let Some(response) = response {
-        Ok(Retry::Retried(response, count))
+        Ok(response)
     } else if let Some(error) = error {
         Err(Error::TooManyFailures(Box::new(error)))
     } else {
@@ -152,87 +195,9 @@ fn exhausted(
     }
 }
 
-#[derive(Debug)]
-pub enum Retry {
-    Once(Response),
-    #[allow(dead_code)]
-    Retried(Response, u32),
-}
-
-impl Retry {
-    pub fn into_response(self) -> Response {
-        match self {
-            Retry::Once(response) => response,
-            Retry::Retried(response, _) => response,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn retry_count(&self) -> Option<u32> {
-        match self {
-            Retry::Once(_) => None,
-            Retry::Retried(_, count) => Some(*count),
-        }
-    }
-}
-
-/// Retries a request until `RETRY_MAX` is reached, the `should_retry_request`
-/// function returns false, or the future succeeds. Uses an exponential backoff
-/// with a base of 2 to delay between retries.
-///
-/// # Arguments
-///
-/// * `request_builder`: The request builder with everything, i.e. headers and
-///   body already set. Requests with streaming bodies cannot be cloned, so they
-///   can only be sent once and cannot be retried.
-/// * `strategy`: The strategy to use for retrying requests.
-///
-/// returns: Result<Response, Error>
-pub(crate) async fn make_retryable_request(
-    request_builder: RequestBuilder,
-    strategy: RetryStrategy,
-) -> Result<Retry, Error> {
-    let mut last_error = None;
-    for retry_count in 0..RETRY_MAX {
-        // A request builder can fail to clone for two reasons:
-        // - the URL given was given as a string and isn't a valid URL this can be
-        //   mitigated by constructing requests with pre-parsed URLs via Url::parse
-        // - the request body is a stream, in this case we'll just send the one request
-        //   we have
-        let Some(builder) = request_builder.try_clone() else {
-            return Ok(Retry::Once(request_builder.send().await?));
-        };
-        match builder.send().await {
-            Ok(value) => {
-                if retry_count + 1 == RETRY_MAX
-                    || !RetryStrategy::should_retry_status(value.status())
-                {
-                    return Ok(Retry::Retried(value, retry_count));
-                }
-            }
-            Err(err) => {
-                if !strategy.should_retry(&err) {
-                    return Err(err.into());
-                }
-                last_error = Some(err);
-            }
-        }
-
-        let sleep_period = (2_u64)
-            .pow(retry_count)
-            .clamp(MIN_SLEEP_TIME_SECS, MAX_SLEEP_TIME_SECS);
-        sleep(std::time::Duration::from_secs(sleep_period)).await;
-    }
-
-    match last_error {
-        Some(error) => Err(Error::TooManyFailures(Box::new(error))),
-        None => Err(Error::RetryExhaustedWithoutError),
-    }
-}
-
 /// A retry strategy. Note that error statuses and TOO_MANY_REQUESTS are always
 /// retried.
-pub enum RetryStrategy {
+pub(crate) enum RetryStrategy {
     /// Retry in the case of connection issues, but ignore timeouts.
     Connection,
     /// Retry in the case of connection issues and timeouts.
@@ -273,10 +238,7 @@ mod test {
 
     use crate::{
         Error,
-        retry::{
-            RETRY_MAX, RateLimit, RetryStrategy, make_rate_limited_request, make_retryable_request,
-            retry_after,
-        },
+        retry::{RETRY_MAX, RateLimit, RetryStrategy, make_request, retry_after},
     };
 
     #[tokio::test]
@@ -304,8 +266,6 @@ mod test {
         }
     }
 
-    // A tiny deterministic HTTP server: publish a 429 before starting the
-    // second request, which must wait for Retry-After before its first send.
     #[tokio::test(start_paused = true)]
     async fn waits_for_known_cooldown_before_initial_send() {
         // Keep the runtime runnable so its paused clock advances only when
@@ -360,15 +320,14 @@ mod test {
 
         let http = crate::APIClient::build_http_client(None).unwrap();
         let rate_limit = RateLimit::default();
-        let first = tokio::spawn(make_rate_limited_request(
+        let first = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
-            rate_limit.clone(),
+            Some(rate_limit.clone()),
         ));
         first_received_rx.await.unwrap();
         assert_eq!(requests_rx.recv().await, Some(1));
         release_tx.send(()).unwrap();
-        // Wait until the first 429 has published its cooldown.
         for _ in 0..1000 {
             if rate_limit.0.lock().await.is_some() {
                 break;
@@ -376,16 +335,15 @@ mod test {
             tokio::task::yield_now().await;
         }
         assert!(rate_limit.0.lock().await.is_some());
-        let second = tokio::spawn(make_rate_limited_request(
+        let second = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
-            rate_limit.clone(),
+            Some(rate_limit.clone()),
         ));
-        // An unrelated client/key can send during the cooldown.
-        let independent = tokio::spawn(make_rate_limited_request(
+        let independent = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
-            RateLimit::default(),
+            Some(RateLimit::default()),
         ));
         assert_eq!(requests_rx.recv().await, Some(2));
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -398,18 +356,9 @@ mod test {
             tokio::task::yield_now().await;
         }
         assert!(first.is_finished() && second.is_finished());
-        assert_eq!(
-            independent.await.unwrap().unwrap().into_response().status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            first.await.unwrap().unwrap().into_response().status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            second.await.unwrap().unwrap().into_response().status(),
-            StatusCode::OK
-        );
+        assert_eq!(independent.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert_eq!(second.await.unwrap().unwrap().status(), StatusCode::OK);
         assert_eq!(requests_rx.recv().await, Some(3));
         assert_eq!(requests_rx.recv().await, Some(4));
         server.abort();
@@ -442,35 +391,30 @@ mod test {
         });
         let http = crate::APIClient::build_http_client(None).unwrap();
         let limit = RateLimit::default();
-        let first = tokio::spawn(make_rate_limited_request(
+        let first = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
-            limit.clone(),
+            Some(limit.clone()),
         ));
         first_received_rx.await.unwrap();
-        let second = tokio::spawn(make_rate_limited_request(
+        let second = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
-            limit.clone(),
+            Some(limit.clone()),
         ));
-        // The second must finish while the first still waits for headers.
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), second)
                 .await
                 .expect("second request was serialized")
                 .unwrap()
                 .unwrap()
-                .into_response()
                 .status(),
             StatusCode::OK
         );
         assert!(!first.is_finished());
         assert!(limit.0.lock().await.is_none());
         release_tx.send(()).unwrap();
-        assert_eq!(
-            first.await.unwrap().unwrap().into_response().status(),
-            StatusCode::OK
-        );
+        assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
         server.await.unwrap();
     }
 
@@ -574,10 +518,10 @@ mod test {
             .await;
         let rate_limit = RateLimit::default();
         *rate_limit.0.lock().await = Some(tokio::time::Instant::now() + Duration::from_secs(100));
-        let result = make_rate_limited_request(
+        let result = make_request(
             reqwest::Client::new().get(mock.url("/")),
             RetryStrategy::Timeout,
-            rate_limit,
+            Some(rate_limit),
         )
         .await;
         assert_matches!(result, Err(Error::RateLimitWaitExceeded));
@@ -594,17 +538,14 @@ mod test {
             })
             .await;
         let rate_limit = RateLimit::default();
-        let result = make_rate_limited_request(
+        let result = make_request(
             reqwest::Client::new().get(mock.url("/")),
             RetryStrategy::Timeout,
-            rate_limit.clone(),
+            Some(rate_limit.clone()),
         )
         .await
         .unwrap();
-        assert_eq!(
-            result.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(rate_limit.0.lock().await.is_none());
         request.assert_calls_async(2).await;
     }
@@ -622,14 +563,13 @@ mod test {
             bytes::Bytes::from_static(b"upload"),
         )));
         let rate_limit = RateLimit::default();
-        let response = make_rate_limited_request(
+        let response = make_request(
             reqwest::Client::new().post(mock.url("/")).body(body),
             RetryStrategy::Connection,
-            rate_limit.clone(),
+            Some(rate_limit.clone()),
         )
         .await
-        .unwrap()
-        .into_response();
+        .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(rate_limit.0.lock().await.unwrap() > tokio::time::Instant::now());
         request.assert_calls_async(1).await;
@@ -647,7 +587,7 @@ mod test {
         let request_builder = reqwest::Client::new()
             .get(mock.url("/"))
             .timeout(Duration::from_millis(500));
-        let result = make_retryable_request(request_builder, RetryStrategy::Timeout).await;
+        let result = make_request(request_builder, RetryStrategy::Timeout, None).await;
 
         // Only assert the return type — the mock's call count can be fewer than
         // expected when the timeout fires before httpmock registers the request
@@ -662,7 +602,7 @@ mod test {
             .build()
             .unwrap();
 
-        let request_builder = client.get("http://localhost:1").send().await; // bad port
+        let request_builder = client.get("http://localhost:1").send().await;
         let should_retry = RetryStrategy::Connection.should_retry(&request_builder.unwrap_err());
 
         assert_matches!(should_retry, true);
@@ -684,60 +624,123 @@ mod test {
             })
             .await;
 
-        let request_builder = client.get(mock.url("/")); // bad port
-        let result = make_retryable_request(request_builder, RetryStrategy::Connection).await;
+        let request_builder = client.get(mock.url("/"));
+        let result = make_request(request_builder, RetryStrategy::Connection, None).await;
 
-        // we should make at most one request and give up if it times out after
-        // connecting
         assert_matches!(result, Err(_));
         req.assert_calls_async(1).await;
     }
 
     #[tokio::test]
-    async fn retries_retryable_http_statuses() {
-        for status in [
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ] {
-            let mock = httpmock::MockServer::start_async().await;
-            let req = mock
-                .mock_async(|when, then| {
-                    when.method(httpmock::Method::GET);
-                    then.status(status.as_u16()).body("retryable error");
-                })
-                .await;
+    async fn retries_retryable_statuses_with_and_without_a_cooldown() {
+        for shared in [false, true] {
+            for (status, retry_after) in [
+                (StatusCode::TOO_MANY_REQUESTS, Some("0")),
+                (StatusCode::SERVICE_UNAVAILABLE, None),
+            ] {
+                let mock = httpmock::MockServer::start_async().await;
+                let request = mock
+                    .mock_async(|when, then| {
+                        when.method(httpmock::Method::GET);
+                        let then = then.status(status.as_u16()).body("status body");
+                        if let Some(retry_after) = retry_after {
+                            then.header("Retry-After", retry_after);
+                        }
+                    })
+                    .await;
 
-            let request_builder = reqwest::Client::new().get(mock.url("/"));
-            let result = make_retryable_request(request_builder, RetryStrategy::Timeout)
+                let response = make_request(
+                    reqwest::Client::new().get(mock.url("/")),
+                    RetryStrategy::Timeout,
+                    shared.then(RateLimit::default),
+                )
                 .await
                 .unwrap();
 
-            req.assert_calls_async(RETRY_MAX as usize).await;
-            let response = result.into_response();
-            assert_eq!(response.status(), status);
-            assert_eq!(response.text().await.unwrap(), "retryable error");
+                assert_eq!(
+                    request.calls_async().await,
+                    RETRY_MAX as usize,
+                    "{status} with shared={shared}"
+                );
+                assert_eq!(response.status(), status);
+                assert_eq!(response.text().await.unwrap(), "status body");
+            }
         }
     }
 
     #[tokio::test]
-    async fn does_not_retry_non_retryable_http_statuses() {
-        let mock = httpmock::MockServer::start_async().await;
-        let req = mock
-            .mock_async(|when, then| {
-                when.method(httpmock::Method::GET);
-                then.status(StatusCode::FORBIDDEN.as_u16())
-                    .body("forbidden");
-            })
-            .await;
+    async fn sends_a_non_retryable_status_once_with_and_without_a_cooldown() {
+        for shared in [false, true] {
+            for status in [
+                StatusCode::BAD_REQUEST,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
+                StatusCode::NOT_FOUND,
+                StatusCode::NOT_IMPLEMENTED,
+            ] {
+                let mock = httpmock::MockServer::start_async().await;
+                let request = mock
+                    .mock_async(|when, then| {
+                        when.method(httpmock::Method::GET);
+                        then.status(status.as_u16()).body("status body");
+                    })
+                    .await;
 
-        let request_builder = reqwest::Client::new().get(mock.url("/"));
-        let result = make_retryable_request(request_builder, RetryStrategy::Timeout)
-            .await
-            .unwrap();
+                let response = make_request(
+                    reqwest::Client::new().get(mock.url("/")),
+                    RetryStrategy::Timeout,
+                    shared.then(RateLimit::default),
+                )
+                .await
+                .unwrap();
 
-        req.assert_calls_async(1).await;
-        let response = result.into_response();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(response.text().await.unwrap(), "forbidden");
+                assert_eq!(
+                    request.calls_async().await,
+                    1,
+                    "{status} with shared={shared}"
+                );
+                assert_eq!(response.status(), status);
+                assert_eq!(response.text().await.unwrap(), "status body");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_replayed_is_sent_once() {
+        for shared in [false, true] {
+            for status in [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                let mock = httpmock::MockServer::start_async().await;
+                let request = mock
+                    .mock_async(|when, then| {
+                        when.method(httpmock::Method::POST);
+                        then.status(status.as_u16())
+                            .header("Retry-After", "4")
+                            .body("status body");
+                    })
+                    .await;
+                let body = reqwest::Body::wrap_stream(tokio_stream::once(Ok::<_, std::io::Error>(
+                    bytes::Bytes::from_static(b"upload"),
+                )));
+
+                let response = make_request(
+                    reqwest::Client::new().post(mock.url("/")).body(body),
+                    RetryStrategy::Timeout,
+                    shared.then(RateLimit::default),
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(
+                    request.calls_async().await,
+                    1,
+                    "{status} with shared={shared}"
+                );
+                assert_eq!(response.status(), status);
+                assert_eq!(response.text().await.unwrap(), "status body");
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 use thiserror::Error;
 use turbopath::AbsoluteSystemPath;
 use turborepo_repository::package_graph::{
-    PackageGraph, PackageGraphNodeKind, PackageName, PackageNode,
+    PackageGraph, PackageGraphNodeKind, PackageGraphNodeView, PackageName, PackageNode,
 };
 
 use crate::MicrofrontendsConfigs;
@@ -40,6 +40,15 @@ pub fn resolve_port_for_package(
 
 /// Resolves directory ownership using authoritative package-graph scopes. The
 /// deepest package directory wins; Cargo and aggregate scopes are excluded.
+fn is_package_json_scope(view: &PackageGraphNodeView<'_>) -> bool {
+    matches!(
+        view.kind(),
+        PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+    ) && view
+        .task_contract()
+        .is_some_and(|contract| contract.is_package_json_scope())
+}
+
 fn package_for_directory(
     package_graph: &PackageGraph,
     repo_root: &AbsoluteSystemPath,
@@ -56,7 +65,7 @@ fn package_for_directory(
                 return None;
             }
             let component_count = directory.components().count();
-            let is_package_json_scope = view.is_package_json_scope();
+            let is_package_json_scope = is_package_json_scope(&view);
             cwd.strip_prefix(directory)
                 .map(|_| (component_count, is_package_json_scope, node, view))
         })
@@ -67,11 +76,11 @@ fn package_for_directory(
 
     match owner {
         (_, _, PackageNode::Workspace(PackageName::Other(name)), view)
-            if view.is_package_json_scope() =>
+            if is_package_json_scope(&view) =>
         {
             Ok(name)
         }
-        (_, _, PackageNode::Workspace(PackageName::Root), view) if view.is_package_json_scope() => {
+        (_, _, PackageNode::Workspace(PackageName::Root), view) if is_package_json_scope(&view) => {
             package_graph
                 .root_javascript_scope_name()
                 .flatten()
@@ -91,7 +100,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
     use turborepo_microfrontends::TurborepoMfeConfig;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::{
@@ -128,8 +137,8 @@ mod tests {
         root.join_component("pnpm-workspace.yaml")
             .create_with_contents("packages:\n  - 'apps/*'\n  - 'apps/*/packages/*'\n")
             .unwrap();
-        PackageGraph::builder(root, package_json)
-            .with_package_manager(PackageManager::Pnpm)
+        turborepo_javascript::graph_builder(root, package_json)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap()
@@ -209,8 +218,8 @@ mod tests {
             "workspaces": ["apps/*"],
         }))
         .unwrap();
-        let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Pnpm)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap();
@@ -222,6 +231,86 @@ mod tests {
         assert!(matches!(
             resolve_port_for_directory(&graph, &root, &root, &configs),
             Err(PortResolutionError::NoPackageName)
+        ));
+    }
+
+    #[tokio::test]
+    async fn aggregate_scope_is_not_a_javascript_port_owner() {
+        struct AggregateContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+        impl turborepo_repository::toolchain::RepositoryContributor for AggregateContributor {
+            fn id(&self) -> turborepo_repository::toolchain::ToolchainId {
+                turborepo_repository::toolchain::ToolchainId::new("aggregate")
+            }
+            fn discover_packages(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
+                let root = self.root.clone();
+                {
+                    let aggregate = turborepo_repository::toolchain::DiscoveredPackage::aggregate(
+                        "agg".to_string(),
+                        root.join_components(&["agg", "package.json"]),
+                    )
+                    .with_task_contract(
+                        turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                            .with_package_json_scope(),
+                    );
+                    Ok(turborepo_repository::toolchain::DiscoveredPackages::new(
+                        vec![aggregate],
+                        vec![turborepo_repository::toolchain::WorkspaceRoot::new(
+                            "aggregate",
+                            root,
+                        )],
+                    ))
+                }
+            }
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(Default::default())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = root(&tmp);
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root-app","packageManager":"npm@10.5.0","workspaces":[]}"#,
+            )
+            .unwrap();
+        let graph = turborepo_javascript::graph_builder(
+            &root,
+            PackageJson::from_value(json!({
+                "name": "root-app",
+                "packageManager": "npm@10.5.0",
+                "workspaces": []
+            }))
+            .unwrap(),
+        )
+        .with_package_manager(JsPackageManager::npm())
+        .with_contributor(std::sync::Arc::new(AggregateContributor {
+            root: root.clone(),
+        }))
+        .without_external_dependencies()
+        .build()
+        .await
+        .unwrap();
+        let configs = configs(
+            &["root-app"],
+            r#"{"applications":{"root-app":{"development":{"local":{"port":3007}}}}}"#,
+        );
+        let aggregate_src = root.join_components(&["agg", "src"]);
+        aggregate_src.create_dir_all().unwrap();
+        assert!(matches!(
+            resolve_port_for_directory(&graph, &root, &aggregate_src, &configs),
+            Err(PortResolutionError::NoPackageJson)
         ));
     }
 

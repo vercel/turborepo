@@ -1,63 +1,8 @@
-//! Hints: declared dependencies and bounds for dynamic references, read from a
-//! TOML file and applied to the composed graph ([`Graph::hints_patch`]). `turbo
-//! trace` reads none; the tests name one (`TURBO_TRACE_DEBUG_HINTS`).
-//!
-//! A hint is the escape hatch for references no analysis can bound: a framework
-//! that imports handler modules from path strings in route tables, a helper
-//! that loads a module chosen at runtime. It applies to the files its `files`
-//! glob matches:
-//!
-//! ```toml
-//! # A router imports the handlers its route tables name: the tables depend on them.
-//! [[hint]]
-//! files = "services/*/src/routes.ts"
-//! depends-on = ["./handlers/**"]        # "./": relative to each matched file's directory
-//!
-//! # What the dynamic loads of a file can reach, instead of "anything".
-//! [[hint]]
-//! files = "packages/framework/normalize.ts"
-//! line = 42                             # optional: only the reference on this line
-//! kinds = ["computed_specifier"]        # optional: only records of these kinds
-//! loads = "module-strings"              # or a list of globs; [] = nothing in the repository
-//!
-//! # A helper that loads `<working directory>/src/routes` in a way the analysis can't follow.
-//! [[hint]]
-//! files = "packages/testing/setup.ts"
-//! cwd-loads = ["./src/routes"]
-//! ```
-//!
-//! | Key | Effect |
-//! |---|---|
-//! | `depends-on = [globs]` | An edge from each matched file to every graph file a glob matches, and a directory membership per glob, so files added or deleted there count too. A pattern without wildcards also becomes a config input (it may name a file that is not in the graph, or not there yet). |
-//! | `loads = [globs]` | As `depends-on`, and the matched files' open uncertainty records (those raised by references; filtered by `line` and `kinds`) are dropped: the globs bound what the references can load. `[]` declares that they load nothing from the repository. |
-//! | `loads = "module-strings"` | The records are dropped with nothing added: the references only load modules that string literals in the entry's closure name, and those are edges already. |
-//! | `cwd-loads = [specifiers]` | The matched files load these modules relative to the working directory: resolved per test like extracted `cwd_dependent` references ([`Graph::cwd_patch`]). The records then stay open for entries without a known working directory. |
-//!
-//! A second table declares what something outside the repository's code (a CI
-//! setting, a deploy system) sets an environment variable to, when that is a
-//! path in the repository ([`super::env`]):
-//!
-//! ```toml
-//! [[env]]
-//! name = "FIXTURE_FILE"
-//! values = ["fixtures/sample.json"]      # relative to the repository root; globs allowed
-//! ```
-//!
-//! Hints are declarations: they are trusted. A hint that leaves out
-//! something a reference can load makes `affected` miss it, so prefer wide
-//! globs. Unknown keys are errors. The file has other owners too, whose tables
-//! are skipped here and checked by them: `[lint]` belongs to the lint
-//! and `[nextjs]` to the Next.js plugin ([`OTHER_TABLES`]). Hints are applied
-//! when a graph is opened, not stored in it: editing the file takes effect at
-//! once and invalidates nothing.
-
 use std::{collections::HashMap, path::Path};
 
 use serde::Deserialize;
-use turborepo_trace_graph::{
-    self as q, EdgeAttr, GraphView, NodeId, NodeSet, Patch,
-    glob::{Glob, is_glob},
-};
+use turborepo_trace_core::glob::{Glob, is_glob};
+use turborepo_trace_graph::{self as q, EdgeAttr, GraphView, NodeId, NodeSet, Patch};
 
 use super::{
     Graph,
@@ -114,13 +59,8 @@ struct RawFile {
     hint: Vec<RawHint>,
     #[serde(default)]
     env: Vec<RawEnv>,
-    /// `[lint]`: the configuration of the lint, which parses it
-    /// itself. Accepted here so that a file with that table still loads.
     #[serde(default, rename = "lint")]
     _lint: serde::de::IgnoredAny,
-    /// `[nextjs]`: the tables of the Next.js plugin (`[[nextjs.url_apis]]`),
-    /// which parses them itself
-    /// (`turborepo_trace_frameworks::nextjs::fetch::parse_url_apis_toml`).
     #[serde(default, rename = "nextjs")]
     _nextjs: serde::de::IgnoredAny,
 }
@@ -255,18 +195,15 @@ impl Hints {
 }
 
 impl Hint {
-    /// Whether the hint bounds uncertainty records.
     fn closes(&self) -> bool {
         self.loads.is_some() || !self.cwd_loads.is_empty()
     }
 
-    /// Whether the hint applies to record `u`.
     fn selects(&self, u: &q::Uncertainty<'_>) -> bool {
         if u.is_covered() || self.line.is_some_and(|l| l != u.line) {
             return false;
         }
         if self.kinds.is_empty() {
-            // By default: the records references raised.
             u.effect != q::Effect::None
         } else {
             self.kinds.contains(&u.kind)
@@ -274,12 +211,10 @@ impl Hint {
     }
 }
 
-/// The directory of a repo-relative path.
 fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-/// Splits a glob into its static directory and the pattern below it.
 fn split_glob(p: &str) -> (String, String) {
     let segs: Vec<&str> = p.split('/').collect();
     let k = segs.iter().position(|s| is_glob(s)).unwrap_or(segs.len());
@@ -293,7 +228,6 @@ impl Graph {
     pub fn hints_patch(&self, hints: &Hints) -> (Patch, Vec<String>) {
         let n = self.node_count();
         let mut warnings = Vec::new();
-        // Files per hint: first-party source files.
         let mut targets: Vec<Vec<NodeId>> = Vec::new();
         let mut extra: Vec<ExtraSite> = Vec::new();
         for (i, h) in hints.hints.iter().enumerate() {
@@ -341,7 +275,6 @@ impl Graph {
             turborepo_trace_core::Phase::Runtime,
             turborepo_trace_core::RefFlags::LAZY,
         ));
-        // Matches of a resolved glob, shared between files.
         let mut matches: HashMap<String, Vec<NodeId>> = HashMap::new();
         for (i, h) in hints.hints.iter().enumerate() {
             let mut globs: Vec<&String> = h.depends_on.iter().collect();
@@ -470,9 +403,6 @@ cwd-loads = ["src/routes"]
 
     #[test]
     fn tables_of_the_other_readers_are_skipped() {
-        // `turbotrace.toml` is read by the lint (`[lint]`) and by the Next.js
-        // plugin (`[[nextjs.url_apis]]`) too: a file with their tables loads,
-        // whatever is in them.
         let h = Hints::parse(
             r#"
 [[hint]]
@@ -500,7 +430,6 @@ prefix = "/api"
             );
             assert!(Hints::parse(&format!("[[{t}.list]]\nx = 1\n")).is_ok());
         }
-        // A table nobody owns is still an error.
         let e = Hints::parse("[nextj]\nurl_apis = []\n").unwrap_err();
         assert!(e.contains("nextj"), "{e}");
     }

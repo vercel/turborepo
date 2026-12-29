@@ -1,6 +1,7 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
-import type { DependencyGroups, PackageJson } from "@turbo/utils";
-import { logger, readVltConfigFile } from "@turbo/utils";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { readVltConfigFile } from "@turbo/utils/vlt";
 import fs from "fs-extra";
 import { gatherAddRequirements } from "../src/utils/gather-add-requirements";
 import { generate as copyGenerate } from "../src/generators/copy";
@@ -21,16 +22,20 @@ jest.mock("fs-extra", () => ({
   }
 }));
 
-jest.mock("@turbo/utils", () => ({
-  logger: {
-    log: jest.fn(),
-    warn: jest.fn(),
-    dimmed: jest.fn(),
-    error: jest.fn(),
-    turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
-    turboGradient: jest.fn((s: string) => s)
-  },
-  createProject: jest.fn(),
+jest.mock("@turbo/utils/logger", () => ({
+  log: jest.fn(),
+  warn: jest.fn(),
+  dimmed: jest.fn(),
+  error: jest.fn(),
+  turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
+  turboGradient: jest.fn((s: string) => s)
+}));
+
+jest.mock("@turbo/utils/create-project", () => ({
+  createProject: jest.fn()
+}));
+
+jest.mock("@turbo/utils/vlt", () => ({
   readVltConfigFile: jest.fn()
 }));
 
@@ -120,12 +125,9 @@ describe("copy generator — dependency merging", () => {
     expect(mockedWriteJSON).toHaveBeenCalledTimes(1);
     const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
 
-    // Source deps preserved
     expect(written.dependencies?.react).toBe("^18.0.0");
     expect(written.dependencies?.["shared-lib"]).toBe("^1.0.0");
-    // User dep added
     expect(written.dependencies?.["@repo/utils"]).toBe("workspace:*");
-    // Source devDeps preserved (empty user devDeps shouldn't wipe them)
     expect(written.devDependencies?.typescript).toBe("^5.0.0");
   });
 
@@ -170,9 +172,7 @@ describe("copy generator — dependency merging", () => {
 
     const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
 
-    // User selection overrides source version
     expect(written.dependencies?.["shared-lib"]).toBe("workspace:*");
-    // Non-overlapping source dep preserved
     expect(written.dependencies?.lodash).toBe("^4.0.0");
   });
 
@@ -180,7 +180,6 @@ describe("copy generator — dependency merging", () => {
     const sourcePackageJson: PackageJson = {
       name: "source-pkg",
       version: "1.0.0"
-      // no dependencies field at all
     };
 
     const userDeps: DependencyGroups = {
@@ -326,7 +325,6 @@ describe("empty generator — dependency merging", () => {
 
     expect(mockedWriteFileSync).toHaveBeenCalled();
 
-    // Find the package.json write (first writeFileSync call is package.json)
     const packageJsonCall = (
       mockedWriteFileSync.mock.calls as [string, string][]
     ).find(([filePath]) => filePath.endsWith("package.json"));

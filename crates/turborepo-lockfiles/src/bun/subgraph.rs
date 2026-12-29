@@ -10,11 +10,6 @@ use super::{
     PackageInfo, PackageKey, data::WorkspaceEntry, parse, types::split_ident,
 };
 
-/// The entries of `packages` whose keys start with `prefix`, in key order.
-///
-/// Keys sharing a prefix are contiguous in a sorted map and sort at or after
-/// the prefix itself, so this visits exactly the entries a full scan filtered
-/// by `starts_with` would, without touching the rest of the lockfile.
 fn keys_with_prefix<'a>(
     packages: &'a Map<String, PackageEntry>,
     prefix: &'a str,
@@ -24,7 +19,6 @@ fn keys_with_prefix<'a>(
         .take_while(move |(key, _)| key.starts_with(prefix))
 }
 
-/// Drop one top-level entry named `name` from the per-name counts.
 fn remove_top_level_name(top_level_pkg_names: &mut HashMap<String, usize>, name: &str) {
     if let Some(count) = top_level_pkg_names.get_mut(name) {
         *count -= 1;
@@ -45,6 +39,73 @@ fn workspace_dependency_target<'a>(name: &'a str, version: &'a str) -> Option<&'
     }
 }
 
+struct ScopeTrie {
+    nodes: Vec<ScopeNode>,
+}
+
+#[derive(Default)]
+struct ScopeNode {
+    children: Vec<(u8, usize)>,
+    ident: Option<String>,
+}
+
+impl ScopeNode {
+    fn child(&self, byte: u8) -> Option<usize> {
+        self.children
+            .binary_search_by_key(&byte, |&(b, _)| b)
+            .ok()
+            .map(|index| self.children[index].1)
+    }
+
+    fn insert_child(&mut self, byte: u8, child: usize) {
+        let index = self.children.partition_point(|&(b, _)| b < byte);
+        self.children.insert(index, (byte, child));
+    }
+}
+
+impl ScopeTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![ScopeNode::default()],
+        }
+    }
+
+    fn insert(&mut self, scope: &str, ident: &str) {
+        let mut node = 0;
+        for &byte in scope.as_bytes() {
+            let next = match self.nodes[node].child(byte) {
+                Some(next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(ScopeNode::default());
+                    self.nodes[node].insert_child(byte, next);
+                    next
+                }
+            };
+            node = next;
+        }
+        self.nodes[node].ident = Some(ident.to_string());
+    }
+
+    fn nearest_ancestor(&self, scope: &str) -> Option<&str> {
+        let bytes = scope.as_bytes();
+        let mut node = 0;
+        let mut nearest = None;
+        for &byte in bytes {
+            if byte == b'/'
+                && let Some(ident) = self.nodes[node].ident.as_deref()
+            {
+                nearest = Some(ident);
+            }
+            let Some(next) = self.nodes[node].child(byte) else {
+                break;
+            };
+            node = next;
+        }
+        nearest
+    }
+}
+
 impl BunLockfile {
     fn include_duplicate_alias_children(&self, pruned_data: &mut BunLockfileData) {
         loop {
@@ -59,9 +120,6 @@ impl BunLockfile {
                     .push(key.clone());
             }
 
-            // `pruned_data.packages` is not modified until the additions are
-            // applied, so it holds exactly the keys present at the start of this
-            // pass. Children of a key are the contiguous range after `"{key}/"`.
             let mut additions = BTreeMap::new();
 
             for keys in keys_by_ident.values().filter(|keys| keys.len() > 1) {
@@ -106,7 +164,6 @@ impl BunLockfile {
         workspace_packages: &[String],
         packages: &[String],
     ) -> Result<BunLockfile, Error> {
-        // Create pruned lockfile structure
         let mut pruned_data = BunLockfileData {
             lockfile_version: self.data.lockfile_version,
             config_version: self.data.config_version,
@@ -175,9 +232,6 @@ impl BunLockfile {
             .filter_map(|ws_path| self.data.workspaces.get(ws_path).map(|ws| ws.name.clone()))
             .collect();
 
-        // Every lockfile key for each ident, in key order. Looking idents up here
-        // instead of scanning all packages per requested ident keeps this linear
-        // in the size of the lockfile.
         let mut keys_by_ident: HashMap<&str, Vec<&String>> = HashMap::new();
         for (lockfile_key, entry) in &self.data.packages {
             keys_by_ident
@@ -211,9 +265,6 @@ impl BunLockfile {
             }
         };
 
-        // When idents map to multiple lockfile keys, only include workspace-specific
-        // entries for target workspaces to avoid pulling in unrelated workspace
-        // versions
         for pkg in packages {
             if self.data.packages.contains_key(pkg)
                 || pruned_data.workspaces.values().any(|ws| &ws.name == pkg)
@@ -225,9 +276,6 @@ impl BunLockfile {
                     && pruned_data.workspaces.contains_key(workspace_path)
                 {
                     keys_to_include.insert(name.to_string());
-                    // Continue to also find package entries with this ident
-                    // (e.g., both "storybook" workspace mapping and
-                    // "storybook/storybook")
                 }
 
                 include_keys_for_ident(&mut keys_to_include, pkg);
@@ -236,9 +284,6 @@ impl BunLockfile {
             }
         }
 
-        // De-alias workspace-specific keys (e.g., "blog/@types/react" ->
-        // "@types/react") so peer dependencies resolve correctly in pruned
-        // lockfiles
         let should_dealias = !workspace_packages.is_empty();
 
         let mut dealias_set: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -246,34 +291,26 @@ impl BunLockfile {
             for key in &keys_to_include {
                 let parsed_key = PackageKey::parse(key);
 
-                // Only nested keys can be dealiased
-                if let Some(parent) = parsed_key.parent() {
-                    // Check if this is nested under a target workspace
-                    if target_workspace_names.contains(&parent) {
-                        // Get the dealiased version
-                        if let Some(dealiased_key) = parsed_key.dealias() {
-                            let dealiased_str = dealiased_key.to_string();
+                if let Some(parent) = parsed_key.parent()
+                    && target_workspace_names.contains(&parent)
+                    && let Some(dealiased_key) = parsed_key.dealias()
+                {
+                    let dealiased_str = dealiased_key.to_string();
 
-                            // Check if dealiasing would conflict with an existing package.
-                            // If the top-level key points at a different ident, keep the
-                            // nested key so both versions remain addressable.
-                            let would_conflict = if let Some(existing_entry) =
-                                self.data.packages.get(&dealiased_str)
-                            {
-                                let ident = PackageIdent::parse(&existing_entry.ident);
-                                let current_entry = self.data.packages.get(key);
-                                ident.is_workspace()
-                                    || current_entry
-                                        .map(|entry| entry.ident != existing_entry.ident)
-                                        .unwrap_or(false)
-                            } else {
-                                false
-                            };
+                    let would_conflict =
+                        if let Some(existing_entry) = self.data.packages.get(&dealiased_str) {
+                            let ident = PackageIdent::parse(&existing_entry.ident);
+                            let current_entry = self.data.packages.get(key);
+                            ident.is_workspace()
+                                || current_entry
+                                    .map(|entry| entry.ident != existing_entry.ident)
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        };
 
-                            if !would_conflict {
-                                dealias_set.insert(dealiased_str);
-                            }
-                        }
+                    if !would_conflict {
+                        dealias_set.insert(dealiased_str);
                     }
                 }
             }
@@ -289,51 +326,37 @@ impl BunLockfile {
                 let mut pruned_key = if should_dealias {
                     let parsed_key = PackageKey::parse(key);
 
-                    // Check if this is a nested key that could be dealiased
                     if let Some(parent) = parsed_key.parent() {
                         let is_target_workspace_prefix = target_workspace_names.contains(&parent);
 
                         if is_target_workspace_prefix {
-                            // Try to dealias
                             if let Some(dealiased_key) = parsed_key.dealias() {
                                 let dealiased_str = dealiased_key.to_string();
 
-                                // Check if dealiasing would conflict with an existing package.
-                                // Different idents must keep distinct keys.
                                 if let Some(existing_entry) = self.data.packages.get(&dealiased_str)
                                 {
                                     let ident = PackageIdent::parse(&existing_entry.ident);
                                     if ident.is_workspace() || entry.ident != existing_entry.ident {
-                                        // This would conflict with another package - keep full key.
                                         key.clone()
                                     } else {
-                                        // No conflict - safe to dealias
                                         dealiased_str
                                     }
                                 } else {
-                                    // No existing entry - safe to dealias
                                     dealiased_str
                                 }
                             } else {
-                                // Cannot dealias
                                 key.clone()
                             }
                         } else {
-                            // Keep the key as-is (it's nested under a package, not a workspace)
                             key.clone()
                         }
                     } else {
-                        // No slash - this is a top-level entry
-                        // Check if a workspace-scoped version will be de-aliased to this same key
                         if dealias_set.contains(key) {
-                            // Skip this top-level entry - it conflicts with a workspace-scoped
-                            // version
                             continue;
                         }
                         key.clone()
                     }
                 } else {
-                    // Not dealiasing - keep key as-is
                     key.clone()
                 };
 
@@ -349,22 +372,11 @@ impl BunLockfile {
                     renamed_prefixes.push((format!("{key}/"), format!("{pruned_key}/")));
                 }
 
-                // Check if this is a workspace mapping entry (e.g., "storybook":
-                // ["storybook@workspace:apps/storybook"])
                 let ident = PackageIdent::parse(&entry.ident);
                 let is_workspace_mapping = ident.is_workspace() && ident.name() == key;
 
-                // Handle workspace mapping entries
                 if is_workspace_mapping {
-                    // Extract the workspace path from the mapping
-                    // Format: "storybook@workspace:apps/storybook" -> workspace path is
-                    // "apps/storybook"
                     if let Some(workspace_path) = ident.workspace_path() {
-                        // Ensure transitive workspace dependencies are in the
-                        // pruned set. The initial pruned_data.workspaces only
-                        // contains the root and target workspaces, but
-                        // workspaces depended on transitively must also be
-                        // included.
                         if !pruned_data.workspaces.contains_key(workspace_path)
                             && let Some(ws_entry) = self.data.workspaces.get(workspace_path)
                         {
@@ -373,37 +385,27 @@ impl BunLockfile {
                                 .insert(workspace_path.to_string(), ws_entry.clone());
                         }
 
-                        // Check if this workspace is in the pruned set
                         if pruned_data.workspaces.contains_key(workspace_path) {
-                            // This workspace IS in the pruned set - keep the mapping as-is
                             pruned_data
                                 .packages
                                 .insert(pruned_key.clone(), entry.clone());
                             continue;
                         }
 
-                        // This workspace is NOT in the pruned set (doesn't
-                        // exist in the original data either). Try to find the
-                        // actual npm package entry instead.
-                        // Get the workspace name (last component of path)
                         let workspace_name = workspace_path
                             .split('/')
                             .next_back()
                             .unwrap_or(workspace_path);
 
-                        // Look for the actual package entry stored with workspace-scoped key
-                        // e.g., "storybook/storybook" for workspace "storybook"
                         let scoped_key = format!("{workspace_name}/{key}");
 
                         if let Some(actual_package) = self.data.packages.get(&scoped_key) {
-                            // Include the actual package entry with the unscoped key
                             pruned_data
                                 .packages
                                 .insert(pruned_key.clone(), actual_package.clone());
                         }
                     }
 
-                    // Skip the workspace mapping entry itself
                     continue;
                 }
 
@@ -425,24 +427,16 @@ impl BunLockfile {
                     }
                 }
 
-                // Check if this package references a workspace (e.g., via @workspace: in ident)
-                // and ensure that workspace is included
                 let package_ident = PackageIdent::parse(&entry.ident);
-                if let Some(workspace_path) = package_ident.workspace_path() {
-                    // Add this workspace if not already included
-                    if !pruned_data.workspaces.contains_key(workspace_path)
-                        && let Some(ws_entry) = self.data.workspaces.get(workspace_path)
-                    {
-                        pruned_data
-                            .workspaces
-                            .insert(workspace_path.to_string(), ws_entry.clone());
-                    }
+                if let Some(workspace_path) = package_ident.workspace_path()
+                    && !pruned_data.workspaces.contains_key(workspace_path)
+                    && let Some(ws_entry) = self.data.workspaces.get(workspace_path)
+                {
+                    pruned_data
+                        .workspaces
+                        .insert(workspace_path.to_string(), ws_entry.clone());
                 }
 
-                // Include bundled dependencies
-                // Bundled dependencies are stored with nested keys like "parent/dep"
-                // and have "bundled": true in their info
-                // Note: We search using the original key from the source lockfile
                 let bundled_prefix = format!("{key}/");
                 for (lockfile_key, bundled_entry) in
                     keys_with_prefix(&self.data.packages, &bundled_prefix)
@@ -455,13 +449,8 @@ impl BunLockfile {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false)
                     {
-                        // Check if this is a bundled dependency
-                        // In Bun's format, bundled is indicated by the "bundled" field
-                        // Bundled deps are always nested under their parent,
-                        // so we need to adjust the key if we dealiased the parent
                         let bundled_pruned_key =
                             if should_dealias && lockfile_key.starts_with(&bundled_prefix) {
-                                // Replace the parent prefix with the dealiased version
                                 format!("{}{}", pruned_key, &lockfile_key[key.len()..])
                             } else {
                                 lockfile_key.clone()
@@ -471,46 +460,37 @@ impl BunLockfile {
                             .insert(bundled_pruned_key, bundled_entry.clone());
                     }
                 }
-            } else {
-                // Key doesn't exist in original lockfile - check if it's a workspace name
-                // and create a workspace mapping entry for it
-                if let Some((ws_path, ws_entry)) = pruned_data
-                    .workspaces
-                    .iter()
-                    .find(|(_, ws)| &ws.name == key)
-                {
-                    // Skip root workspace
-                    if !ws_path.is_empty() {
-                        let ident = format!("{key}@workspace:{ws_path}");
-                        let info = PackageInfo {
-                            dependencies: ws_entry.dependencies.clone().unwrap_or_default(),
-                            dev_dependencies: ws_entry.dev_dependencies.clone().unwrap_or_default(),
-                            optional_dependencies: ws_entry
-                                .optional_dependencies
-                                .clone()
-                                .unwrap_or_default(),
-                            peer_dependencies: ws_entry
-                                .peer_dependencies
-                                .clone()
-                                .unwrap_or_default(),
-                            optional_peers: ws_entry
-                                .optional_peers
-                                .as_ref()
-                                .map(|v| v.iter().cloned().collect())
-                                .unwrap_or_default(),
-                            ..Default::default()
-                        };
-                        let entry = PackageEntry {
-                            ident,
-                            registry: None,
-                            info: Some(info),
-                            checksum: None,
-                            integrity: None,
-                            root: None,
-                        };
-                        pruned_data.packages.insert(key.clone(), entry);
-                    }
-                }
+            } else if let Some((ws_path, ws_entry)) = pruned_data
+                .workspaces
+                .iter()
+                .find(|(_, ws)| &ws.name == key)
+                && !ws_path.is_empty()
+            {
+                let ident = format!("{key}@workspace:{ws_path}");
+                let info = PackageInfo {
+                    dependencies: ws_entry.dependencies.clone().unwrap_or_default(),
+                    dev_dependencies: ws_entry.dev_dependencies.clone().unwrap_or_default(),
+                    optional_dependencies: ws_entry
+                        .optional_dependencies
+                        .clone()
+                        .unwrap_or_default(),
+                    peer_dependencies: ws_entry.peer_dependencies.clone().unwrap_or_default(),
+                    optional_peers: ws_entry
+                        .optional_peers
+                        .as_ref()
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                let entry = PackageEntry {
+                    ident,
+                    registry: None,
+                    info: Some(info),
+                    checksum: None,
+                    integrity: None,
+                    root: None,
+                };
+                pruned_data.packages.insert(key.clone(), entry);
             }
         }
 
@@ -521,14 +501,6 @@ impl BunLockfile {
         // `bun install --frozen-lockfile` when a range has drifted (e.g. "latest").
         pruned_data.overrides = self.data.overrides.clone();
 
-        // ORPHAN REMOVAL: After de-aliasing, some packages may be orphaned
-        // (only depended on by packages that were skipped due to de-aliasing
-        // conflicts). We need to remove these orphaned packages.
-        //
-        // Strategy: Recompute which packages are reachable from workspace dependencies
-        // using the pruned packages. Packages not reachable are orphans.
-
-        // Create temporary lockfile for recomputation
         let temp_data = BunLockfileData {
             lockfile_version: pruned_data.lockfile_version,
             config_version: pruned_data.config_version,
@@ -546,7 +518,6 @@ impl BunLockfile {
             index: temp_index,
         };
 
-        // Collect workspace dependencies
         let workspace_deps: HashMap<String, BTreeMap<String, String>> = pruned_data
             .workspaces
             .iter()
@@ -561,9 +532,6 @@ impl BunLockfile {
                 if let Some(od) = &ws_entry.optional_dependencies {
                     deps.extend(od.clone());
                 }
-                // Include peer dependencies for orphan removal computation
-                // Peer dependencies that are actually installed should not be considered
-                // orphans
                 if let Some(pd) = &ws_entry.peer_dependencies {
                     deps.extend(pd.clone());
                 }
@@ -571,13 +539,9 @@ impl BunLockfile {
             })
             .collect();
 
-        // Recompute transitive closure
         match crate::all_transitive_closures(&temp_lockfile, workspace_deps, true) {
             Ok(recomputed_closures) => {
                 let mut reachable_idents: HashSet<String> = HashSet::new();
-                // Also keep track of reachable lockfile keys for nested package
-                // detection: every installation of a reachable ident can be the
-                // parent of a nested entry.
                 let mut reachable_lockfile_keys: HashSet<String> = HashSet::new();
                 for package in recomputed_closures
                     .values()
@@ -655,10 +619,6 @@ impl BunLockfile {
             .map(|workspace| workspace.name.clone())
             .collect();
 
-        // Promotion is decided by package names, which only depend on a key or
-        // an ident string, so parse each string once. Top-level names are
-        // counted so that each promotion can update them for just the keys it
-        // renames, including entries a rename overwrites.
         let mut key_parents: HashMap<String, Option<String>> = HashMap::new();
         let mut ident_names: HashMap<String, Option<String>> = HashMap::new();
         let mut parent_of = |key: &str| -> Option<String> {
@@ -667,8 +627,6 @@ impl BunLockfile {
                 .or_insert_with(|| PackageKey::parse(key).parent())
                 .clone()
         };
-        // The top-level package name of a non-workspace ident, or `None` for
-        // workspaces and malformed names that are not valid top-level keys.
         let mut promotable_name = |ident: &str| -> Option<String> {
             ident_names
                 .entry(ident.to_string())
@@ -698,11 +656,7 @@ impl BunLockfile {
         }
 
         loop {
-            // Find the first nested entry (by sorted key order) whose package
-            // name has no top-level entry. We promote one package per iteration
-            // because promotion renames children, which may expose further
-            // entries that need promotion.
-            let mut promote_target: Option<(String, String)> = None; // (pkg_name, old_key)
+            let mut promote_target: Option<(String, String)> = None;
             for (key, entry) in &pruned_data.packages {
                 if let Some(parent) = parent_of(key) {
                     if pruned_workspace_names.contains(&parent) {
@@ -733,7 +687,6 @@ impl BunLockfile {
                 break;
             };
 
-            // Rename the entry and all its children
             let old_prefix = format!("{old_key}/");
             let new_prefix = format!("{pkg_name}/");
             let mut renames: Vec<(String, String)> = vec![(old_key, pkg_name)];
@@ -839,13 +792,7 @@ impl BunLockfile {
         // --frozen-lockfile rejects them.
         Self::remove_redundant_nested_entries(&mut pruned_data);
 
-        // De-aliasing can turn a workspace-scoped package key like
-        // `@repo/app/pkg` into `pkg`. Its nested resolutions need to remain
-        // addressable from the new key, otherwise bun treats required deps as
-        // missing during frozen installs.
         loop {
-            // Additions are applied after the pass, so the pass can read the
-            // current packages in place instead of from a snapshot copy.
             let mut additions = Vec::new();
 
             for (key, entry) in &pruned_data.packages {
@@ -968,7 +915,6 @@ impl BunLockfile {
 
         self.preserve_patched_dependencies(&mut pruned_data);
 
-        // Rebuild the package index for the pruned lockfile
         parse::validate_ident_checksums(&pruned_data.packages)?;
         let index = PackageIndex::new(&pruned_data.packages);
 
@@ -1007,6 +953,33 @@ impl BunLockfile {
             })
             .collect();
 
+        if hoisted_idents.is_empty() {
+            return;
+        }
+
+        let mut ancestor_scopes: HashMap<&str, ScopeTrie> = HashMap::new();
+        for (key, entry) in &pruned_data.packages {
+            let Some(last_slash) = key.rfind('/') else {
+                continue;
+            };
+            let last_segment = &key[last_slash + 1..];
+            if hoisted_idents.contains_key(last_segment) {
+                ancestor_scopes
+                    .entry(last_segment)
+                    .or_insert_with(ScopeTrie::new)
+                    .insert(&key[..last_slash], &entry.ident);
+            }
+            if let Some(prev_slash) = key[..last_slash].rfind('/') {
+                let scoped_name = &key[prev_slash + 1..];
+                if hoisted_idents.contains_key(scoped_name) {
+                    ancestor_scopes
+                        .entry(scoped_name)
+                        .or_insert_with(ScopeTrie::new)
+                        .insert(&key[..prev_slash], &entry.ident);
+                }
+            }
+        }
+
         let redundant_keys: Vec<String> = pruned_data
             .packages
             .iter()
@@ -1017,32 +990,17 @@ impl BunLockfile {
                     return None;
                 }
                 let name = ident.name();
-                // Only a candidate if it matches the hoisted top-level ident.
                 match hoisted_idents.get(name) {
                     Some(hoisted_ident) if hoisted_ident == &entry.ident => {}
                     _ => return None,
                 }
                 let suffix = format!("/{name}");
                 let parent_scope = key.strip_suffix(&suffix)?;
-                // Find the nearest ancestor scope (longest strict prefix-scope
-                // of parent_scope) that also provides `name`.
-                let nearest = pruned_data
-                    .packages
-                    .iter()
-                    .filter_map(|(other_key, other_entry)| {
-                        let anc = other_key.strip_suffix(&suffix)?;
-                        let descends =
-                            parent_scope == anc || parent_scope.starts_with(&format!("{anc}/"));
-                        (anc.len() < parent_scope.len() && descends)
-                            .then_some((anc.len(), &other_entry.ident))
-                    })
-                    .max_by_key(|(len, _)| *len)
-                    .map(|(_, ident)| ident);
-                // Without this entry, resolution falls to the nearest ancestor
-                // (or the hoisted top-level when none). Redundant only if that
-                // resolves to the same ident.
-                let resolves_to = nearest.unwrap_or(&entry.ident);
-                (resolves_to == &entry.ident).then(|| key.clone())
+                let nearest = ancestor_scopes
+                    .get(name)
+                    .and_then(|trie| trie.nearest_ancestor(parent_scope));
+                let resolves_to = nearest.unwrap_or(entry.ident.as_str());
+                (resolves_to == entry.ident).then(|| key.clone())
             })
             .collect();
         for key in redundant_keys {
@@ -1050,8 +1008,6 @@ impl BunLockfile {
         }
     }
 
-    /// Resolve a dependency name the way bun does: try the scope itself, then
-    /// walk up the scope chain, finally falling back to the top level.
     fn resolve_dependency_key(
         packages: &Map<String, PackageEntry>,
         scope: &str,
@@ -1070,13 +1026,6 @@ impl BunLockfile {
             .then(|| dep_name.to_string())
     }
 
-    /// Remove packages that bun's lockfile clean pass would strip: resolutions
-    /// (idents) where no key is ever reached when resolving dependency edges
-    /// from the workspaces via bun's scope-walking name resolution. Bun
-    /// tolerates individual unreferenced keys as long as the package they
-    /// resolve to is referenced somewhere, so keys of reachable idents are
-    /// kept even when the keys themselves are never resolved to. Workspace
-    /// mapping entries are always kept, matching bun's behavior.
     fn remove_unreachable_entries(pruned_data: &mut BunLockfileData) {
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: Vec<String> = Vec::new();

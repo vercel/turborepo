@@ -1,5 +1,3 @@
-//! The conformance checks.
-
 use std::{
     fmt,
     hint::black_box,
@@ -71,18 +69,14 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// Serializes the timing-sensitive linear-time check against the other
-/// (CPU-heavy) checks running on parallel test threads of the same process.
 static TIMING: RwLock<()> = RwLock::new(());
 
 fn shared_lock() -> RwLockReadGuard<'static, ()> {
     TIMING.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Extraction output: references and diagnostics.
 type Output<'s> = (Vec<RawRef<'s>>, Vec<Uncertainty>);
 
-/// Runs a language's extractor with a stable virtual context.
 struct Harness<'a> {
     lang: &'a dyn Language,
     path: PathBuf,
@@ -107,7 +101,6 @@ impl<'a> Harness<'a> {
         }
     }
 
-    /// Extracts `src`, turning a panic into an error message.
     fn extract<'s>(&self, src: &'s [u8]) -> Result<Output<'s>, String> {
         let cx = ExtractCx {
             file: self.file,
@@ -130,7 +123,6 @@ impl<'a> Harness<'a> {
         })
     }
 
-    /// Extracts `src` and validates panics and spans.
     fn validated<'s>(&self, check: &'static str, src: &'s [u8]) -> Result<Output<'s>, Failure> {
         let out = self.extract(src).map_err(|msg| {
             Failure::new(check, format!("extract panicked: {msg}")).with_input(src)
@@ -152,7 +144,6 @@ fn describe_refs(refs: &[RawRef<'_>]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// Checks every span in an extraction result.
 fn validate_spans(src: &[u8], (refs, diags): &Output<'_>) -> Result<(), String> {
     let utf8 = std::str::from_utf8(src).ok();
     let check = |what: &str, span: Span| -> Result<(), String> {
@@ -223,7 +214,6 @@ fn determinism_one(h: &Harness<'_>, src: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// All wrappers with a label.
 fn wrappers(cfg: &Config) -> impl Iterator<Item = (&'static str, &Wrapper)> {
     cfg.comments
         .iter()
@@ -231,7 +221,6 @@ fn wrappers(cfg: &Config) -> impl Iterator<Item = (&'static str, &Wrapper)> {
         .chain(cfg.strings.iter().map(|w| ("string", w)))
 }
 
-/// Valid-ish inputs built from the config: corpus, samples, wrapped samples.
 fn seeds(cfg: &Config) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = cfg.corpus.iter().map(|c| c.to_vec()).collect();
     for s in cfg.samples {
@@ -250,7 +239,6 @@ fn seeds(cfg: &Config) -> Vec<Vec<u8>> {
     out
 }
 
-/// `sample sep wrapped sep sample sep`.
 fn contextual(cfg: &Config, sample: &str, wrapped: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(sample.as_bytes());
@@ -340,7 +328,6 @@ pub fn check_comments_and_strings(lang: &dyn Language, cfg: &Config) -> Result<(
     Ok(())
 }
 
-/// Byte sequences that are invalid or tricky UTF-8.
 const BAD_UTF8: &[&[u8]] = &[
     b"\xff",
     b"\xfe\xff",
@@ -358,7 +345,6 @@ const BAD_UTF8: &[&[u8]] = &[
     "\u{2028}".as_bytes(),
 ];
 
-/// Every prefix of `src` (or ~2048 evenly spaced ones for long inputs).
 fn truncations(src: &[u8]) -> impl Iterator<Item = &[u8]> {
     let step = (src.len() / 2048).max(1);
     (0..src.len()).step_by(step).map(move |n| &src[..n])
@@ -405,7 +391,6 @@ fn iterations(cfg: &Config) -> usize {
         .unwrap_or(cfg.fuzz_iterations)
 }
 
-/// Generates mutated and random inputs deterministically.
 struct Mutator {
     rng: XorShift,
     seeds: Vec<Vec<u8>>,
@@ -527,7 +512,6 @@ pub fn check_no_panic(lang: &dyn Language, cfg: &Config) -> Result<(), Failure> 
         message: format!("{} (TURBO_TRACE_DEBUG_TESTKIT_SEED={seed})", f.message),
         ..f
     };
-    // Edge cases first.
     let fixed: &[&[u8]] = &[
         b"", b"\n", b"\r\n", b"\0", b"\\", b"\"", b"'", b"`", b"/", b"#",
     ];
@@ -535,7 +519,6 @@ pub fn check_no_panic(lang: &dyn Language, cfg: &Config) -> Result<(), Failure> 
         h.validated(CHECK, src).map_err(with_seed)?;
     }
     for (_, w) in wrappers(cfg) {
-        // Unterminated constructs.
         h.validated(CHECK, w.open.as_bytes()).map_err(with_seed)?;
         h.validated(CHECK, w.close.as_bytes()).map_err(with_seed)?;
     }
@@ -567,8 +550,6 @@ pub fn check_deterministic(lang: &dyn Language, cfg: &Config) -> Result<(), Fail
     Ok(())
 }
 
-/// Inputs repeated for the linear-time check: realistic code plus pathological
-/// shapes (unterminated constructs, statements without separators).
 fn linear_units(cfg: &Config) -> Vec<(String, Vec<u8>)> {
     let mut units = Vec::new();
     let mut corpus = Vec::new();
@@ -631,9 +612,6 @@ pub fn check_linear_time(lang: &dyn Language, cfg: &Config) -> Result<(), Failur
             small = unit.repeat(n);
         }
         let big = unit.repeat(8 * n);
-        // Interleave small and big runs and keep the minimum of each across all trials,
-        // so a burst of noise (other processes, a migration to an efficiency
-        // core) has to hit every big run to cause a failure.
         let deadline = Instant::now() + Duration::from_secs(20);
         let (mut min_small, mut min_big) = (Duration::MAX, Duration::MAX);
         let mut ratio = f64::INFINITY;
@@ -646,7 +624,6 @@ pub fn check_linear_time(lang: &dyn Language, cfg: &Config) -> Result<(), Failur
                 ok = true;
                 break;
             }
-            // Clearly super-linear (quadratic scores ~64x): do not keep re-measuring.
             if (trial >= 5 && ratio > 3.0 * cfg.linear_max_ratio) || Instant::now() > deadline {
                 break;
             }
@@ -680,9 +657,6 @@ pub fn run_all(lang: &dyn Language, cfg: &Config) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    //! The checks must catch broken languages. Each test language is
-    //! deliberately wrong in one way.
-
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use turborepo_trace_core::{
@@ -703,19 +677,13 @@ mod tests {
         }
     }
 
-    /// A toy language: lines `use "x"`, `#` comments, `say "..."` strings.
     #[derive(Clone, Copy)]
     enum Toy {
         Good,
-        /// Ignores comments: finds `use` anywhere.
         SeesComments,
-        /// Emits a span past the end of input.
         BadSpan,
-        /// Panics on a 0xFF byte.
         PanicsOnFF,
-        /// Quadratic: rescans from the start on every line.
         Quadratic,
-        /// Emits a varying number of refs.
         Flaky,
     }
 
@@ -752,7 +720,6 @@ mod tests {
                 match self {
                     Toy::SeesComments => find_uses(src, start, line, out),
                     Toy::Quadratic => {
-                        // Rescan everything before this line.
                         black_box(src[..start].iter().filter(|&&b| b == b'"').count());
                         if trimmed.starts_with(b"use \"") {
                             find_uses(src, start, line, out);

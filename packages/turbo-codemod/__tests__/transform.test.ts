@@ -1,5 +1,5 @@
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
 import { setupTestFixtures, spyExit } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import { transform } from "../src/commands/transform";
@@ -44,12 +44,11 @@ describe("transform", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
     const mockGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -80,12 +79,10 @@ describe("transform", () => {
       expectedPackageJsonWithPackageManager()
     );
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockGetAvailablePackageManagers.mockRestore();
     mockGetWorkspaceDetails.mockRestore();
@@ -99,12 +96,11 @@ describe("transform", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
     const mockGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -140,12 +136,10 @@ describe("transform", () => {
       version: "1.0.0"
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).not.toHaveBeenCalled();
     expect(mockGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockGetAvailablePackageManagers.mockRestore();
     mockGetWorkspaceDetails.mockRestore();

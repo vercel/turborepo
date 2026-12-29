@@ -19,8 +19,7 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DepPath<'a> {
-    // todo we possibly keep the full string here for 0-cost serialization
+pub(crate) struct DepPath<'a> {
     pub name: &'a str,
     pub version: &'a str,
     pub host: Option<&'a str>,
@@ -28,7 +27,7 @@ pub struct DepPath<'a> {
 }
 
 impl<'a> DepPath<'a> {
-    pub fn new(name: &'a str, version: &'a str) -> Self {
+    pub(crate) fn new(name: &'a str, version: &'a str) -> Self {
         Self {
             name,
             version,
@@ -37,7 +36,7 @@ impl<'a> DepPath<'a> {
         }
     }
 
-    pub fn parse(version: SupportedLockfileVersion, input: &'a str) -> Result<Self, Error> {
+    pub(crate) fn parse(version: SupportedLockfileVersion, input: &'a str) -> Result<Self, Error> {
         match version {
             SupportedLockfileVersion::V7AndV9 => parse_dep_path_v9(input),
             SupportedLockfileVersion::V5 | SupportedLockfileVersion::V6 => {
@@ -47,22 +46,21 @@ impl<'a> DepPath<'a> {
         }
     }
 
-    pub fn with_host(mut self, host: Option<&'a str>) -> Self {
+    pub(crate) fn with_host(mut self, host: Option<&'a str>) -> Self {
         self.host = host;
         self
     }
 
-    pub fn with_peer_suffix(mut self, peer_suffix: Option<&'a str>) -> Self {
+    pub(crate) fn with_peer_suffix(mut self, peer_suffix: Option<&'a str>) -> Self {
         self.peer_suffix = peer_suffix;
         self
     }
 
-    pub fn patch_hash(&self) -> Option<&str> {
+    pub(crate) fn patch_hash(&self) -> Option<&str> {
         self.peer_suffix.and_then(|s| {
             if s.starts_with('(') {
                 let (_, suffixes) = parse_v6_suffixes(s).ok()?;
                 suffixes.iter().find_map(|s| s.strip_prefix("patch_hash="))
-            // Check if suffix is pre v6
             } else if let Some(idx) = s.find('_') {
                 Some(&s[..idx])
             } else {
@@ -99,11 +97,11 @@ fn parse_dep_path_v9(input: &str) -> Result<DepPath<'_>, Error> {
     if input.is_empty() {
         return Err(Error::MissingAt(input.to_owned()));
     }
-    let sep_index = input[1..]
-        .find('@')
-        .ok_or_else(|| Error::MissingAt(input.to_owned()))?
-        + 1;
-    // Need to check if sep_index is valid index
+    let sep_index = input
+        .char_indices()
+        .skip(1)
+        .find_map(|(idx, ch)| (ch == '@').then_some(idx))
+        .ok_or_else(|| Error::MissingAt(input.to_owned()))?;
     if sep_index >= input.len() {
         return Err(Error::MissingVersion(input.to_owned()));
     }
@@ -190,6 +188,9 @@ mod tests {
 
     #[test_case("foo@1.0.0", DepPath::new("foo", "1.0.0") ; "basic v7")]
     #[test_case("@scope/foo@1.0.0", DepPath::new("@scope/foo", "1.0.0") ; "scope v7")]
+    #[test_case("é@1.0.0", DepPath::new("é", "1.0.0") ; "multibyte name v7")]
+    #[test_case("@é/foo@1.0.0", DepPath::new("@é/foo", "1.0.0") ; "multibyte scope v7")]
+    #[test_case("é@1.0.0(peer@2.0.0)", DepPath::new("é", "1.0.0").with_peer_suffix(Some("(peer@2.0.0)")) ; "multibyte name with peer v7")]
     #[test_case("foo@1.0.0(bar@1.2.3)", DepPath::new("foo", "1.0.0").with_peer_suffix(Some("(bar@1.2.3)")) ; "peer v7")]
     #[test_case(
         "eslint-module-utils@2.8.0(@typescript-eslint/parser@6.12.0(eslint@8.57.0)(typescript@5.3.3))",
@@ -199,6 +200,16 @@ mod tests {
     fn dep_path_parse_v7_tests(s: &str, expected: DepPath) {
         let actual = parse_dep_path_v9(s).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn dep_path_parse_v9_multibyte_without_separator_errors() {
+        for input in ["é", "✅", "éé"] {
+            assert!(
+                matches!(parse_dep_path_v9(input), Err(Error::MissingAt(_))),
+                "expected MissingAt for {input:?}"
+            );
+        }
     }
 
     #[test_case("/@babel/helper-string-parser/7.19.4(patch_hash=wjhgmpzh47qmycrzgpeyoyh3ce)(@babel/core@7.21.0)", Some("wjhgmpzh47qmycrzgpeyoyh3ce"); "v6 patch")]

@@ -18,6 +18,7 @@ use serde_json::Value;
 use turborepo_download::{ApprovedOrigin, DownloadClient, Limits};
 
 use crate::{
+    AdapterId,
     lock::{self, Artifact, Document, Format, Installation, Lock, Platform, Tool},
     node_discovery::UniqueJson,
     node_metadata::Checksums,
@@ -96,7 +97,10 @@ pub fn validate(tool: &Tool, requirement: &PythonRequirement) -> Result<(), Erro
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(invalid().into());
     };
-    if tool.adapter != "python" || !tool.options.is_empty() || !requirement.matches(&version) {
+    if tool.adapter != AdapterId::Python.as_str()
+        || !tool.options.is_empty()
+        || !requirement.matches(&version)
+    {
         return Err(invalid().into());
     }
     for (platform, parts) in artifacts {
@@ -139,7 +143,11 @@ pub enum Error {
     #[error(transparent)]
     Download(#[from] turborepo_download::Error),
     #[error("uv Python listing I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Default-variant CPython final releases by version and lock platform, each
@@ -286,7 +294,7 @@ pub fn resolve(
         );
     }
     let tool = Tool {
-        adapter: "python".into(),
+        adapter: AdapterId::Python.as_str().into(),
         version: version.to_string(),
         declarations: vec![requirement.declaration()],
         options: BTreeMap::new(),
@@ -294,7 +302,7 @@ pub fn resolve(
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("python".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Python.as_str().into(), tool.clone())]),
     })?;
     Ok(tool)
 }
@@ -303,7 +311,10 @@ pub fn resolve(
 /// configuration disabled and private scratch state.
 #[allow(clippy::disallowed_methods)]
 pub fn list(uv: &Path) -> Result<Listing, Error> {
-    let scratch = tempfile::tempdir()?;
+    let scratch = tempfile::tempdir().map_err(|source| crate::python_resolution::Error::Io {
+        operation: "list",
+        source,
+    })?;
     let mut command = Command::new(uv);
     command
         .args([
@@ -341,7 +352,12 @@ pub fn list(uv: &Path) -> Result<Listing, Error> {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                return Err(crate::python_resolution::Error::Io {
+                    operation: "list",
+                    source: err,
+                });
+            }
         }
     };
     if !output.status.success() {

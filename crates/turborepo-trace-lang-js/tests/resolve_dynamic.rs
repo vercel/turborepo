@@ -1,15 +1,3 @@
-//! M2 resolution tests: partially known specifiers, alternatives, fs reads
-//! (file dir and cwd), readdir, workers, child processes, assets, package
-//! special cases, native addons and their shared libraries, files outside the
-//! base, `--all-conditions`, and the `summary` and `list` outputs.
-//!
-//! The trees live in `fixtures/js/resolve/{dynamic,special,outside}`. Their JS
-//! sources show the code each reference stands for, but references are fed by a
-//! scripted language ([`Scripted`]) with hand-built [`RawRef`]s in the shapes
-//! the extractor emits, so these tests exercise the resolver independently of
-//! extraction. Spans point at the code in the sources.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -37,14 +25,8 @@ fn fixtures() -> PathBuf {
     )
 }
 
-// ---- Scripted language
-// -------------------------------------------------------------------
-
-/// References per absolute file path.
 type Refs = HashMap<PathBuf, Vec<RawRef<'static>>>;
 
-/// A JS language whose extractor returns scripted references; resolution is the
-/// real [`JsResolver`].
 struct Scripted(Arc<Refs>);
 
 impl Language for Scripted {
@@ -67,7 +49,6 @@ impl Language for Scripted {
     }
 }
 
-/// Builds scripted references for one fixture.
 struct Script {
     root: PathBuf,
     refs: Refs,
@@ -81,8 +62,6 @@ impl Script {
         }
     }
 
-    /// Adds `r` to `file`, with its span (and its uncertainty's) set to the
-    /// first occurrence of `needle` in the file.
     fn add(&mut self, file: &str, needle: &str, mut r: RawRef<'static>) -> &mut Self {
         let path = self.root.join(file);
         let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
@@ -106,7 +85,6 @@ fn lit(s: &str) -> Specifier<'static> {
     Specifier::Literal(s.to_string().into())
 }
 
-/// A pattern; `*` elements are wildcards.
 fn pat(parts: &[&str]) -> Specifier<'static> {
     Specifier::Pattern(
         parts
@@ -129,9 +107,6 @@ fn unc(kind: UncertaintyKind, detail: &str) -> Uncertainty {
 
 use RefKind::{Asset, ChildProcess, FsRead, FsReadDir, Require, Worker};
 use UncertaintyKind::{CwdDependent, PartialSpecifier};
-
-// ---- Running traces
-// ----------------------------------------------------------------------
 
 struct Run {
     root: PathBuf,
@@ -169,7 +144,6 @@ impl Run {
         self.trace.reason(id).unwrap().kinds.names().collect()
     }
 
-    /// `(file, kind, spec, detail)` for every uncertainty.
     fn uncertainties(&self) -> Vec<(String, UncertaintyKind, String, String)> {
         self.trace
             .uncertainties()
@@ -206,9 +180,6 @@ impl Run {
             .replace(&redact.to_string_lossy().into_owned(), "<fixture>")
     }
 }
-
-// ---- dynamic: patterns, alternatives, fs, workers, assets
-// --------------------------------
 
 fn dynamic_script() -> Script {
     let mut s = Script::new("dynamic");
@@ -332,7 +303,6 @@ fn dynamic_module_patterns_glob_and_follow() {
     for f in ["locales/en.json", "locales/de.json", "locales/sub/fr.json"] {
         assert!(run.has(f), "{f}");
     }
-    // nft's glob ignores nested node_modules and README/CHANGELOG files.
     assert!(!run.has("locales/node_modules/junk.json"));
     assert!(!run.has("locales/README.md"));
     for f in ["plugins/a.js", "plugins/b.js", "plugins/c/index.js"] {
@@ -345,21 +315,16 @@ fn dynamic_module_patterns_glob_and_follow() {
     }
     assert!(!run.has("plugins/node_modules/x/index.js"));
     assert!(!run.has("plugins/README.md"));
-    // The extractor's uncertainty is kept, with the glob result appended.
     let (kind, detail) = run.uncertainty_for("./locales/*.json").unwrap();
     assert_eq!(kind, PartialSpecifier);
     assert!(
         detail.starts_with("lang; ") && detail.ends_with("3 match(es)"),
         "{detail}"
     );
-    // `/index` without an extension tries the resolver's extensions.
     let (_, detail) = run.uncertainty_for("./plugins/*/index").unwrap();
     assert!(detail.contains("?(ext): 1 match(es)"), "{detail}");
-    // No match: unresolved.
     let (kind, _) = run.uncertainty_for("./nothing/*.js").unwrap();
     assert_eq!(kind, UncertaintyKind::UnresolvedSpecifier);
-    // Alternatives: both branches. Each one resolved, so nothing about the
-    // reference is unknown and it has no record.
     assert!(run.has("impl/fast.js") && run.has("impl/slow.js"));
     assert!(run.uncertainty_for("./impl/fast | ./impl/slow").is_none());
 }
@@ -367,12 +332,10 @@ fn dynamic_module_patterns_glob_and_follow() {
 #[test]
 fn dynamic_fs_reads_readdir_and_cwd() {
     let run = dynamic_run(Tracer::builder());
-    // `__dirname` reads: literal and pattern (from main.js and from lib/helper.js).
     assert!(run.has("data/config.json"));
     assert!(run.has("data/users.json"));
     assert!(!run.has("data/notes.txt"));
     assert_eq!(run.reasons("data/config.json"), ["asset"]);
-    // readdir: every file below, as nft, minus nested node_modules and READMEs.
     for f in [
         "templates/a.html",
         "templates/b.html",
@@ -382,7 +345,6 @@ fn dynamic_fs_reads_readdir_and_cwd() {
     }
     assert!(!run.has("templates/node_modules/x.html"));
     assert!(!run.has("templates/README.md"));
-    // A probe of a missing file is quiet: an edge, but no uncertainty.
     assert!(run.uncertainty_for("./data/optional.json").is_none());
     assert!(
         run.trace
@@ -391,11 +353,9 @@ fn dynamic_fs_reads_readdir_and_cwd() {
             .any(|e| e.spec.as_ref() == "./data/optional.json"
                 && matches!(e.to, turborepo_trace_core::Target::Unresolved))
     );
-    // `path.join(__dirname, name)` would be the whole directory: refused, as nft.
     let (kind, detail) = run.uncertainty_for("./*").unwrap();
     assert_eq!(kind, UncertaintyKind::PatternTooBroad);
     assert!(detail.contains("own directory"), "{detail}");
-    // cwd-relative reads resolve against --cwd and keep CwdDependent.
     assert!(run.has("runtime/settings.json"));
     assert!(run.has("runtime/conf/prod.yml") && run.has("runtime/conf/dev.yml"));
     let (kind, detail) = run.uncertainty_for("conf/*.yml").unwrap();
@@ -415,12 +375,10 @@ fn dynamic_workers_children_assets_and_scopes() {
             .is_parsed(run.trace.file_id(&run.root.join(f)).unwrap())
     };
     assert!(run.has("worker.js") && parsed("worker.js"));
-    // `fork('./child')` probes extensions like `require`.
     assert!(run.has("child.js") && parsed("child.js"));
     assert_eq!(run.reasons("worker.js"), ["dependency"]);
     assert!(run.has("assets/logo.png") && !parsed("assets/logo.png"));
     assert_eq!(run.reasons("assets/logo.png"), ["asset"]);
-    // worker.js has no references but still records its package scope (nft).
     assert!(run.trace.edges().iter().any(|e| {
         e.kind == RefKind::Manifest && run.rel(run.trace.path(e.from).unwrap()) == "worker.js"
     }));
@@ -451,9 +409,6 @@ fn snapshot_dynamic_summary() {
     let run = dynamic_run(Tracer::builder());
     insta::assert_snapshot!("resolve_dynamic_summary", run.summary(&run.root));
 }
-
-// ---- special: package special cases, native addons, shared libraries
-// ---------------------
 
 fn special_script() -> Script {
     let mut s = Script::new("special");
@@ -558,7 +513,6 @@ fn special_run(target: &str) -> Run {
 fn special_native_loaders_linux() {
     let run = special_run("linux/x64");
     let nm = |f: &str| format!("node_modules/{f}");
-    // bindings: the build directories, not intermediate obj.target copies.
     assert!(run.has(&nm("better-sqlite3/build/Release/better_sqlite3.node")));
     assert!(!run.has(&nm(
         "better-sqlite3/build/Release/obj.target/better_sqlite3.node"
@@ -567,26 +521,20 @@ fn special_native_loaders_linux() {
         run.reasons(&nm("better-sqlite3/build/Release/better_sqlite3.node")),
         ["asset"]
     );
-    // Shared libraries shipped in the addon's package.
     assert!(run.has(&nm("better-sqlite3/build/Release/libhelper.so.1")));
     assert_eq!(
         run.reasons(&nm("better-sqlite3/build/Release/libhelper.so.1")),
         ["sharedlib"]
     );
     assert!(!run.has(&nm("better-sqlite3/deps/sqlite3.c")));
-    // better-sqlite3 >= 12 (`lib/binding.js`): the platform prebuild.
     assert!(run.has(&nm("better-sqlite3/prebuilds/linux-x64.node")));
     assert!(!run.has(&nm("better-sqlite3/prebuilds/linuxmusl-x64.node")));
     assert!(!run.has(&nm("better-sqlite3/prebuilds/darwin-arm64.node")));
-    // node-gyp-build: prebuilds for the target platform and libc only.
     assert!(run.has(&nm("gyp-pkg/prebuilds/linux-x64/node.napi.glibc.node")));
     assert!(!run.has(&nm("gyp-pkg/prebuilds/linux-x64/node.napi.musl.node")));
     assert!(!run.has(&nm("gyp-pkg/prebuilds/darwin-arm64/node.napi.node")));
-    // node-pre-gyp: `binary.module_path` expanded for the target.
     assert!(run.has(&nm("pregyp-pkg/lib/binding/napi-v6-linux-x64/addon.node")));
     assert!(!run.has(&nm("pregyp-pkg/lib/binding/napi-v6-darwin-arm64/addon.node")));
-    // `{node_abi}` is not known statically: a pattern plus a partial-specifier
-    // record.
     assert!(run.has(&nm("abi-pkg/lib/binding/node-v115-linux-x64/abi.node")));
     assert!(run.has(&nm("abi-pkg/lib/binding/node-v127-linux-x64/abi.node")));
     let partial = run
@@ -595,11 +543,9 @@ fn special_native_loaders_linux() {
         .find(|(f, _, _, d)| f.ends_with("abi-pkg/index.js") && d.contains("node_abi"))
         .expect("partial node_abi record");
     assert_eq!(partial.1, PartialSpecifier);
-    // node-gyp-build-optional-packages: the platform package.
     assert!(run.has(&nm(
         "@msgpackr-extract/msgpackr-extract-linux-x64/node.abi115.node"
     )));
-    // A loader without any addon on disk is reported.
     let nobin = run
         .uncertainties()
         .into_iter()
@@ -607,8 +553,6 @@ fn special_native_loaders_linux() {
         .expect("nobin record");
     assert_eq!(nobin.1, UncertaintyKind::UnresolvedSpecifier);
     assert!(nobin.3.contains("no native addon"), "{}", nobin.3);
-    // A directly required addon pulls in its package's shared libraries, not nested
-    // node_modules or other platforms' libraries.
     assert!(run.has(&nm("direct-addon/build/Release/direct.node")));
     assert!(run.has(&nm("direct-addon/lib/libdirect.so")));
     assert!(!run.has(&nm("direct-addon/lib/libdirect.dylib")));
@@ -619,14 +563,11 @@ fn special_native_loaders_linux() {
 fn special_file_cases_linux() {
     let run = special_run("linux/x64");
     let nm = |f: &str| format!("node_modules/{f}");
-    // sharp: platform packages from optionalDependencies, nested (libvips).
     assert!(run.has(&nm("@img/sharp-linux-x64/lib/sharp-linux-x64.node")));
     assert!(run.has(&nm("@img/sharp-libvips-linux-x64/lib/libvips-cpp.so.42")));
     assert!(run.has(&nm("@img/sharp-libvips-linux-x64/versions.json")));
     assert!(!run.has(&nm("@img/sharp-darwin-arm64/lib/sharp-darwin-arm64.node")));
-    // esbuild: its platform binary package.
     assert!(run.has(&nm("@esbuild/linux-x64/bin/esbuild")));
-    // Prisma: schema and the engine for the target.
     assert!(run.has(&nm(".prisma/client/schema.prisma")));
     assert!(run.has(&nm(
         ".prisma/client/libquery_engine-debian-openssl-3.0.x.so.node"
@@ -635,7 +576,6 @@ fn special_file_cases_linux() {
         ".prisma/client/libquery_engine-linux-arm64-openssl-3.0.x.so.node"
     )));
     assert!(!run.has(&nm(".prisma/client/libquery_engine-darwin-arm64.dylib.node")));
-    // semver: preload.js.
     assert!(run.has(&nm("semver/preload.js")));
 }
 
@@ -651,7 +591,6 @@ fn special_cases_follow_the_target_platform() {
     assert!(run.has(&nm(".prisma/client/libquery_engine-darwin-arm64.dylib.node")));
     assert!(run.has(&nm("direct-addon/lib/libdirect.dylib")));
     assert!(run.has(&nm("better-sqlite3/prebuilds/darwin-arm64.node")));
-    // No esbuild binary for darwin-arm64 is installed in the fixture.
     assert!(!run.has(&nm("@esbuild/linux-x64/bin/esbuild")));
 }
 
@@ -667,7 +606,8 @@ fn why_explains_special_case_files() {
     let WhyVia::Edge(e) = last.via else {
         panic!("edge expected")
     };
-    assert!(e.spec.starts_with("special-case sharp"), "{}", e.spec);
+    assert_eq!(e.mark, turborepo_trace_core::EdgeMark::SpecialCase);
+    assert!(e.spec.starts_with("sharp"), "{}", e.spec);
     assert!(matches!(e.kind, RefKind::Asset | RefKind::SharedLib));
     let lib = run
         .root
@@ -691,9 +631,6 @@ fn snapshot_special_summary() {
     insta::assert_snapshot!("resolve_special_summary", run.summary(&run.root));
 }
 
-// ---- outside the base
-// -------------------------------------------------------------------
-
 #[test]
 fn outside_base_is_reported_once_per_file() {
     let root = fixtures().join("outside");
@@ -709,22 +646,17 @@ fn outside_base_is_reported_once_per_file() {
         .into_iter()
         .filter(|u| u.1 == UncertaintyKind::OutsideBase)
         .collect();
-    // index.js and its package.json, each once, on the referencing file.
     assert_eq!(outside.len(), 2, "{outside:?}");
     assert!(outside.iter().all(|u| u.0 == "main.js"), "{outside:?}");
     assert!(
         outside[0].3.contains("node_modules/shared") && outside[0].3.contains("via 'shared'"),
         "{outside:?}"
     );
-    // nft output omits them and reports them.
     let mut out = Vec::new();
     let report = output::write_nft(&run.trace, &OutputOptions::default(), &mut out).unwrap();
     assert_eq!(report.outside_base.len(), 2);
     insta::assert_snapshot!("resolve_outside", run.json(&root));
 }
-
-// ---- options and outputs
-// ----------------------------------------------------------------
 
 #[test]
 fn all_conditions_adds_other_exports_targets() {

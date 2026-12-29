@@ -1,18 +1,3 @@
-//! Real-world validation, gated on environment variables (inputs are generated
-//! in the sandbox, not stored in the repo):
-//!
-//! - `TURBO_TRACE_DEBUG_LOCKFILE_RW`: output dir of the generator of real
-//!   package-manager lockfiles in the trace's development repository
-//!   (`<pm>/{v1,v2,v3}.<lockfile>`). v1→v2 bumps `express` 4.21.1 → 4.21.2
-//!   directly in `packages/a`; v2→v3 overrides the transitive `agent-base`
-//!   7.1.1 → 7.1.3.
-//! - `TURBO_TRACE_DEBUG_LOCKFILE_API`: a large lockfile (for example a large
-//!   monorepo's `pnpm-lock.yaml`) that must parse with no dangling edges; with
-//!   `TURBO_TRACE_DEBUG_LOCKFILE_API_OLD`, it is also diffed.
-//!
-//! Without the variables the tests pass trivially and print why.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 #![allow(clippy::disallowed_methods)]
 
@@ -45,8 +30,6 @@ fn lockfile_in(dir: &Path, version: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no {version} lockfile in {}", dir.display()))
 }
 
-/// Parses `<dir>/<v>.<lockfile>`, giving it its real file name for format
-/// detection.
 fn load(dir: &Path, version: &str) -> Lockfile {
     let path = lockfile_in(dir, version);
     let name = path.file_name().unwrap().to_string_lossy();
@@ -126,8 +109,6 @@ fn package_manager_bumps() {
             assert_eq!(express.version, versions(v).0, "{pm} {v}");
         }
 
-        // v1 -> v2: direct bump of express; path-to-regexp moves with it. Nothing
-        // depends on express, so the closure set equals the identity set.
         let d = diff(&v1, &v2);
         let a = d.affected_packages();
         assert_eq!(
@@ -156,8 +137,6 @@ fn package_manager_bumps() {
             "{pm} v1->v2 importers"
         );
 
-        // v2 -> v3: transitive override of agent-base; its two dependents are
-        // closure-changed.
         let d = diff(&v2, &v3);
         let a = d.affected_packages();
         assert_eq!(
@@ -186,7 +165,6 @@ fn package_manager_bumps() {
         );
         assert_eq!(d.importers.len(), 1, "{pm}: only packages/b is affected");
 
-        // Re-diffing a lockfile against itself is empty.
         assert!(diff(&v3, &v3).is_empty());
         checked.push(pm);
     }
@@ -209,16 +187,14 @@ fn big_lockfile_parses_and_diffs() {
     assert_resolves_everything(&lock, "api");
     for imp in lock.importers() {
         for e in &imp.dependencies {
-            if let Target::Importer(p) = &e.target {
-                // Links may point outside the workspace (`link:../outside`); inside ones must
-                // exist.
-                if !p.starts_with("..") {
-                    assert!(
-                        lock.importer(p).is_some(),
-                        "{} -> {p} missing importer",
-                        imp.path
-                    );
-                }
+            if let Target::Importer(p) = &e.target
+                && !p.starts_with("..")
+            {
+                assert!(
+                    lock.importer(p).is_some(),
+                    "{} -> {p} missing importer",
+                    imp.path
+                );
             }
         }
     }
@@ -237,7 +213,6 @@ fn big_lockfile_parses_and_diffs() {
             a.closure_changed.len()
         );
         assert!(a.identity_changed.is_subset(&a.closure_changed));
-        // Stability: diff of the reverse direction mirrors identity changes.
         let r = diff(&lock, &old);
         assert_eq!(r.affected_packages().removed_identities, a.identity_changed);
     }

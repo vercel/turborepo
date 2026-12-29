@@ -10,17 +10,6 @@ import { install } from "./install";
 import type { Logger } from "./logger";
 import { ConvertError } from "./errors";
 
-/*
-  * Convert a project using workspaces from one package manager to another.
-
-  Steps are run in the following order:
-  1. managerFrom.remove
-  2. managerTo.create
-  3. managerTo.convertLock
-  3. install
-  4. managerFrom.clean
-
-*/
 export async function convertProject({
   project,
   convertTo,
@@ -53,10 +42,8 @@ export async function convertProject({
     }
   }
 
-  // this cast is safe since we've just verified that the version exists above
   const to = convertTo as AvailablePackageManagerDetails;
 
-  // remove old workspace data
   if (!options?.ignoreUnchangedPackageManager) {
     await MANAGERS[project.packageManager].remove({
       project,
@@ -66,7 +53,6 @@ export async function convertProject({
     });
   }
 
-  // create new workspace data
   await MANAGERS[to.name].create({ project, to, logger, options });
   logger.mainStep("Installing dependencies");
   if (!options?.skipInstall) {

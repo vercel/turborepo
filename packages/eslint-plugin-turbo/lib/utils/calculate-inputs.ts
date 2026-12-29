@@ -1,9 +1,12 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import type { WorkspaceConfig } from "@turbo/utils";
-import { getWorkspaceConfigs, readRegularFile } from "@turbo/utils";
+import type { WorkspaceConfig } from "@turbo/utils/get-turbo-configs";
+import {
+  forEachTaskDef,
+  getWorkspaceConfigs
+} from "@turbo/utils/get-turbo-configs";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import type { PipelineV1, RootSchemaV1, RootSchemaV2 } from "@turbo/types";
-import { forEachTaskDef } from "@turbo/utils/src/get-turbo-configs";
 import { dotEnv } from "./dotenv-processing";
 import { wildcardTests } from "./wildcard-processing";
 
@@ -40,8 +43,6 @@ interface ProjectTests {
   workspaceTasks: Record<string, Record<string, EnvironmentTest>>;
 }
 
-// Process inputs for `EnvironmentConfig`s
-
 function processLegacyConfig(
   legacyConfig: Array<string> | undefined
 ): Array<string> {
@@ -50,12 +51,9 @@ function processLegacyConfig(
   }
 
   const processed = legacyConfig
-    // filter for env vars
     .filter((dep) => dep.startsWith("$"))
-    // remove leading $
     .map((variable) => variable.slice(1));
 
-  // After processing length is 0, 1, or more than 1.
   switch (processed.length) {
     case 0: {
       return [];
@@ -135,14 +133,10 @@ function processDotEnv(
   };
 }
 
-// Generate `EnvironmentConfig`s
-
 function processGlobal(
   workspacePath: string,
   schema: RootSchemaV1 | RootSchemaV2
 ): EnvironmentConfig {
-  // With `futureFlags.globalConfiguration`, `global.env` and
-  // `global.passThroughEnv` replace `globalEnv` and `globalPassThroughEnv`.
   const usesGlobalConfiguration =
     "futureFlags" in schema && schema.futureFlags?.globalConfiguration === true;
   const globalConfig = "global" in schema ? schema.global : undefined;
@@ -203,7 +197,6 @@ function generateEnvironmentTest(
     };
   }
 
-  // c. Check the passThroughEnv configuration.
   if (config.passThroughEnv && config.passThroughEnv.length > 0) {
     const testables = wildcardTests(config.passThroughEnv);
     output.passThroughEnv = (variable: EnvVar) => {
@@ -214,7 +207,6 @@ function generateEnvironmentTest(
     };
   }
 
-  // d. Check to see if the variable is accounted for by dotEnv.
   if (config.dotEnv && config.dotEnv.filePaths.length > 0) {
     const dotEnvEnvSet = dotEnv(workspacePath, config.dotEnv);
     output.dotEnv = (variable: EnvVar) => dotEnvEnvSet.has(variable);
@@ -232,20 +224,16 @@ function environmentTestArray(envContext: EnvironmentTest) {
   ];
 }
 
-// Identify where to store `EnvironmentConfig`s
-
 function getTaskAddress(taskName: string): {
   workspaceName: string | null;
   scriptName: string;
 } {
-  // Somehow empty. Error.
   if (taskName.length === 0) {
     throw new Error("Invalid task name found in turbo.json.");
   }
 
   const firstIndexOf = taskName.indexOf("#");
 
-  // Something like "build"
   if (firstIndexOf === -1) {
     return {
       workspaceName: null,
@@ -253,7 +241,6 @@ function getTaskAddress(taskName: string): {
     };
   }
 
-  // Something like "what#are#you#doing"
   if (firstIndexOf !== taskName.lastIndexOf("#")) {
     throw new Error("Invalid task name found in turbo.json.");
   }
@@ -289,8 +276,6 @@ export function getWorkspaceFromFilePath(
 
   return null;
 }
-
-// Driver
 
 export class Project {
   _key: ProjectKey;
@@ -461,14 +446,12 @@ export class Project {
   }
 
   reload() {
-    // Reload workspace configurations with caching disabled
     this.allConfigs = getWorkspaceConfigs(this.cwd, { cache: false });
     this.projectRoot = this.allConfigs.find((config) => config.isWorkspaceRoot);
     this.projectWorkspaces = this.allConfigs.filter(
       (config) => !config.isWorkspaceRoot
     );
 
-    // Regenerate key and test configurations
     this._key = this.generateKey();
     this._test = this.generateTestConfig();
   }

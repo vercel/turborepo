@@ -180,7 +180,6 @@ pub fn tail_source(pieces: &[Piece]) -> Source {
 fn sources(pieces: &[Piece], multi_only: bool) -> Source {
     let mut out = Source::Code;
     let mut path_started = false;
-    // Known text: single-segment pieces only fill it in.
     let multi_only = multi_only
         || pieces
             .iter()
@@ -257,7 +256,6 @@ pub fn reason_is_origin(reason: &str) -> bool {
         "domain",
         "apiurl",
         "api_url",
-        // An environment-configured base URL (`${process.env.API_URL}/v1/x`).
         "process.env.",
     ]
     .iter()
@@ -309,7 +307,6 @@ impl UrlPat {
     }
 
     fn build(pieces: &[Piece], lenient: bool) -> Result<UrlPat, Unresolved> {
-        // Merge adjacent literals and split `{param}` placeholders out of literals.
         let mut ps: Vec<Piece> = Vec::new();
         for p in pieces {
             match p {
@@ -347,7 +344,6 @@ impl UrlPat {
                 src,
             });
         }
-        // Origin.
         let mut origin = Origin::Relative;
         let mut i = 0;
         match &ps[0] {
@@ -367,10 +363,6 @@ impl UrlPat {
                                 open_tail: false,
                             });
                         }
-                        // An unknown part follows. After a complete host, a path-like value
-                        // is the path (`https://host${path}`): an unknown path. Otherwise the
-                        // host continues (`http://${host}/x`, `http://localhost:${port}/x`,
-                        // `https://${sub}.example.com/x`) up to the next `/`.
                         let host_done = after < s.len()
                             && matches!(ps.get(1), Some(Piece::Wild { multi: true, .. }));
                         let mut label = s.clone();
@@ -419,13 +411,11 @@ impl UrlPat {
                 origin = Origin::Absolute(format!("//{}", &rest[..k]));
                 ps[0] = Piece::Lit(rest[k..].to_string());
             }
-            Piece::Wild { reason, .. } if matches!(ps.get(1), Some(Piece::Lit(t)) if t.starts_with('/')) =>
-            {
+            Piece::Wild { reason, .. } if matches!(ps.get(1), Some(Piece::Lit(t)) if t.starts_with('/')) => {
                 if reason_is_origin(reason) || reason_is_pathish(reason) {
                     origin = Origin::Unknown;
                     i = 1;
                 } else if lenient {
-                    // A relative path starting with an unknown segment.
                 } else {
                     return Err(Unresolved {
                         reason: whole_reason(),
@@ -448,7 +438,6 @@ impl UrlPat {
             }
             Piece::Lit(_) => {}
         }
-        // Path: stop at `?` or `#`.
         let mut segs: Vec<Vec<Part>> = Vec::new();
         let mut cur: Vec<Part> = Vec::new();
         let mut open_tail = false;
@@ -472,7 +461,6 @@ impl UrlPat {
                             }
                             started = true;
                         } else if !started && idx == i && !chunk.is_empty() {
-                            // A path without a leading slash: relative to the base URL.
                             started = true;
                         }
                         if !chunk.is_empty() {
@@ -484,7 +472,6 @@ impl UrlPat {
                 Piece::Wild { reason, .. }
                     if started && !cur.is_empty() && reason_is_query(reason) =>
                 {
-                    // A query string appended to a path.
                     done = true;
                 }
                 Piece::Wild { multi, .. } => {
@@ -508,14 +495,12 @@ impl UrlPat {
         if !cur.is_empty() {
             segs.push(cur);
         }
-        // Trailing empty segments come from a trailing slash.
         let has_lit = segs
             .iter()
             .flatten()
             .any(|p| matches!(p, Part::Lit(t) if !t.is_empty()));
         if !has_lit && !matches!(origin, Origin::Absolute(_)) {
             if (segs.is_empty() && !open_tail) || (lenient && !segs.is_empty() && !open_tail) {
-                // `/` itself.
                 return Ok(UrlPat {
                     origin,
                     segs,
@@ -652,8 +637,6 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
-/// Splits `{param}` placeholders (typed API paths: `/v9/projects/{idOrName}`)
-/// out of a literal: `(text, is_param)` pairs.
 fn split_placeholders(s: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut rest = s;
@@ -671,15 +654,7 @@ fn split_placeholders(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// Whether a pattern segment can equal the literal `v`.
-///
-/// A `*` takes any text, the empty one included, so trying every split of one
-/// and then every shorter one re-walks offsets it has already ruled out: a URL
-/// full of placeholders against a route named for its repeated text is
-/// exponential in the placeholders. This keeps the offsets of `v` the parts so
-/// far can account for instead, one pass per part.
 fn seg_can_equal(seg: &[Part], v: &str) -> bool {
-    // `reach[o]`: the parts so far can take `v[..o]`.
     let mut reach = vec![false; v.len() + 1];
     let mut next = vec![false; v.len() + 1];
     reach[0] = true;
@@ -696,8 +671,6 @@ fn seg_can_equal(seg: &[Part], v: &str) -> bool {
                 }
             }
             Part::Any => {
-                // Any text: from an offset the parts so far reach, every later
-                // boundary.
                 let mut open = false;
                 for o in 0..=v.len() {
                     open |= reach[o];
@@ -726,7 +699,6 @@ pub fn overlaps(route: &[Seg], pat: &UrlPat) -> bool {
             Some(Seg::CatchAll(_)) => !segs.is_empty() || open,
             Some(s) => {
                 if segs.is_empty() {
-                    // The open tail may supply the remaining segments.
                     return open;
                 }
                 let ok = match s {
@@ -861,10 +833,6 @@ mod tests {
         assert!(!overlaps(&parse_pattern("/x/w2"), &pre));
     }
 
-    /// A URL of placeholders alternating with repeated text, traced against a
-    /// route named for that text with a suffix the URL cannot produce: every
-    /// wildcard has to try every split, which is exponential in the number of
-    /// placeholders. The answer is no, at the cost of one pass per part.
     #[test]
     fn wildcard_heavy_overlap_terminates() {
         let n = 24;

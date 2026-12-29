@@ -10,8 +10,6 @@ impl<T> Clone for OptionalWatch<T> {
     }
 }
 
-/// A handy wrapper around types that are watched and may be None.
-/// `SomeRef` is a reference type that is known to be `Some`.
 impl<T> OptionalWatch<T> {
     /// Create a new `OptionalWatch` with no initial value.
     ///
@@ -33,7 +31,6 @@ impl<T> OptionalWatch<T> {
         Ok(SomeRef(recv))
     }
 
-    /// Get the current value, if it is available.
     pub fn get_immediate(&mut self) -> Option<Result<SomeRef<'_, T>, RecvError>> {
         self.get().now_or_never()
     }
@@ -59,12 +56,8 @@ mod test {
     use futures::FutureExt;
     use tokio::sync::watch::error::RecvError;
 
-    /// Futures have a method that allow you to fetch the value of a future
-    /// if it is immediately available. This is useful for, for example,
-    /// allowing consumers to poll a future and get the value if it is
-    /// available, but otherwise just continue on, rather than wait.
     #[tokio::test]
-    pub async fn now_or_never_works() {
+    pub(crate) async fn now_or_never_works() {
         let (tx, mut rx) = super::OptionalWatch::new();
 
         tx.send(Some(42)).unwrap();
@@ -73,23 +66,19 @@ mod test {
     }
 
     #[tokio::test]
-    pub async fn get_returns_error_when_sender_dropped() {
+    pub(crate) async fn get_returns_error_when_sender_dropped() {
         let (tx, mut rx) = super::OptionalWatch::<i32>::new();
 
-        // Drop the sender without ever sending a value
         drop(tx);
 
-        // get() should return RecvError, not hang
         let result = rx.get().await;
         assert!(matches!(result, Err(RecvError { .. })));
     }
 
     #[tokio::test]
-    pub async fn get_with_timeout_returns_elapsed_when_no_value() {
+    pub(crate) async fn get_with_timeout_returns_elapsed_when_no_value() {
         let (_tx, mut rx) = super::OptionalWatch::<i32>::new();
 
-        // The sender is alive but never sends. A timeout should fire
-        // instead of hanging forever.
         let result = tokio::time::timeout(Duration::from_millis(50), rx.get()).await;
         assert!(result.is_err(), "should have timed out");
     }

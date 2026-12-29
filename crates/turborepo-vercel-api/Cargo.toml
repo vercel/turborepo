@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Request and response types shared by the API client and its mock."
 
 [dev-dependencies]
 insta = { workspace = true }
@@ -17,5 +19,6 @@ workspace = true
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
+ts-rs = { workspace = true }
 turborepo-secret = { workspace = true }
 url = { workspace = true }

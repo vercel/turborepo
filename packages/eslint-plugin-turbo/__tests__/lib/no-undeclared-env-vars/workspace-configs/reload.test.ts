@@ -11,8 +11,6 @@ const ruleTester = new RuleTester({
   languageOptions: { ecmaVersion: 2020, sourceType: "module" }
 });
 
-// Use a dedicated fixture directory for reload tests to avoid conflicts
-// with other tests that read from workspace-configs
 const cwd = path.join(
   __dirname,
   "../../../../__fixtures__/workspace-configs-reload"
@@ -25,13 +23,11 @@ describe("Project reload functionality", () => {
 
   beforeEach(() => {
     project = new Project(cwd);
-    // Store original turbo.json content for restoration
     const turboJsonPath = path.join(cwd, "turbo.json");
     originalTurboJson = fs.readFileSync(turboJsonPath, "utf8");
   });
 
   afterEach(() => {
-    // Restore original turbo.json content
     const turboJsonPath = path.join(cwd, "turbo.json");
     fs.writeFileSync(turboJsonPath, originalTurboJson);
   });
@@ -39,14 +35,11 @@ describe("Project reload functionality", () => {
   it("should reload workspace configurations when called", () => {
     const initialConfigs = [...project.allConfigs];
 
-    // Call reload
     project.reload();
 
-    // Verify that configurations were reloaded
     expect(project.allConfigs).not.toBe(initialConfigs);
     expect(project.allConfigs).toHaveLength(initialConfigs.length);
 
-    // Verify that project root and workspaces were updated
     expect(project.projectRoot).toBeDefined();
     expect(project.projectWorkspaces.length).toBeGreaterThan(0);
   });
@@ -55,10 +48,8 @@ describe("Project reload functionality", () => {
     const initialKey = project._key;
     const initialTest = project._test;
 
-    // Call reload
     project.reload();
 
-    // Verify that key and test configurations were regenerated
     expect(project._key).not.toBe(initialKey);
     expect(project._test).not.toBe(initialTest);
   });
@@ -67,7 +58,6 @@ describe("Project reload functionality", () => {
     const turboJsonPath = path.join(cwd, "turbo.json");
     const initialConfig = project.projectRoot?.turboConfig;
 
-    // Modify turbo.json
     const modifiedConfig: SchemaV1 = {
       ...(JSON.parse(originalTurboJson) as SchemaV1),
       pipeline: {
@@ -79,10 +69,8 @@ describe("Project reload functionality", () => {
     };
     fs.writeFileSync(turboJsonPath, JSON.stringify(modifiedConfig, null, 2));
 
-    // Call reload
     project.reload();
 
-    // Verify that the new configuration is loaded
     expect(project.projectRoot?.turboConfig).not.toEqual(initialConfig);
     expect(project.projectRoot?.turboConfig).toEqual(modifiedConfig);
   });
@@ -90,15 +78,12 @@ describe("Project reload functionality", () => {
   it("should handle invalid turbo.json gracefully", () => {
     const turboJsonPath = path.join(cwd, "turbo.json");
 
-    // Write invalid JSON
     fs.writeFileSync(turboJsonPath, "invalid json");
 
-    // Call reload - should not throw
     expect(() => {
       project.reload();
     }).not.toThrow();
 
-    // Verify that the project still has a valid state
     expect(project.projectRoot).toBeDefined();
     expect(project.projectWorkspaces.length).toBeGreaterThan(0);
   });
@@ -106,19 +91,16 @@ describe("Project reload functionality", () => {
   it("should maintain consistent state after multiple reloads", () => {
     const initialConfigs = [...project.allConfigs];
 
-    // Perform multiple reloads
     project.reload();
     project.reload();
     project.reload();
 
-    // Verify that the final state is consistent
     expect(project.allConfigs).toHaveLength(initialConfigs.length);
     expect(project.projectRoot).toBeDefined();
     expect(project.projectWorkspaces.length).toBeGreaterThan(0);
   });
 });
 
-// Test that the reload functionality works with the ESLint rule
 ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
   valid: [
     {

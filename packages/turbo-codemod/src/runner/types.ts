@@ -13,8 +13,8 @@ export interface FileTransformArgs extends ModifyFileArgs {
 
 export interface ModifyFileArgs {
   filePath: string;
-  before?: string | object | null;
-  after?: string | object | null;
+  before?: string | null;
+  after?: string | null;
   error?: Error;
 }
 
@@ -27,12 +27,9 @@ export interface LogFileArgs {
   diff?: boolean;
 }
 
-export type FileWriter = (filePath: string, contents: string | object) => void;
+export type FileWriter = (filePath: string, contents: string) => void;
 
-export type FileDiffer = (
-  before: string | object,
-  after: string | object
-) => Array<Change>;
+export type FileDiffer = (before: string, after: string) => Array<Change>;
 
 export interface TransformerResults {
   fatalError?: Error;

@@ -1,7 +1,3 @@
-//! End-to-end tests: entries -> scheduler -> extract -> resolve -> graph ->
-//! outputs, using the stub language and `fixtures/stub/basic`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -120,7 +116,6 @@ fn uncertainties_are_reported() {
     );
     assert_eq!(kinds.len(), 5, "{kinds:?}");
 
-    // The glob edge records its matches.
     let glob = t
         .edges()
         .iter()
@@ -174,7 +169,6 @@ fn multi_entry_closures() {
     union.dedup();
     assert_eq!(rel_files(&t, t.files()), union);
 
-    // Per-entry nft output.
     let mut out = Vec::new();
     let opts = OutputOptions {
         selection: Selection::Entry(1),
@@ -190,7 +184,6 @@ fn multi_entry_closures() {
         .map(|f| f.as_str().unwrap())
         .collect();
     assert_eq!(files, SECOND_FILES);
-    // data/link.txt is index 3 and points at data/config.txt.
     assert_eq!(v["symlinks"]["3"], "data/config.txt");
 }
 
@@ -236,27 +229,22 @@ fn tracer_reuse_keeps_results_identical() {
     let dirs_after_first = tracer.fs_stats().dirs_read;
     let b = tracer.trace(&[root.join("main.stub")]).unwrap();
     assert_eq!(render(&a, Format::Json), render(&b, Format::Json));
-    // Warm caches: no directory is read again.
     assert_eq!(tracer.fs_stats().dirs_read, dirs_after_first);
-    // A different entry on the same tracer.
     let c = tracer.trace(&[root.join("second.stub")]).unwrap();
     assert_eq!(rel_files(&c, c.files()), SECOND_FILES);
 }
 
 #[test]
 fn options_filter_output() {
-    // Types included: types.stub and what it references.
     let t = trace(builder(0).include_types(true), &["main.stub"]);
     let files = rel_files(&t, t.files());
     assert!(files.contains(&"types.stub".to_string()));
 
-    // Runtime only: the build-phase reference is dropped.
     let t = trace(builder(0).phase(PhaseFilter::Runtime), &["main.stub"]);
     let files = rel_files(&t, t.files());
     assert!(!files.contains(&"build-only.stub".to_string()));
     assert!(!files.contains(&"build-data.txt".to_string()));
 
-    // Ignore globs.
     let t = trace(
         builder(0).ignore("*.json").ignore("assets/**"),
         &["main.stub"],
@@ -269,7 +257,6 @@ fn options_filter_output() {
     );
     assert!(files.contains(&"main.stub".to_string()));
 
-    // Glob limit.
     let t = trace(builder(0).max_glob(1), &["main.stub"]);
     assert!(
         t.uncertainties()

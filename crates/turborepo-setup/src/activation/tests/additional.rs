@@ -49,15 +49,12 @@ fn declared_executables_share_the_managed_bin_and_removal_is_drift() {
     assert_eq!(plan.snapshot().tools().len(), 3);
     let installed = activate(repo.path(), &plan);
     assert!(installed.vars().is_empty());
-    // The export resolves into the full tree, beside its adjacent resources.
     let target = fs::canonicalize(installed.bin().join("fixture")).unwrap();
     let tree = target.parent().unwrap().parent().unwrap();
     assert!(tree.join("resources/template.json").is_file());
 
-    // A selection without the tool is another environment.
     let without = turborepo_tool_install::Selection::new(desired(&value, None)).unwrap();
     assert_ne!(without.key(), plan.selection().key());
-    // Removing or editing the declaration is drift with the old lock.
     for tools in [
         json!({}),
         json!({"fixture": tool("macos-arm64", "fixture2")}),

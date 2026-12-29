@@ -73,7 +73,7 @@ fn policy_mutations_are_diagnosed_not_silently_ignored() -> TestResult {
         let error = root.error()?;
         assert!(error.contains("package.json#devEngines.runtime[0].onFail"));
         assert!(!error.contains("credential-secret"));
-        assert!(root.resolve().is_err()); // No fallback to the valid .nvmrc.
+        assert!(root.resolve().is_err());
     }
     Ok(())
 }
@@ -86,7 +86,7 @@ fn policy_provenance_is_not_an_unconstrained_runtime_alternative() -> TestResult
     )])?;
     let requirements = root.read()?;
     let resolved = requirements.resolve(&catalog()?)?;
-    assert_eq!(resolved.version.to_string(), "24.10.0"); // 25.1.0 is not admitted by policy metadata.
+    assert_eq!(resolved.version.to_string(), "24.10.0");
     assert_eq!(resolved.sources.len(), 4);
     assert_eq!(
         resolved.selection_source.field.as_deref(),

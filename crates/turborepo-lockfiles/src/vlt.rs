@@ -1,23 +1,3 @@
-//! vlt lockfile (`vlt-lock.json`) support.
-//!
-//! The lockfile stores the install graph directly:
-//!
-//! - `nodes` maps a dependency id to `[flags, name, integrity?, resolved?,
-//!   ...]`. Only external packages are listed, the root and the workspaces are
-//!   not.
-//! - `edges` maps `"<from id> <dependency name>"` to `"<type> <spec> <to id>"`.
-//!   The target is the id of a node, the id of the root or of a workspace
-//!   (which are not in `nodes`), or `MISSING` for an optional dependency that
-//!   was not installed.
-//!
-//! A node id already tells packages that resolved differently apart (version,
-//! registry, peer context), so an edge to a node names exactly one package
-//! and resolution never has to guess from a name and a range. An edge to a
-//! workspace is not a package here: vlt writes one whenever a dependency is
-//! satisfied by a workspace, including for a dependency of a registry
-//! package. See [`Lockfile::linked_workspaces`] and [`Lockfile::subgraph`]
-//! for how those are kept when pruning.
-
 use std::{
     any::Any,
     borrow::Cow,
@@ -34,29 +14,22 @@ use thiserror::Error;
 
 use super::{LinkedWorkspace, Lockfile, Package, PackageSource};
 
-/// The only `lockfileVersion` vlt reads or writes.
 const LOCKFILE_VERSION: u64 = 1;
-/// Dependency id of the project root.
 const ROOT_IMPORTER: &str = "file~_d";
 const WORKSPACE_PREFIX: &str = "workspace~";
 const NODES_HEADER: &str = "  \"nodes\": {";
-/// The top-level keys vlt writes, in the order it writes them.
 const LOCKFILE_VERSION_KEY: &str = "lockfileVersion";
 const OPTIONS_KEY: &str = "options";
 const NODES_KEY: &str = "nodes";
 const EDGES_KEY: &str = "edges";
 const KNOWN_KEYS: [&str; 4] = [LOCKFILE_VERSION_KEY, OPTIONS_KEY, NODES_KEY, EDGES_KEY];
-/// Slots of a node this module reads. The rest is carried as is.
 const NODE_FLAGS: usize = 0;
 const NODE_NAME: usize = 1;
 const NODE_INTEGRITY: usize = 2;
 const NODE_RESOLVED: usize = 3;
 const NODE_LOCATION: usize = 4;
-/// Bits of a node's flags. Any other bit (vlt has one for Brotli tarballs)
-/// is kept untouched.
 const FLAG_OPTIONAL: u64 = 1;
 const FLAG_DEV: u64 = 2;
-/// Dependency types an edge can have.
 const EDGE_DEV: &str = "dev";
 const EDGE_OPTIONAL: &str = "optional";
 const EDGE_PEER_OPTIONAL: &str = "peerOptional";
@@ -112,7 +85,6 @@ impl Edge {
         &self.key[..self.from_len]
     }
 
-    /// The name the dependency is declared under.
     fn name(&self) -> &str {
         &self.key[self.from_len + 1..]
     }
@@ -121,8 +93,6 @@ impl Edge {
         &self.value[self.to_start..]
     }
 
-    /// The dependency type: `prod`, `dev`, `optional`, `peer` or
-    /// `peerOptional`.
     fn kind(&self) -> &str {
         self.value.split(' ').next().unwrap_or_default()
     }
@@ -130,8 +100,6 @@ impl Edge {
 
 #[derive(Debug)]
 pub struct VltLockfile {
-    /// Top-level keys in document order. The four keys vlt writes are always
-    /// in here, anything else is found in `other` and written back as is.
     key_order: Vec<String>,
     lockfile_version: Value,
     options: Map<String, Value>,
@@ -184,8 +152,6 @@ impl VltLockfile {
             }
             key_order.push(key);
         }
-        // vlt writes all four keys. Without one of them there is no order to
-        // keep, so they go first, the way vlt lays them out.
         if KNOWN_KEYS
             .iter()
             .any(|key| !key_order.iter().any(|seen| seen == key))
@@ -200,7 +166,6 @@ impl VltLockfile {
             let found = serde_json::to_string(&lockfile_version)?;
             return Err(Error::UnsupportedVersion(found).into());
         }
-        // Everything past the flags is optional, and carried without a look.
         for (id, node) in &nodes {
             let flags = node.get(NODE_FLAGS).and_then(Value::as_u64);
             if !node.is_array() || flags.is_none() {
@@ -250,8 +215,6 @@ impl VltLockfile {
         }
     }
 
-    /// The package behind a dependency id, `None` for anything that is not an
-    /// external package: `MISSING`, the root or a workspace.
     fn package(&self, id: &str) -> Option<Package> {
         let node = self.nodes.get(id)?;
         Some(Package {
@@ -268,14 +231,10 @@ impl VltLockfile {
             .map(|index| &self.edges[*index])
     }
 
-    /// The edge an importer declares under this dependency name.
     fn importer_edge(&self, importer: &str, name: &str) -> Option<&Edge> {
         self.edges_of(importer).find(|edge| edge.name() == name)
     }
 
-    /// Ids of the nodes reachable from the importers without crossing an
-    /// edge of one of these types. Importers other than the given ones are
-    /// never walked through, they are not nodes.
     fn reachable_without(&self, importers: &HashSet<String>, kinds: &[&str]) -> HashSet<String> {
         let mut reached: HashSet<String> = HashSet::new();
         let mut queue: Vec<&str> = importers.iter().map(String::as_str).collect();
@@ -294,15 +253,10 @@ impl VltLockfile {
         reached
     }
 
-    /// Sets the `dev` and `optional` flags of every node the way vlt does: a
-    /// node is dev (or optional) only when each path from an importer crosses
-    /// a dev (or optional) edge. Removing a workspace can leave a package with
-    /// nothing but such paths.
     fn recompute_flags(&mut self, importers: &HashSet<String>) {
         let non_dev = self.reachable_without(importers, &[EDGE_DEV]);
         let non_optional = self.reachable_without(importers, &[EDGE_OPTIONAL, EDGE_PEER_OPTIONAL]);
         for (id, node) in self.nodes.iter_mut() {
-            // `load` checked that every node starts with its flags
             let Some(flags) = node.get_mut(NODE_FLAGS) else {
                 continue;
             };
@@ -320,12 +274,6 @@ impl VltLockfile {
         }
     }
 
-    /// `options` without the catalogs. A catalog edit only moves the edges
-    /// that reference the entry, which the changed packages already show.
-    ///
-    /// Everything else is treated as global, which is conservative for
-    /// `registries`: vlt only writes the aliases the graph uses, so the first
-    /// dependency from a new registry adds an entry here.
     fn resolution_options(&self) -> HashMap<&str, &Value> {
         self.options
             .iter()
@@ -335,7 +283,6 @@ impl VltLockfile {
     }
 }
 
-/// The lockfile as vlt lays it out, serialized without copying it.
 struct Document<'a>(&'a VltLockfile);
 
 impl Serialize for Document<'_> {
@@ -369,6 +316,94 @@ impl Serialize for Edges<'_> {
     }
 }
 
+impl VltLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewFlags, ViewImporter, ViewMeta, ViewPackage,
+            ViewTarget, normalize_importer_path,
+        };
+
+        let edge_kind = |kind: &str| match kind {
+            "dev" => ViewDepKind::Dev,
+            "optional" => ViewDepKind::Optional,
+            "peer" | "peerOptional" => ViewDepKind::Peer,
+            _ => ViewDepKind::Prod,
+        };
+        let target = |to: &str| -> ViewTarget {
+            if self.nodes.contains_key(to) {
+                ViewTarget::Package(to.to_string())
+            } else if to == ROOT_IMPORTER {
+                ViewTarget::Importer(".".to_string())
+            } else if let Some(path) = workspace_path(to) {
+                ViewTarget::Importer(normalize_importer_path(&path))
+            } else {
+                ViewTarget::Unresolved(to.to_string())
+            }
+        };
+        let edges = |from: &str| -> Vec<ViewEdge> {
+            self.edges_of(from)
+                .map(|edge| ViewEdge {
+                    name: edge.name().to_string(),
+                    kind: edge_kind(edge.kind()),
+                    target: target(edge.to()),
+                    specifier: None,
+                })
+                .collect()
+        };
+
+        let mut packages = Vec::new();
+        for (id, node) in &self.nodes {
+            let flags = node.get(NODE_FLAGS).and_then(Value::as_u64).unwrap_or(0);
+            let name = node
+                .get(NODE_NAME)
+                .and_then(Value::as_str)
+                .unwrap_or(id.as_str());
+            let version = if id.starts_with("remote~") {
+                node_version(id, node)
+            } else {
+                id_version(id)
+            };
+            let mut pkg = ViewPackage::new(id.clone(), name, version);
+            pkg.integrity = node
+                .get(NODE_INTEGRITY)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            pkg.resolution = node
+                .get(NODE_RESOLVED)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            pkg.dependencies = edges(id);
+            pkg.flags = ViewFlags {
+                dev: flags & FLAG_DEV != 0,
+                optional: flags & FLAG_OPTIONAL != 0,
+                peer: false,
+                bundled: false,
+            };
+            packages.push(pkg);
+        }
+
+        let mut importer_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::from([ROOT_IMPORTER.to_string()]);
+        for edge in &self.edges {
+            if edge.from() == ROOT_IMPORTER || edge.from().starts_with(WORKSPACE_PREFIX) {
+                importer_ids.insert(edge.from().to_string());
+            }
+        }
+        let mut importers = Vec::new();
+        for id in importer_ids {
+            let path = if id == ROOT_IMPORTER {
+                ".".to_string()
+            } else {
+                workspace_path(&id).unwrap_or_else(|| ".".to_string())
+            };
+            let mut imp = ViewImporter::new(&path);
+            imp.dependencies = edges(&id);
+            importers.push(imp);
+        }
+        LockfileView::from_parts(packages, importers, Default::default(), ViewMeta::default())
+    }
+}
+
 impl Lockfile for VltLockfile {
     #[tracing::instrument(skip_all)]
     fn resolve_package(
@@ -377,14 +412,9 @@ impl Lockfile for VltLockfile {
         name: &str,
         _version: &str,
     ) -> Result<Option<Package>, crate::Error> {
-        // `all_dependencies` hands out dependency ids, which already name the
-        // package no matter which workspace asks.
         if let Some(package) = self.package(name) {
             return Ok(Some(package));
         }
-        // Otherwise this is a dependency declared by a workspace. A workspace
-        // without dependencies has no edges, so an unknown one is not an
-        // error.
         Ok(self
             .importer_edge(&importer_id(workspace_path), name)
             .and_then(|edge| self.package(edge.to())))
@@ -424,8 +454,6 @@ impl Lockfile for VltLockfile {
             .edges
             .iter()
             .filter(|edge| {
-                // A dev dependency on a workspace is the caller's call:
-                // `turbo prune --production` leaves those behind.
                 (importers.contains(edge.from()) && edge.kind() != EDGE_DEV)
                     || reached.contains(edge.from())
             })
@@ -446,8 +474,6 @@ impl Lockfile for VltLockfile {
         let reached_all = self.reachable_without(&single_importer, &[]);
         let reached_non_dev = self.reachable_without(&single_importer, &[EDGE_DEV]);
 
-        // Map linked workspace unix path -> whether at least one non-dev path reaches
-        // it.
         let mut linked: BTreeMap<String, bool> = BTreeMap::new();
         for edge in &self.edges {
             let from_importer = edge.from() == importer;
@@ -480,13 +506,6 @@ impl Lockfile for VltLockfile {
             .collect())
     }
 
-    /// The lockfile `vlt install` writes for a project that is left with
-    /// `workspace_packages`: the root, these workspaces, and every node one of
-    /// them reaches.
-    ///
-    /// The nodes are found by walking the edges rather than taken from
-    /// `packages` alone, since vlt installs things the workspace closures do
-    /// not cover, such as the optional peers of a workspace.
     fn subgraph(
         &self,
         workspace_packages: &[String],
@@ -509,10 +528,6 @@ impl Lockfile for VltLockfile {
             }
             let to = edge.to();
             if to.starts_with(WORKSPACE_PREFIX) && !importers.contains(to) {
-                // An importer's edge to a workspace that is left behind goes
-                // with it: `turbo prune --production` drops the declaration
-                // from the pruned package.json as well. A package has no
-                // manifest to fix, it would be installed without the link.
                 if from_importer {
                     continue;
                 }
@@ -591,12 +606,6 @@ impl Lockfile for VltLockfile {
     }
 }
 
-/// Proves per-edge workspace independence for the shared closure DP.
-///
-/// Transitive edges come from `all_dependencies`, which only emits dependency
-/// ids found in `nodes`. `resolve_package` returns such an id as is, without
-/// looking at the workspace, so every workspace resolves the edge the same
-/// way. Anything else is a declared dependency name and depends on who asks.
 struct VltEdgeResolver<'a> {
     lockfile: &'a VltLockfile,
 }
@@ -614,7 +623,6 @@ impl crate::TransitiveEdgeResolver for VltEdgeResolver<'_> {
     }
 }
 
-/// Dependency ids of the root and of the workspaces at these paths.
 fn importers(workspace_packages: &[String]) -> HashSet<String> {
     let mut importers: HashSet<String> = workspace_packages
         .iter()
@@ -624,8 +632,6 @@ fn importers(workspace_packages: &[String]) -> HashSet<String> {
     importers
 }
 
-/// Dependency id of the root (`""` or `.`) or of the workspace at this path.
-/// The path has to be a unix one, the way vlt writes it on every platform.
 fn importer_id(workspace_path: &str) -> String {
     match workspace_path {
         "" | "." => ROOT_IMPORTER.to_owned(),
@@ -633,15 +639,11 @@ fn importer_id(workspace_path: &str) -> String {
     }
 }
 
-/// The path of the workspace a dependency id names, `None` for any other id.
 fn workspace_path(id: &str) -> Option<String> {
     let path = id.strip_prefix(WORKSPACE_PREFIX)?;
     Some(decode_id_part(path.split('~').next().unwrap_or_default()))
 }
 
-/// Escapes one part of a dependency id the way vlt does: `/` becomes `+` and
-/// characters that are unsafe in a path or reserved by the id syntax become
-/// `_` followed by a letter.
 fn encode_id_part(part: &str) -> String {
     let mut out = String::with_capacity(part.len());
     for ch in part.chars() {
@@ -724,8 +726,6 @@ fn decode_id_part(part: &str) -> String {
     out
 }
 
-/// Redact URL-bearing identifiers or edge text before formatting into errors
-/// so signed tarball URLs or credentials are never disclosed in diagnostics.
 fn redact_url_bearing(value: &str) -> Cow<'_, str> {
     if value.contains("remote~") || value.contains("://") || value.contains("_c++") {
         let mut hasher = Sha256::new();
@@ -764,8 +764,6 @@ fn hash_optional_json(hasher: &mut Sha256, value: Option<&Value>) {
     }
 }
 
-/// Canonical fingerprint of the installer-relevant node metadata (`integrity`,
-/// `resolved`, `location`). Returns `None` when none of those slots are set.
 fn node_metadata_fingerprint(node: &Value) -> Option<String> {
     let integrity = node.get(NODE_INTEGRITY);
     let resolved = node.get(NODE_RESOLVED);
@@ -784,11 +782,6 @@ fn node_metadata_fingerprint(node: &Value) -> Option<String> {
     Some(hex_prefix(hasher.finalize(), 16))
 }
 
-/// The version identity of a node for lockfile hashing and affected checks:
-/// combines the version from its id with a canonical SHA-256 fingerprint of
-/// `integrity`, `resolved`, and `location` so replacing tarball bytes or a
-/// download source under the same id always invalidates task cache keys
-/// without exposing signed URLs or credentials.
 fn node_version(id: &str, node: &Value) -> String {
     if id.starts_with("remote~") {
         let mut hasher = Sha256::new();
@@ -807,9 +800,6 @@ fn node_version(id: &str, node: &Value) -> String {
     }
 }
 
-/// The version a dependency id points at: the semver version of a registry
-/// package, otherwise what identifies the package for its type (git
-/// selector, file path or tarball url).
 fn id_version(id: &str) -> String {
     let mut parts = id.split('~');
     match parts.next() {
@@ -850,8 +840,6 @@ mod test {
 
     use super::*;
 
-    // Written by `vlt install` for a project with the workspaces `apps/web`,
-    // `packages/a` and `packages/b`.
     const LOCKFILE: &str = r#"{
   "lockfileVersion": 1,
   "options": {
@@ -955,7 +943,6 @@ mod test {
             version.starts_with("0.1.2#"),
             "expected version starting with '0.1.2#', got '{version}'"
         );
-        // optional dependencies are followed as well
         assert_eq!(
             lockfile
                 .all_dependencies("~npm~turbo@2.5.4")
@@ -971,7 +958,6 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
-        // importers and unknown ids are not packages
         assert!(lockfile.all_dependencies("file~_d").unwrap().is_none());
         assert!(lockfile.all_dependencies("left-pad").unwrap().is_none());
     }
@@ -1018,7 +1004,6 @@ mod test {
             keys(&closures["packages/a"]),
             ["~npm~is-number@6.0.0", "~npm~is-odd@3.0.1"]
         );
-        // the other `is-odd`, reached through `is-even`
         assert_eq!(
             keys(&closures["packages/b"]),
             [
@@ -1034,8 +1019,6 @@ mod test {
         assert_eq!(closures[""].len(), 7);
     }
 
-    /// What `vlt install --frozen-lockfile` expects of a lockfile: an edge
-    /// ends at a node of the lockfile, at one of the importers, or nowhere.
     fn assert_closed(pruned: &dyn Lockfile, workspaces: &[&str]) {
         let pruned = (pruned as &dyn Any).downcast_ref::<VltLockfile>().unwrap();
         let workspaces: Vec<String> = workspaces.iter().map(|w| w.to_string()).collect();
@@ -1076,8 +1059,6 @@ mod test {
             )
             .unwrap();
         assert_closed(pruned.as_ref(), &["packages/a", "packages/b"]);
-        // Only `apps/web` used `left-pad`. Nothing else moves: the entries
-        // keep the order vlt gave them and no flag changes.
         let expected: String = LOCKFILE
             .split_inclusive('\n')
             .filter(|line| !line.contains("left-pad") && !line.contains("workspace~apps+web"))
@@ -1087,8 +1068,6 @@ mod test {
 
     #[test]
     fn test_subgraph_without_workspace_dependency() {
-        // `apps/web` without `packages/a`, which `--production` leaves behind
-        // when it is a devDependency
         let pruned = lockfile()
             .subgraph(
                 &["apps/web".to_owned()],
@@ -1101,9 +1080,6 @@ mod test {
         assert!(!encoded.contains("workspace~packages+a"));
     }
 
-    // Written by `vlt install` (1.9.0) for workspaces where `ui` has an
-    // optional peer, `req` a required one, and `app` uses `is-odd`, whose
-    // `is-number` dependency vlt satisfies with the workspace of that name.
     const LINKS_LOCKFILE: &str = r#"{
   "lockfileVersion": 1,
   "options": {},
@@ -1131,8 +1107,6 @@ mod test {
 
     #[test]
     fn test_subgraph_keeps_what_importers_reach() {
-        // The closure of `ui` is empty: an optional peer is not one of its
-        // dependencies. vlt installs it all the same.
         let pruned = links_lockfile()
             .subgraph(&workspaces(&["packages/ui"]), &[])
             .unwrap();
@@ -1188,8 +1162,6 @@ mod test {
         )
         .unwrap();
 
-        // Non-root consumer sees its own prod and dev-only transitive workspace links,
-        // and does NOT inherit root's linked workspaces.
         assert_eq!(
             lockfile
                 .workspace_linked_workspaces("packages/app")
@@ -1205,7 +1177,6 @@ mod test {
                 },
             ]
         );
-        // Root sees only its own linked workspaces.
         assert_eq!(
             lockfile.workspace_linked_workspaces("").unwrap(),
             vec![LinkedWorkspace {
@@ -1213,7 +1184,6 @@ mod test {
                 dev_only: true,
             }]
         );
-        // Unrelated workspace sees none.
         assert_eq!(
             lockfile
                 .workspace_linked_workspaces("packages/other")
@@ -1235,7 +1205,6 @@ mod test {
             }"#,
         )
         .unwrap();
-        // every link but a dev one, which `--production` leaves behind
         assert_eq!(
             lockfile.linked_workspaces(&workspaces(&["app"])).unwrap(),
             workspaces(&["my_libs/lib", "theme"])
@@ -1256,8 +1225,6 @@ mod test {
             r#""~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number""#
         ));
 
-        // without the workspace `is-odd` would be installed with a
-        // dependency missing
         let error = lockfile
             .subgraph(
                 &workspaces(&["packages/app"]),
@@ -1311,11 +1278,7 @@ mod test {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        // with `app`, `a` and `b` have a production path; `c` is optional
-        // either way and `d` is only an optional dependency
         assert_eq!(flags(&["app", "tool"]), "0 4 1 1");
-        // without it they are left with the dev path of `tool`, and the other
-        // bit of `b` is kept
         assert_eq!(flags(&["tool"]), "2 6 1 1");
     }
 
@@ -1531,7 +1494,6 @@ mod test {
         assert!(!human.contains(secret));
         assert!(!human.contains("private.example.com"));
 
-        // Invalid edge and node errors must also redact URL-bearing ids.
         let bad_node_err = VltLockfile::load(
             format!(r#"{{"lockfileVersion": 1, "nodes": {{"{remote_id}": "bad"}}}}"#).as_bytes(),
         )
@@ -1562,7 +1524,6 @@ mod test {
     #[test_case("packages/a", "workspace~packages+a"; "nested")]
     #[test_case("my_pkgs/a+b c", "workspace~my__pkgs+a_pb_sc"; "escaped")]
     #[test_case("packages/a.", "workspace~packages+a_d"; "trailing dot")]
-    // callers hand over unix paths, a backslash is part of a name
     #[test_case("packages\\a", "workspace~packages_ba"; "backslash")]
     fn test_importer_id(path: &str, expected: &str) {
         assert_eq!(importer_id(path), expected);
@@ -1592,7 +1553,6 @@ mod test {
     #[test_case("a_1Fb", "a\u{1f}b"; "last control character")]
     #[test_case("a_zb", "a_zb"; "unknown escape")]
     #[test_case("a_", "a_"; "trailing underscore")]
-    // vlt only reads `_0X` and `_1X` as hex
     #[test_case("a_2Fb", "a_2Fb"; "hex past the control characters")]
     #[test_case("a_e5", "a_e5"; "hex letter first")]
     #[test_case("a_+5", "a_/5"; "sign is not a digit")]

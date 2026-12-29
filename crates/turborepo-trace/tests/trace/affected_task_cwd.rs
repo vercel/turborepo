@@ -1,8 +1,3 @@
-//! `affected` end to end for a build script that reads its package relative to
-//! the working directory (`fs.cpSync('src', 'dist')`): the script runs in the
-//! directory of its task, not in the directory of the test that consumes what
-//! the task builds.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -34,7 +29,6 @@ fn harness(root: &Path, args: &[&str]) -> String {
     run(root, args, &[])
 }
 
-/// The jest tests `changed` selects.
 fn affected(root: &Path, changed: &str) -> Vec<String> {
     harness(root, &["affected", "--tests", "jest", "--changed", changed])
         .lines()
@@ -42,18 +36,6 @@ fn affected(root: &Path, changed: &str) -> Vec<String> {
         .collect()
 }
 
-/// A workspace in which `app` loads `math` through its build output, and
-/// `math` builds by copying its sources with a script that names them relative
-/// to the working directory:
-///
-/// ```text
-/// app/test/total.test.js         require('../../packages/math/dist')
-/// packages/math/build.js         fs.cpSync('src', 'dist')
-/// packages/math/src/{index,add}.js
-/// packages/math/test/add.test.js require('../src/add')
-/// ```
-///
-/// `dist/` is not in the checkout: what `app` loads is what the build writes.
 fn repo(build: &str) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -124,24 +106,14 @@ fn repo(build: &str) -> tempfile::TempDir {
 const APP: &str = "app/test/total.test.js";
 const MATH: &str = "packages/math/test/add.test.js";
 
-/// The sources the build script copies select the app that loads the build's
-/// output: the script reads them in the directory of its task, wherever the
-/// test that loads the output runs.
 #[test]
 fn a_build_script_reads_its_sources_relative_to_its_task() {
     let d = repo("node build.js");
     let r = d.path();
-    // A source of the built package: the test that loads it directly, and the app
-    // that loads what the build wrote.
     assert_eq!(affected(r, "packages/math/src/add.js"), [APP, MATH]);
-    // A source only the build reads.
     assert_eq!(affected(r, "packages/math/src/index.js"), [APP]);
-    // An unrelated change selects nothing.
     assert!(affected(r, "README.md").is_empty());
 
-    // Without the rule the read is resolved with the test that reaches the build:
-    // the app is missed (`TURBO_TRACE_DEBUG_CWD_TASK_RUNNER=0`, for A/B
-    // measurements).
     let off = run(
         r,
         &[
@@ -156,8 +128,6 @@ fn a_build_script_reads_its_sources_relative_to_its_task() {
     assert_eq!(off, "");
 }
 
-/// What the build copies counts as a directory: a file added below the sources
-/// after the graph is built reaches the app through the directory membership.
 #[test]
 fn a_file_added_below_the_sources_reaches_the_consumer() {
     let d = repo("node build.js");
@@ -178,8 +148,6 @@ fn a_file_added_below_the_sources_reaches_the_consumer() {
     assert_eq!(out.lines().collect::<Vec<_>>(), [APP]);
 }
 
-/// The record says where the read was resolved, so `--explain` tells the
-/// directory of the task from the directory of the test.
 #[test]
 fn explain_names_the_directory_of_the_task() {
     let d = repo("node build.js");
@@ -205,9 +173,6 @@ fn explain_names_the_directory_of_the_task() {
     );
 }
 
-/// `--strict` selects the dependents of a read it can't bound: the build runs
-/// through a shell script, which can change directory before it starts the
-/// command that reads.
 #[test]
 fn strict_selects_dependents_of_a_read_it_cannot_bound() {
     let d = repo("bash build.sh");
@@ -217,8 +182,6 @@ fn strict_selects_dependents_of_a_read_it_cannot_bound() {
         "packages/math/build.sh",
         "#!/usr/bin/env bash\nset -euo pipefail\nnode build.js\n",
     );
-    // The assumption of the other mode: the read is resolved with the test that
-    // reaches it, and the app is missed.
     assert_eq!(affected(r, "packages/math/src/add.js"), [MATH]);
     let out = harness(
         r,
@@ -242,9 +205,6 @@ fn strict_selects_dependents_of_a_read_it_cannot_bound() {
     );
 }
 
-/// A helper loaded by a build script through a cwd-relative import also runs in
-/// the task's directory, so its own cwd-relative reads select the build's
-/// consumers.
 #[test]
 fn a_helper_loaded_via_cwd_relative_import_reads_from_its_task_directory() {
     let d = repo("node build.js");
@@ -265,8 +225,6 @@ fn a_helper_loaded_via_cwd_relative_import_reads_from_its_task_directory() {
     assert!(affected(r, "README.md").is_empty());
 }
 
-/// Sources compiled by `tsc` execute in their consumer's working directory, not
-/// the compiler task's directory.
 #[test]
 fn compiled_sources_keep_their_consumer_working_directory() {
     let d = tempfile::tempdir().unwrap();
@@ -319,8 +277,6 @@ fn compiled_sources_keep_their_consumer_working_directory() {
     assert!(affected(r, "README.md").is_empty());
 }
 
-/// Entry points bundled by `tsup` execute in their consumer's working
-/// directory, not the bundler task's directory.
 #[test]
 fn bundled_entry_points_keep_their_consumer_working_directory() {
     let d = tempfile::tempdir().unwrap();
@@ -364,8 +320,6 @@ fn bundled_entry_points_keep_their_consumer_working_directory() {
     assert_eq!(affected(r, "app/config.json"), ["app/test/example.test.js"]);
     assert!(affected(r, "README.md").is_empty());
 
-    // `deno bundle` also compiles source for consumers rather than executing it
-    // during the build task.
     write(
         r,
         "packages/lib/package.json",
@@ -375,9 +329,6 @@ fn bundled_entry_points_keep_their_consumer_working_directory() {
     assert!(affected(r, "README.md").is_empty());
 }
 
-/// A build script that a test also imports directly keeps both its task-cwd
-/// resolution (for consumers of the build output) and per-test resolution and
-/// `--explain` note (for the test that imports it).
 #[test]
 fn a_build_script_also_imported_by_a_test_keeps_both_working_directories() {
     let d = repo("node build.js");

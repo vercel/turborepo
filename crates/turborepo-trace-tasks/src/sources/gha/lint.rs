@@ -16,7 +16,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use serde::Serialize;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::Fsx;
 
 use super::{PATHS_IGNORE_REASON, PATHS_REASON, event_filters};
 use crate::{
@@ -43,8 +43,6 @@ pub struct PathsFinding {
     pub missing: Vec<String>,
 }
 
-/// Whether a membership is a conservative fallback rather than a recognized
-/// input set.
 fn is_fallback(m: &Membership) -> bool {
     let r = m.reason.as_str();
     [
@@ -66,8 +64,6 @@ fn rel(root: &Path, p: &Path) -> Option<String> {
     Some(r.to_string_lossy().replace('\\', "/"))
 }
 
-/// Whether `path` passes an ordered pattern list (`!` negates; the last match
-/// wins).
 fn ordered_match(patterns: &[String], path: &str) -> bool {
     let mut hit = false;
     for p in patterns {
@@ -87,7 +83,6 @@ fn ordered_match(patterns: &[String], path: &str) -> bool {
     hit
 }
 
-/// Whether a change to `path` triggers the event.
 fn triggers(paths: &[String], ignore: &[String], path: &str) -> bool {
     if !paths.is_empty() {
         return ordered_match(paths, path);
@@ -95,7 +90,6 @@ fn triggers(paths: &[String], ignore: &[String], path: &str) -> bool {
     !ordered_match(ignore, path)
 }
 
-/// A sample file path standing for a membership (`src/**/*.ts` → `src/x.ts`).
 fn sample(dir: &str, pattern: &str) -> String {
     let p = pattern
         .replace("**/", "")
@@ -114,7 +108,7 @@ fn sample(dir: &str, pattern: &str) -> String {
 
 /// Lints every `gha:` job of `set` whose workflow has `paths` / `paths-ignore`
 /// filters.
-pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
+pub fn lint_paths(fs: &Fsx, set: &TaskSet) -> Vec<PathsFinding> {
     let root = set.root.as_path();
     let mut out = Vec::new();
     for t in set.tasks.iter().filter(|t| t.id.kind() == "gha") {
@@ -122,7 +116,8 @@ pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
         let Some((wf, _)) = short.rsplit_once('#') else {
             continue;
         };
-        let Some(doc) = fsx::read_to_string(root.join(wf))
+        let Some(doc) = fs
+            .read_to_string(root.join(wf))
             .ok()
             .and_then(|s| parse_yaml(&s))
         else {
@@ -132,8 +127,6 @@ pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
         if events.is_empty() {
             continue;
         }
-        // The files the job's closure depends on (repo-relative), and sample paths for
-        // its memberships.
         let mut files: BTreeSet<String> = BTreeSet::new();
         let mut members: BTreeSet<(String, String)> = BTreeSet::new();
         for task in set.closure(&t.id) {
@@ -147,7 +140,7 @@ pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
                 if let Some(r) = rel(root, p)
                     && !r.is_empty()
                     && !r.starts_with(".github/")
-                    && fsx::is_file(p)
+                    && fs.is_file(p)
                 {
                     files.insert(r);
                 }
@@ -210,7 +203,6 @@ mod tests {
         let ignore: Vec<String> = ["docs/**".to_string()].to_vec();
         assert!(!triggers(&[], &ignore, "docs/a.md"));
         assert!(triggers(&[], &ignore, "lib/x.ts"));
-        // A directory pattern covers what is below it.
         assert!(triggers(&["tools".to_string()], &[], "tools/a.js"));
         assert_eq!(sample("src", "**/*.{ts,tsx}"), "src/x.ts");
     }

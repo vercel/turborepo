@@ -35,9 +35,6 @@ pub enum RegistryMetadataError {
     IntegrityConflict,
 }
 
-// Metadata only, not verified bytes or publisher authorization. After approving
-// the source, callers require the shared SHA-512 verifier and additional pin
-// below before deriving a SHA-256 lock identity. No transport/install wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryArtifact {
     pub manager: Manager,
@@ -133,8 +130,6 @@ pub(crate) fn parse_package_from(
         return Err(RegistryMetadataError::TooLarge);
     }
     let (_, version) = validate_selection(manager, exact_version)?;
-    // Typed deserialization rejects duplicate security-relevant fields; ignore
-    // unrelated upstream enrichment within the bounded complete JSON document.
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let document: ReleaseDocument = deserialize_object(&mut deserializer)
         .map_err(|_| RegistryMetadataError::InvalidMetadata)?;
@@ -144,7 +139,6 @@ pub(crate) fn parse_package_from(
     if document.name != name || document.version != exact_version {
         return Err(RegistryMetadataError::IdentityMismatch);
     }
-    // Compare the literal decoded string, not a URL parser's normalized form.
     let path = tarball_path(name, exact_version);
     let tarball = format!("{PUBLIC_NPM_REGISTRY}/{path}");
     let mirrored = mirror.map(|base| format!("{base}/{path}"));
@@ -174,8 +168,6 @@ pub(crate) fn parse_package_from(
                 }
                 None
             } else {
-                // Registry SHA-512 cannot prove a SHA-256/SHA-224 pin. Preserve
-                // it for mandatory verification against actual artifact bytes.
                 Some(pin)
             }
         }

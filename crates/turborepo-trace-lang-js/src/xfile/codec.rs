@@ -144,8 +144,6 @@ impl W {
                 self.len(vs.len());
                 vs.iter().for_each(|v| self.js(v));
             }
-            // Builtin objects and functions, arrays of the token evaluator, paths next to
-            // a resolved package: never a path a caller can supply.
             JsVal::Resolved(..) | JsVal::Obj(_) | JsVal::Func(_) | JsVal::Arr(_) => {
                 self.u8(5);
                 self.str("@unknown[] not a string");
@@ -453,7 +451,6 @@ impl R<'_> {
         None
     }
 
-    /// A count of items that each take at least one byte.
     fn len(&mut self) -> Option<usize> {
         let n = self.u32()? as usize;
         (n <= self.b.len() - self.at).then_some(n)

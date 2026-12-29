@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 
 use crate::{
     registry::{Recognition, RecognizeCx, Recognizer, registry},
@@ -132,26 +132,19 @@ impl Recognizer for ShellBuiltin {
     fn programs(&self) -> &'static [&'static str] {
         SHELL_BUILTINS
     }
-    fn matches(&self, cmd: &Command) -> bool {
-        // Builtins the `noop` recognizer already knows (`echo`, `exit`, ...) stay its
-        // own.
+    fn matches(&self, cmd: &Command, fs: &Fsx) -> bool {
         cmd.program().is_some_and(|p| SHELL_BUILTINS.contains(&p))
-            && !crate::recognizers::fs::Ignore.matches(cmd)
+            && !crate::recognizers::fs::Ignore.matches(cmd, fs)
     }
     fn recognize(&self, _: &Command, _: &RecognizeCx<'_>, _: &mut TaskSpec) -> Recognition {
         Recognition::Ignored
     }
 }
 
-/// Maximum nesting of scripts running or sourcing scripts.
 const MAX_DEPTH: usize = 6;
 
-/// Script files one task command may inline. Depth alone leaves a fan-out of
-/// `n` calls unbounded (`n ^ MAX_DEPTH` parses).
 const MAX_SCRIPT_VISITS: u32 = 64;
-/// Parsed commands one task command's script tree may recognize.
 const MAX_SCRIPT_COMMANDS: u32 = 512;
-/// Spec entries one task command's script tree may accumulate.
 const MAX_SCRIPT_ENTRIES: u32 = 4096;
 
 struct ScriptExpand {
@@ -255,8 +248,6 @@ pub fn rewrite_anchors(src: &str) -> Rewritten {
     Rewritten { text: out, vars }
 }
 
-/// The index of the `)` matching the `(` at `open`, scanning at most `limit`
-/// bytes and respecting quotes and nesting.
 fn matching_paren(b: &[u8], open: usize, limit: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
@@ -271,7 +262,6 @@ fn matching_paren(b: &[u8], open: usize, limit: usize) -> Option<usize> {
                 } else if c == q {
                     quote = None;
                 } else if c == b'$' && q == b'"' && b.get(j + 1) == Some(&b'(') {
-                    // `"$(…)"` inside double quotes nests.
                     let inner = matching_paren(b, j + 1, stop.saturating_sub(j))?;
                     j = inner;
                     quote = Some(b'"');
@@ -322,11 +312,7 @@ fn is_anchor_expr_d(expr: &str, depth: usize) -> bool {
     )
 }
 
-/// Canonicalizes the inside of a `$(…)` for [`is_anchor_expr`]: script-path
-/// expressions become `@0@`, nested anchors `@D@`; quotes, redirections and
-/// `-P`/`--` are dropped.
 fn normalize_anchor_inner(inner: &str, depth: usize) -> String {
-    // Nested anchors first (`cd "$(dirname "$0")"`).
     let mut s = String::new();
     let b = inner.as_bytes();
     let mut i = 0;
@@ -349,7 +335,6 @@ fn normalize_anchor_inner(inner: &str, depth: usize) -> String {
             } else if is_script_path_expr(e) {
                 "@0@"
             } else {
-                // Any other substitution: an opaque token (scanned once, not re-entered).
                 "@X@"
             };
             s.push_str(&inner[copied..i]);
@@ -381,8 +366,6 @@ fn normalize_anchor_inner(inner: &str, depth: usize) -> String {
     words.join(" ")
 }
 
-/// `${0}`, `${BASH_SOURCE[0]}`, `${BASH_SOURCE}`, `$(readlink -f "$0")`,
-/// `$(realpath "$0")`.
 fn is_script_path_expr(e: &str) -> bool {
     if let Some(inner) = e.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
         return matches!(inner, "0" | "BASH_SOURCE" | "BASH_SOURCE[0]");
@@ -425,7 +408,6 @@ pub fn lossy_same_len(src: &[u8]) -> String {
     blank_odd_whitespace(&s).into_owned()
 }
 
-/// The variable name of a word that is exactly `$NAME` or `${NAME}`.
 fn simple_var_ref(s: &str) -> Option<&str> {
     let name = s
         .strip_prefix("${")
@@ -435,13 +417,6 @@ fn simple_var_ref(s: &str) -> Option<&str> {
         .then_some(name)
 }
 
-/// Expands known `$VAR` / `${VAR}` references in an outer inline word before
-/// the child shell parses the resulting command text. Values stay literal
-/// source, so operators inside a command variable become syntax only in the
-/// fresh child parse. `escaped` holds byte offsets in `s` of `$` characters
-/// the outer shell escaped (`\$`), which stay for the child shell. When
-/// `child_env` is given, an unset outer name that only the child environment
-/// defines expands to nothing, as it would in the outer shell.
 fn outer_expand_source(
     s: &str,
     env: &Env,
@@ -510,15 +485,11 @@ fn outer_expand_source(
             if !name.is_empty() {
                 if unknown.contains(name) && child_env.is_some_and(|child| child.contains_key(name))
                 {
-                    // An unknown outer value must stay unresolved even when a
-                    // child-only binding defines the same name.
                     out.push_str(&format!("${{__TURBO_TRACE_UNKNOWN_{name}}}"));
                     i = end;
                     continue;
                 }
                 let value = if unknown.contains(name) {
-                    // A dynamic assignment may hold anything, including the
-                    // empty string or a value the default would change.
                     None
                 } else {
                     match (env.get(name), default_value) {
@@ -555,8 +526,6 @@ fn outer_expand_source(
     out
 }
 
-/// Source of a dynamic inline command word, recovered for reparsing: known
-/// outer references expanded and `$` references left for the child shell.
 pub(crate) fn recover_word_source_unknown(
     w: &Word,
     outer_env: &Env,
@@ -658,12 +627,8 @@ pub fn shell_invocation(cmd: &Command) -> ShellInvocation<'_> {
 }
 
 thread_local! {
-    /// Scripts being inlined on this thread (cycle and depth guard).
     static STACK: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    /// Shell functions defined by the scripts being inlined (and the files they sourced).
     static FUNCS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// Visits, parsed commands and memoized expansions of the script tree
-    /// currently being inlined. Reset when a top-level script command starts.
     static EXPAND: RefCell<ScriptExpand> = RefCell::new(fresh_expand());
 }
 
@@ -730,8 +695,6 @@ fn spec_entries(s: &TaskSpec) -> u32 {
         + s.configs.len()) as u32
 }
 
-/// Key for a script expansion that depends only on the file, the directory it
-/// runs in, its static arguments and the environment the parser sees.
 fn script_memo_key(path: &Path, cwd: &Path, args: &[Word], env: &shell::Env) -> String {
     let mut s = String::new();
     s.push_str(&path.to_string_lossy());
@@ -765,7 +728,7 @@ impl Recognizer for ShellScript {
             "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "source", ".",
         ]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         let Some(p) = cmd.program() else {
             return false;
         };
@@ -880,12 +843,10 @@ impl Recognizer for ShellScript {
                     }
                     None => blank_odd_whitespace(&w.text),
                 };
-                // The child shell expands what recovery leaves for it: escaped
-                // references and references introduced by an outer variable's
-                // value, alongside the command-prefix environment. Unset outer
-                // names that only the child environment defines were already
-                // removed by recovery, as the outer shell would have done.
-                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                let mut parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -930,7 +891,6 @@ impl Recognizer for ShellScript {
                     .iter()
                     .any(|r| r.is_input() && !r.target.dynamic)
                 {
-                    // `bash < script.sh`: the redirect is an input; its commands are unknown.
                     out.uncertain(
                         UncertaintyKind::UnknownCommand,
                         format!("`{shell_name}` reading a script from a redirect"),
@@ -943,7 +903,6 @@ impl Recognizer for ShellScript {
     }
 }
 
-/// Inlines the script at `path` (as written: `shown`) run with `args` by `cmd`.
 fn inline_script(
     path: &Path,
     shown: &str,
@@ -953,7 +912,6 @@ fn inline_script(
     out: &mut TaskSpec,
 ) -> Recognition {
     out.entry(path.to_path_buf(), EntryLang::Auto);
-    // The script (and every file it sources) defines the task ([`crate::runs`]).
     out.defines(path.to_path_buf());
     let (depth, cycle) = STACK.with(|s| {
         let s = s.borrow();
@@ -1000,8 +958,6 @@ fn inline_script(
         });
     }
     let Ok(src) = cx.read_to_string(path) else {
-        // Missing (perhaps generated by an earlier task) or unreadable: contents
-        // unknown.
         forget_memo(&memo_key);
         out.uncertain(
             UncertaintyKind::UnknownCommand,
@@ -1013,7 +969,6 @@ fn inline_script(
         && !SHELLS.contains(&interp.as_str())
     {
         forget_memo(&memo_key);
-        // `./scripts/gen.sh` with a `#!/usr/bin/env node` shebang.
         return match interp.as_str() {
             "node" | "tsx" | "ts-node" | "bun" => {
                 out.entries.retain(|e| e.path != path);
@@ -1047,7 +1002,10 @@ fn inline_script(
             env.insert((i + 1).to_string(), a.text.clone());
         }
     }
-    let parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    let mut parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    for c in &mut parsed.commands {
+        c.repo_root = Some(cx.repo_root.to_path_buf());
+    }
     let mut added = TaskSpec::default();
     if parsed.expansion_budget_exhausted {
         added.membership(
@@ -1057,13 +1015,18 @@ fn inline_script(
         );
     }
     if !parsed.uncertainties.is_empty() {
-        // Command substitutions and `eval` may start tests ([`crate::runs`]).
-        crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, &mut added);
+        crate::runs::scan_unsupported_shell(
+            cx.fs,
+            &rw.text,
+            cx.repo_root,
+            &cx.workspace.model,
+            &mut added,
+        );
     }
     let mut r = Recognition::Full;
     for u in &parsed.uncertainties {
         if u.detail.contains("of a shell file") {
-            continue; // `source` is followed below.
+            continue;
         }
         added.uncertainties.push(u.clone());
         r = Recognition::Partial;
@@ -1084,8 +1047,6 @@ fn inline_script(
             let prog = c.program().unwrap_or("");
             let is_func = FUNCS.with(|f| f.borrow().iter().any(|n| n == prog));
             if SHELL_BUILTINS.contains(&prog) || is_func {
-                // A builtin or a function defined by the scripts (its body's commands are
-                // recognized where it is defined): only its redirections matter.
                 for rd in &c.redirects {
                     if rd.is_null() || rd.target.dynamic {
                         continue;
@@ -1094,7 +1055,7 @@ fn inline_script(
                     if rd.is_input() {
                         added.input(p);
                     } else if rd.op != "<<<" {
-                        added.write(p, cx.repo_root);
+                        added.write(cx.fs, p, cx.repo_root);
                     }
                 }
                 continue;
@@ -1157,6 +1118,7 @@ pub fn shebang_interpreter(src: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::registry::Budget;
 
@@ -1219,7 +1181,9 @@ mod tests {
     fn builtins_and_functions() {
         let root = std::path::Path::new("/repo");
         let env = std::collections::BTreeMap::new();
+        let __ws_1221 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1221,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -1227,6 +1191,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         let parsed = crate::shell::parse("local x=1; read -r y < in.txt; shift", root, &env);
         let mut out = TaskSpec::default();
@@ -1263,7 +1228,9 @@ mod tests {
     fn inline_shell_environment_scope() {
         let root = Path::new("/repo");
         let env = std::collections::BTreeMap::new();
+        let __ws_1265 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1265,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -1271,6 +1238,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         let run = |script: &str| {
             let parsed = shell::parse(script, root, &env);
@@ -1678,7 +1646,9 @@ mod tests {
     fn recognize_at(root: &Path, line: &str) -> TaskSpec {
         let env = Env::new();
         let cmd = shell::parse(line, root, &env).commands.remove(0);
+        let __ws_1680 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1680,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -1686,14 +1656,13 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         let mut out = TaskSpec::default();
         registry().recognize(&cmd, &cx, &mut out);
         out
     }
 
-    /// The same child script called many times is expanded once. Its input
-    /// stays.
     #[test]
     fn repeated_script_calls_are_reused() {
         let root = PathBuf::from("/repo-script-memo");
@@ -1703,7 +1672,7 @@ mod tests {
         for _ in 0..40 {
             body.push_str("bash c.sh\n");
         }
-        turborepo_trace_frameworks::fsx::with_contents(
+        turborepo_trace_core::fsx::with_contents(
             vec![
                 (wide, body.into_bytes()),
                 (child, b"cat notes.txt\n".to_vec()),
@@ -1726,8 +1695,6 @@ mod tests {
         );
     }
 
-    /// Distinct script calls stop at the visit budget instead of expanding
-    /// without a bound.
     #[test]
     fn distinct_script_calls_stop_at_the_budget() {
         let root = PathBuf::from("/repo-script-budget");
@@ -1739,7 +1706,7 @@ mod tests {
             files.push((root.join(format!("c{i}.sh")), b"echo ok\n".to_vec()));
         }
         files.push((wide, body.into_bytes()));
-        turborepo_trace_frameworks::fsx::with_contents(files, || {
+        turborepo_trace_core::fsx::with_contents(files, || {
             let out = recognize_at(&root, "bash wide.sh");
             assert!(
                 out.uncertainties

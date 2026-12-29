@@ -16,17 +16,14 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     registry::{Recognition, RecognizeCx, Recognizer},
     spec::{Command, TaskSpec},
 };
 
-/// Maximum number of headers followed per command.
 const MAX_HEADERS: usize = 4_000;
-/// Maximum bytes read per source or header.
 const MAX_SOURCE: usize = 2 * 1024 * 1024;
 
 const COMPILERS: &[&str] = &[
@@ -64,7 +61,7 @@ impl Recognizer for Cc {
         COMPILERS
     }
 
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name().is_some_and(is_compiler)
     }
 
@@ -174,7 +171,7 @@ impl Recognizer for Cc {
             out.input(f.clone());
         }
         let roots: Vec<PathBuf> = sources.iter().chain(&forced).cloned().collect();
-        partial |= include_closure(&roots, &quote_dirs, &inc_dirs, cx.repo_root, out);
+        partial |= include_closure(cx.fs, &roots, &quote_dirs, &inc_dirs, cx.repo_root, out);
         if partial {
             Recognition::Partial
         } else {
@@ -187,6 +184,7 @@ impl Recognizer for Cc {
 /// input; a quoted include found nowhere is a probe in the including file's
 /// directory. Returns true when a computed include was seen.
 pub fn include_closure(
+    fs: &Fsx,
     roots: &[PathBuf],
     quote_dirs: &[PathBuf],
     inc_dirs: &[PathBuf],
@@ -201,9 +199,6 @@ pub fn include_closure(
             out.uncertain(UncertaintyKind::PatternTooBroad, "too many #include files");
             return true;
         }
-        // A header is an observation of the trace even when it is read directly,
-        // and the read refuses a link to a host stream instead of following it to
-        // the end. The truncation below still caps what is scanned.
         turborepo_trace_core::record::read(&f);
         let Ok(bytes) = read_regular_file_bounded_bytes(&f, MAX_METADATA_FILE_BYTES) else {
             continue;
@@ -234,7 +229,7 @@ pub fn include_closure(
             let found = search
                 .iter()
                 .map(|d| fsx::join(d, &name))
-                .find(|p| p.starts_with(repo) && fsx::is_file(p));
+                .find(|p| p.starts_with(repo) && fs.is_file(p));
             match found {
                 Some(p) => {
                     if seen.insert(p.clone()) {
@@ -243,8 +238,6 @@ pub fn include_closure(
                     }
                 }
                 None if quoted => {
-                    // Not in the repository (or not yet generated): creating it would change
-                    // the build.
                     let p = fsx::join(&dir, &name);
                     if p.starts_with(repo) {
                         out.input(p);
@@ -263,8 +256,6 @@ enum Include {
     Computed(String),
 }
 
-/// `#include`, `#import` and `#include_next` directives (comments are not
-/// stripped: an include in a comment is an over-approximation).
 fn includes(src: &str) -> Vec<Include> {
     let mut out = Vec::new();
     for line in src.lines() {

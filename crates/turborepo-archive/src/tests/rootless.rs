@@ -28,7 +28,6 @@ fn top_level_entries_extract_below_one_root_with_their_resources() {
         );
         assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"readme");
     }
-    // Required files are relative to the archive's top level.
     let error = rootless(&["tool"], tar, Tar).err().unwrap();
     assert!(matches!(error, LayoutMismatch), "{error}");
 }
@@ -46,7 +45,6 @@ fn entry_names_are_never_normalized() {
         let error = rootless(&["bin/tool"], bytes, Tar).err().unwrap();
         assert!(matches!(error, UnsafePath), "{name}: {error}");
     }
-    // The synthetic root is the boundary for links too.
     #[cfg(unix)]
     for target in ["../escape", "../root/bin/tool"] {
         let bytes = tar_with_links(&[
@@ -60,7 +58,6 @@ fn entry_names_are_never_normalized() {
 
 #[test]
 fn the_synthetic_root_does_not_spend_the_callers_budgets() {
-    // `limits()` allows 32 entries, 240 path bytes, and depth 8.
     let deep = "a/b/c/d/e/f/g/tool";
     let files: Vec<_> = (0..31).map(|i| format!("f{i}")).collect();
     let mut entries: Vec<_> = files

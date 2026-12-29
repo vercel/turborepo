@@ -3,5 +3,5 @@
 mod credential;
 mod secret;
 
-pub use credential::Credential;
+pub use credential::{Credential, CredentialOrigin};
 pub use secret::{REDACTED, SecretString};

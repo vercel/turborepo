@@ -4,7 +4,6 @@ import fs from "fs-extra";
 import { validateDirectory } from "../src/validate-directory";
 import { isFolderEmpty } from "../src/is-folder-empty";
 
-// Mock dependencies
 jest.mock("fs-extra");
 jest.mock("../src/is-folder-empty");
 
@@ -130,7 +129,6 @@ describe("validateDirectory", () => {
       throw error;
     });
 
-    // Since lstatSync is called with throwIfNoEntry: false, it should return null on error
     mockFs.lstatSync.mockReturnValue(null as any);
 
     const result = validateDirectory(directory);

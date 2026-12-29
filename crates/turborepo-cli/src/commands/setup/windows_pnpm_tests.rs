@@ -128,7 +128,6 @@ fn pnpm_12_locks_every_platform_and_runs_the_windows_binary_beside_its_wrapper()
     files.extend(NAMES.map(|name| (name, placeholder.to_string())));
     let files: Vec<_> = files.iter().map(|(p, b)| (*p, b.as_str())).collect();
     let mut routes: Vec<_> = package("pnpm", version, tgz(&files)).into();
-    // A real PE image stands in for the Windows binary so launchers run it.
     let windows = fs::read(system32().join("cmd.exe")).unwrap();
     for (target, binary) in NATIVES {
         let name = format!("@pnpm/exe.{target}");
@@ -156,7 +155,6 @@ fn pnpm_12_locks_every_platform_and_runs_the_windows_binary_beside_its_wrapper()
     let (activation, names) = provision(&f, routes);
     assert_eq!(names, EXPORTS);
 
-    // Every platform is locked, so a new host never mutates the lock.
     let lock: Value =
         serde_json::from_slice(&fs::read(f.owned.root().join("turbo.lock")).unwrap()).unwrap();
     let artifacts = lock["tools"]["pnpm"]["installation"]["artifacts"]

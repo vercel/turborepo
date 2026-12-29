@@ -3,9 +3,8 @@ use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryTaskEvent};
 use uuid::Uuid;
 
 use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
-use crate::{config::TelemetryConfig, telem};
+use crate::{Telemetry, config::TelemetryConfig};
 
-// task names that will be passed through to the API without obfuscation
 const ALLOWLIST: [&str; 8] = [
     "build",
     "test",
@@ -29,6 +28,8 @@ pub struct PackageTaskEventBuilder {
     task: String,
     parent_id: Option<String>,
     is_ci: bool,
+    #[serde(skip)]
+    telemetry: Telemetry,
 }
 
 impl Identifiable for PackageTaskEventBuilder {
@@ -39,7 +40,7 @@ impl Identifiable for PackageTaskEventBuilder {
 
 impl EventBuilder for PackageTaskEventBuilder {
     fn with_parent<U: Identifiable>(mut self, parent_event: &U) -> Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.parent_id = Some(parent_event.get_id().clone());
@@ -47,7 +48,7 @@ impl EventBuilder for PackageTaskEventBuilder {
     }
 
     fn track(&self, event: Event) {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return;
         }
 
@@ -60,55 +61,49 @@ impl EventBuilder for PackageTaskEventBuilder {
             EventType::NonSensitive => event.value.to_string(),
         };
 
-        telem(TelemetryEvent::Task(TelemetryTaskEvent {
-            id: self.id.clone(),
-            package: self.package.clone(),
-            task: self.task.clone(),
-            parent_id: self.parent_id.clone(),
-            key: event.key,
-            value: val,
-        }));
+        self.telemetry
+            .send(TelemetryEvent::Task(TelemetryTaskEvent {
+                id: self.id.clone(),
+                package: self.package.clone(),
+                task: self.task.clone(),
+                parent_id: self.parent_id.clone(),
+                key: event.key,
+                value: val,
+            }));
     }
 
     fn child(&self) -> Self {
-        if crate::is_disabled() {
-            return Self::new("", "");
+        if self.telemetry.is_disabled() {
+            return Self::new("", "", self.telemetry.clone());
         }
 
-        // `package` and `task` are already obfuscated where required by
-        // `new`; reuse them instead of re-deriving (re-hashing them would
-        // also mislabel the child with double-hashed values).
         Self {
             id: Uuid::new_v4().to_string(),
             package: self.package.clone(),
             task: self.task.clone(),
             parent_id: Some(self.id.clone()),
             is_ci: self.is_ci,
+            telemetry: self.telemetry.clone(),
         }
     }
 }
 
 impl PackageTaskEventBuilder {
-    pub fn new(package: &str, task: &str) -> Self {
-        if crate::is_disabled() {
+    pub fn new(package: &str, task: &str, telemetry: Telemetry) -> Self {
+        if telemetry.is_disabled() {
             return Self {
                 id: String::new(),
                 package: String::new(),
                 task: String::new(),
                 parent_id: None,
                 is_ci: false,
+                telemetry,
             };
         }
 
-        // don't obfuscate the package in development mode
-        let package = if cfg!(debug_assertions) {
-            package.to_string()
-        } else {
-            TelemetryConfig::one_way_hash(package)
-        };
+        let package = TelemetryConfig::one_way_hash(package);
 
-        // don't obfuscate the task in development mode or if it's in the allowlist
-        let task = if cfg!(debug_assertions) || ALLOWLIST.contains(&task) {
+        let task = if ALLOWLIST.contains(&task) {
             task.to_string()
         } else {
             TelemetryConfig::one_way_hash(task)
@@ -120,12 +115,16 @@ impl PackageTaskEventBuilder {
             package,
             task,
             is_ci: turborepo_ci::is_ci(),
+            telemetry,
         }
     }
 
-    // event methods
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
+    }
+
     pub fn track_framework(&self, framework: String) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -138,7 +137,7 @@ impl PackageTaskEventBuilder {
     }
 
     pub fn track_env_mode(&self, mode: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -151,7 +150,7 @@ impl PackageTaskEventBuilder {
     }
 
     pub fn track_file_hash_method(&self, method: FileHashMethod) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -166,9 +165,8 @@ impl PackageTaskEventBuilder {
         self
     }
 
-    // errors
     pub fn track_error(&self, error: TrackedErrors) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -178,5 +176,39 @@ impl PackageTaskEventBuilder {
             send_in_ci: true,
         });
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::Telemetry;
+
+    fn task_identities(package: &str, task: &str) -> (String, String) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let builder = PackageTaskEventBuilder::new(package, task, Telemetry::Enabled(tx));
+        builder.track_env_mode("strict");
+        let TelemetryEvent::Task(event) = rx.try_recv().expect("expected a task event") else {
+            panic!("expected a task event");
+        };
+        (event.package, event.task)
+    }
+
+    #[test]
+    fn hashes_private_identities_in_debug_builds() {
+        let (package, task) = task_identities("private-package", "private-task");
+        assert_ne!(package, "private-package");
+        assert_ne!(task, "private-task");
+        assert!(!package.is_empty());
+        assert!(!task.is_empty());
+    }
+
+    #[test]
+    fn keeps_allowlisted_task_names() {
+        let (package, task) = task_identities("private-package", "build");
+        assert_ne!(package, "private-package");
+        assert_eq!(task, "build");
     }
 }

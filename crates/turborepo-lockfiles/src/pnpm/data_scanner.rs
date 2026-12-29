@@ -1,24 +1,3 @@
-//! Structural line scanner for the pnpm lockfile YAML subset.
-//!
-//! pnpm-lock.yaml is machine-generated, line-oriented YAML: block mappings
-//! indented with spaces, plain or single-quoted scalars, one-line flow
-//! collections for `resolution:`/`engines:`/`os:`, block sequences of
-//! scalars, and the occasional folded (`>-`) scalar for `deprecated:`
-//! messages. A general YAML scanner spends most of lockfile parsing in its
-//! state machine; this scanner instead walks the input line by line with
-//! `memchr`, emitting the same [`saphyr_parser::Event`] stream the semantic
-//! layer in `data_fast_parse` already consumes.
-//!
-//! Correctness strategy is inherited from the fast-parse tier: anything
-//! outside the shapes this scanner fully understands returns
-//! [`Unsupported`], and the caller falls back to the saphyr event parser
-//! (and from there to serde). The scanner must never *accept* input with a
-//! different meaning than saphyr would assign — differential tests enforce
-//! scanner == saphyr == serde on everything the scanner accepts. Notably,
-//! anything saphyr would *reject* (e.g. `a: b: c`) must be rejected here
-//! too, since accepting it would fabricate a lockfile where the serde path
-//! reports an error.
-
 use std::borrow::Cow;
 
 use saphyr_parser::{Event, ScalarStyle};
@@ -27,7 +6,6 @@ use super::Unsupported;
 
 type FResult<T> = Result<T, Unsupported>;
 
-/// Block collection kinds tracked on the indent stack.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Mapping,
@@ -35,29 +13,18 @@ enum Kind {
 }
 
 enum State {
-    /// Nothing emitted yet.
     Start,
-    /// Inside the document; block structure tracked by `stack`.
     Body,
-    /// Document closed; emit `StreamEnd` next.
     Closing,
-    /// Everything emitted.
     Done,
 }
 
 pub(super) struct LineScanner<'a> {
     text: &'a str,
-    /// Byte offset of the next unread character.
     pos: usize,
-    /// Events produced by the last processed line, drained in order.
     queue: std::collections::VecDeque<Event<'a>>,
-    /// Open block collections as (indent, kind).
     stack: Vec<(usize, Kind)>,
-    /// Set after a `key:` line whose value, if any, is a nested block
-    /// collection introduced by the next line's indentation.
     pending_child: Option<usize>,
-    /// Set after an explicit `? key` line; holds the key's indent. The
-    /// next content line must be its `: value` line at the same indent.
     pending_explicit_value: Option<usize>,
     state: State,
 }
@@ -67,8 +34,6 @@ impl<'a> LineScanner<'a> {
         Self {
             text,
             pos: 0,
-            // A line yields at most a handful of events (flow mappings emit
-            // start + members + end).
             queue: std::collections::VecDeque::with_capacity(16),
             stack: Vec::new(),
             pending_child: None,
@@ -93,18 +58,12 @@ impl<'a> LineScanner<'a> {
         }
     }
 
-    /// Consume input lines until at least one event is queued or the
-    /// document is finished.
     fn advance(&mut self) -> FResult<()> {
         let Some((indent, content)) = self.next_content_line()? else {
-            // EOF: resolve any pending empty value, close open collections
-            // and the document.
             if matches!(self.state, State::Start) {
-                // Empty input isn't a mapping; let the fallback error.
                 return Err(Unsupported::here());
             }
             if self.pending_explicit_value.is_some() {
-                // `? key` at EOF with no `: value` line.
                 return Err(Unsupported::here());
             }
             if self.pending_child.take().is_some() {
@@ -120,7 +79,6 @@ impl<'a> LineScanner<'a> {
 
         if matches!(self.state, State::Start) {
             if indent != 0 || is_document_marker(content) {
-                // Leading documents / weird openings: serde handles them.
                 return Err(Unsupported::here());
             }
             self.queue.push_back(Event::StreamStart);
@@ -129,12 +87,9 @@ impl<'a> LineScanner<'a> {
             self.stack.push((0, Kind::Mapping));
             self.state = State::Body;
         } else if is_document_marker(content) {
-            // Multi-document input.
             return Err(Unsupported::here());
         }
 
-        // An explicit `? key` line must be followed by its `: value` line
-        // at the same indent; anything else leaves the fast path.
         if let Some(key_indent) = self.pending_explicit_value.take() {
             if indent != key_indent {
                 return Err(Unsupported::here());
@@ -142,9 +97,6 @@ impl<'a> LineScanner<'a> {
             return self.explicit_value_line(key_indent, content);
         }
 
-        // A `key:` line opens a child collection only if the next content
-        // line is more deeply indented (or is a sequence item at the key's
-        // own indent). Otherwise the value was an empty scalar.
         if let Some(key_indent) = self.pending_child.take() {
             if indent > key_indent {
                 let kind = if is_sequence_item(content) {
@@ -162,9 +114,6 @@ impl<'a> LineScanner<'a> {
             }
         }
 
-        // Close collections the line has dedented out of. A sequence living
-        // at the same indent as its parent mapping's keys also closes when a
-        // non-item line appears at that indent.
         while let Some(&(open_indent, kind)) = self.stack.last() {
             if indent < open_indent
                 || (indent == open_indent && kind == Kind::Sequence && !is_sequence_item(content))
@@ -180,8 +129,6 @@ impl<'a> LineScanner<'a> {
             return Err(Unsupported::here());
         };
         if indent != open_indent {
-            // A line deeper than the open collection with no pending key is
-            // a multiline plain scalar or an indentation we don't model.
             return Err(Unsupported::here());
         }
 
@@ -191,10 +138,6 @@ impl<'a> LineScanner<'a> {
         }
     }
 
-    /// Next non-blank, non-comment line as (indent, content). Content
-    /// excludes indentation and the trailing newline. pnpm never emits
-    /// comments; full-line comments are skipped anyway since dropping them
-    /// preserves meaning.
     fn next_content_line(&mut self) -> FResult<Option<(usize, &'a str)>> {
         loop {
             if self.pos >= self.text.len() {
@@ -250,24 +193,15 @@ impl<'a> LineScanner<'a> {
         self.value_events(indent, value)
     }
 
-    /// Value line (`: value`) completing a preceding explicit `? key`
-    /// line. The value is either an inline scalar or a block mapping
-    /// whose first entry begins on this line (e.g. `: dependencies:`),
-    /// with children indented past the `: ` marker.
     fn explicit_value_line(&mut self, key_indent: usize, content: &'a str) -> FResult<()> {
         let Some(rest) = content.strip_prefix(": ") else {
             return Err(Unsupported::here());
         };
         if rest.starts_with(' ') {
-            // Extra spaces would shift the value's block indent; let the
-            // general parser decide.
             return Err(Unsupported::here());
         }
-        // The value node starts in the column right after the `: ` marker.
         let value_indent = key_indent + 2;
         if split_key(rest).is_ok() {
-            // `key:` or `key: value` here means the explicit key's value
-            // is a block mapping starting on this line.
             self.queue.push_back(start_event(Kind::Mapping));
             self.stack.push((value_indent, Kind::Mapping));
             return self.key_line(value_indent, rest);
@@ -282,14 +216,11 @@ impl<'a> LineScanner<'a> {
             return Err(Unsupported::here());
         };
         let item = item.trim_start_matches(' ');
-        // Items are scalars only in the pnpm subset; nested collections
-        // under `-` leave the fast path.
         let ev = inline_scalar(item, FlowContext::Block)?;
         self.queue.push_back(ev);
         Ok(())
     }
 
-    /// Emit events for a value that starts on the key's own line.
     fn value_events(&mut self, key_indent: usize, value: &'a str) -> FResult<()> {
         match value.as_bytes()[0] {
             b'{' => self.flow_mapping(value),
@@ -303,7 +234,6 @@ impl<'a> LineScanner<'a> {
         }
     }
 
-    /// One-line flow mapping: `{a: b, c: 'd'}`. Nested collections bail.
     fn flow_mapping(&mut self, value: &'a str) -> FResult<()> {
         let inner = value
             .strip_prefix('{')
@@ -328,7 +258,6 @@ impl<'a> LineScanner<'a> {
         Ok(())
     }
 
-    /// One-line flow sequence of scalars: `[darwin, linux]`.
     fn flow_sequence(&mut self, value: &'a str) -> FResult<()> {
         let inner = value
             .strip_prefix('[')
@@ -347,13 +276,6 @@ impl<'a> LineScanner<'a> {
         Ok(())
     }
 
-    /// Block scalar (`>`, `>-`, `|`, `|-`), the shapes pnpm emits for long
-    /// `deprecated:` messages. Folded (`>`) blocks fold line breaks into
-    /// spaces; literal (`|`) blocks keep them. Explicit indentation
-    /// indicators, `keep` (`+`) chomping, leading/trailing blank lines, and
-    /// more-indented lines under folding all bail: their rules are subtle
-    /// enough that the general parser should decide. (Literal blocks keep
-    /// more-indented lines verbatim, so those are safe to accept.)
     fn block_scalar(&mut self, key_indent: usize, value: &'a str) -> FResult<()> {
         let (literal, chomp_strip) = match value {
             ">" => (false, false),
@@ -390,8 +312,6 @@ impl<'a> LineScanner<'a> {
 
             if content.is_empty() {
                 if !saw_content {
-                    // Leading blank lines interact with block indent
-                    // detection in ways we don't model.
                     return Err(Unsupported::here());
                 }
                 pending_breaks += 1;
@@ -399,20 +319,14 @@ impl<'a> LineScanner<'a> {
                 continue;
             }
             if indent <= key_indent {
-                // Block ended at the previous line.
                 break;
             }
             let expected = *block_indent.get_or_insert(indent);
             if indent < expected || (indent > expected && !literal) {
-                // Less-indented content is invalid; more-indented lines are
-                // kept literally under folding — leave those to the general
-                // parser. Literal blocks keep them verbatim below.
                 return Err(Unsupported::here());
             }
             let text = &line[expected..];
             if literal && text.ends_with(' ') {
-                // Trailing whitespace preservation in literal blocks is a
-                // corner we'd rather not mirror by hand.
                 return Err(Unsupported::here());
             }
             if saw_content {
@@ -439,10 +353,6 @@ impl<'a> LineScanner<'a> {
         }
 
         if !saw_content {
-            // Empty blocks hit chomping subtleties; bail. Trailing blank
-            // lines (`pending_breaks` left over) are safe: both strip and
-            // clip chomping discard trailing breaks, and `keep` (`+`)
-            // already bailed at the indicator.
             return Err(Unsupported::here());
         }
         if !chomp_strip {
@@ -459,8 +369,6 @@ impl<'a> LineScanner<'a> {
     }
 }
 
-/// Normalize CRLF only on the uncommon CR-containing path. Bare CRs,
-/// including a trailing CR at EOF, remain outside the scanner subset.
 fn strip_crlf<'a>(line: &'a str, rest: &str) -> FResult<&'a str> {
     if rest.as_bytes().get(line.len()) != Some(&b'\n') {
         return Err(Unsupported::here());
@@ -506,9 +414,10 @@ fn end_event(kind: Kind) -> Event<'static> {
     }
 }
 
-/// Split `key: rest` or `key:` (end of line), returning the key's scalar
-/// event and the remainder after the colon.
 fn split_key(content: &str) -> FResult<(Event<'_>, &str)> {
+    if content.is_empty() {
+        return Err(Unsupported::here());
+    }
     match content.as_bytes()[0] {
         b'\'' => {
             let (event, rest) = single_quoted(content)?;
@@ -527,8 +436,6 @@ fn split_key(content: &str) -> FResult<(Event<'_>, &str)> {
             Ok((event, rest))
         }
         _ => {
-            // Plain key: ends at the first `:` that is followed by a space
-            // or the end of the line.
             let bytes = content.as_bytes();
             let mut search_from = 0;
             loop {
@@ -555,9 +462,10 @@ enum FlowContext {
     Flow,
 }
 
-/// Scalar occupying the remainder of a line (or a flow member): plain,
-/// single-quoted, or double-quoted.
 fn inline_scalar(value: &str, ctx: FlowContext) -> FResult<Event<'_>> {
+    if value.is_empty() {
+        return Err(Unsupported::here());
+    }
     match value.as_bytes()[0] {
         b'\'' => {
             let (event, rest) = single_quoted(value)?;
@@ -586,9 +494,6 @@ fn inline_scalar(value: &str, ctx: FlowContext) -> FResult<Event<'_>> {
     }
 }
 
-/// Reject plain scalars whose meaning we can't guarantee matches a general
-/// YAML scanner: indicator-led strings, embedded `: `/` #`, trailing `:`,
-/// and (in flow context) flow delimiters.
 fn plain_scalar_check(value: &str, ctx: FlowContext) -> FResult<()> {
     if value.is_empty() {
         return Err(Unsupported::here());
@@ -618,9 +523,6 @@ fn plain_scalar_check(value: &str, ctx: FlowContext) -> FResult<()> {
     Ok(())
 }
 
-/// Parse a single-quoted scalar at the start of `s`, returning its event
-/// and the remainder. `''` escapes force an owned string; otherwise the
-/// content is borrowed.
 fn single_quoted(s: &str) -> FResult<(Event<'_>, &str)> {
     let inner = &s[1..];
     let bytes = inner.as_bytes();
@@ -628,7 +530,6 @@ fn single_quoted(s: &str) -> FResult<(Event<'_>, &str)> {
     let mut has_escape = false;
     loop {
         let Some(q) = memchr::memchr(b'\'', &bytes[i..]) else {
-            // Closing quote on another line: multiline quoted scalar.
             return Err(Unsupported::here());
         };
         let q = i + q;
@@ -653,8 +554,6 @@ fn single_quoted(s: &str) -> FResult<(Event<'_>, &str)> {
     }
 }
 
-/// Parse a double-quoted scalar at the start of `s`. Backslash escapes
-/// bail: pnpm doesn't emit them and their decoding table is long.
 fn double_quoted(s: &str) -> FResult<(Event<'_>, &str)> {
     let inner = &s[1..];
     let bytes = inner.as_bytes();
@@ -671,8 +570,6 @@ fn double_quoted(s: &str) -> FResult<(Event<'_>, &str)> {
     ))
 }
 
-/// Split the inside of a one-line flow collection on top-level commas,
-/// respecting quoted members. Nested flow collections bail.
 fn split_flow_members(inner: &str) -> FResult<Vec<&str>> {
     let inner = inner.trim_matches(' ');
     let mut members = Vec::new();
@@ -685,7 +582,6 @@ fn split_flow_members(inner: &str) -> FResult<Vec<&str>> {
     while i < bytes.len() {
         match bytes[i] {
             b'\'' => {
-                // Skip to the closing quote, honoring '' escapes.
                 i += 1;
                 loop {
                     let Some(q) = memchr::memchr(b'\'', &bytes[i..]) else {

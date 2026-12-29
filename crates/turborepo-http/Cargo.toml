@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 publish = false
 
+[package.metadata]
+concept = "How an outbound HTTP client is built, from the TLS provider and certificate policy to redirects, retries, and timeouts."
+
 [features]
 # Trust the platform certificate store, falling back to the bundled Mozilla
 # roots when it cannot be read. Without this feature clients carry no TLS
@@ -21,25 +24,14 @@ test-support = []
 workspace = true
 
 [dev-dependencies]
-# Exercise ambiguous automatic selection: bootstrap must explicitly install once.
-rustls = { version = "0.23.36", default-features = false, features = [
-  "aws_lc_rs",
-] }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["full"] }
-tokio-rustls = { version = "0.26.0", default-features = false, features = [
-  "ring",
-  "tls12",
-] }
+tokio-rustls = { workspace = true }
 
 [dependencies]
 reqwest = { workspace = true }
-rustls = { version = "0.23.36", default-features = false, features = [
-  "ring",
-  "std",
-] }
-# Reads the PEM roots named by SSL_CERT_FILE and SSL_CERT_DIR.
+rustls = { workspace = true, features = ["ring", "std"] }
 rustls-pemfile = "2.1.2"
-# Only borrow P-521 signature verification; keep ring cipher suites/key exchange.
 rustls-webpki = { version = "0.103.16", default-features = false, features = [
   "aws-lc-rs",
   "std",

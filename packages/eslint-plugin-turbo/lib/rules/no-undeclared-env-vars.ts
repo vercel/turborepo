@@ -2,12 +2,10 @@ import path from "node:path";
 import fs from "node:fs";
 import type { Rule } from "eslint";
 import type { AssignmentProperty, Node, MemberExpression } from "estree";
-import {
-  type PackageJson,
-  logger,
-  searchUp,
-  clearConfigCaches
-} from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { searchUp } from "@turbo/utils/search-up";
+import { clearConfigCaches } from "@turbo/utils/get-turbo-configs";
 import { frameworks } from "@turbo/types";
 import { RULES } from "../constants";
 import { Project, getWorkspaceFromFilePath } from "../utils/calculate-inputs";
@@ -19,7 +17,6 @@ const debug = process.env.RUNNER_DEBUG
       /* noop */
     };
 
-// Module-level caches to share state across all files in a single ESLint run
 interface TurboConfigStat {
   mtimeMs: number;
   size: number;
@@ -35,12 +32,6 @@ const projectCache = new Map<string, CachedProject>();
 const frameworkEnvCache = new Map<string, Set<Testable>>();
 const packageJsonDepCache = new Map<string, Set<string>>();
 
-// ESLint creates this rule once per source file. Without coalescing, every
-// creation re-scans all workspaces for turbo.json/turbo.jsonc, which turns
-// config validation into O(source files x workspace configs) filesystem work
-// even when nothing changed. Rate-limiting validation to one sweep per
-// interval amortizes it across a batch of files (a CLI lint run or an editor
-// lint pass), while subsequent lint runs still pick up config changes.
 const CONFIG_VALIDATION_INTERVAL_MS = 1_000;
 
 export interface RuleContextWithOptions extends Rule.RuleContext {
@@ -64,7 +55,6 @@ const meta: Rule.RuleMetaData = {
       default: {},
       additionalProperties: false,
       properties: {
-        // override cwd, primarily exposed for easier testing
         cwd: {
           require: false,
           type: "string"
@@ -104,14 +94,12 @@ function normalizeCwd(
   return undefined;
 }
 
-/** for a given `package.json` file path, this will compile a Set of that package's listed dependencies */
 const packageJsonDependencies = (filePath: string): Set<string> => {
   const cached = packageJsonDepCache.get(filePath);
   if (cached) {
     return cached;
   }
 
-  // get the contents of the package.json
   let packageJsonString;
 
   try {
@@ -134,12 +122,7 @@ const packageJsonDependencies = (filePath: string): Set<string> => {
   }
 
   const dependencies = (
-    [
-      "dependencies",
-      "devDependencies",
-      "peerDependencies"
-      // intentionally not including `optionalDependencies` or `bundleDependencies` because at the time of writing they are not used for any of the frameworks we support
-    ] as const
+    ["dependencies", "devDependencies", "peerDependencies"] as const
   )
     .flatMap((key) => Object.keys(packageJson[key] ?? {}))
     .reduce((acc, dependency) => acc.add(dependency), new Set<string>());
@@ -148,9 +131,6 @@ const packageJsonDependencies = (filePath: string): Set<string> => {
   return dependencies;
 };
 
-/**
- * Find turbo.json or turbo.jsonc in a directory if it exists
- */
 function findTurboConfigInDir(dirPath: string): string | null {
   const turboJsonPath = path.join(dirPath, "turbo.json");
   const turboJsoncPath = path.join(dirPath, "turbo.jsonc");
@@ -164,15 +144,9 @@ function findTurboConfigInDir(dirPath: string): string | null {
   return null;
 }
 
-/**
- * Scan filesystem for all turbo.json/turbo.jsonc files across all workspaces.
- * This scans ALL workspaces regardless of whether they currently have turboConfig loaded,
- * allowing detection of newly created turbo.json files.
- */
 function scanForTurboConfigs(project: Project): Array<string> {
   const paths: Array<string> = [];
 
-  // Check root turbo config
   if (project.projectRoot) {
     const configPath = findTurboConfigInDir(project.projectRoot.workspacePath);
     if (configPath) {
@@ -180,7 +154,6 @@ function scanForTurboConfigs(project: Project): Array<string> {
     }
   }
 
-  // Check ALL workspaces for turbo configs (not just those with turboConfig already loaded)
   for (const workspace of project.projectWorkspaces) {
     const configPath = findTurboConfigInDir(workspace.workspacePath);
     if (configPath) {
@@ -191,25 +164,15 @@ function scanForTurboConfigs(project: Project): Array<string> {
   return paths;
 }
 
-/**
- * Get a cheap signature (mtime + size) for a turbo config file, or `null` if
- * the file is missing or unreadable. Unlike content hashing, this never reads
- * the file's contents.
- */
 function getTurboConfigStat(filePath: string): TurboConfigStat | null {
   try {
     const stats = fs.statSync(filePath);
     return { mtimeMs: stats.mtimeMs, size: stats.size };
   } catch {
-    // File no longer exists or is unreadable
     return null;
   }
 }
 
-/**
- * Compute stat signatures for all turbo.config(c) files, skipping any that
- * cannot be stat'ed
- */
 function computeTurboConfigStats(
   configPaths: Array<string>
 ): Map<string, TurboConfigStat> {
@@ -225,9 +188,6 @@ function computeTurboConfigStats(
   return stats;
 }
 
-/**
- * Reload the cached project and refresh the tracked turbo config stats
- */
 function reloadCachedProject(cachedProject: CachedProject): void {
   cachedProject.project.reload();
   cachedProject.turboConfigStats = computeTurboConfigStats(
@@ -235,12 +195,6 @@ function reloadCachedProject(cachedProject: CachedProject): void {
   );
 }
 
-/**
- * Check whether the cached project still matches the turbo configs on disk,
- * reloading the project if any config was added, removed, or modified.
- * Configs are compared by stat metadata (mtime + size) rather than content
- * hashes so unchanged configs are never re-read.
- */
 function validateCachedProject(cachedProject: CachedProject): void {
   const currentStats = computeTurboConfigStats(
     scanForTurboConfigs(cachedProject.project)
@@ -263,11 +217,6 @@ function validateCachedProject(cachedProject: CachedProject): void {
   }
 }
 
-/**
- * Turborepo does some nice framework detection based on the dependencies in the package.json.  This function ports that logic to this ESLint rule.
- *
- * Imagine you have a Vue app.  That means you have Vue in your `package.json` dependencies.  This function will return a list of matchers for the environment variables that Vue depends on, which is information encoded into the `frameworks.json` file.  In Vue's case, it would return the matcher `VUE_APP_*` since you have `@vue/cli-service` in your dependencies.
- */
 const frameworkEnvMatches = (filePath: string): Set<Testable> => {
   const directory = path.dirname(filePath);
   const packageJsonDir = searchUp({ cwd: directory, target: "package.json" });
@@ -276,7 +225,6 @@ const frameworkEnvMatches = (filePath: string): Set<Testable> => {
     return new Set<Testable>();
   }
 
-  // Use package.json path as cache key since all files in same package share the same framework config
   const cacheKey = `${packageJsonDir}/package.json`;
   const cached = frameworkEnvCache.get(cacheKey);
   if (cached) {
@@ -326,7 +274,6 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     try {
       allowListMatchers.push(new RegExp(allowed));
     } catch (err) {
-      // log the error, but just move on without this allowList entry
       logger.error(`Unable to convert "${allowed}" to regex`);
     }
   }
@@ -344,7 +291,6 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
 
   const cwd = normalizeCwd(context.cwd ? context.cwd : undefined, options);
 
-  // Use cached Project instance to avoid expensive re-initialization for every file
   const projectKey = cwd ?? process.cwd();
   const cachedProject = projectCache.get(projectKey);
   let project: Project;
@@ -362,18 +308,12 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
   } else {
     project = cachedProject.project;
 
-    // ESLint invokes this rule once per source file, so only validate the
-    // cached project's turbo configs at most once per interval. Batches of
-    // unchanged files skip the filesystem entirely, while edits, added or
-    // removed configs, and subsequent lint runs (e.g. from a persistent
-    // editor) still trigger a reload.
     const now = Date.now();
     if (now - cachedProject.lastValidatedAt >= CONFIG_VALIDATION_INTERVAL_MS) {
       cachedProject.lastValidatedAt = now;
       try {
         validateCachedProject(cachedProject);
       } catch (error) {
-        // Config file was deleted or is unreadable, reload project
         debug(`Error validating configs for ${projectKey}, reloading...`);
         reloadCachedProject(cachedProject);
       }
@@ -412,7 +352,6 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     }`;
     if (workspaceConfig?.turboConfig) {
       if (cwd) {
-        // if we have a cwd, we can provide a relative path to the workspace config
         message = `{{ envKey }} is not listed as a dependency in the root turbo.json or workspace (${path.relative(
           cwd,
           workspaceConfig.workspacePath
@@ -491,7 +430,6 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
       : staticString(key);
   };
 
-  // Setting or deleting a key doesn't read it from the environment
   const isWrite = (node: Rule.Node): boolean => {
     const { parent } = node;
     return (
@@ -504,14 +442,11 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
 
   return {
     MemberExpression(node) {
-      // we only care about complete process env declarations and non-computed keys
       if (
         (isProcessEnv(node) || isImportMetaEnv(node)) &&
         !isWrite(node.parent)
       ) {
-        // we're doing something with process.env
         if (!isComputed(node)) {
-          // destructuring from process.env
           if ("id" in node.parent && node.parent.id?.type === "ObjectPattern") {
             const values = node.parent.id.properties.values();
             for (const item of Array.from(values)) {
@@ -519,17 +454,13 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
                 checkKey(node.parent, staticKeyName(item));
               }
             }
-          }
-
-          // accessing key on process.env
-          else if (
+          } else if (
             "property" in node.parent &&
             "name" in node.parent.property
           ) {
             checkKey(node.parent, node.parent.property.name);
           }
         } else if ("property" in node.parent) {
-          // If we're indexing by a literal, we can check it
           checkKey(node.parent, staticString(node.parent.property));
         }
       }
@@ -537,9 +468,6 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
   };
 }
 
-/**
- * Clear all module-level caches. This is primarily useful for test isolation.
- */
 export function clearCache(): void {
   projectCache.clear();
   frameworkEnvCache.clear();

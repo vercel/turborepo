@@ -68,20 +68,12 @@ pub const OUT_DIR: &str = "out_dir";
 pub const LOADERS: &[ApiEntry] =
     &[ApiEntry::new(&["Library"], "new", RefKind::SharedLib).role(ArgRole::LoaderWrapper)];
 
-/// Maximum tokens an argument list or expression is scanned for; longer ones
-/// are unknown.
 const MAX_ARG_TOKENS: usize = 512;
-/// Bytes of expanded text one file may build while evaluating paths.
 const MAX_EVAL_BYTES: usize = 256 * 1024;
-/// Bytes of string bindings one file may retain for later expansion.
 const MAX_RETAINED_BYTES: usize = 64 * 1024;
-/// Nested attribute depth. Deeper attributes are unknown, not a stack overflow.
 const MAX_ATTR_DEPTH: usize = 32;
-/// Tokens of attribute text one file may rescan.
 const MAX_ATTR_WORK: usize = 250_000;
 
-/// Words without which a file cannot produce a reference; files without any
-/// skip lexing.
 const TRIGGERS: &[&[u8]] = &[
     b"mod",
     b"include",
@@ -132,16 +124,30 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
     let references = TRIGGERS
         .iter()
         .any(|w| memchr::memmem::find(src, w).is_some());
-    // By the path below the repository root: a checkout below a directory called
-    // `tests` holds more than tests.
     let in_test_dir = cx.options.local(cx.path).components().any(|c| {
         let c = c.as_os_str();
         c == "tests" || c == "benches"
     });
     let test_file = in_test_dir || crate::names::has_tests(src);
-    // Without a string a file names nothing, unless it has tests: those run in
-    // the package directory, whatever they spell.
-    if !references && !test_file && memchr::memchr(b'"', src).is_none() {
+    if !references
+        && !test_file
+        && memchr::memchr(b'"', src).is_none()
+        && ![
+            "caller",
+            "line",
+            "column",
+            "hook",
+            "location",
+            "missing_docs",
+            "warnings",
+            "proc_macro",
+            "enum",
+            "struct",
+            "union",
+        ]
+        .iter()
+        .any(|key| memchr::memmem::find(src, key.as_bytes()).is_some())
+    {
         return;
     }
     SCRATCH.with(|s| {
@@ -149,6 +155,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         let (toks, issues) = &mut *s;
         issues.clear();
         tokenize(src, toks, issues);
+        crate::equivalent::observers(src, toks, |fact| out.fact(&fact));
         if references {
             for i in issues.iter() {
                 out.diagnostic(Uncertainty::new(
@@ -190,117 +197,68 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
             };
             rec.run(out);
         }
-        // The file's path names, for reads of other files whose path cannot be
-        // evaluated (`turborepo_trace_core::names`): those of the code every build
-        // of the crate has, and those of the code only its own tests have.
         let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
         if !always.is_empty() {
-            out.fact(always.encode());
+            out.fact(&always);
         }
         if !tests.is_empty() {
-            out.fact(tests.encode_as(turborepo_trace_core::names::TEST_TAG));
+            out.fact(&turborepo_trace_core::names::TestNames(tests));
         }
     });
 }
 
-/// One open delimiter.
 #[derive(Clone, Debug)]
 struct Scope {
     close: u8,
-    /// Restore bindings shadowed by this block when its delimiter closes.
     shadowed: HashMap<String, Option<(u64, Option<usize>, Ev)>>,
-    /// Index in `Rec::scopes` of the nearest enclosing lexical
-    /// (non-transparent) scope, or `None` when inside only transparent
-    /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
-    /// so binding declarations never scan the scope stack.
     owner_scope: Option<usize>,
-    /// Minimum `const_gen` required for a constant in `Rec::consts` to be
-    /// visible in this scope. Bumped in O(1) by `use ...::*;` glob imports so
-    /// sibling glob blocks never drain or restore all outer constants.
     min_const_gen: u64,
-    /// True for an unknown `cfg_if!` branch (`cfg == Tri::Unknown`): closing it
-    /// must invalidate any binding it declared in the enclosing scope instead
-    /// of restoring a shadowed outer literal.
     invalidates_outer: bool,
     cfg: Tri,
     test: bool,
-    /// Only a test build has what is inside ([`AttrInfo::only_test`]).
     only_test: bool,
-    /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
-    /// An ancestor inline module had an undecodable `#[path]`. Child modules
-    /// are not looked up as if that attribute were absent.
     path_unknown: bool,
-    /// Index in `Rec::scopes` of the nearest enclosing inline module
-    /// (`mod_seg.is_some()`), maintained in O(1) on push.
     current_mod: Option<usize>,
-    /// Index in `Rec::scopes` of the parent inline module of `current_mod`
-    /// (`None` when `current_mod` is a top-level inline module), maintained in
-    /// O(1) on push.
     parent_mod: Option<usize>,
-    /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
-    /// the condition an `else` after it gets, `¬a ∧ ¬(earlier branches)`.
     chain: Option<Tri>,
 }
 
-/// Outer attributes waiting for the item they apply to.
 #[derive(Clone, Debug, Default)]
 struct Pending {
     depth: usize,
     cfg: Option<Tri>,
     test: bool,
     only_test: bool,
-    /// `#[path]` values, with the condition of a `cfg_attr` (true for plain
-    /// `#[path]`).
     paths: Vec<(String, Tri)>,
-    /// A `#[path]` string that could not be decoded. The module name is not a
-    /// substitute: rustc still compiles the file the attribute names.
     path_undecodable: bool,
-    /// Set when the attributes follow `if` (a `cfg_if!` branch): the negation
-    /// of the earlier branches of the chain.
     if_chain: Option<Tri>,
 }
 
-/// What one attribute says.
 #[derive(Clone, Debug, Default)]
 struct AttrInfo {
     cfg: Option<Tri>,
     test: bool,
-    /// The item is compiled for a test build only: `#[cfg(…)]` with a
-    /// predicate that cannot hold without `test`, or a `#[test]` function.
-    /// `#[cfg(not(test))]` mentions `test` and is the opposite.
     only_test: bool,
     paths: Vec<(String, Tri)>,
-    /// A `#[path]` string that could not be decoded.
     path_undecodable: bool,
-    /// `#[doc = include_str!("…")]` embeds, with the condition of a `cfg_attr`.
     embeds: Vec<(Ev, Span, Tri)>,
 }
 
-/// A partially evaluated path: an anchor plus a value relative to it.
 #[derive(Clone, Debug)]
 struct Ev {
     anchor: Anchor,
     val: Value,
-    /// An environment variable (other than the anchors) the value depends on.
     env: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Anchor {
-    /// No anchor: interpreted by the API (file dir, crate root or cwd).
     Rel,
-    /// A fresh `tempfile` directory. Never infer this for the shared OS temp
-    /// directory.
     Temporary,
-    /// The directory of the current file (`file!()`).
     FileDir,
-    /// `env!("CARGO_MANIFEST_DIR")`.
     CrateRoot,
-    /// The end of the canonical prefix, as a literal part and byte offset.
-    /// A later join can extend that literal or add new pattern parts.
     CanonicalCrateRoot { part: usize, end: usize },
-    /// `env!("OUT_DIR")`.
     OutDir,
 }
 
@@ -329,7 +287,6 @@ impl Ev {
         }
     }
 
-    /// The shared anchored value ([`Anchored`]); `Rel` is no anchor.
     fn into_shared(self) -> (Anchored<Anchor>, Option<String>) {
         let anchor = (self.anchor != Anchor::Rel).then_some(self.anchor);
         (
@@ -354,7 +311,6 @@ impl Ev {
             Value::Str(path) => (0, path.len()),
             Value::Pattern(parts) => match parts.last() {
                 Some(PatPart::Lit(tail)) => (parts.len() - 1, tail.len()),
-                // A join after a wildcard starts a new literal.
                 _ => (parts.len(), 0),
             },
             _ => return Self::unknown("unknown canonical path"),
@@ -375,8 +331,6 @@ impl Ev {
             }
             _ => return Self::unknown("parent of a computed path"),
         };
-        // Only a slash starts a new component. Text like `.bak` extends
-        // the last component of the canonical path instead.
         let offset = if part == index { end } else { 0 };
         let Some(suffix) = tail.get(offset..) else {
             return Self::unknown("unknown canonical prefix");
@@ -397,8 +351,6 @@ impl Ev {
             }
             return self;
         }
-        // The climb reaches the canonical prefix. Resolve its links before
-        // climbing, or leave the path uncertain if the prefix is dynamic.
         if index != 0 {
             return Self::unknown("parent of a computed canonical path");
         }
@@ -406,8 +358,6 @@ impl Ev {
         self.join(Self::str("..")).canonicalize()
     }
 
-    /// String concatenation (`concat!`, `format!`, `+`): the shared
-    /// [`Anchored::concat`] (an anchor is only meaningful at the start).
     fn concat(self, b: Ev) -> Ev {
         if self.anchor == Anchor::Temporary || b.anchor == Anchor::Temporary {
             return Self::unknown("formatted temporary path");
@@ -421,8 +371,6 @@ impl Ev {
         Ev::from_shared(a.concat(b), ea.or(eb))
     }
 
-    /// `Path::join`: the shared [`Anchored::join`] with [`JoinStyle::Reset`]
-    /// (an absolute or anchored argument replaces the base).
     fn join(self, b: Ev) -> Ev {
         if self.anchor == Anchor::Temporary && b.anchor == Anchor::Rel {
             // Path::join can replace its base. Keep only literal children on
@@ -442,14 +390,12 @@ impl Ev {
     }
 }
 
-/// How an API anchors an unanchored relative path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum RelBase {
     FileDir,
     CrateRoot,
     Templates,
     PestGrammar,
-    /// The runtime working directory (crate root in tests and build scripts).
     Cwd,
 }
 
@@ -464,37 +410,18 @@ struct Rec<'a> {
     pending: Option<Pending>,
     file_cfg: Tri,
     file_test: bool,
-    /// `#![cfg(test)]`: only a test build has the file.
     file_only_test: bool,
     consts: HashMap<String, (u64, Option<usize>, Ev)>,
-    /// Monotonic generation stamped on constant insertions and glob imports so
-    /// `use ...::*;` hides outer constants in O(1) without draining `consts`.
     const_gen: u64,
-    /// Minimum `const_gen` visible at file top level.
     root_min_const_gen: u64,
-    /// Temporary paths are only trusted within straight-line code.
     temporary: HashSet<String>,
-    /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
-    /// `read_to_string`).
     fs_alias: HashMap<String, (String, String)>,
-    /// `use std::fs as stdfs;` → `stdfs` = `fs`.
     qual_alias: HashMap<String, String>,
-    /// First insta assertion: span and flags.
     insta: Option<(Span, RefFlags)>,
-    /// Embeds found in attributes (`#[folder]`, `#[template]`, `#[doc =
-    /// include_str!]`) with their `cfg_attr` condition, emitted when the
-    /// attribute list ends (a later `#[cfg]` on the same item still
-    /// applies).
     attr_refs: Vec<(Ev, RelBase, Span, Tri)>,
-    /// The last closed `}`: its token index and the chain condition of its
-    /// scope.
     last_closed: Option<(usize, Option<Tri>)>,
-    /// Opening delimiter token index of a `cfg_if!` macro invocation whose
-    /// token group does not introduce a lexical scope.
     transparent_open: Option<usize>,
-    /// Attribute text rescanned while interpreting nested attributes.
     attr_work: usize,
-    /// Bytes stored in [`Rec::consts`] for this file.
     retained_bytes: usize,
 }
 
@@ -516,9 +443,6 @@ impl<'a> Rec<'a> {
             .map(|(_, _, ev)| ev)
     }
 
-    /// Scope index of the parent module for a `super::` import from the current
-    /// position (`None` when the parent module is the file root, or `Err(())`
-    /// when not inside any inline module), in O(1).
     fn super_module_owner(&self) -> Result<Option<usize>, ()> {
         let scope = self.scopes.last().ok_or(())?;
         scope.current_mod.ok_or(())?;
@@ -580,50 +504,22 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// The index of the delimiter closing the one at `open`, scanning at most
-    /// [`MAX_ARG_TOKENS`] tokens. Returns the end of input (or the cap) if
-    /// unclosed.
     fn matching(&self, open: usize) -> usize {
-        let mut depth = 0usize;
         let lim = (open + MAX_ARG_TOKENS).min(self.toks.len());
-        for j in open..lim {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return j;
-                    }
-                }
-                _ => {}
-            }
-        }
-        lim
+        crate::lexer::BRACKETS
+            .close_from(open, lim, |j| self.toks[j].kind)
+            .unwrap_or(lim)
     }
 
-    /// Top-level comma-separated ranges inside the delimiters at `open..close`.
     fn args(&self, open: usize, close: usize) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let mut depth = 0usize;
-        let mut start = open + 1;
-        for j in open + 1..close.min(self.toks.len()) {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-                TokKind::Punct(b',') if depth == 0 => {
-                    out.push((start, j));
-                    start = j + 1;
-                }
-                _ => {}
-            }
-        }
-        if start < close.min(self.toks.len()) {
-            out.push((start, close.min(self.toks.len())));
-        }
-        out
+        let close = close.min(self.toks.len());
+        crate::lexer::BRACKETS.depth_elements(
+            open,
+            close,
+            |j| self.toks[j].kind,
+            |j| matches!(self.toks[j].kind, TokKind::Punct(b',')),
+        )
     }
-
-    // ---- state ----
 
     fn depth(&self) -> usize {
         self.scopes.len()
@@ -633,7 +529,6 @@ impl<'a> Rec<'a> {
         self.pending.as_ref().filter(|p| p.depth <= self.depth())
     }
 
-    /// The cfg state and test-ness at the current position.
     fn state(&self) -> (Tri, bool) {
         let (mut c, mut t) = (self.file_cfg, self.file_test || self.test_file);
         if let Some(s) = self.scopes.last() {
@@ -649,16 +544,12 @@ impl<'a> Rec<'a> {
         (c, t)
     }
 
-    /// Whether only a test build has the code at the current position: it is
-    /// inside an item behind `#[cfg(test)]` or a `#[test]` function. A file
-    /// below `tests/` is not marked: every build of it is a test.
     fn only_test(&self) -> bool {
         self.file_only_test
             || self.scopes.last().is_some_and(|s| s.only_test)
             || self.pending_active().is_some_and(|p| p.only_test)
     }
 
-    /// Flags for a reference at the current position, or `None` if cfg'd out.
     fn flags(&self) -> Option<RefFlags> {
         let test = if self.only_test() {
             RefFlags::TEST
@@ -681,16 +572,11 @@ impl<'a> Rec<'a> {
         segs.join("/")
     }
 
-    // ---- main loop ----
-
     fn run<'s>(&mut self, out: &mut RefSink<'s>) {
         let n = self.toks.len();
         let mut i = 0usize;
         while i < n {
             let t = self.toks[i];
-            // Blocks, closure parameters, patterns, and operations that can
-            // populate a temporary directory from repository files invalidate
-            // temporary provenance.
             if !self.temporary.is_empty()
                 && (matches!(t.kind, TokKind::Punct(b'{' | b'}' | b'|' | b'#'))
                     || (self.keyword(i, "let")
@@ -716,9 +602,6 @@ impl<'a> Rec<'a> {
                     }
                     if self.punct(i + 1, b'!') && self.punct(i + 2, b'[') {
                         i = self.inner_attr(i + 2);
-                        // Inner attributes belong to the enclosing scope: flush after the
-                        // last one, before outer attributes of the next item (whose `cfg`
-                        // must not apply to `#![doc = include_str!(…)]`).
                         if !(self.punct(i, b'#') && self.punct(i + 1, b'!')) {
                             self.flush_attr_refs(out);
                         }
@@ -730,8 +613,6 @@ impl<'a> Rec<'a> {
                     self.open(c, None, transparent, false);
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
-                    // Pop to the matching opener within a few levels; a stray closer is
-                    // ignored (error recovery).
                     if let Some(k) = self.scopes.iter().rev().take(4).position(|s| s.close == c) {
                         let keep = self.scopes.len() - 1 - k;
                         let chain = self.scopes.get(keep).and_then(|s| s.chain);
@@ -840,11 +721,6 @@ impl<'a> Rec<'a> {
             test |= p.test;
             only_test |= p.only_test;
         }
-        // Only a definitely-selected `cfg_if!` branch (`cfg == Tri::True`) or
-        // the `cfg_if!` outer token group is transparent to the enclosing scope;
-        // an unknown branch (`Tri::Unknown`, e.g. feature predicates or
-        // `--all-targets`) scopes its bindings so a later read stays conservative
-        // rather than collapsing to the last branch's literal.
         let transparent = transparent_macro || (chain.is_some() && cfg == Tri::True);
         let invalidates_outer = chain.is_some() && cfg == Tri::Unknown;
         let owner_scope = if transparent {
@@ -880,14 +756,11 @@ impl<'a> Rec<'a> {
         });
     }
 
-    /// Handles an identifier at `i`; returns the next index if it consumed
-    /// tokens.
     fn ident_at<'s>(&mut self, i: usize, out: &mut RefSink<'s>) -> Option<usize> {
         let word = self.toks[i].bytes(self.src);
         match word {
             b"mod" => return self.module(i, out),
             b"else" if self.punct(i + 1, b'{') => {
-                // The final `else` of a cfg_if! chain.
                 if let Some((k, Some(c))) = self.last_closed
                     && k + 1 == i
                 {
@@ -932,15 +805,11 @@ impl<'a> Rec<'a> {
         None
     }
 
-    // ---- attributes ----
-
     fn outer_attr(&mut self, open: usize) -> usize {
         let close = self.attr_close(open);
         let info = self.attr_info(open + 1, close);
         self.doc_embeds(&info.embeds);
         let depth = self.depth();
-        // `if #[cfg(a)] {` (cfg_if!): the branch also requires that earlier branches of
-        // an `else if` chain did not match.
         let if_chain = (open >= 2 && self.keyword(open - 2, "if")).then(|| {
             match (
                 open >= 4 && self.keyword(open - 3, "else"),
@@ -993,8 +862,6 @@ impl<'a> Rec<'a> {
         close + 1
     }
 
-    /// The `]` closing the attribute opened at `open` (bracket-balanced,
-    /// uncapped: the main loop skips the attribute, so this stays linear).
     fn attr_close(&self, open: usize) -> usize {
         let mut depth = 0usize;
         for j in open..self.toks.len() {
@@ -1012,8 +879,6 @@ impl<'a> Rec<'a> {
         self.toks.len()
     }
 
-    /// Interprets the attribute contents `toks[start..end]`, and records embeds
-    /// from attribute APIs (`#[folder]`, `#[template]`).
     fn attr_info(&mut self, start: usize, end: usize) -> AttrInfo {
         self.attr_info_depth(start, end, 0)
     }
@@ -1029,7 +894,6 @@ impl<'a> Rec<'a> {
             };
         }
         let mut info = AttrInfo::default();
-        // Path: a::b::c
         let mut j = start;
         let mut last = None;
         while j < end {
@@ -1069,7 +933,6 @@ impl<'a> Rec<'a> {
                 if cond == Tri::False {
                     return info;
                 }
-                // The remaining comma-separated attributes.
                 for (a, b) in self.args(j, close).into_iter().skip(1) {
                     let inner = self.attr_info_depth(a, b, depth + 1);
                     info.test |= inner.test;
@@ -1083,7 +946,6 @@ impl<'a> Rec<'a> {
                         .extend(inner.paths.into_iter().map(|(p, c)| (p, c.and(cond))));
                     info.path_undecodable |= inner.path_undecodable;
                     if let Some(c) = inner.cfg {
-                        // `cfg_attr(p, cfg(x))` is `cfg(any(not(p), x))`.
                         info.cfg = Some((!cond).or(c));
                     }
                 }
@@ -1104,8 +966,6 @@ impl<'a> Rec<'a> {
                 info.only_test = true;
             }
             "doc" if self.punct(j, b'=') => {
-                // `include_str!`/`include_bytes!` anywhere in the value, also nested in
-                // `concat!("```\n", include_str!("../examples/x.rs"), "```")`.
                 let mut k = j + 1;
                 while k + 2 < end {
                     if matches!(self.ident(k), Some("include_str" | "include_bytes"))
@@ -1162,19 +1022,12 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// Records an attribute embed; [`Rec::flush_attr_refs`] moves it into the
-    /// sink.
     fn attr_embed(&mut self, value: &str, base: RelBase, span: Span) {
         let ev = expand_manifest_var(value);
         self.attr_refs.push((ev, base, span, Tri::True));
     }
 
-    // ---- items ----
-
     fn module<'s>(&mut self, i: usize, out: &mut RefSink<'s>) -> Option<usize> {
-        // A macro can substitute a module name (`mod $module;`). There is
-        // no literal file to resolve, but dropping the edge would claim that
-        // the module tree is complete.
         if self.punct(i + 1, b'$') && self.ident(i + 2).is_some() && self.punct(i + 3, b';') {
             if let Some(flags) = self.flags() {
                 let span = self.span(i, i + 3);
@@ -1271,8 +1124,6 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// `use` trees: records aliases of tracked fs functions and modules.
-    /// Returns the index after the terminating `;`.
     fn use_tree(&mut self, i: usize) -> usize {
         let mut path: Vec<String> = Vec::new();
         let mut marks: Vec<usize> = Vec::new();
@@ -1298,11 +1149,6 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(b'*') => {
-                    // Only `use super::*;` directly at the top of an inline
-                    // module before any local constant shadowing is guaranteed
-                    // to re-import the exact parent-module bindings already in
-                    // `self.consts`. Any other glob import advances the scope
-                    // generation floor in O(1).
                     let preserves_parent = path.as_slice() == ["super"]
                         && self
                             .scopes
@@ -1388,24 +1234,13 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// `const NAME: T = <string expr>;` and `static NAME: T = …;` at any depth.
-    /// `const|static NAME[: T] = expr;` and `let [mut] NAME[: T] = expr;` (the
-    /// name at token `at`): a known string or anchored value is remembered
-    /// for later uses of `NAME`; an anchored path value
-    /// (`concat!(env!("CARGO_MANIFEST_DIR"), "/x")`, `Path::new(env!("
-    /// CARGO_MANIFEST_DIR")).join("x")`) is also an asset, because it is
-    /// used at run time even when no tracked API reads it (the shared
-    /// anchored-asset policy).
     fn constant<'s>(&mut self, i: usize, at: usize, out: &mut RefSink<'s>) {
         let Some(name) = self.ident(at).map(str::to_owned) else {
             return;
         };
-        // A binding behind a false `#[cfg]` must not shadow the live one.
         let Some(flags) = self.flags() else {
             return;
         };
-        // The old binding is in scope in the initializer, but never after
-        // the declaration, even if we cannot evaluate its replacement.
         let (value, escapes_temp) = self.initializer(i, at);
         self.temporary.remove(&name);
         let previous = self.consts.remove(&name);
@@ -1437,9 +1272,6 @@ impl<'a> Rec<'a> {
             return;
         }
         if escapes_temp {
-            // A binding derived from a temporary path (such as `.display().to_string()`)
-            // could not be tracked as `Anchor::Temporary`; drop temporary provenance
-            // so later reads cannot miss fixture writes through the escaped alias.
             self.temporary.clear();
         }
         if matches!(
@@ -1496,7 +1328,6 @@ impl<'a> Rec<'a> {
         let (Some(eq), Some(end)) = (eq, end) else {
             return (None, false);
         };
-        // `==`, `=>`, `<=`, ... are not the binding `=`.
         if self
             .toks
             .get(eq + 1)
@@ -1528,8 +1359,6 @@ impl<'a> Rec<'a> {
         (value, escapes_temp)
     }
 
-    // ---- macros and calls ----
-
     fn qualifier(&self, i: usize) -> Option<&'a str> {
         if i >= 3 && self.path_sep(i - 2) {
             self.ident(i - 3)
@@ -1540,9 +1369,6 @@ impl<'a> Rec<'a> {
 
     fn macro_call<'s>(&mut self, i: usize, name: &str, open: usize, out: &mut RefSink<'s>) {
         let close = self.matching(open);
-        // Unmodeled macros given a temporary-path binding (e.g. `duct::cmd!`
-        // running `cp`) can populate the temporary directory from repository
-        // files, so drop temporary provenance unless the macro is known pure.
         if !self.temporary.is_empty()
             && !is_benign_temp_macro(name)
             && (open + 1..close)
@@ -1560,8 +1386,6 @@ impl<'a> Rec<'a> {
                     None => Ev::unknown(format!("{name}!()")),
                 };
                 let r = self.path_ref(RefKind::Embed, ev, RelBase::FileDir, span, flags);
-                // `include!` splices Rust source: the included file is parsed as part of the
-                // module tree too (it can declare modules and embed further files).
                 if name == "include"
                     && r.base != Base::Language(OUT_DIR)
                     && !matches!(r.spec, Specifier::Unknown)
@@ -1637,16 +1461,13 @@ impl<'a> Rec<'a> {
         }
     }
 
-    // Invariant: `lines` starts with one entry and never shrinks.
     #[allow(clippy::expect_used)]
     fn rerun_if_changed<'s>(&self, fmt: Ev, span: Span, flags: RefFlags, out: &mut RefSink<'s>) {
-        // One reference per `cargo:rerun-if-changed=` line of the printed text.
         let parts = match &fmt.val {
             Value::Str(s) => vec![PatPart::Lit(s.clone())],
             Value::Pattern(p) => p.clone(),
             _ => return,
         };
-        // Split the parts into lines.
         let mut lines: Vec<Vec<PatPart>> = vec![Vec::new()];
         for p in parts {
             match p {
@@ -1683,8 +1504,6 @@ impl<'a> Rec<'a> {
                 continue;
             }
             if let Some(dir) = instr("rustc-link-search") {
-                // `[KIND=]PATH`: the directory the linker searches (native libraries built or
-                // vendored by the build script).
                 let dir = match dir.split_once('=') {
                     Some(("native" | "crate" | "dependency" | "framework" | "all", d)) => d,
                     _ => dir,
@@ -1720,10 +1539,6 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// `cargo:rustc-link-lib=[KIND[:MODIFIERS]=]NAME[:RENAME]`: a native
-    /// library the linker finds in link-search directories or system paths
-    /// (a dynamic one is also needed at run time). Recorded as an
-    /// uncertainty: the file is located outside the source tree.
     fn link_lib<'s>(
         &self,
         spec: &str,
@@ -1766,8 +1581,6 @@ impl<'a> Rec<'a> {
         if i > 0 && self.keyword(i - 1, "fn") {
             return;
         }
-        // `pkg_config::probe_library("x")` / `Config::new().probe("x")` in build
-        // scripts: a system library found through pkg-config.
         if self.build_script
             && (name == "probe_library" || (name == "probe" && i > 0 && self.punct(i - 1, b'.')))
             && let Some(flags) = self.flags()
@@ -1812,11 +1625,6 @@ impl<'a> Rec<'a> {
             }
         };
         let Some(e) = entry else {
-            // An unmodeled call handed a temporary-path binding (e.g. a helper
-            // that copies repository fixtures into `dir.path()`, or
-            // `Fixture::new("fixtures", dir.path())`, or
-            // `Command::new("cp").arg(&dst)`) can populate the temporary
-            // directory from repository files, so drop temporary provenance.
             if !self.temporary.is_empty() && !is_benign_temp_call(qual.flatten(), name, method) {
                 let close = self.matching(i + 1);
                 if (i + 2..close)
@@ -1848,7 +1656,6 @@ impl<'a> Rec<'a> {
             _ => RelBase::Cwd,
         };
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
-        // `Library::new("libfoo.so")`: a bare name is searched on the library path.
         let bare = e.kind == RefKind::SharedLib
             && ev.anchor == Anchor::Rel
             && ev.val.as_str().is_some_and(|s| !s.contains('/'));
@@ -1868,8 +1675,6 @@ impl<'a> Rec<'a> {
         }
         out.push(r);
     }
-
-    // ---- references ----
 
     fn path_ref<'s>(
         &self,
@@ -1956,13 +1761,10 @@ impl<'a> Rec<'a> {
         r
     }
 
-    // ---- evaluation ----
-
     fn eval_range(&self, a: usize, b: usize) -> Ev {
         let mut k = a;
         let ev = self.expr(&mut k, b, 0);
         if k < b {
-            // Trailing tokens we do not understand.
             return Ev {
                 val: ev.val.concat(Value::unknown(self.text(k, b))),
                 ..ev
@@ -2201,8 +2003,6 @@ impl<'a> Rec<'a> {
         }
     }
 
-    /// Evaluates a `format!`-style argument list whose format string is
-    /// argument `fmt_arg`.
     fn format(&self, open: usize, close: usize, fmt_arg: usize) -> Ev {
         let args = self.args(open, close);
         let Some(fmt) = args
@@ -2278,7 +2078,6 @@ fn mod_ref<'s>(base: &'static str, spec: String, span: Span, flags: RefFlags) ->
         .with_flags(flags)
 }
 
-/// Strips the leading `/` of a value anchored at a directory.
 fn strip_root(v: Value) -> Value {
     match v {
         Value::Str(s) => Value::Str(s.trim_start_matches('/').to_owned()),
@@ -2292,8 +2091,6 @@ fn strip_root(v: Value) -> Value {
     }
 }
 
-/// `$CARGO_MANIFEST_DIR/x` (include_dir, rust-embed interpolation) as a
-/// crate-root anchor.
 fn expand_manifest_var(s: &str) -> Ev {
     for var in ["$CARGO_MANIFEST_DIR", "${CARGO_MANIFEST_DIR}"] {
         if let Some(rest) = s.strip_prefix(var) {
@@ -2313,9 +2110,6 @@ fn expand_manifest_var(s: &str) -> Ev {
     Ev::str(s)
 }
 
-/// Whether an unmodeled call given a temporary-path binding cannot populate
-/// that directory from repository files on its own (nested tracked reads like
-/// `fs::write(&dst, fs::read("fixture")?)` are extracted separately).
 fn is_benign_temp_call(qual: Option<&str>, name: &str, method: bool) -> bool {
     if method {
         matches!(
@@ -2361,8 +2155,6 @@ fn is_benign_temp_call(qual: Option<&str>, name: &str, method: bool) -> bool {
     }
 }
 
-/// Macros that only inspect, format, or assert on arguments without populating
-/// temporary directories from repository files.
 fn is_benign_temp_macro(name: &str) -> bool {
     matches!(
         name,

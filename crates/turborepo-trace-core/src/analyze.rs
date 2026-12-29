@@ -1,20 +1,3 @@
-//! Graph mode: analyze files one by one, without traversal.
-//!
-//! [`Tracer::analyze`] extracts and resolves each given file independently and
-//! returns its edges grouped per reference, each group with the filesystem
-//! observations its resolution made ([`crate::record`]). Nothing is followed: a
-//! whole-repo build passes every source file as an input, and the store decides
-//! which targets are first-party files, leaves, or third-party packages.
-//!
-//! Extraction can be skipped for files whose contents did not change: pass the
-//! previous [`CachedExtraction`] (keyed by content hash by the caller). Line
-//! numbers are part of the extraction, so a cached file yields exactly the same
-//! result as a fresh one.
-//!
-//! The tracer must be built with [`crate::TracerBuilder::record`] for
-//! observations to be complete; without it the groups are still returned, with
-//! empty observations.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -140,6 +123,31 @@ impl Tracer {
         a
     }
 
+    /// Resolves `refs` as the references of a file at `path` in language
+    /// `lang`, on the calling thread: nothing is read and nothing is extracted,
+    /// and `path` need not exist. For a reference the tool writes itself, such
+    /// as a test framework's module request (`Language::module_ref`), resolved
+    /// from the directory of `path`.
+    pub fn analyze_refs(
+        &self,
+        path: &Path,
+        lang: LangId,
+        refs: Vec<RawRef<'static>>,
+    ) -> FileAnalysis {
+        let cached = CachedExtraction {
+            lang,
+            ref_lines: vec![1; refs.len()],
+            refs,
+            diagnostics: Vec::new(),
+            diagnostic_lines: Vec::new(),
+            facts: Vec::new(),
+        };
+        self.shared.analyze_one(AnalyzeInput {
+            path: path.to_path_buf(),
+            cached: Some(cached),
+        })
+    }
+
     /// The path of an interned id (from [`AnalyzedEdge`] targets).
     pub fn path_of(&self, id: FileId) -> Arc<Path> {
         self.shared.interner.path(id)
@@ -207,8 +215,6 @@ impl Shared {
         out
     }
 
-    /// Extracts `src` with the language for `path` (extension, then sniffing)
-    /// into owned references with line numbers.
     fn extract_owned(&self, path: &Path, src: &[u8]) -> Option<CachedExtraction> {
         let li = self.langs.detect(path, &src[..src.len().min(512)])?;
         let lang = self.langs.get(li)?;

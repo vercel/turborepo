@@ -2,26 +2,37 @@ use std::{backtrace::Backtrace, collections::HashMap, io::Read};
 
 use petgraph::graph::DiGraph;
 use tar::Entry;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+};
 
 use super::Error;
-use crate::cache_archive::{
-    restore_directory::{CachedDirTree, restore_directory, validate_restore_path},
-    restore_manifest::RestoreManifest,
-    restore_regular::{RegularRestore, restore_regular},
-    restore_symlink::{
-        canonicalize_linkname, restore_symlink, restore_symlink_allow_missing_target,
+use crate::{
+    ArchivePathRemap,
+    cache_archive::{
+        restore_directory::{CachedDirTree, restore_directory, validate_restore_path},
+        restore_manifest::RestoreManifest,
+        restore_regular::{RegularRestore, restore_regular},
+        restore_symlink::{
+            canonicalize_linkname, restore_symlink, restore_symlink_allow_missing_target,
+        },
     },
 };
 
-pub struct CacheReader<'a> {
+pub(crate) struct CacheReader<'a> {
     reader: Box<dyn Read + 'a>,
 }
 
 impl<'a> CacheReader<'a> {
-    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
+    pub(crate) fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
         let reader: Box<dyn Read> = if is_compressed {
-            Box::new(zstd::Decoder::new(reader)?)
+            Box::new(zstd::Decoder::new(reader).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "from_reader",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?)
         } else {
             Box::new(reader)
         };
@@ -29,13 +40,25 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let _span = tracing::info_span!("cache_reader_open").entered();
-        let file = path.open()?;
+        let file = path
+            .open()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "open",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let is_compressed = path.extension() == Some("zst");
 
         let reader: Box<dyn Read> = if is_compressed {
-            Box::new(zstd::Decoder::new(file)?)
+            Box::new(zstd::Decoder::new(file).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?)
         } else {
             Box::new(file)
         };
@@ -43,15 +66,31 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn restore(
+    #[cfg(test)]
+    pub(crate) fn restore(
         &mut self,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
     ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
+        self.restore_with_remap(anchor, previous_manifest, &ArchivePathRemap::none())
+    }
+
+    pub(crate) fn restore_with_remap(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        previous_manifest: Option<&RestoreManifest>,
+        remap: &ArchivePathRemap,
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
         let _span = tracing::info_span!("cache_reader_restore").entered();
         let mut restored = Vec::new();
         let mut new_manifest = RestoreManifest::new();
-        anchor.create_dir_all()?;
+        anchor
+            .create_dir_all()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_with_remap",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let dir_cache = CachedDirTree::new(anchor.to_owned())?;
         let mut tr = tar::Archive::new(&mut self.reader);
@@ -62,6 +101,7 @@ impl<'a> CacheReader<'a> {
             dir_cache,
             anchor,
             previous_manifest,
+            remap,
             &mut new_manifest,
         )?;
         Ok((restored, new_manifest))
@@ -73,38 +113,98 @@ impl<'a> CacheReader<'a> {
         mut dir_cache: CachedDirTree,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
+        remap: &ArchivePathRemap,
         new_manifest: &mut RestoreManifest,
     ) -> Result<(), Error> {
         let mut symlinks = Vec::new();
+        let mut remapped_dest_seen = false;
 
-        for entry in tr.entries()? {
-            let mut entry = entry?;
-            match restore_entry(&mut dir_cache, anchor, &mut entry, previous_manifest) {
+        for entry in tr
+            .entries()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_entries",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
+        {
+            let mut entry = entry.map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_entries",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+            let archive_path =
+                AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "restore_entries",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?)?;
+            validate_restore_path(&archive_path)?;
+
+            let (dest_path, was_remapped) = if entry.header().entry_type()
+                == tar::EntryType::Regular
+                && let Some(dest) = remap.archive_to_disk(&archive_path)
+            {
+                (dest.to_owned(), true)
+            } else {
+                (archive_path.clone(), false)
+            };
+
+            let dest_unix = dest_path.to_unix().into_inner();
+            if !remap.is_empty() && remap.matches_disk_unix(&dest_unix) {
+                if remapped_dest_seen {
+                    return Err(Error::ConflictingRestoreDestination(
+                        dest_unix,
+                        Backtrace::capture(),
+                    ));
+                }
+                remapped_dest_seen = true;
+            }
+
+            match restore_entry(
+                &mut dir_cache,
+                anchor,
+                &mut entry,
+                &dest_path,
+                previous_manifest,
+            ) {
                 Err(Error::LinkTargetDoesNotExist(_, _)) => {
                     symlinks.push(entry);
                 }
                 Err(e) => return Err(e),
                 Ok((restored_path, regular)) => {
-                    let key = restored_path.to_unix().into_inner();
+                    let archive_unix = was_remapped.then(|| archive_path.to_unix().into_inner());
                     match regular {
                         Some(RegularRestore::Skipped) => {
                             if let Some(existing) =
-                                previous_manifest.and_then(|m| m.files.get(&key))
+                                previous_manifest.and_then(|m| m.files.get(&dest_unix))
                             {
-                                new_manifest.order.push(key.clone());
-                                new_manifest.files.insert(key, *existing);
+                                new_manifest.order.push(dest_unix.clone());
+                                new_manifest.files.insert(dest_unix.clone(), *existing);
+                            }
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
                             }
                         }
                         Some(RegularRestore::Written(Some(metadata))) => {
-                            let _ = new_manifest.record_file_metadata(key, &metadata);
+                            let _ = new_manifest.record_file_metadata(dest_unix.clone(), &metadata);
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
+                            }
                         }
                         Some(RegularRestore::Written(None)) => {
                             let resolved = anchor.resolve(&restored_path);
-                            let _ = new_manifest.record_file(key, &resolved);
+                            let _ = new_manifest.record_file(dest_unix.clone(), &resolved);
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
+                            }
                         }
                         None => match entry.header().entry_type() {
-                            tar::EntryType::Directory => new_manifest.record_dir(key),
-                            tar::EntryType::Symlink => record_symlink(new_manifest, key, &entry)?,
+                            tar::EntryType::Directory => new_manifest.record_dir(dest_unix),
+                            tar::EntryType::Symlink => {
+                                record_symlink(new_manifest, dest_unix, &entry)?
+                            }
                             _ => {}
                         },
                     }
@@ -116,7 +216,6 @@ impl<'a> CacheReader<'a> {
         let mut restored_symlinks =
             Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks, new_manifest)?;
         restored.append(&mut restored_symlinks);
-        // Every entry has landed, so the link graph is final.
         #[cfg(any(unix, windows))]
         dir_cache.validate_restored_symlinks(anchor)?;
         Ok(())
@@ -134,12 +233,23 @@ impl<'a> CacheReader<'a> {
         let mut nodes = HashMap::new();
 
         for entry in symlinks {
-            let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+            let processed_name =
+                AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "topologically_restore_symlinks",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?)?;
             let processed_sourcename =
                 canonicalize_linkname(anchor, &processed_name, processed_name.as_path())?;
-            // symlink must have a linkname
             let linkname = entry
-                .link_name()?
+                .link_name()
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "topologically_restore_symlinks",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?
                 .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
 
             let processed_linkname = canonicalize_linkname(anchor, &processed_name, &linkname)?;
@@ -174,35 +284,36 @@ impl<'a> CacheReader<'a> {
     }
 }
 
-/// Returns the restored path, plus the outcome for regular files.
 fn restore_entry<T: Read>(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<T>,
+    dest_path: &AnchoredSystemPath,
     manifest: Option<&RestoreManifest>,
 ) -> Result<(AnchoredSystemPathBuf, Option<RegularRestore>), Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
-    validate_restore_path(&processed_name)?;
     let header = entry.header();
 
     match header.entry_type() {
         tar::EntryType::Directory => restore_directory(dir_cache, anchor, entry).map(|p| (p, None)),
-        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, manifest)
+        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, dest_path, manifest)
             .map(|(p, regular)| (p, Some(regular))),
         tar::EntryType::Symlink => restore_symlink(dir_cache, anchor, entry).map(|p| (p, None)),
         ty => Err(Error::RestoreUnsupportedFileType(ty, Backtrace::capture())),
     }
 }
 
-/// Records a symlink the restore just wrote, with the target it was written
-/// with, so the next fetch's fast path notices it being removed or retargeted.
 fn record_symlink<T: Read>(
     manifest: &mut RestoreManifest,
     key: String,
     entry: &Entry<T>,
 ) -> Result<(), Error> {
     let target = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "record_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
     let target = target.to_str().ok_or_else(|| {
         Error::Path(
@@ -389,9 +500,7 @@ mod tests {
             path: AnchoredSystemPathBuf,
         },
         Symlink {
-            // The path of the symlink itself
             link_path: AnchoredSystemPathBuf,
-            // The target of the symlink
             link_target: AnchoredSystemPathBuf,
         },
         Fifo {
@@ -401,13 +510,8 @@ mod tests {
 
     struct TestCase {
         name: &'static str,
-        // The files we start with
         input_files: Vec<TarFile>,
-        // The expected files (there will be more files than `expected_output`
-        // since we want to check entries of symlinked directories)
         expected_files: Vec<TarFile>,
-        // What we expect to get from CacheArchive::restore, either a
-        // Vec of restored files, or an error (represented as a string)
         expected_output: Result<Vec<AnchoredSystemPathBuf>, String>,
     }
 
@@ -447,7 +551,6 @@ mod tests {
 
                     tar_writer.append_link(&mut header, link_file, link_target)?;
                 }
-                // We don't support this, but we need to add it to a tar for testing purposes
                 TarFile::Fifo { path } => {
                     let mut header = tar::Header::new_gnu();
                     header.set_entry_type(tar::EntryType::Fifo);
@@ -532,7 +635,6 @@ mod tests {
                 body: b"malicious hook".to_vec(),
             },
             RawTarEntry::Directory { path },
-            // A missing target also exercises the deferred-symlink path.
             RawTarEntry::Symlink {
                 link_path: path,
                 link_target: "missing",
@@ -548,8 +650,6 @@ mod tests {
                 .expect_err("Git metadata entry must be rejected");
             assert!(
                 matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
-                    // The path parser already rejects some Windows aliases
-                    // before they reach the Git metadata check.
                     || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_, _))
             );
             assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
@@ -611,8 +711,6 @@ mod tests {
                 reader.restore(&anchor, None),
                 Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
             ));
-            // The symlink itself is harmless and must have been restored;
-            // rejection must happen at the subsequent write destination.
             assert_eq!(
                 fs::read_link(output_dir.path().join("alias"))?,
                 Path::new(".git")
@@ -671,14 +769,14 @@ mod tests {
             &input_dir,
             &[
                 TarFile::Directory {
-                    path: AnchoredSystemPathBuf::from_raw("src/runtime").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("src/runtime").unwrap(),
                 },
                 TarFile::Directory {
-                    path: AnchoredSystemPathBuf::from_raw("dist").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("dist").unwrap(),
                 },
                 TarFile::Symlink {
-                    link_path: AnchoredSystemPathBuf::from_raw("dist/runtime").unwrap(),
-                    link_target: AnchoredSystemPathBuf::from_raw("../src/runtime").unwrap(),
+                    link_path: AnchoredSystemPathBuf::try_from("dist/runtime").unwrap(),
+                    link_target: AnchoredSystemPathBuf::try_from("../src/runtime").unwrap(),
                 },
             ],
         )?;
@@ -766,7 +864,7 @@ mod tests {
         let archive_path = generate_tar(
             &input_dir,
             &[TarFile::File {
-                path: AnchoredSystemPathBuf::from_raw("dist/index.js").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("dist/index.js").unwrap(),
                 body: b"safe output".to_vec(),
             }],
         )?;
@@ -818,8 +916,6 @@ mod tests {
         Ok(())
     }
 
-    /// A manifest that disagrees with its archive about what an entry is
-    /// must not spare the archive's regular file from being written.
     #[cfg(unix)]
     #[test]
     fn restore_writes_regular_file_recorded_as_symlink() -> Result<()> {
@@ -830,7 +926,7 @@ mod tests {
         x.symlink_to_file("a.txt")?;
         let previous = crate::cache_archive::RestoreManifest::from_disk(
             anchor,
-            &[AnchoredSystemPathBuf::from_raw("x")?],
+            &[AnchoredSystemPathBuf::try_from("x")?],
         );
         assert!(previous.file_matches("x", &x));
 
@@ -885,10 +981,6 @@ mod tests {
         Ok(())
     }
 
-    /// A `..` component is resolved by the kernel after the symlink it
-    /// follows, so a link accepted through an ordinary directory is retargeted
-    /// when a later entry replaces that directory with a symlink. The link must
-    /// not survive the rest of the restore.
     #[cfg(unix)]
     #[test]
     fn restore_rejects_link_retargeted_by_later_directory_replacement() -> Result<()> {
@@ -971,67 +1063,67 @@ mod tests {
                 name: "cache optimized",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-one").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-one").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-two").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-two").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/file").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/file").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-one").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-one").unwrap(),
                         body: vec![],
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-two").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-two").unwrap(),
                         body: vec![],
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/file").unwrap(),
                         body: vec![],
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/file").unwrap(),
                         body: vec![],
                     },
                 ],
@@ -1051,67 +1143,67 @@ mod tests {
                 name: "pathological cache works",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/file").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/file").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-one").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-one").unwrap(),
                     },
                     TarFile::File {
                         body: vec![],
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-two").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-two").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-one").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-one").unwrap(),
                         body: vec![],
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/three/file-two").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/three/file-two").unwrap(),
                         body: vec![],
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/a/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/a/file").unwrap(),
                         body: vec![],
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/b/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/b/file").unwrap(),
                         body: vec![],
                     },
                 ],
@@ -1131,20 +1223,20 @@ mod tests {
                 name: "symlink hello world",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("source").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("source").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("source").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("source").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                 ],
                 expected_output: Ok(into_anchored_system_path_vec(vec!["target", "source"])),
@@ -1153,19 +1245,19 @@ mod tests {
                 name: "nested file",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/").unwrap(),
                     },
                     TarFile::File {
                         body: b"file".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("folder/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/file").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("folder/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/file").unwrap(),
                         body: b"file".to_vec(),
                     },
                 ],
@@ -1175,33 +1267,33 @@ mod tests {
                 name: "nested symlink",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("folder/symlink").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("..").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("folder/symlink").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("..").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("folder/symlink/folder-sibling")
+                        path: AnchoredSystemPathBuf::try_from("folder/symlink/folder-sibling")
                             .unwrap(),
                         body: b"folder-sibling".to_vec(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder/").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("folder/symlink").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("..").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("folder/symlink").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("..").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("folder/symlink/folder-sibling")
+                        path: AnchoredSystemPathBuf::try_from("folder/symlink/folder-sibling")
                             .unwrap(),
                         body: b"folder-sibling".to_vec(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("folder-sibling").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-sibling").unwrap(),
                         body: b"folder-sibling".to_vec(),
                     },
                 ],
@@ -1215,37 +1307,37 @@ mod tests {
                 name: "pathological symlinks",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("two").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("two").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("two").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("three").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("three").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("three").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                     TarFile::File {
                         body: b"real".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("two").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("two").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("two").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("three").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("three").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("three").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                         body: b"real".to_vec(),
                     },
                 ],
@@ -1257,25 +1349,25 @@ mod tests {
                 name: "place file at dir location",
                 input_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder-not-file/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-not-file/").unwrap(),
                     },
                     TarFile::File {
                         body: b"subfile".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("folder-not-file/subfile").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-not-file/subfile").unwrap(),
                     },
                     TarFile::File {
                         body: b"this shouldn't work".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("folder-not-file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-not-file").unwrap(),
                     },
                 ],
 
                 expected_files: vec![
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("folder-not-file/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-not-file/").unwrap(),
                     },
                     TarFile::File {
                         body: b"subfile".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("folder-not-file/subfile").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("folder-not-file/subfile").unwrap(),
                     },
                 ],
                 #[cfg(unix)]
@@ -1292,16 +1384,16 @@ mod tests {
                 name: "symlink cycle",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("two").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("two").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("two").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("three").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("three").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("three").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("one").unwrap(),
                     },
                 ],
                 expected_files: vec![],
@@ -1311,30 +1403,30 @@ mod tests {
                 name: "symlink clobber",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("two").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("three").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                     TarFile::File {
                         body: b"real".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("one").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                     TarFile::File {
                         body: b"real".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                     },
                 ],
                 expected_output: Ok(into_anchored_system_path_vec(vec!["real", "one"])),
@@ -1343,17 +1435,17 @@ mod tests {
                 name: "symlink traversal",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("escape").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("../").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("escape").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("../").unwrap(),
                     },
                     TarFile::File {
                         body: b"file".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("escape/file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("escape/file").unwrap(),
                     },
                 ],
                 expected_files: vec![TarFile::Symlink {
-                    link_path: AnchoredSystemPathBuf::from_raw("escape").unwrap(),
-                    link_target: AnchoredSystemPathBuf::from_raw("../").unwrap(),
+                    link_path: AnchoredSystemPathBuf::try_from("escape").unwrap(),
+                    link_target: AnchoredSystemPathBuf::try_from("../").unwrap(),
                 }],
                 expected_output: Err("tar attempts to write outside of directory: ../".to_string()),
             },
@@ -1361,16 +1453,16 @@ mod tests {
                 name: "Double indirection: file",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("up").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("../").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("up").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("../").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("link").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("up").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("link").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("up").unwrap(),
                     },
                     TarFile::File {
                         body: b"file".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("link/outside-file").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("link/outside-file").unwrap(),
                     },
                 ],
                 expected_files: vec![],
@@ -1380,15 +1472,15 @@ mod tests {
                 name: "Double indirection: folder",
                 input_files: vec![
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("up").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("../").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("up").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("../").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("link").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("up").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("link").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("up").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("link/level-one/level-two").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("link/level-one/level-two").unwrap(),
                     },
                 ],
                 expected_files: vec![],
@@ -1397,7 +1489,7 @@ mod tests {
             TestCase {
                 name: "fifo (and others) unsupported",
                 input_files: vec![TarFile::Fifo {
-                    path: AnchoredSystemPathBuf::from_raw("fifo").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("fifo").unwrap(),
                 }],
                 expected_files: vec![],
                 expected_output: Err("attempted to restore unsupported file type: Fifo".to_string()),
@@ -1407,33 +1499,33 @@ mod tests {
                 input_files: vec![
                     TarFile::File {
                         body: b"target".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("source").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("source").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                 ],
                 expected_files: vec![
                     TarFile::File {
                         body: b"target".to_vec(),
-                        path: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("one/two/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("one/two/").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("source").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("source").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                 ],
                 expected_output: Ok(into_anchored_system_path_vec(vec![
@@ -1539,7 +1631,6 @@ mod tests {
             path: &str,
             entry_type: tar::EntryType,
         ) -> Result<()> {
-            // Bypass tar::Builder's path validation to model an untrusted artifact.
             let mut tar_bytes = generate_raw_tar_with_unsafe_path(path, b"");
             let mut header = Header::from_byte_slice(&tar_bytes[..512]).clone();
             header.set_entry_type(entry_type);
@@ -1751,8 +1842,6 @@ mod tests {
 
         #[test]
         fn test_unicode_dot_lookalike_in_path() -> Result<()> {
-            // U+FF0E is a fullwidth period that could be confused with '.'
-            // If normalization occurs, "．．/escape" could become "../escape"
             let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
                 path: "\u{FF0E}\u{FF0E}/escape",
                 body: b"escaped".to_vec(),
@@ -1764,8 +1853,6 @@ mod tests {
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
             let result = reader.restore(anchor, None).map(|(f, _)| f);
-            // Fullwidth dots are not ASCII dots so this won't form a real
-            // traversal. The key assertion is no file escapes the anchor.
             if result.is_ok() {
                 let parent_escape = output_dir.path().parent().unwrap().join("escape");
                 assert!(
@@ -1804,8 +1891,6 @@ mod tests {
 
         #[test]
         fn test_nfc_vs_nfd_normalization() -> Result<()> {
-            // e-acute as NFC (U+00E9) vs NFD (e + combining acute U+0301)
-            // Two entries that look the same but differ in normalization could collide
             let tar_bytes = generate_raw_tar(&[
                 RawTarEntry::Directory {
                     path: "caf\u{00E9}",
@@ -1870,7 +1955,6 @@ mod tests {
 
             let _ = reader.restore(anchor, None).map(|(f, _)| f);
 
-            // The only thing that matters is /etc/passwd wasn't overwritten
             assert!(
                 !std::path::Path::new("/etc/passwd")
                     .metadata()
@@ -1884,7 +1968,6 @@ mod tests {
 
         #[test]
         fn test_unicode_bidi_override_in_path() -> Result<()> {
-            // Right-to-left override (U+202E) can visually disguise path names
             let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
                 path: "legit/\u{202E}dcba/file",
                 body: b"bidi".to_vec(),
@@ -1895,7 +1978,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // We don't necessarily reject bidi characters, but must not escape
             let result = reader.restore(anchor, None).map(|(f, _)| f);
             if result.is_ok() {
                 let parent = output_dir.path().parent().unwrap();
@@ -2027,8 +2109,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // May fail with IO error due to path length limits,
-            // but should not panic or cause undefined behavior
             let _ = reader.restore(anchor, None).map(|(f, _)| f);
 
             Ok(())
@@ -2108,8 +2188,6 @@ mod tests {
 
         #[test]
         fn test_concurrent_restore_with_symlink_attack() -> Result<()> {
-            // One "archive" tries to create a symlink escape while
-            // another writes through the same path name.
             let output_dir = tempdir()?;
             let anchor_path = output_dir.path().to_string_lossy().into_owned();
 
@@ -2464,7 +2542,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy().into_owned();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Should not panic
             let result = reader.restore(anchor, None).map(|(f, _)| f);
             assert!(
                 result.is_err() || result.unwrap().is_empty(),
@@ -2502,7 +2579,6 @@ mod tests {
 
             let mut buf = Vec::new();
 
-            // First entry: safe_file (valid, uses the builder)
             {
                 let mut inner_buf = Vec::new();
                 let mut builder = tar::Builder::new(&mut inner_buf);
@@ -2518,7 +2594,6 @@ mod tests {
                 buf.write_all(&inner_buf[..inner_buf.len() - 1024]).unwrap();
             }
 
-            // Second entry: ../escaped_file (malicious, written raw)
             {
                 let path = "../escaped_file";
                 let body = b"malicious";
@@ -2576,10 +2651,10 @@ mod tests {
             &input_dir,
             &[
                 TarFile::Directory {
-                    path: AnchoredSystemPathBuf::from_raw("dist").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("dist").unwrap(),
                 },
                 TarFile::File {
-                    path: AnchoredSystemPathBuf::from_raw("dist/index.js").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("dist/index.js").unwrap(),
                     body: b"console.log('hello')".to_vec(),
                 },
             ],
@@ -2807,10 +2882,10 @@ mod tests {
                 &input_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("dist/index.js").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/index.js").unwrap(),
                         body: b"console.log('hello')".to_vec(),
                     },
                 ],
@@ -2863,13 +2938,13 @@ mod tests {
                 &input_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/plugin.js").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/plugin.js").unwrap(),
                         body: b"plugin".to_vec(),
                     },
                 ],
@@ -2929,13 +3004,13 @@ mod tests {
                 &input_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/plugin.js").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/plugin.js").unwrap(),
                         body: b"plugin".to_vec(),
                     },
                 ],
@@ -2949,7 +3024,6 @@ mod tests {
             src_runtime.create_dir_all()?;
             let dist = anchor.join_component("dist");
             dist.create_dir_all()?;
-            // Use an absolute symlink target (matches the actual bug report)
             std::os::unix::fs::symlink(
                 src_runtime.as_path(),
                 dist.join_component("runtime").as_path(),
@@ -2985,12 +3059,10 @@ mod tests {
         #[test]
         fn test_pre_existing_intermediate_symlink_replaced() -> Result<()> {
             let input_dir = tempdir()?;
-            // No explicit directory entries — only the file. This exercises
-            // the safe_mkdir_file -> safe_mkdir_all path.
             let archive_path = generate_tar(
                 &input_dir,
                 &[TarFile::File {
-                    path: AnchoredSystemPathBuf::from_raw("a/b/c/file.txt").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("a/b/c/file.txt").unwrap(),
                     body: b"content".to_vec(),
                 }],
             )?;
@@ -3003,7 +3075,6 @@ mod tests {
             real_b.create_dir_all()?;
             let a = anchor.join_component("a");
             a.create_dir_all()?;
-            // Intermediate component "b" is a symlink
             std::os::unix::fs::symlink("../real_b", a.join_component("b").as_path())?;
 
             let mut cache_reader = CacheReader::open(&archive_path)?;
@@ -3042,21 +3113,19 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // The symlink target must exist for the first restore
             let src_runtime = anchor.join_component("src").join_component("runtime");
             src_runtime.create_dir_all()?;
 
-            // First tar: simulates dev:prepare creating a symlink
             let tar1_dir = tempdir()?;
             let tar1_path = generate_tar(
                 &tar1_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("dist/runtime").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("../src/runtime").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("dist/runtime").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("../src/runtime").unwrap(),
                     },
                 ],
             )?;
@@ -3073,19 +3142,18 @@ mod tests {
                 "dist/runtime should be a symlink after first restore"
             );
 
-            // Second tar: simulates build overriding with real files
             let tar2_dir = tempdir()?;
             let tar2_path = generate_tar(
                 &tar2_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("dist/runtime/plugin.js").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/runtime/plugin.js").unwrap(),
                         body: b"built output".to_vec(),
                     },
                 ],
@@ -3131,13 +3199,13 @@ mod tests {
                 &input_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist").unwrap(),
                     },
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("dist/sub").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/sub").unwrap(),
                     },
                     TarFile::File {
-                        path: AnchoredSystemPathBuf::from_raw("dist/sub/file.txt").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("dist/sub/file.txt").unwrap(),
                         body: b"safe content".to_vec(),
                     },
                 ],
@@ -3150,7 +3218,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Pre-existing symlink pointing OUTSIDE the anchor
             std::os::unix::fs::symlink(
                 &*outside_dir_path,
                 anchor.join_component("dist").as_path(),
@@ -3190,11 +3257,11 @@ mod tests {
                 &input_dir,
                 &[
                     TarFile::Directory {
-                        path: AnchoredSystemPathBuf::from_raw("target/").unwrap(),
+                        path: AnchoredSystemPathBuf::try_from("target/").unwrap(),
                     },
                     TarFile::Symlink {
-                        link_path: AnchoredSystemPathBuf::from_raw("link").unwrap(),
-                        link_target: AnchoredSystemPathBuf::from_raw("target").unwrap(),
+                        link_path: AnchoredSystemPathBuf::try_from("link").unwrap(),
+                        link_target: AnchoredSystemPathBuf::try_from("target").unwrap(),
                     },
                 ],
             )?;
@@ -3203,8 +3270,6 @@ mod tests {
             let output_dir_path = output_dir.path().to_string_lossy();
             let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
 
-            // Pre-existing symlink at the same path (should be clobbered by
-            // the tar's own symlink, not converted to a directory)
             let target = anchor.join_component("target");
             target.create_dir_all()?;
             let link = anchor.join_component("link");

@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use turborepo_trace_graph::{
-    Edge, EdgeAttr, GraphView, Membership, NodeId, PackageId, PackageInfo, Phase, RefFlags,
-    RefKind, Uncertainty, UncertaintyKind,
+    Edge, EdgeAttr, EdgeMark, GraphView, Membership, NodeId, PackageId, PackageInfo, Phase,
+    RefFlags, RefKind, Uncertainty, UncertaintyKind,
 };
 
 const ATTR: EdgeAttr = EdgeAttr::new(RefKind::Import, Phase::Runtime, RefFlags::NONE);
@@ -183,6 +183,7 @@ impl<G: GraphView> GraphView for Overlay<'_, G> {
             line: 0,
             span: None,
             specifier: None,
+            mark: EdgeMark::None,
             request: None,
         });
         if self.is_virtual(n) {
@@ -199,6 +200,7 @@ impl<G: GraphView> GraphView for Overlay<'_, G> {
                 line: 0,
                 span: None,
                 detail: d.as_str(),
+                assumption: None,
                 scope: None,
                 effect: turborepo_trace_graph::Effect::None,
                 origin: turborepo_trace_graph::Origin::Unknown,

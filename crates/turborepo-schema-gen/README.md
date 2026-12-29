@@ -13,7 +13,7 @@ Rust types (turborepo-turbo-json)
         └── typescript subcommand → types.ts
 ```
 
-Uses `schemars` for JSON Schema generation and `ts-rs` for TypeScript.
+Uses `schemars` for JSON Schema generation and derives the TypeScript declarations from that schema.
 
 ## Notes
 

@@ -20,6 +20,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     host_tools::HostToolRecord,
     lock::{self, ArtifactDigest, Format, Installation, Lock, Platform},
     mirror::Mirror,
@@ -53,7 +54,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("registry package staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 const PACKAGE_LIMIT: usize = 64 * 1024 * 1024;
@@ -80,12 +85,9 @@ struct NativeStaged<'a> {
 pub struct RegistryTransport {
     client: DownloadClient,
     origin: String,
-    // Mirrors may serve metadata whose tarball points at the mirror itself.
     mirrored: bool,
 }
 impl RegistryTransport {
-    // A configured mirror uses `mirrored` instead; neither falls back to
-    // public npm or forwards credentials across origins.
     pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
             client: DownloadClient::new([ApprovedOrigin::https(policy.registry())?])?,
@@ -118,11 +120,9 @@ impl RegistryTransport {
         exact_version: &str,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<crate::registry_resolution::ResolvedRegistry, Error> {
-        // A selected version must also fit the portable lock's identity bound.
         if exact_version.len() > 128 {
             return Err(registry_metadata::RegistryMetadataError::InvalidVersion.into());
         }
-        // Select the published layout before any traffic.
         let (_, version) = registry_metadata::validate_selection(manager, exact_version)?;
         let bundled = registry_metadata::is_modern_yarn(manager, &version);
         let (release, bytes) = self
@@ -133,9 +133,6 @@ impl RegistryTransport {
         let sha256 = bytes.sha256_hex();
         let package = if native_release(manager, &version) {
             drop(extract_wrapper(&bytes, exact_version)?);
-            // Every platform Node locks, so a new host never mutates the lock.
-            // Only metadata: each platform package is ~25 MB, and the host
-            // that provisions it verifies and extracts its binary.
             let version = &version;
             let platforms = crate::node_resolution::PLATFORMS.map(|platform| async move {
                 let (name, _) = native_package(platform).ok_or(Error::UnsupportedTarget)?;
@@ -195,7 +192,6 @@ impl RegistryTransport {
         version: &str,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<registry_metadata::RegistryArtifact, Error> {
-        // Validate before interpolating any request path or making traffic.
         registry_metadata::validate_selection(manager, version)?;
         let metadata = self
             .client
@@ -296,9 +292,9 @@ fn sha224_hex(bytes: &VerifiedArtifact) -> String {
 
 fn package_name(manager: Manager) -> Result<&'static str, Error> {
     match manager {
-        Manager::Npm => Ok("npm"),
-        Manager::Pnpm => Ok("pnpm"),
-        Manager::Yarn => Ok("yarn"),
+        Manager::Npm => Ok(AdapterId::Npm.as_str()),
+        Manager::Pnpm => Ok(AdapterId::Pnpm.as_str()),
+        Manager::Yarn => Ok(AdapterId::Yarn.as_str()),
         _ => Err(Error::InvalidLock),
     }
 }
@@ -446,7 +442,12 @@ pub(crate) fn locked_parts<'a>(
 
 /// SHA-256/SHA-512 of modern Yarn's verified single-file bundle.
 fn bundle_digests(tree: &ExtractedArtifact) -> Result<(String, String), Error> {
-    let bundle = fs::read(tree.root_path().join("bin/yarn.js"))?;
+    let bundle = fs::read(tree.root_path().join("bin/yarn.js")).map_err(|source| {
+        crate::registry_provision::Error::Io {
+            operation: "bundle_digests",
+            source,
+        }
+    })?;
     Ok((
         hex::encode(Sha256::digest(&bundle)),
         hex::encode(Sha512::digest(&bundle)),
@@ -489,7 +490,15 @@ fn extract_wrapper(bytes: &VerifiedArtifact, version: &str) -> Result<ExtractedA
         return Err(Error::InvalidPackage);
     }
     for location in NATIVE_LOCATIONS {
-        if tree.root_path().join(location).try_exists()? {
+        if tree
+            .root_path()
+            .join(location)
+            .try_exists()
+            .map_err(|source| crate::registry_provision::Error::Io {
+                operation: "extract_wrapper",
+                source,
+            })?
+        {
             return Err(Error::InvalidPackage);
         }
     }
@@ -525,11 +534,24 @@ fn extract_package(
         },
     )?;
     let package_path = tree.root_path().join("package.json");
-    if fs::metadata(&package_path)?.len() > MAX_METADATA_BYTES as u64 {
+    if fs::metadata(&package_path)
+        .map_err(|source| crate::registry_provision::Error::Io {
+            operation: "extract_package",
+            source,
+        })?
+        .len()
+        > MAX_METADATA_BYTES as u64
+    {
         return Err(Error::InvalidPackage);
     }
     let UniqueJson(package) =
-        serde_json::from_slice(&fs::read(package_path)?).map_err(|_| Error::InvalidPackage)?;
+        serde_json::from_slice(&fs::read(package_path).map_err(|source| {
+            crate::registry_provision::Error::Io {
+                operation: "extract_package",
+                source,
+            }
+        })?)
+        .map_err(|_| Error::InvalidPackage)?;
     if package.get("name").and_then(|v| v.as_str()) != Some(name)
         || package.get("version").and_then(|v| v.as_str()) != Some(version)
     {
@@ -612,16 +634,22 @@ impl RegistryPlan {
                 let Some(Export::File(node_binary)) = node_tool.executables.get("node") else {
                     return Err(Error::NodeBinding);
                 };
-                let program = LaunchProgram::Tree(TreeRef::new("node", node_binary.clone()));
+                let program = LaunchProgram::Tree(TreeRef::new(
+                    AdapterId::Node.as_str(),
+                    node_binary.clone(),
+                ));
                 (node_tool, program)
             }
             NodeBinding::Host(host_node) => {
-                let locked_node = lock.tools().get("node").ok_or(Error::NodeBinding)?;
-                if locked_node.adapter != "node" {
+                let locked_node = lock
+                    .tools()
+                    .get(AdapterId::Node.as_str())
+                    .ok_or(Error::NodeBinding)?;
+                if locked_node.adapter != AdapterId::Node.as_str() {
                     return Err(Error::NodeBinding);
                 }
                 let node_tool = host_node
-                    .inventory_tool("node", platform)
+                    .inventory_tool(AdapterId::Node.as_str(), platform)
                     .map_err(|_| Error::NodeBinding)?;
                 let host = host_node
                     .executable_str()
@@ -681,9 +709,6 @@ impl RegistryPlan {
                 })
                 .collect(),
         };
-        // Reuse identity binds every verified part, and a changed authored
-        // constraint must re-verify even when archive SHA-256 is unchanged.
-        // Each native digest form has its own prefix, so they never collide.
         let mut artifact_sha256 = match &native {
             None => package_sha256.to_owned(),
             Some(native) => {
@@ -744,13 +769,13 @@ impl RegistryPlan {
         })
     }
 
-    pub fn inventory_tool(&self) -> &Tool {
+    pub(crate) fn inventory_tool(&self) -> &Tool {
         &self.tool
     }
 
     /// Prepare without executing Node, then ensure the SAME complete desired
     /// set with all adapter callbacks. Only sealed trees allow reuse.
-    pub async fn prepare_if_needed(
+    pub(crate) async fn prepare_if_needed(
         &self,
         store: &SetupSession<'_>,
         desired: &[Tool],
@@ -760,7 +785,7 @@ impl RegistryPlan {
             .await
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         store: &SetupSession<'_>,
         desired: &[Tool],
@@ -795,7 +820,6 @@ impl RegistryPlan {
             Some((name, native)) => {
                 let tree = extract_wrapper(&bytes, &self.tool.version)?;
                 let binary = native.executables.get("pnpm").ok_or(Error::InvalidLock)?;
-                // Locks written before SHA-512 native parts keep their SHA-256.
                 let bytes = match native.digest().ok_or(Error::InvalidLock)? {
                     ArtifactDigest::Sha256(sha256) => {
                         let version = &self.tool.version;
@@ -852,16 +876,41 @@ impl PreparedRegistry {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         if let Some((native, binary)) = &self.native {
             let target = destination.join(NATIVE_BINARY);
-            fs::copy(native.root_path().join(binary), &target)?;
-            executable(&target)?;
+            fs::copy(native.root_path().join(binary), &target).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                }
+            })?;
+            executable(&target).map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?;
         }
         Ok(())
     }

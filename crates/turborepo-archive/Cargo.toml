@@ -6,18 +6,17 @@ license = "MIT"
 publish = false
 description = "Bounded verified archive extraction into owned private staging"
 
+[package.metadata]
+concept = "Bounded extraction of a verified TAR or ZIP into private staging."
+
 [lints]
 workspace = true
 
 [dependencies]
 crc32fast = "1.5.0"
-flate2 = "1.1.9"
-lzma-rust2 = { version = "0.25.0", default-features = false, features = [
-  "std",
-  "xz",
-  "optimization",
-] }
-tar = { version = "0.4.45", default-features = false }
+flate2 = { workspace = true }
+lzma-rust2 = { workspace = true, features = ["optimization"] }
+tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 turborepo-download = { workspace = true }
@@ -27,9 +26,5 @@ nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 hex = { workspace = true }
-lzma-rust2 = { version = "0.25.0", default-features = false, features = [
-  "std",
-  "xz",
-  "encoder",
-] }
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 sha2 = { workspace = true }

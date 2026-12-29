@@ -29,12 +29,14 @@ impl std::fmt::Display for Show<'_> {
 }
 
 use serde::Serialize;
+use turborepo_trace_core::LangTraits;
 
 use crate::{
     change::{AffectedReport, Cause, EntryResult},
     engine::{Engine, QueryResult},
     set::NodeSet,
     view::{GraphView, NodeId},
+    vocab::{EdgeMark, ReadAssumption},
 };
 
 /// Output format.
@@ -234,14 +236,12 @@ enum JsonCause<'a> {
         package: &'a str,
         version: &'a str,
     },
-    /// A change inside the scope of a covered uncertainty.
     Scope {
         path: &'a str,
         change: &'static str,
         dir: &'a str,
         pattern: &'a str,
     },
-    /// A changed path named by code loaded with a read whose path is computed.
     Named {
         path: &'a str,
         by: &'a str,
@@ -313,8 +313,6 @@ struct JsonReason<'a> {
 struct JsonUncertain<'a> {
     file: &'a str,
     reasons: Vec<JsonReason<'a>>,
-    /// For a load bounded by the declared packages: why the change selects the
-    /// entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     bound: Option<&'a str>,
 }
@@ -487,8 +485,7 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
         (None, Some(u)) => {
             let kinds: Vec<_> = u.reasons.iter().map(|r| r.0.as_str()).collect();
             match &u.bound {
-                // A load with an unknown target, bounded by the declared packages.
-                Some(b) => format!("uncertain ({}; {b}) at", kinds.join(", ")),
+                Some(b) => format!("uncertain ({}; {}) at", kinds.join(", "), show(b)),
                 None => format!("uncertain ({})", kinds.join(", ")),
             }
         }
@@ -496,42 +493,23 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
     }
 }
 
-/// How the specifier of an edge starts that stands for one reading of a path
-/// which leaves the repository by the way it is written (an absolute path, a
-/// climb above the root): the repository seen from another place. The graph
-/// store writes it (the core crate's `output::ELSEWHERE_PREFIX`, the same
-/// text); the rest is the reading in one sentence.
-pub const ELSEWHERE_PREFIX: &str = "elsewhere ";
-
-/// How the detail of the record ends that a read below a temporary directory
-/// keeps (the core crate's `output::TEMP_READ_NOTE`, the same text, written by
-/// the graph store).
-pub const TEMP_READ_NOTE: &str = "is below a temporary directory: what is there is made at run \
-                                  time, not a file of the repository";
-
-/// How the detail of the record ends that a read keeps whose path has a
-/// computed directory directly below a place the repository may be mounted at
-/// (the core crate's `output::MOUNT_READ_NOTE`, the same text, written by the
-/// graph store).
-pub const MOUNT_READ_NOTE: &str = "is below a directory that is computed directly below a place \
-                                   the repository may be mounted at: not read as a path of the \
-                                   repository";
-
 /// The assumption about a computed directory directly below a mount point,
 /// stated for an entry when one of its `notes` is such a read
-/// ([`MOUNT_READ_NOTE`]) that the policy ignores: one line of `--explain`.
+/// ([`ReadAssumption::Mount`]) that the policy ignores: one line of
+/// `--explain`.
 pub fn write_mount_assumption(
     notes: &[crate::change::UncertaintyNote],
     w: &mut dyn Write,
 ) -> io::Result<()> {
+    let assumption = ReadAssumption::Mount;
     let Some(n) = notes.iter().find(|n| {
         n.kind == crate::vocab::UncertaintyKind::GeneratedFile
             && n.disposition == crate::change::Disposition::Ignored
-            && n.detail.ends_with(MOUNT_READ_NOTE)
+            && n.assumption == Some(assumption)
     }) else {
         return Ok(());
     };
-    let path = show(n.detail.strip_suffix(MOUNT_READ_NOTE).unwrap_or("").trim());
+    let path = show(assumption.path(&n.detail));
     writeln!(
         w,
         "  assumed: a directory that is computed directly below a place the repository may be \
@@ -540,20 +518,21 @@ pub fn write_mount_assumption(
 }
 
 /// The assumption about paths below a temporary directory, stated for an entry
-/// when one of its `notes` is such a read ([`TEMP_READ_NOTE`]) that the policy
-/// ignores: one line of `--explain`.
+/// when one of its `notes` is such a read ([`ReadAssumption::Temp`]) that the
+/// policy ignores: one line of `--explain`.
 pub fn write_temp_assumption(
     notes: &[crate::change::UncertaintyNote],
     w: &mut dyn Write,
 ) -> io::Result<()> {
+    let assumption = ReadAssumption::Temp;
     let Some(n) = notes.iter().find(|n| {
         n.kind == crate::vocab::UncertaintyKind::GeneratedFile
             && n.disposition == crate::change::Disposition::Ignored
-            && n.detail.ends_with(TEMP_READ_NOTE)
+            && n.assumption == Some(assumption)
     }) else {
         return Ok(());
     };
-    let path = show(n.detail.strip_suffix(TEMP_READ_NOTE).unwrap_or("").trim());
+    let path = show(assumption.path(&n.detail));
     writeln!(
         w,
         "  assumed: a path below a temporary directory that the code writes out ({path}) names no \
@@ -571,8 +550,8 @@ pub fn elsewhere_steps<G: GraphView>(g: &G, witness: &[NodeId]) -> Vec<String> {
         let (target, reader) = (step[0], step[1]);
         let reading = g
             .out_edges(reader)
-            .filter(|e| e.to == Some(target))
-            .find_map(|e| e.specifier?.strip_prefix(ELSEWHERE_PREFIX));
+            .filter(|e| e.to == Some(target) && e.mark == EdgeMark::Elsewhere)
+            .find_map(|e| e.specifier);
         if let Some(reading) = reading {
             out.push(format!(
                 "{} refers to {}",
@@ -655,8 +634,10 @@ pub fn write_uncertainty_notes<G: GraphView>(
                 show(&join_scope(dir, pattern)),
                 detail
             )?,
-            // A Python record rests on an assumption about the environment: say it.
-            (None, crate::change::Disposition::Probed) if g.lang(n.node) == Some("python") => {
+            (None, crate::change::Disposition::Probed)
+                if g.lang(n.node)
+                    .is_some_and(|l| LangTraits::of(l).assumed_environment) =>
+            {
                 writeln!(
                     w,
                     "  covered {at} {} (by the paths its resolution probed, the places a module \
@@ -734,12 +715,12 @@ pub fn write_names_assumption<G: GraphView>(
          ({package}) or of the package of the file that holds the read, unless the code says \
          where the path goes (--strict does not assume it)"
     )?;
-    // Go code with such a read: its strings that climb are taken from the working
-    // directory (`crate::names`, "Strings that climb from the working directory").
     if opts.named_climbs_from_cwd
-        && notes
-            .iter()
-            .any(|n| named(n) && g.lang(n.node) == Some("go"))
+        && notes.iter().any(|n| {
+            named(n)
+                && g.lang(n.node)
+                    .is_some_and(|l| LangTraits::of(l).climbs_from_cwd)
+        })
     {
         writeln!(
             w,
@@ -916,7 +897,6 @@ pub fn write_tree<G: GraphView>(
         writeln!(w, "{}", show(g.path(root)))?;
         printed.insert(root);
         on_stack.insert(root);
-        // Stack frames: node, its children, next child index, line prefix.
         let mut stack: Vec<(NodeId, Vec<NodeId>, usize, String)> =
             vec![(root, children(root), 0, String::new())];
         while let Some(top) = stack.last_mut() {

@@ -36,8 +36,6 @@ pub fn ensure_turbo_is_gitignored(repo_root: &AbsoluteSystemPath) -> Result<(), 
             opts.read(true).write(true).append(true);
             let mut gitignore = &gitignore_path.open_with_options(opts)?;
 
-            // write with a preceding newline just in case the .gitignore file doesn't end
-            // with a newline
             writeln!(gitignore, "\n{}", get_ignore_string())?;
         }
     }
@@ -77,7 +75,6 @@ mod tests {
 
         ensure_turbo_is_gitignored(repo_root).expect("Failed to ensure turbo is gitignored");
 
-        // Verify that the .gitignore file exists and contains the expected entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         assert!(gitignore_path.exists());
 
@@ -95,7 +92,6 @@ mod tests {
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPath::from_std_path(repo_root_tmp.path())?;
 
-        // create gitignore with no turbo entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         gitignore_path.create_with_contents("node_modules/\n")?;
         #[cfg(unix)]
@@ -106,7 +102,6 @@ mod tests {
 
         ensure_turbo_is_gitignored(repo_root).expect("Failed to ensure turbo is gitignored");
 
-        // Verify that the .gitignore file exists and contains the expected entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         assert!(gitignore_path.exists());
 
@@ -127,14 +122,12 @@ mod tests {
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPath::from_std_path(repo_root_tmp.path())?;
 
-        // create gitignore with no turbo entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         gitignore_path.create_with_contents("node_modules/\n.turbo\n")?;
         assert_eq!(get_gitignore_size(&gitignore_path), 2);
 
         ensure_turbo_is_gitignored(repo_root).expect("Failed to ensure turbo is gitignored");
 
-        // Verify that the .gitignore file exists and contains the expected entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         assert!(gitignore_path.exists());
 
@@ -153,14 +146,12 @@ mod tests {
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPath::from_std_path(repo_root_tmp.path())?;
 
-        // create gitignore with no turbo entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         gitignore_path.create_with_contents("node_modules/\n# Turborepo\n.turbo")?;
         assert_eq!(get_gitignore_size(&gitignore_path), 3);
 
         ensure_turbo_is_gitignored(repo_root).expect("Failed to ensure turbo is gitignored");
 
-        // Verify that the .gitignore file exists and contains the expected entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         assert!(gitignore_path.exists());
 
@@ -180,14 +171,12 @@ mod tests {
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPath::from_std_path(repo_root_tmp.path())?;
 
-        // create gitignore with no turbo entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         gitignore_path.create_with_contents("node_modules/")?;
         assert_eq!(get_gitignore_size(&gitignore_path), 1);
 
         ensure_turbo_is_gitignored(repo_root).expect("Failed to ensure turbo is gitignored");
 
-        // Verify that the .gitignore file exists and contains the expected entry
         let gitignore_path = repo_root.join_component(GITIGNORE_FILE);
         assert!(gitignore_path.exists());
 

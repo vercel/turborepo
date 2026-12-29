@@ -1,10 +1,9 @@
 use std::{collections::BTreeMap, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-// Re-export Protocol from turborepo-otel to avoid duplicating the enum.
 pub use turborepo_otel::Protocol as ExperimentalOtelProtocol;
 
-use crate::{Error, Merge, merge_nested, merge_option};
+use crate::{Error, Merge, env::EnvReader, merge_nested, merge_option};
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -145,18 +144,16 @@ impl ExperimentalOtelOptions {
                 .unwrap_or(true)
     }
 
-    pub fn from_env_map(
-        map: &std::collections::HashMap<&'static str, String>,
-    ) -> Result<Option<Self>, Error> {
+    pub(crate) fn from_env(env: &EnvReader<'_>) -> Result<Option<Self>, Error> {
         let mut options = Self::default();
         let mut touched = false;
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_enabled") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_ENABLED")? {
             options.enabled = Some(parse_bool_flag(raw, "TURBO_EXPERIMENTAL_OTEL_ENABLED")?);
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_protocol") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_PROTOCOL")? {
             let protocol = <ExperimentalOtelProtocol as FromStr>::from_str(raw).map_err(|_| {
                 Error::InvalidExperimentalOtelConfig {
                     message: format!(
@@ -169,12 +166,12 @@ impl ExperimentalOtelOptions {
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_endpoint") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_ENDPOINT")? {
             options.endpoint = Some(raw.to_string());
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_timeout_ms") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_TIMEOUT_MS")? {
             let timeout = raw
                 .parse()
                 .map_err(|_| Error::InvalidExperimentalOtelConfig {
@@ -184,7 +181,7 @@ impl ExperimentalOtelOptions {
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_interval_ms") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_INTERVAL_MS")? {
             let interval = raw
                 .parse()
                 .map_err(|_| Error::InvalidExperimentalOtelConfig {
@@ -194,7 +191,7 @@ impl ExperimentalOtelOptions {
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_headers") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_HEADERS")? {
             options.headers = Some(parse_key_value_pairs(
                 raw,
                 "TURBO_EXPERIMENTAL_OTEL_HEADERS",
@@ -202,7 +199,7 @@ impl ExperimentalOtelOptions {
             touched = true;
         }
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_resource") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_RESOURCE")? {
             options.resource = Some(parse_key_value_pairs(
                 raw,
                 "TURBO_EXPERIMENTAL_OTEL_RESOURCE",
@@ -211,24 +208,21 @@ impl ExperimentalOtelOptions {
         }
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_run_summary",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_SUMMARY",
             |metrics, value| metrics.run_summary = Some(value),
             &mut options,
         )?;
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_task_details",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_TASK_DETAILS",
             |metrics, value| metrics.task_details = Some(value),
             &mut options,
         )?;
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_run_attributes_id",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_ATTRIBUTES_ID",
             |metrics, value| {
                 metrics
@@ -240,8 +234,7 @@ impl ExperimentalOtelOptions {
         )?;
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_run_attributes_scm_revision",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_ATTRIBUTES_SCM_REVISION",
             |metrics, value| {
                 metrics
@@ -253,8 +246,7 @@ impl ExperimentalOtelOptions {
         )?;
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_task_attributes_id",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_TASK_ATTRIBUTES_ID",
             |metrics, value| {
                 metrics
@@ -265,7 +257,7 @@ impl ExperimentalOtelOptions {
             &mut options,
         )?;
 
-        if let Some(raw) = get_non_empty(map, "experimental_otel_use_remote_cache_token") {
+        if let Some(raw) = env.non_empty("TURBO_EXPERIMENTAL_OTEL_USE_REMOTE_CACHE_TOKEN")? {
             options.use_remote_cache_token = Some(parse_bool_flag(
                 raw,
                 "TURBO_EXPERIMENTAL_OTEL_USE_REMOTE_CACHE_TOKEN",
@@ -274,8 +266,7 @@ impl ExperimentalOtelOptions {
         }
 
         touched |= set_metric_flag(
-            map,
-            "experimental_otel_metrics_task_attributes_hashes",
+            env,
             "TURBO_EXPERIMENTAL_OTEL_METRICS_TASK_ATTRIBUTES_HASHES",
             |metrics, value| {
                 metrics
@@ -288,13 +279,6 @@ impl ExperimentalOtelOptions {
 
         Ok(touched.then_some(options))
     }
-}
-
-fn get_non_empty<'a>(
-    map: &'a std::collections::HashMap<&'static str, String>,
-    key: &'static str,
-) -> Option<&'a str> {
-    map.get(key).map(|s| s.as_str()).filter(|s| !s.is_empty())
 }
 
 fn parse_bool_flag(raw: &str, var: &str) -> Result<bool, Error> {
@@ -323,13 +307,12 @@ fn parse_key_value_pairs(raw: &str, context: &str) -> Result<BTreeMap<String, St
 }
 
 fn set_metric_flag(
-    map: &std::collections::HashMap<&'static str, String>,
-    key: &'static str,
+    env: &EnvReader<'_>,
     env_name: &'static str,
     set: impl FnOnce(&mut ExperimentalOtelMetricsOptions, bool),
     options: &mut ExperimentalOtelOptions,
 ) -> Result<bool, Error> {
-    if let Some(raw) = get_non_empty(map, key) {
+    if let Some(raw) = env.non_empty(env_name)? {
         let value = parse_bool_flag(raw, env_name)?;
         set(
             options
@@ -344,25 +327,40 @@ fn set_metric_flag(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, ffi::OsString};
 
     use super::*;
+    use crate::env::EnvReader;
 
-    fn build_env_map(entries: &[(&'static str, &str)]) -> HashMap<&'static str, String> {
-        entries.iter().map(|(k, v)| (*k, v.to_string())).collect()
+    fn build_env_map(entries: &[(&'static str, &str)]) -> HashMap<OsString, OsString> {
+        entries
+            .iter()
+            .map(|(k, v)| {
+                (
+                    OsString::from(format!("turbo_{k}").to_ascii_lowercase()),
+                    OsString::from(*v),
+                )
+            })
+            .collect()
+    }
+
+    fn from_env_map(
+        map: &HashMap<OsString, OsString>,
+    ) -> Result<Option<ExperimentalOtelOptions>, Error> {
+        ExperimentalOtelOptions::from_env(&EnvReader::new(map))
     }
 
     #[test]
     fn test_from_env_map_empty() {
         let map = HashMap::new();
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert_eq!(result, None);
     }
 
     #[test]
     fn test_from_env_map_enabled_true() {
         let map = build_env_map(&[("experimental_otel_enabled", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().enabled, Some(true));
     }
@@ -370,7 +368,7 @@ mod tests {
     #[test]
     fn test_from_env_map_enabled_false() {
         let map = build_env_map(&[("experimental_otel_enabled", "0")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().enabled, Some(false));
     }
@@ -378,7 +376,7 @@ mod tests {
     #[test]
     fn test_from_env_map_enabled_true_string() {
         let map = build_env_map(&[("experimental_otel_enabled", "true")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().enabled, Some(true));
     }
@@ -386,7 +384,7 @@ mod tests {
     #[test]
     fn test_from_env_map_enabled_invalid() {
         let map = build_env_map(&[("experimental_otel_enabled", "invalid")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -399,7 +397,7 @@ mod tests {
     #[test]
     fn test_from_env_map_protocol_grpc() {
         let map = build_env_map(&[("experimental_otel_protocol", "grpc")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(
             result.unwrap().protocol,
@@ -411,7 +409,7 @@ mod tests {
     fn test_from_env_map_protocol_http_protobuf() {
         for protocol_str in ["http/protobuf", "http", "http_protobuf"] {
             let map = build_env_map(&[("experimental_otel_protocol", protocol_str)]);
-            let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+            let result = from_env_map(&map).unwrap();
             assert!(result.is_some());
             assert_eq!(
                 result.unwrap().protocol,
@@ -423,7 +421,7 @@ mod tests {
     #[test]
     fn test_from_env_map_protocol_invalid() {
         let map = build_env_map(&[("experimental_otel_protocol", "invalid")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -438,7 +436,7 @@ mod tests {
     fn test_from_env_map_endpoint() {
         let endpoint = "https://example.com/otel";
         let map = build_env_map(&[("experimental_otel_endpoint", endpoint)]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().endpoint, Some(endpoint.to_string()));
     }
@@ -446,14 +444,14 @@ mod tests {
     #[test]
     fn test_from_env_map_endpoint_empty_ignored() {
         let map = build_env_map(&[("experimental_otel_endpoint", "")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert_eq!(result, None);
     }
 
     #[test]
     fn test_from_env_map_timeout_ms() {
         let map = build_env_map(&[("experimental_otel_timeout_ms", "5000")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().timeout_ms, Some(5000));
     }
@@ -461,7 +459,7 @@ mod tests {
     #[test]
     fn test_from_env_map_timeout_ms_invalid() {
         let map = build_env_map(&[("experimental_otel_timeout_ms", "not-a-number")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -474,7 +472,7 @@ mod tests {
     #[test]
     fn test_from_env_map_interval_ms() {
         let map = build_env_map(&[("experimental_otel_interval_ms", "30000")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().interval_ms, Some(30000));
     }
@@ -482,7 +480,7 @@ mod tests {
     #[test]
     fn test_from_env_map_interval_ms_invalid() {
         let map = build_env_map(&[("experimental_otel_interval_ms", "not-a-number")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -495,7 +493,7 @@ mod tests {
     #[test]
     fn test_from_env_map_headers_single() {
         let map = build_env_map(&[("experimental_otel_headers", "key1=value1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let headers = result.unwrap().headers.unwrap();
         assert_eq!(headers.get("key1"), Some(&"value1".to_string()));
@@ -504,7 +502,7 @@ mod tests {
     #[test]
     fn test_from_env_map_headers_multiple() {
         let map = build_env_map(&[("experimental_otel_headers", "key1=value1,key2=value2")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let headers = result.unwrap().headers.unwrap();
         assert_eq!(headers.get("key1"), Some(&"value1".to_string()));
@@ -517,7 +515,7 @@ mod tests {
             "experimental_otel_headers",
             " key1 = value1 , key2 = value2 ",
         )]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let headers = result.unwrap().headers.unwrap();
         assert_eq!(headers.get("key1"), Some(&"value1".to_string()));
@@ -527,7 +525,7 @@ mod tests {
     #[test]
     fn test_from_env_map_headers_missing_equals() {
         let map = build_env_map(&[("experimental_otel_headers", "key1value1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -540,7 +538,7 @@ mod tests {
     #[test]
     fn test_from_env_map_headers_empty_key() {
         let map = build_env_map(&[("experimental_otel_headers", "=value1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -553,7 +551,7 @@ mod tests {
     #[test]
     fn test_from_env_map_resource_single() {
         let map = build_env_map(&[("experimental_otel_resource", "service.name=my-service")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let resource = result.unwrap().resource.unwrap();
         assert_eq!(
@@ -568,7 +566,7 @@ mod tests {
             "experimental_otel_resource",
             "service.name=my-service,env=production",
         )]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let resource = result.unwrap().resource.unwrap();
         assert_eq!(
@@ -581,7 +579,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_run_summary() {
         let map = build_env_map(&[("experimental_otel_metrics_run_summary", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         assert_eq!(metrics.run_summary, Some(true));
@@ -590,7 +588,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_task_details() {
         let map = build_env_map(&[("experimental_otel_metrics_task_details", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         assert_eq!(metrics.task_details, Some(true));
@@ -602,7 +600,7 @@ mod tests {
             ("experimental_otel_metrics_run_summary", "1"),
             ("experimental_otel_metrics_task_details", "0"),
         ]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         assert_eq!(metrics.run_summary, Some(true));
@@ -612,7 +610,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_run_attributes_id() {
         let map = build_env_map(&[("experimental_otel_metrics_run_attributes_id", "0")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         let attrs = metrics.run_attributes.unwrap();
@@ -622,7 +620,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_run_attributes_scm_revision() {
         let map = build_env_map(&[("experimental_otel_metrics_run_attributes_scm_revision", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         let attrs = metrics.run_attributes.unwrap();
@@ -632,7 +630,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_task_attributes_id() {
         let map = build_env_map(&[("experimental_otel_metrics_task_attributes_id", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         let attrs = metrics.task_attributes.unwrap();
@@ -643,7 +641,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_task_attributes_hashes() {
         let map = build_env_map(&[("experimental_otel_metrics_task_attributes_hashes", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         let attrs = metrics.task_attributes.unwrap();
@@ -657,7 +655,7 @@ mod tests {
             ("experimental_otel_metrics_task_attributes_id", "1"),
             ("experimental_otel_metrics_task_attributes_hashes", "0"),
         ]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         let attrs = metrics.task_attributes.unwrap();
@@ -671,7 +669,7 @@ mod tests {
             ("experimental_otel_enabled", "1"),
             ("experimental_otel_endpoint", "https://example.com/otel"),
         ]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let opts = result.unwrap();
         assert_eq!(opts.enabled, Some(true));
@@ -684,7 +682,7 @@ mod tests {
             ("experimental_otel_enabled", "0"),
             ("experimental_otel_endpoint", "https://example.com/otel"),
         ]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let opts = result.unwrap();
         assert_eq!(opts.enabled, Some(false));
@@ -694,7 +692,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_run_summary_disabled() {
         let map = build_env_map(&[("experimental_otel_metrics_run_summary", "0")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         assert_eq!(metrics.run_summary, Some(false));
@@ -703,7 +701,7 @@ mod tests {
     #[test]
     fn test_from_env_map_metrics_task_details_disabled() {
         let map = build_env_map(&[("experimental_otel_metrics_task_details", "0")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let metrics = result.unwrap().metrics.unwrap();
         assert_eq!(metrics.task_details, Some(false));
@@ -721,7 +719,7 @@ mod tests {
             ("experimental_otel_resource", "service.name=test"),
             ("experimental_otel_metrics_run_summary", "1"),
         ]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         let opts = result.unwrap();
         assert_eq!(opts.enabled, Some(true));
@@ -743,7 +741,7 @@ mod tests {
     #[test]
     fn test_from_env_map_use_remote_cache_token_enabled() {
         let map = build_env_map(&[("experimental_otel_use_remote_cache_token", "1")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().use_remote_cache_token, Some(true));
     }
@@ -751,7 +749,7 @@ mod tests {
     #[test]
     fn test_from_env_map_use_remote_cache_token_disabled() {
         let map = build_env_map(&[("experimental_otel_use_remote_cache_token", "0")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map).unwrap();
+        let result = from_env_map(&map).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().use_remote_cache_token, Some(false));
     }
@@ -759,7 +757,7 @@ mod tests {
     #[test]
     fn test_from_env_map_use_remote_cache_token_invalid() {
         let map = build_env_map(&[("experimental_otel_use_remote_cache_token", "invalid")]);
-        let result = ExperimentalOtelOptions::from_env_map(&map);
+        let result = from_env_map(&map);
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidExperimentalOtelConfig { message } => {
@@ -872,13 +870,6 @@ mod tests {
         assert!(result.is_empty());
     }
 
-    // -- Credential-locking merge tests --
-    //
-    // Config sources are merged highest-priority first. The custom Merge impl
-    // on ExperimentalOtelOptions ensures that once a higher-priority source
-    // provides an endpoint, credentials (headers, use_remote_cache_token) from
-    // lower-priority sources are discarded.
-
     fn make_headers(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
         Some(
             pairs
@@ -890,12 +881,10 @@ mod tests {
 
     #[test]
     fn merge_endpoint_override_blocks_lower_priority_headers() {
-        // Higher-priority source sets endpoint only.
         let mut high = ExperimentalOtelOptions {
             endpoint: Some("https://staging.example/otel".into()),
             ..Default::default()
         };
-        // Lower-priority source sets endpoint + auth headers.
         let low = ExperimentalOtelOptions {
             endpoint: Some("https://internal.corp/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer secret")]),
@@ -958,12 +947,10 @@ mod tests {
 
     #[test]
     fn merge_headers_without_endpoint_are_inherited() {
-        // Higher-priority source sets only headers (no endpoint).
         let mut high = ExperimentalOtelOptions {
             headers: make_headers(&[("X-Custom", "value")]),
             ..Default::default()
         };
-        // Lower-priority source provides the endpoint.
         let low = ExperimentalOtelOptions {
             endpoint: Some("https://internal.corp/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer secret")]),
@@ -1017,10 +1004,8 @@ mod tests {
 
     #[test]
     fn merge_three_layers_credential_locking() {
-        // Simulates: override → env → turbo.json (highest to lowest priority)
         let mut acc = ExperimentalOtelOptions::default();
 
-        // Highest priority: override sets endpoint + protocol
         let override_source = ExperimentalOtelOptions {
             endpoint: Some("https://override.example/otel".into()),
             protocol: Some(ExperimentalOtelProtocol::HttpProtobuf),
@@ -1028,7 +1013,6 @@ mod tests {
         };
         acc.merge(override_source);
 
-        // Mid priority: env sets headers + timeout
         let env_source = ExperimentalOtelOptions {
             headers: make_headers(&[("X-Env", "from-env")]),
             timeout_ms: Some(9999),
@@ -1036,7 +1020,6 @@ mod tests {
         };
         acc.merge(env_source);
 
-        // Lowest priority: turbo.json sets everything
         let turbo_json = ExperimentalOtelOptions {
             endpoint: Some("https://turbo-json.example/otel".into()),
             headers: make_headers(&[("Authorization", "Bearer turbo-json-secret")]),
@@ -1051,22 +1034,18 @@ mod tests {
         };
         acc.merge(turbo_json);
 
-        // Override's endpoint wins.
         assert_eq!(
             acc.endpoint.as_deref(),
             Some("https://override.example/otel")
         );
         assert_eq!(acc.protocol, Some(ExperimentalOtelProtocol::HttpProtobuf));
 
-        // Endpoint was locked after the override merge, so BOTH env and
-        // turbo.json credentials are blocked.
         assert_eq!(
             acc.headers, None,
             "env headers blocked — endpoint already locked"
         );
         assert_eq!(acc.use_remote_cache_token, None, "turbo.json token blocked");
 
-        // Non-credential fields still fill in from lower-priority sources.
         assert_eq!(acc.timeout_ms, Some(9999), "env timeout fills in");
         assert_eq!(acc.enabled, Some(true), "turbo.json enabled fills in");
         assert_eq!(acc.interval_ms, Some(60000), "turbo.json interval fills in");

@@ -22,8 +22,8 @@
 //! - **Program data output** (e.g., `turbo ls` listings, `--dry=json`, `turbo
 //!   info`): These are program output consumed by scripts or users. Use
 //!   `println!` for these — they go to stdout and may be piped.
-//! - **Internal diagnostics**: Use `tracing::{debug,trace,info,warn}!`. These
-//!   are filtered by `TURBO_LOG_VERBOSITY` and are not user-facing.
+//! - **Internal diagnostics**: Use `tracing::{debug,trace}!`. These are
+//!   filtered by `TURBO_LOG_VERBOSITY` and are not user-facing.
 //!
 //! # Architecture
 //!
@@ -99,6 +99,7 @@
 mod event;
 pub mod grouping;
 mod logger;
+mod run_event;
 mod sink;
 pub mod sinks;
 mod task_event;
@@ -107,9 +108,13 @@ pub use event::{
     Level, LogEvent, OutputChannel, SanitizedString, Scalar, Source, Subsystem, Value,
 };
 pub use logger::{
-    InitError, LogEventBuilder, LogHandle, Logger, error, flush, global_logger, info, init, log,
-    warn,
+    InitError, LogEventBuilder, LogHandle, Logger, SinkRegistration, error, flush, global_logger,
+    info, init, log, warn,
+};
+pub use run_event::{
+    CacheOutcome, CacheSource, CompletedTask, RunCompleted, RunErrorScope, RunEvent,
+    RunEventSender, TaskOutcome, TrackedErrors,
 };
 pub use sink::LogSink;
 pub use sinks::structured::{StructuredLogSink, StructuredTaskWriter, TeeWriter};
-pub use task_event::{CacheResult, OutputLogs, TaskEvent, TaskResult};
+pub use task_event::{OutputLogs, TaskEvent, TaskResult};

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    AdapterId,
     bun_provision::BunTransport,
     go_resolution::{self, GoTransport},
     js_resolution,
@@ -104,7 +105,7 @@ async fn resolve_all(
     rustup: Option<&crate::rustup_provision::RustupTransport>,
     bun: Option<&BunTransport>,
 ) -> Result<Lock, Error> {
-    if request.offline() && request.version_ids().contains("go") {
+    if request.offline() && request.version_ids().contains(AdapterId::Go.as_str()) {
         return Err(Error::Unsupported(
             "offline resolution metadata is not cached",
         ));
@@ -112,9 +113,15 @@ async fn resolve_all(
     let snapshot = request.snapshot();
     let declared = snapshot.declarations();
     let javascript = async {
-        if ["node", "npm", "pnpm", "yarn", "bun"]
-            .iter()
-            .any(|id| declared.contains_key(*id))
+        if [
+            AdapterId::Node.as_str(),
+            AdapterId::Npm.as_str(),
+            AdapterId::Pnpm.as_str(),
+            AdapterId::Yarn.as_str(),
+            AdapterId::Bun.as_str(),
+        ]
+        .iter()
+        .any(|id| declared.contains_key(*id))
         {
             Ok::<_, Error>(
                 js_resolution::resolve_tools_with_bun(request, sources.node, sources.registry, bun)
@@ -134,15 +141,19 @@ async fn resolve_all(
     };
     let go = async {
         Ok::<_, Error>(
-            go_resolution::select(snapshot, request.version_ids().contains("go"), sources.go)
-                .await?,
+            go_resolution::select(
+                snapshot,
+                request.version_ids().contains(AdapterId::Go.as_str()),
+                sources.go,
+            )
+            .await?,
         )
     };
     let (mut tools, python, rust, go) =
         futures::try_join!(javascript, uv_and_python(request, sources), rust, go)?;
     tools.extend(python);
     tools.extend(rust);
-    tools.extend(go.map(|go| ("go".to_owned(), go)));
+    tools.extend(go.map(|go| (AdapterId::Go.as_str().to_owned(), go)));
     candidate(request, tools)
 }
 
@@ -154,7 +165,7 @@ async fn uv_and_python(
     let snapshot = request.snapshot();
     let mut tools = BTreeMap::new();
     if let Some(requirement) = snapshot.uv_requirement()? {
-        let tool = if request.version_ids().contains("uv") {
+        let tool = if request.version_ids().contains(AdapterId::Uv.as_str()) {
             if request.offline() {
                 return Err(Error::Unsupported(
                     "offline resolution metadata is not cached",
@@ -164,26 +175,26 @@ async fn uv_and_python(
         } else {
             let previous = snapshot
                 .previous_lock()
-                .and_then(|lock| lock.tools().get("uv"))
+                .and_then(|lock| lock.tools().get(AdapterId::Uv.as_str()))
                 .ok_or(Error::Unsupported("missing locked uv"))?;
             uv_resolution::validate(previous, &requirement)?;
             previous.clone()
         };
-        tools.insert("uv".into(), tool);
+        tools.insert(AdapterId::Uv.as_str().into(), tool);
     }
     if let Some(requirement) = snapshot.python_requirement()? {
-        let tool = if request.version_ids().contains("python") {
+        let tool = if request.version_ids().contains(AdapterId::Python.as_str()) {
             if request.offline() {
                 return Err(Error::Unsupported(
                     "offline resolution metadata is not cached",
                 ));
             }
-            let uv = tools.get("uv").ok_or(Error::Unsupported(
+            let uv = tools.get(AdapterId::Uv.as_str()).ok_or(Error::Unsupported(
                 "managed Python requires a root uv required-version",
             ))?;
             let uv = Lock::new(Document {
                 schema_version: lock::SCHEMA_VERSION,
-                tools: BTreeMap::from([("uv".into(), uv.clone())]),
+                tools: BTreeMap::from([(AdapterId::Uv.as_str().into(), uv.clone())]),
             })?;
             let plan = UvPlan::from_lock(&uv, sources.platform)?;
             let installed = sources
@@ -199,9 +210,6 @@ async fn uv_and_python(
                     ));
                 }
                 None => {
-                    // Verified scratch copy, dropped after listing; never
-                    // activated. Its archive is retained so provisioning does
-                    // not download it again.
                     let prepared = plan.download_retained(sources.uv).await?;
                     python_resolution::list(&prepared.binary())?
                 }
@@ -210,12 +218,12 @@ async fn uv_and_python(
         } else {
             let previous = snapshot
                 .previous_lock()
-                .and_then(|lock| lock.tools().get("python"))
+                .and_then(|lock| lock.tools().get(AdapterId::Python.as_str()))
                 .ok_or(Error::Unsupported("missing locked Python"))?;
             python_resolution::validate(previous, &requirement)?;
             previous.clone()
         };
-        tools.insert("python".into(), tool);
+        tools.insert(AdapterId::Python.as_str().into(), tool);
     }
     Ok(tools)
 }

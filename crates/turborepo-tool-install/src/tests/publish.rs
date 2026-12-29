@@ -39,9 +39,14 @@ fn a_staged_link_out_of_its_tree_is_rejected_and_nothing_is_published() {
     let repo = repo();
     let (result, recorded) = setup(&f.store, repo.path(), &[tool("node")], |tool, root| {
         populate(tool, root)?;
-        // An existing file beside the tree, so only containment rejects it.
-        fs::write(root.join("../x"), "outside")?;
-        symlink("../../x", root.join("bin/escape"))?;
+        fs::write(root.join("../x"), "outside").map_err(|source| crate::Error::Io {
+            operation: "a_staged_link_out_of_its_tree_is_rejected_and_nothing_is_published",
+            source,
+        })?;
+        symlink("../../x", root.join("bin/escape")).map_err(|source| crate::Error::Io {
+            operation: "a_staged_link_out_of_its_tree_is_rejected_and_nothing_is_published",
+            source,
+        })?;
         Ok(())
     });
     assert!(matches!(result, Err(Error::UnsafePath)), "{result:?}");
@@ -55,8 +60,12 @@ fn a_staged_absolute_link_is_rejected_even_into_its_own_tree() {
     let repo = repo();
     let (result, recorded) = setup(&f.store, repo.path(), &[tool("node")], |tool, root| {
         populate(tool, root)?;
-        // Dangles as soon as the tree moves out of staging.
-        symlink(root.join("bin/tool"), root.join("bin/absolute"))?;
+        symlink(root.join("bin/tool"), root.join("bin/absolute")).map_err(|source| {
+            crate::Error::Io {
+                operation: "a_staged_absolute_link_is_rejected_even_into_its_own_tree",
+                source,
+            }
+        })?;
         Ok(())
     });
     assert!(matches!(result, Err(Error::UnsafePath)), "{result:?}");
@@ -71,7 +80,12 @@ fn an_export_its_owner_cannot_execute_gets_no_environment() {
     let tools = [tool("node")];
     let (result, recorded) = setup(&f.store, repo.path(), &tools, |tool, root| {
         populate(tool, root)?;
-        fs::set_permissions(root.join("bin/tool"), fs::Permissions::from_mode(0o655))?;
+        fs::set_permissions(root.join("bin/tool"), fs::Permissions::from_mode(0o655)).map_err(
+            |source| crate::Error::Io {
+                operation: "an_export_its_owner_cannot_execute_gets_no_environment",
+                source,
+            },
+        )?;
         Ok(())
     });
     assert!(matches!(result, Err(Error::InvalidInventory)), "{result:?}");
@@ -111,7 +125,6 @@ fn an_installed_export_that_loses_owner_execute_fails_check_until_forced_setup()
         );
     }
     assert!(matches!(f.store.check(&selection), Err(Error::Damaged(tool)) if tool == "node 1.2.3"));
-    // Activation reads seals and shims, never trees, so it does not notice.
     assert!(f.store.activate(&root, &ensured.env).is_ok());
 
     let staged = Cell::new(0);
@@ -148,7 +161,6 @@ fn setup_exits_abruptly_while_staging() {
     let store = UserStore::at(Path::new(&store), Path::new(&repo)).unwrap();
     let _ = setup(&store, Path::new(&repo), &[tool("node")], |tool, root| {
         populate(tool, root)?;
-        // No destructor runs: the staging directory stays in `tmp`.
         std::process::exit(CRASH_CODE)
     });
     unreachable!("setup returned instead of exiting");

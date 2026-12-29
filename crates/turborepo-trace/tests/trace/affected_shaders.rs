@@ -1,10 +1,3 @@
-//! `affected` end to end over shader modules (`.wgsl`) that JS/TS
-//! modules import and that import each other with ES import lines
-//! (`turborepo_trace_lang_js::wgsl`): a changed shader selects the tests of
-//! every module that loads it, directly or through another shader, and a test
-//! that loads shaders is not uncertain because of the loader plugin that
-//! compiles them.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -68,15 +61,6 @@ const CONFIG: &str = "import wgsl from '@vgpu/wgsl/loader-vite';\n\nexport defau
                       [wgsl()],\n  test: { globals: true },\n};\n";
 const RENDER: &str = "src/render.test.ts";
 
-/// The sources of one project:
-///
-/// ```text
-/// src/render.test.ts → src/render.ts → src/shaders/main.wgsl
-/// src/shaders/main.wgsl          imports ./lib/common.wgsl and, over several lines, ./lib/hash.wgsl
-/// src/shaders/lib/common.wgsl    imports ../deep.wgsl
-/// src/shaders/unused.wgsl        imported by nothing
-/// src/a.test.ts → src/a.ts       no shader
-/// ```
 fn sources(r: &Path) {
     write(r, "vitest.config.ts", CONFIG);
     write(r, "README.md", "readme\n");
@@ -131,15 +115,12 @@ fn a_changed_shader_selects_what_loads_it_through_other_shaders() {
     write(r, "node_modules/vitest/index.js", "module.exports = {};\n");
     sources(r);
 
-    // The loader plugin compiles the shaders; their imports are edges, so nothing
-    // is uncertain.
     assert!(affected(r, "README.md").is_empty());
     let report = ok(r, &["floor", "--tests", "vitest"]);
     assert!(
         report.contains("uncertainty floor: 0 of 2 entries"),
         "{report}"
     );
-    // The shader a module imports, the shaders that one imports, and theirs.
     for shader in [
         "src/shaders/main.wgsl",
         "src/shaders/lib/common.wgsl",
@@ -148,12 +129,9 @@ fn a_changed_shader_selects_what_loads_it_through_other_shaders() {
     ] {
         assert_eq!(affected(r, shader), [RENDER], "{shader}");
     }
-    // A shader nothing imports, and a module without shaders.
     assert!(affected(r, "src/shaders/unused.wgsl").is_empty());
     assert_eq!(affected(r, "src/a.ts"), ["src/a.test.ts"]);
 
-    // An import that does not resolve is a record of the shader: what loads it is
-    // uncertain until the file exists, and the file then is one of its shaders.
     write(
         r,
         "src/shaders/deep.wgsl",
@@ -168,7 +146,6 @@ fn a_changed_shader_selects_what_loads_it_through_other_shaders() {
     assert!(affected(r, "README.md").is_empty());
     assert_eq!(affected(r, "src/shaders/missing.wgsl"), [RENDER]);
 
-    // So is an import line of a form that is not read.
     write(
         r,
         "src/shaders/missing.wgsl",
@@ -193,8 +170,6 @@ fn a_changed_shader_selects_what_loads_it_through_other_shaders() {
     );
 }
 
-/// The lockfile of the second test: the project depends on the loader, the
-/// runner, a shader library at `std` and an unrelated package at `pad`.
 fn lock(std: &str, pad: &str) -> String {
     format!(
         "\
@@ -249,11 +224,6 @@ snapshots:
     )
 }
 
-/// A shader imports a package (`import { hash21 } from
-/// "@vgpu/wgsl-std/hash";`). Nothing is installed, as in a fresh clone: the
-/// import is linked to the package through the lockfile like the bare import of
-/// a JS module, so a bump of the package selects the tests that load the
-/// shader, and the import is no uncertainty.
 #[test]
 fn a_shader_that_imports_a_package_follows_the_lockfile() {
     let d = tempfile::tempdir().unwrap();
@@ -277,17 +247,13 @@ fn a_shader_that_imports_a_package_follows_the_lockfile() {
     git(r, &["commit", "-qm", "base"]);
     let since = |r: &Path| lines(ok(r, &["affected", "--tests", "vitest", "--since", "HEAD"]));
 
-    // Nothing changed, and nothing is uncertain.
     assert!(since(r).is_empty(), "{:?}", since(r));
     assert!(affected(r, "README.md").is_empty());
-    // The shader library is bumped: the tests that load a shader importing it.
     write(r, "pnpm-lock.yaml", &lock("1.0.1", "1.3.0"));
     assert_eq!(since(r), [RENDER]);
-    // An unrelated package is bumped: none.
     write(r, "pnpm-lock.yaml", &lock("1.0.0", "1.3.1"));
     assert!(since(r).is_empty(), "{:?}", since(r));
 
-    // A package the lockfile does not have: the import is unresolved, and open.
     write(r, "pnpm-lock.yaml", &lock("1.0.0", "1.3.0"));
     write(
         r,

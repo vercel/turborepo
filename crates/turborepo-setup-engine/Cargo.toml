@@ -1,0 +1,66 @@
+[package]
+name = "turborepo-setup-engine"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+publish = false
+
+[package.metadata]
+concept = "Setup orchestration: trusted installation records, run authorization, the managed execution environment, and provisioning, planning, and checks."
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+console = { workspace = true }
+dunce = { workspace = true }
+futures = { workspace = true }
+miette = { workspace = true, features = ["fancy"] }
+same-file = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "time"] }
+tracing.workspace = true
+turbopath = { workspace = true }
+turborepo-ci = { workspace = true }
+turborepo-config = { workspace = true }
+turborepo-ecosystems = { workspace = true }
+turborepo-env = { workspace = true }
+turborepo-platform = { workspace = true }
+turborepo-process = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-setup = { workspace = true }
+turborepo-stdio = { workspace = true }
+turborepo-style = { workspace = true }
+turborepo-tool-install = { workspace = true }
+turborepo-turbo-json = { workspace = true }
+turborepo-types = { workspace = true }
+which = { workspace = true }
+
+[dev-dependencies]
+insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
+test-case = { workspace = true }
+turborepo-setup = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+turborepo-signals = { workspace = true }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }

@@ -1,23 +1,3 @@
-//! A script that scans a source tree, and a test that compares its result with
-//! a committed snapshot.
-//!
-//! The setup: an app's script walks `<app>/src` with a recursive
-//! `readdirSync` (the files are collected in an accumulator parameter), reads
-//! every code file it finds and derives an inventory from them; a jest test
-//! builds the inventory and compares it with a committed JSON file. Adding a
-//! page without regenerating the file fails the test. No import leads from the
-//! test to the pages: the dependency is the scanned tree.
-//!
-//! The value-flow engine does not follow the accumulator, so the read of the
-//! walked files has no path of its own. What selects the test is the bound on
-//! such reads: the names the script's text gives (it joins `'src'` onto its
-//! root, and its root defaults to the working directory). The first test pins
-//! that a change inside the scanned tree selects the test, with and without the
-//! uncertainty policy: whatever closes or bounds that read must keep it. The
-//! second is the goal and is ignored: the scan as a dependency on exactly
-//! the listed tree, so that a `src` directory of another app does not select
-//! the test.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -116,7 +96,6 @@ fn repo() -> tempfile::TempDir {
     );
     write(r, "apps/console/scripts/inventory/inventory.ts", SCRIPT);
     write(r, "apps/console/scripts/inventory/inventory.test.ts", TEST);
-    // Another app, with a test of its own.
     write(
         r,
         "apps/other/package.json",
@@ -154,10 +133,6 @@ fn selected(root: &Path, path: &str, extra: &[&str]) -> Vec<String> {
 
 const SNAPSHOT_TEST: &str = "apps/console/scripts/inventory/inventory.test.ts";
 
-/// The snapshot test is selected when a scanned file changes or is added, when
-/// the config the script reads changes, and when the snapshot changes: under
-/// the default policy, and for the scanned files also when uncertainty is
-/// ignored (a real path).
 #[test]
 fn the_snapshot_test_is_selected_for_changes_in_the_scanned_tree() {
     let d = repo();
@@ -196,12 +171,6 @@ fn the_snapshot_test_is_selected_for_changes_in_the_scanned_tree() {
     );
 }
 
-/// The goal: the scan is a dependency on exactly the scanned tree, so the test
-/// is selected for a change inside `apps/console/src` and not for a change in
-/// another app's `src`. Needs the value-flow engine to follow the walk (a
-/// tracked container returned from a function of the file, and an accumulator
-/// parameter with a literal default), and the argument the test passes or its
-/// working directory for the root.
 #[test]
 #[ignore = "the read of the walked files is bounded by names ('src' anywhere), not by the listed \
             tree"]

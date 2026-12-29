@@ -3,13 +3,12 @@ use std::{backtrace::Backtrace, sync::Arc, time::Duration};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_analytics::AnalyticsSender;
-use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
+use turborepo_log::{CacheOutcome, RunEvent, RunEventSender};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheSource,
+    ArchivePathRemap, CacheError, CacheHitMetadata, CacheSource,
     artifact_body::{Artifact, ArtifactBody},
     cache_archive::{CacheReader, CacheWriter},
     format::{
@@ -24,8 +23,14 @@ const MAX_IN_PLACE_MANIFEST_BYTES: u64 = 256 * 1024;
 /// it installs, and the `-meta.json` sidecar it writes beside each archive.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("IO error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: Backtrace,
+    },
     #[error("Invalid cache metadata file")]
     InvalidMetadata(serde_json::Error, #[backtrace] Backtrace),
     #[error("Failed to write cache metadata file")]
@@ -37,28 +42,18 @@ pub enum Error {
 }
 
 #[derive(Clone)]
-pub struct FSCache {
+pub(crate) struct FSCache {
     cache_directory: Arc<AbsoluteSystemPathBuf>,
-    analytics_recorder: Option<AnalyticsSender>,
+    run_events: Option<RunEventSender>,
 }
 
-/// Outcome of [`FSCache::lookup`].
 pub(crate) enum LocalLookup {
-    /// There is no archive for the hash.
     Miss,
-    /// Every output recorded by the restore manifest is unchanged on disk, so
-    /// the archive need not be opened.
     Unchanged(CacheHitMetadata, Vec<AnchoredSystemPathBuf>),
-    /// The archive must be extracted with [`FSCache::restore`], passing the
-    /// manifest so unchanged files can still be skipped.
     Restore(Option<crate::cache_archive::RestoreManifest>),
-    /// The manifest is over the caller's size limit and was not read.
     ManifestTooLarge,
 }
 
-/// A local entry's `-meta.json` sidecar: the entry's hash, the task duration
-/// that produced it, and the Git state the writer passed in, so an entry can be
-/// traced back to the commit (and working-tree state) that produced it.
 #[derive(Debug, Deserialize, Serialize)]
 struct CacheMetadata {
     hash: String,
@@ -71,8 +66,16 @@ struct CacheMetadata {
 
 impl CacheMetadata {
     fn read(path: &AbsoluteSystemPath) -> Result<CacheMetadata, Error> {
-        serde_json::from_str(&path.read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)?)
-            .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
+        serde_json::from_str(
+            &path
+                .read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)
+                .map_err(|source| crate::fs::Error::IO {
+                    operation: "read",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?,
+        )
+        .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
     }
 }
 
@@ -85,10 +88,10 @@ impl FSCache {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         cache_dir: &Utf8Path,
         repo_root: &AbsoluteSystemPath,
-        analytics_recorder: Option<AnalyticsSender>,
+        run_events: Option<RunEventSender>,
     ) -> Result<Self, Error> {
         debug!(
             "FSCache::new called with cache_dir={}, repo_root={}",
@@ -96,11 +99,17 @@ impl FSCache {
         );
         let cache_directory = Self::resolve_cache_dir(repo_root, cache_dir);
         debug!("FSCache resolved cache_directory={}", cache_directory);
-        cache_directory.create_dir_all()?;
+        cache_directory
+            .create_dir_all()
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "new",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         Ok(FSCache {
             cache_directory: Arc::new(cache_directory),
-            analytics_recorder,
+            run_events,
         })
     }
 
@@ -108,58 +117,56 @@ impl FSCache {
         self.cache_directory.as_ref()
     }
 
-    fn log_fetch(&self, event: analytics::CacheEvent, hash: &str, duration: u64) {
-        // If analytics fails to record, it's not worth failing the cache
-        if let Some(analytics_recorder) = &self.analytics_recorder {
-            let analytics_event = AnalyticsEvent {
-                session_id: None,
-                source: analytics::CacheSource::Local,
-                event,
+    fn emit_lookup(&self, outcome: CacheOutcome, hash: &str, duration: u64) {
+        if let Some(run_events) = &self.run_events {
+            run_events.emit(RunEvent::CacheLookup {
                 hash: hash.to_string(),
+                source: CacheSource::Local,
+                outcome,
                 duration,
-            };
-
-            let _ = analytics_recorder.send(analytics_event);
+            });
         }
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn fetch(
+    pub(crate) fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
-        match self.lookup(anchor, hash, u64::MAX)? {
+        self.fetch_with_remap(anchor, hash, &ArchivePathRemap::none())
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn fetch_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        hash: &str,
+        remap: &ArchivePathRemap,
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
+        match self.lookup(anchor, hash, u64::MAX, remap)? {
             LocalLookup::Miss => Ok(None),
             LocalLookup::Unchanged(metadata, files) => Ok(Some((metadata, files))),
             LocalLookup::Restore(previous_manifest) => {
-                self.restore(anchor, hash, previous_manifest)
+                self.restore(anchor, hash, previous_manifest, remap)
             }
-            // Unreachable with an unlimited manifest size, but restoring is
-            // always correct.
-            LocalLookup::ManifestTooLarge => self.restore(anchor, hash, None),
+            LocalLookup::ManifestTooLarge => self.restore(anchor, hash, None, remap),
         }
     }
 
-    /// First step of [`Self::fetch`]. It only reads metadata: the archive's
-    /// existence, the restore manifest, one stat per recorded output, and the
-    /// archive's metadata sidecar. It never opens the archive.
-    ///
-    /// Returns [`LocalLookup::ManifestTooLarge`] without reading a manifest
-    /// larger than `max_manifest_bytes`, so callers can bound how much
-    /// checking they do in place.
     #[tracing::instrument(skip_all)]
     pub(crate) fn lookup(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
         max_manifest_bytes: u64,
+        remap: &ArchivePathRemap,
     ) -> Result<LocalLookup, Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
 
-        // Check if the archive exists before doing any work.
         if !paths.archive().as_path().exists() {
-            self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
+            self.emit_lookup(CacheOutcome::Miss, hash, 0);
             return Ok(LocalLookup::Miss);
         }
 
@@ -171,13 +178,11 @@ impl FSCache {
             return Ok(LocalLookup::ManifestTooLarge);
         };
 
-        // Fast path: if a manifest exists and ALL files on disk still match,
-        // skip opening/decompressing the tar entirely.
         if let Some(ref manifest) = previous_manifest
-            && let Some(file_list) = manifest.validate_all(anchor)
+            && let Some(file_list) = manifest.validate_all(anchor, remap)
         {
             let meta = CacheMetadata::read(&paths.meta())?;
-            self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
+            self.emit_lookup(CacheOutcome::Hit, hash, meta.duration);
             return Ok(LocalLookup::Unchanged(
                 CacheHitMetadata {
                     time_saved: meta.duration,
@@ -192,40 +197,36 @@ impl FSCache {
         Ok(LocalLookup::Restore(previous_manifest))
     }
 
-    /// Second step of [`Self::fetch`]: decompress and extract the archive.
-    /// `previous_manifest` lets individual files that still match on disk be
-    /// skipped, avoiding unnecessary writes and filesystem notifications.
     #[tracing::instrument(skip_all)]
     pub(crate) fn restore(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
         previous_manifest: Option<crate::cache_archive::RestoreManifest>,
+        remap: &ArchivePathRemap,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
 
         let mut cache_reader = match CacheReader::open(&cache_path) {
             Ok(reader) => reader,
-            Err(crate::cache_archive::Error::IO(ref e, _))
+            Err(crate::cache_archive::Error::IO { source: ref e, .. })
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
-                self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
+                self.emit_lookup(CacheOutcome::Miss, hash, 0);
                 return Ok(None);
             }
             Err(e) => return Err(e.into()),
         };
 
         let (restored_files, new_manifest) =
-            cache_reader.restore(anchor, previous_manifest.as_ref())?;
+            cache_reader.restore_with_remap(anchor, previous_manifest.as_ref(), remap)?;
 
-        // Write the manifest before returning: a detached writer is lost when
-        // the process exits first, and every later hit then restores again.
         let _ = new_manifest.write_atomic(&paths.manifest());
 
         let meta = CacheMetadata::read(&paths.meta())?;
 
-        self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
+        self.emit_lookup(CacheOutcome::Hit, hash, meta.duration);
 
         Ok(Some((
             CacheHitMetadata {
@@ -260,8 +261,6 @@ impl FSCache {
         }))
     }
 
-    /// Writes the `-manifest.json` and `-meta.json` sidecars for an installed
-    /// archive.
     fn write_sidecars(
         &self,
         paths: EntryPaths<'_>,
@@ -270,11 +269,8 @@ impl FSCache {
         sha: Option<&str>,
         dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
-        // Write manifest alongside the archive so the first fetch() can
-        // skip decompression when outputs are still on disk.
         let _ = manifest.write_atomic(&paths.manifest());
 
-        // Write metadata file atomically using write-to-temp-then-rename pattern
         let metadata_path = paths.meta();
 
         let meta = CacheMetadata {
@@ -287,24 +283,39 @@ impl FSCache {
         let meta_json = serde_json::to_string(&meta)
             .map_err(|e| Error::MetadataWriteFailure(e, Backtrace::capture()))?;
 
-        // Write to a temporary file then atomically rename, at a name nothing
-        // could have prepared and created exclusively, so a link a restored
-        // archive left behind is refused rather than followed.
         let temp_metadata_path = generate_temp_path(&metadata_path);
 
         let mut temp_metadata_file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(temp_metadata_path.as_path())?;
-        std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes())?;
+            .open(temp_metadata_path.as_path())
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes()).map_err(
+            |source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            },
+        )?;
         drop(temp_metadata_file);
-        temp_metadata_path.rename(&metadata_path)?;
+        temp_metadata_path
+            .rename(&metadata_path)
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         Ok(())
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn put(
+    pub(crate) fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
@@ -313,13 +324,35 @@ impl FSCache {
         sha: Option<&str>,
         dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
+        self.put_with_remap(
+            anchor,
+            hash,
+            files,
+            &ArchivePathRemap::none(),
+            duration,
+            sha,
+            dirty_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn put_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        hash: &str,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
+        duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
+    ) -> Result<(), Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
 
         let mut cache_item = CacheWriter::create(&cache_path)?;
-        let manifest = cache_item.add_files(anchor, files)?;
+        let manifest = cache_item.add_files_with_remap(anchor, files, remap)?;
 
-        // Finish the archive (performs atomic rename from temp to final path)
         cache_item.finish()?;
 
         self.write_sidecars(paths, &manifest, duration, sha, dirty_hash)?;
@@ -327,9 +360,6 @@ impl FSCache {
         Ok(())
     }
 
-    /// Atomically installs an already-built compressed archive, avoiding a
-    /// second read/compress pass when the same artifact has another
-    /// destination (a remote write or a verified remote download).
     #[tracing::instrument(skip_all)]
     pub(crate) fn put_archive(
         &self,
@@ -342,19 +372,36 @@ impl FSCache {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
 
-        // Write to a temporary sibling and atomically rename, matching the
-        // publication semantics of CacheWriter::create.
         let temp_path = generate_temp_path(&cache_path);
         {
-            let file = temp_path.create()?;
-            // Match the 1 MiB flush granularity of CacheWriter::create so the
-            // copy does not turn into per-8-KiB write syscalls.
+            let file = temp_path.create().map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
             let mut buffered = std::io::BufWriter::with_capacity(2usize.pow(20), file);
-            artifact.body().copy_to(&mut buffered)?;
+            artifact
+                .body()
+                .copy_to(&mut buffered)
+                .map_err(|source| crate::fs::Error::IO {
+                    operation: "put_archive",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
             // Flush explicitly; BufWriter's Drop would ignore the error.
-            std::io::Write::flush(&mut buffered)?;
+            std::io::Write::flush(&mut buffered).map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         }
-        temp_path.rename(&cache_path)?;
+        temp_path
+            .rename(&cache_path)
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         self.write_sidecars(paths, artifact.manifest(), duration, sha, dirty_hash)?;
 
@@ -362,7 +409,7 @@ impl FSCache {
     }
 
     #[cfg(test)]
-    pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
+    pub(crate) fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
         evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
     }
 }
@@ -389,8 +436,9 @@ impl ArtifactStore for FSCache {
         &'a self,
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
+        remap: &'a ArchivePathRemap,
     ) -> StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
-        match self.lookup(anchor, key, MAX_IN_PLACE_MANIFEST_BYTES) {
+        match self.lookup(anchor, key, MAX_IN_PLACE_MANIFEST_BYTES, remap) {
             Ok(LocalLookup::Miss) => Box::pin(std::future::ready(Ok(None))),
             Ok(LocalLookup::Unchanged(metadata, files)) => {
                 Box::pin(std::future::ready(Ok(Some(StoreGet::Restored {
@@ -404,15 +452,15 @@ impl ArtifactStore for FSCache {
                 let file = match paths.archive().open() {
                     Ok(file) => file,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        self.log_fetch(analytics::CacheEvent::Miss, key, 0);
+                        self.emit_lookup(CacheOutcome::Miss, key, 0);
                         return Box::pin(std::future::ready(Ok(None)));
                     }
                     Err(err) => {
-                        return Box::pin(std::future::ready(Err(Error::IO(
-                            err,
-                            Backtrace::capture(),
-                        )
-                        .into())));
+                        return Box::pin(std::future::ready(Err(CacheError::from(Error::IO {
+                            operation: "open_cache_archive",
+                            source: err,
+                            backtrace: Backtrace::capture(),
+                        }))));
                     }
                 };
                 let meta = match CacheMetadata::read(&paths.meta()) {
@@ -434,9 +482,12 @@ impl ArtifactStore for FSCache {
                 let fs = self.clone();
                 let anchor = anchor.to_owned();
                 let key = key.to_owned();
+                let remap = remap.clone();
                 Box::pin(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || fs.fetch(&anchor, &key)).await??;
+                    let result = tokio::task::spawn_blocking(move || {
+                        fs.fetch_with_remap(&anchor, &key, &remap)
+                    })
+                    .await??;
                     Ok(result.map(|(metadata, files)| StoreGet::Restored {
                         metadata,
                         files,
@@ -451,7 +502,7 @@ impl ArtifactStore for FSCache {
     fn on_archive_restored(&self, key: &str, artifact: &Artifact, metadata: &CacheHitMetadata) {
         let paths = EntryPaths::new(self.cache_directory.as_ref(), key);
         let _ = artifact.manifest().write_atomic(&paths.manifest());
-        self.log_fetch(analytics::CacheEvent::Hit, key, metadata.time_saved);
+        self.emit_lookup(CacheOutcome::Hit, key, metadata.time_saved);
     }
 
     fn put<'a>(
@@ -487,6 +538,7 @@ impl ArtifactStore for FSCache {
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
         files: &'a [AnchoredSystemPathBuf],
+        remap: &'a ArchivePathRemap,
         duration: u64,
         sha: Option<&'a str>,
         dirty_hash: Option<&'a str>,
@@ -495,14 +547,16 @@ impl ArtifactStore for FSCache {
         let anchor = anchor.to_owned();
         let key = key.to_owned();
         let files = files.to_vec();
+        let remap = remap.clone();
         let sha = sha.map(str::to_owned);
         let dirty_hash = dirty_hash.map(str::to_owned);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                fs.put(
+                fs.put_with_remap(
                     &anchor,
                     &key,
                     &files,
+                    &remap,
                     duration,
                     sha.as_deref(),
                     dirty_hash.as_deref(),
@@ -514,21 +568,6 @@ impl ArtifactStore for FSCache {
     }
 }
 
-/// Evicts cache entries from the given directory based on age and/or
-/// total size constraints.
-///
-/// Phase 1 (TTL): If `max_age` is `Some`, removes entries whose
-/// `.tar.zst` archive mtime is older than the cutoff. Orphaned `.tmp`
-/// files from crashed writes are cleaned up if older than 1 hour.
-///
-/// Phase 2 (LRU): If `max_size` is `Some` and the remaining cache
-/// exceeds the limit, deletes the oldest entries first until the
-/// total size is under the cap. Size includes sidecar files
-/// (`-meta.json`, `-manifest.json`).
-///
-/// Returns the number of entries removed and bytes reclaimed.
-/// Eviction is best-effort: individual file removal failures are
-/// silently skipped.
 pub(crate) fn evict_cache_dir(
     cache_directory: &AbsoluteSystemPath,
     max_age: Option<Duration>,
@@ -556,8 +595,6 @@ pub(crate) fn evict_cache_dir(
         let name_str = name.to_string_lossy();
 
         if is_temp_file_name(&name_str) {
-            // Only clean up orphaned .tmp files older than 1 hour to avoid
-            // racing with in-progress writes from concurrent processes.
             if let Ok(meta) = entry.metadata() {
                 let is_stale = meta
                     .modified()
@@ -594,7 +631,6 @@ pub(crate) fn evict_cache_dir(
         let paths = EntryPaths::new(cache_directory, &hash);
         let mut entry_size = metadata.len();
 
-        // Include sidecar sizes for accurate budget tracking
         if let Ok(m) = std::fs::symlink_metadata(paths.meta().as_std_path()) {
             entry_size += m.len();
         }
@@ -602,7 +638,6 @@ pub(crate) fn evict_cache_dir(
             entry_size += m.len();
         }
 
-        // Phase 1: TTL eviction
         if let Some(max_age) = max_age {
             let cutoff = now.checked_sub(max_age).unwrap_or(std::time::UNIX_EPOCH);
             if mtime < cutoff {
@@ -619,7 +654,6 @@ pub(crate) fn evict_cache_dir(
         });
     }
 
-    // Phase 2: LRU eviction by size
     if let Some(max_size) = max_size {
         let mut total_size: u64 = remaining.iter().map(|e| e.size).sum();
 
@@ -642,7 +676,7 @@ pub(crate) fn evict_cache_dir(
     }
 
     if removed_count > 0 {
-        info!(
+        debug!(
             "cache eviction: removed {} entries, reclaimed {} bytes",
             removed_count, reclaimed_bytes
         );
@@ -669,8 +703,9 @@ mod test {
     use futures::future::try_join_all;
     use tempfile::tempdir;
     use turbopath::AnchoredSystemPath;
-    use turborepo_analytics::start_analytics;
-    use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_analytics::{AnalyticsSink, start_analytics};
+    use turborepo_api_client::{APIAuth, APIClient, analytics};
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -683,7 +718,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -720,12 +754,12 @@ mod test {
         };
         let (analytics_sender, analytics_handle) =
             start_analytics(api_auth.clone(), api_client.clone());
+        let logger = Arc::new(Logger::new(vec![Box::new(AnalyticsSink::new(
+            analytics_sender,
+        ))]));
+        let run_events = RunEventSender::new(logger);
 
-        let cache = FSCache::new(
-            Utf8Path::new(""),
-            repo_root_path,
-            Some(analytics_sender.clone()),
-        )?;
+        let cache = FSCache::new(Utf8Path::new(""), repo_root_path, Some(run_events))?;
 
         let expected_miss = cache.fetch(repo_root_path, test_case.hash)?;
         assert!(expected_miss.is_none());
@@ -798,9 +832,9 @@ mod test {
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("packages/app/.turbo/turbo-build.log")?,
-            AnchoredSystemPathBuf::from_raw("packages/app/dist")?,
-            AnchoredSystemPathBuf::from_raw("packages/app/dist/file.txt")?,
+            AnchoredSystemPathBuf::try_from("packages/app/.turbo/turbo-build.log")?,
+            AnchoredSystemPathBuf::try_from("packages/app/dist")?,
+            AnchoredSystemPathBuf::try_from("packages/app/dist/file.txt")?,
         ];
 
         cache.put(repo_root_path, "symlinked-parent", &files, 50, None, None)?;
@@ -811,28 +845,22 @@ mod test {
         Ok(())
     }
 
-    /// Test that multiple concurrent writes to the same hash don't corrupt the
-    /// cache. This tests the atomic write pattern
-    /// (write-to-temp-then-rename).
     #[tokio::test]
     async fn test_concurrent_writes_same_hash() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
 
-        // Create test files
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "concurrent_write_test";
         let duration = 100;
 
-        // Create multiple caches pointing to the same directory
         let cache1 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let cache2 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let cache3 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
-        // Perform concurrent writes
         let handle1 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
@@ -849,12 +877,10 @@ mod test {
             tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration, None, None) })
         };
 
-        // All writes should succeed (or at least not corrupt the cache)
         let _ = handle1.await?;
         let _ = handle2.await?;
         let _ = handle3.await?;
 
-        // The cache should be readable
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let result = cache.fetch(repo_root_path, hash)?;
         assert!(
@@ -865,30 +891,23 @@ mod test {
         Ok(())
     }
 
-    /// Test that reads during writes don't fail.
-    /// A read should either return the old content, new content, or a miss -
-    /// never corrupted data.
     #[tokio::test]
     async fn test_read_during_write() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
 
-        // Create test files
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("original content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "read_during_write_test";
         let duration = 100;
 
-        // First write to establish the cache
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         cache.put(repo_root_path, hash, &files, duration, None, None)?;
 
-        // Update the source file
         test_file.create_with_contents("updated content")?;
 
-        // Perform concurrent read and write
         let cache_write = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let cache_read = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
@@ -900,12 +919,9 @@ mod test {
             })
         };
 
-        // Perform multiple reads while write is happening
         for _ in 0..10 {
             let result = cache_read.fetch(repo_root_path, hash);
-            // Should either succeed with valid data or fail cleanly - no corruption
             if let Ok(Some((metadata, _))) = result {
-                // Duration should be either old or new value
                 assert!(
                     metadata.time_saved == duration || metadata.time_saved == duration + 1,
                     "Unexpected duration: {}",
@@ -919,25 +935,21 @@ mod test {
         Ok(())
     }
 
-    /// Test that multiple concurrent reads don't interfere with each other.
     #[tokio::test]
     async fn test_concurrent_reads() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
 
-        // Create test files
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "concurrent_read_test";
         let duration = 100;
 
-        // Write to cache first
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         cache.put(repo_root_path, hash, &files, duration, None, None)?;
 
-        // Perform concurrent reads
         let mut handles = Vec::new();
         for _ in 0..10 {
             let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
@@ -945,7 +957,6 @@ mod test {
             handles.push(tokio::spawn(async move { cache.fetch(&repo_root, hash) }));
         }
 
-        // All reads should succeed
         for handle in handles {
             let result = handle.await??;
             assert!(result.is_some(), "Concurrent read should succeed");
@@ -956,21 +967,18 @@ mod test {
         Ok(())
     }
 
-    /// Test that temp files are cleaned up after concurrent writes.
     #[tokio::test]
     async fn test_concurrent_writes_cleanup_temp_files() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
 
-        // Create test files
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "temp_cleanup_test";
         let duration = 100;
 
-        // Perform concurrent writes
         let cache1 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let cache2 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let cache3 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
@@ -991,12 +999,10 @@ mod test {
             tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration, None, None) })
         };
 
-        // Wait for all writes to complete
         let _ = handle1.await?;
         let _ = handle2.await?;
         let _ = handle3.await?;
 
-        // Verify no orphaned temp files remain in cache directory
         let cache_dir = repo_root_path.join_component("cache");
         let temp_files: Vec<_> = std::fs::read_dir(cache_dir.as_std_path())?
             .filter_map(|e| e.ok())
@@ -1008,7 +1014,6 @@ mod test {
             temp_files
         );
 
-        // Verify exactly one archive file exists for the hash
         let archive_files: Vec<_> = std::fs::read_dir(cache_dir.as_std_path())?
             .filter_map(|e| e.ok())
             .filter(|e| {
@@ -1035,7 +1040,7 @@ mod test {
         test_file.create_with_contents("content")?;
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         cache.put(
             repo_root_path,
             "scm-test-hash",
@@ -1066,7 +1071,7 @@ mod test {
         test_file.create_with_contents("content")?;
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         cache.put(repo_root_path, "no-scm-hash", &files, 10, None, None)?;
 
         let meta_path = repo_root_path
@@ -1079,8 +1084,6 @@ mod test {
         Ok(())
     }
 
-    /// A local archive that cannot be read is the local store's failure, and it
-    /// keeps the message it had before the store named its own errors.
     #[tokio::test]
     async fn test_corrupt_local_archive_reports_an_archive_failure() -> Result<()> {
         let repo_root = tempdir()?;
@@ -1134,7 +1137,6 @@ mod test {
         let cache_dir = repo_root_path.join_component("cache");
         cache_dir.create_dir_all().unwrap();
 
-        // Create "stale" entries: we backdate their mtime to 10 days ago
         let stale_hash = "stale_abc123";
         let stale_tar = cache_dir.join_component(&format!("{stale_hash}.tar.zst"));
         let stale_meta = cache_dir.join_component(&format!("{stale_hash}-meta.json"));
@@ -1150,7 +1152,6 @@ mod test {
             .create_with_contents(r#"{"files":{},"order":[]}"#)
             .unwrap();
 
-        // Backdate mtime to 10 days ago
         let ten_days_ago = filetime::FileTime::from_system_time(
             std::time::SystemTime::now() - Duration::from_secs(86400 * 10),
         );
@@ -1158,7 +1159,6 @@ mod test {
         filetime::set_file_mtime(stale_meta.as_std_path(), ten_days_ago).unwrap();
         filetime::set_file_mtime(stale_manifest.as_std_path(), ten_days_ago).unwrap();
 
-        // Create "fresh" entry
         let fresh_hash = "fresh_def456";
         let fresh_tar = cache_dir.join_component(&format!("{fresh_hash}.tar.zst"));
         let fresh_meta = cache_dir.join_component(&format!("{fresh_hash}-meta.json"));
@@ -1169,7 +1169,6 @@ mod test {
             .create_with_contents(r#"{"hash":"fresh_def456","duration":50}"#)
             .unwrap();
 
-        // Create an orphaned temp file and backdate it past the 1-hour threshold
         let tmp_file = cache_dir.join_component(".some_hash.tar.zst.12345.0.tmp");
         tmp_file.create_with_contents("orphaned temp").unwrap();
         let two_hours_ago = filetime::FileTime::from_system_time(
@@ -1179,22 +1178,18 @@ mod test {
 
         let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
-        // Evict entries older than 7 days
         let (removed, reclaimed) = cache.evict(Some(Duration::from_secs(86400 * 7)), None);
 
         assert_eq!(removed, 1, "should remove exactly one stale entry");
         assert!(reclaimed > 0, "should reclaim some bytes");
 
-        // Stale files should be gone
         assert!(!stale_tar.exists(), "stale archive should be removed");
         assert!(!stale_meta.exists(), "stale meta should be removed");
         assert!(!stale_manifest.exists(), "stale manifest should be removed");
 
-        // Fresh files should remain
         assert!(fresh_tar.exists(), "fresh archive should remain");
         assert!(fresh_meta.exists(), "fresh meta should remain");
 
-        // Temp file should be cleaned up
         assert!(!tmp_file.exists(), "orphaned temp file should be removed");
     }
 
@@ -1239,8 +1234,6 @@ mod test {
         let cache_dir = repo_root_path.join_component("cache");
         cache_dir.create_dir_all().unwrap();
 
-        // Create 3 entries with known sizes and different mtimes.
-        // Each archive is ~1000 bytes of content.
         let data = "x".repeat(1000);
 
         let old_hash = "oldest_entry";
@@ -1267,7 +1260,6 @@ mod test {
             .create_with_contents(r#"{"hash":"newest_entry","duration":3}"#)
             .unwrap();
 
-        // Backdate mtimes to create a clear ordering
         let one_day = std::time::Duration::from_secs(86400);
         let now = std::time::SystemTime::now();
         filetime::set_file_mtime(
@@ -1288,8 +1280,6 @@ mod test {
 
         let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
-        // Set max size to ~1500 bytes — enough for 1 entry but not 2.
-        // Total is ~3000 bytes, so we need to evict the 2 oldest.
         let (removed, _) = cache.evict(None, Some(1500));
 
         assert_eq!(removed, 2, "should evict the 2 oldest entries");
@@ -1311,7 +1301,6 @@ mod test {
 
         let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
-        // 10GB limit — way more than our tiny entry
         let (removed, _) = cache.evict(None, Some(10 * 1024 * 1024 * 1024));
         assert_eq!(removed, 0);
         assert!(tar.exists());
@@ -1324,7 +1313,7 @@ mod test {
             let anchor = AbsoluteSystemPath::from_std_path(repo_root.path())?;
             let output = anchor.join_component("output.txt");
             output.create_with_contents("archived")?;
-            let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+            let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
             let artifact = crate::artifact_body::Artifact::from_files(anchor, &files)?;
             match change {
                 "modify" => output.create_with_contents("changed after archiving")?,
@@ -1373,7 +1362,7 @@ mod test {
             source_anchor
                 .join_component("output.txt")
                 .create_with_contents("archived")?;
-            let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+            let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
             let built = crate::artifact_body::Artifact::from_files(source_anchor, &files)?;
 
             let workspace = tempdir()?;
@@ -1423,11 +1412,6 @@ mod test {
         Ok(())
     }
 
-    /// Lays out `dist/` with files, an empty directory, and symlinks, and
-    /// returns the paths a task caching `dist/**` would save. Restoring them
-    /// into an empty `dist/` writes `link` as soon as it is read, and defers
-    /// `dangling` and `early` (whose target comes later in the archive) until
-    /// every other entry is restored.
     #[cfg(unix)]
     fn symlinked_outputs(repo_root: &AbsoluteSystemPath) -> Result<Vec<AnchoredSystemPathBuf>> {
         let dist = repo_root.join_component("dist");
@@ -1450,14 +1434,10 @@ mod test {
             "dist/link",
         ]
         .into_iter()
-        .map(|path| Ok(AnchoredSystemPathBuf::from_raw(path)?))
+        .map(|path| Ok(AnchoredSystemPathBuf::try_from(path)?))
         .collect()
     }
 
-    /// A cache hit must leave every cached symlink in place: the manifest
-    /// fast path may only skip the restore when symlinks match too. Both ways
-    /// an archive is installed locally (saving outputs, and installing a
-    /// remote hit) write the manifest the fast path trusts.
     #[test]
     #[cfg(unix)]
     fn fetch_restores_symlinks_changed_since_put() -> Result<()> {
@@ -1498,13 +1478,11 @@ mod test {
                 "missing",
                 "{installer}, {change}: dangling symlink should be restored"
             );
-            assert!(restored.contains(&AnchoredSystemPathBuf::from_raw("dist/link")?));
+            assert!(restored.contains(&AnchoredSystemPathBuf::try_from("dist/link")?));
         }
         Ok(())
     }
 
-    /// The manifest written after a restore records the same entries as the
-    /// one written at save time, including directories and symlinks.
     #[test]
     #[cfg(unix)]
     fn restore_manifest_records_directories_and_symlinks() -> Result<()> {
@@ -1518,51 +1496,49 @@ mod test {
         dist.remove_dir_all()?;
         let archive = cache.cache_directory().join_component("restored.tar.zst");
         let (restored, manifest) = CacheReader::open(&archive)?.restore(repo_root_path, None)?;
+        let no_remap = ArchivePathRemap::none();
         assert_eq!(
-            manifest.validate_all(repo_root_path),
+            manifest.validate_all(repo_root_path, &no_remap),
             Some(restored),
             "the fast path should report what the restore did"
         );
 
         dist.join_component("empty").remove_dir()?;
         assert!(
-            manifest.validate_all(repo_root_path).is_none(),
+            manifest.validate_all(repo_root_path, &no_remap).is_none(),
             "a deleted directory must invalidate the manifest"
         );
         dist.join_component("empty").create_dir_all()?;
-        assert!(manifest.validate_all(repo_root_path).is_some());
+        assert!(manifest.validate_all(repo_root_path, &no_remap).is_some());
 
-        // `link` is restored as soon as it is read; `dangling` and `early`
-        // only once every other entry is restored.
         for link in ["link", "dangling", "early"] {
             let link = dist.join_component(link);
             let target = link.read_link()?;
             link.remove_file()?;
             assert!(
-                manifest.validate_all(repo_root_path).is_none(),
+                manifest.validate_all(repo_root_path, &no_remap).is_none(),
                 "deleting {link} must invalidate the manifest"
             );
             link.symlink_to_file("b.txt")?;
             assert!(
-                manifest.validate_all(repo_root_path).is_none(),
+                manifest.validate_all(repo_root_path, &no_remap).is_none(),
                 "retargeting {link} must invalidate the manifest"
             );
             link.remove_file()?;
             link.symlink_to_file(target.as_str())?;
-            assert!(manifest.validate_all(repo_root_path).is_some());
+            assert!(manifest.validate_all(repo_root_path, &no_remap).is_some());
         }
 
-        // A restore that skips unchanged files still records them.
         dist.join_component("link").remove_file()?;
         let (restored, manifest) =
             CacheReader::open(&archive)?.restore(repo_root_path, Some(&manifest))?;
-        assert_eq!(manifest.validate_all(repo_root_path), Some(restored));
+        assert_eq!(
+            manifest.validate_all(repo_root_path, &no_remap),
+            Some(restored)
+        );
         Ok(())
     }
 
-    /// Manifests written before symlinks were recorded cannot vouch for
-    /// them, so they must not short-circuit a restore, but their regular
-    /// files still spare unchanged outputs from being rewritten.
     #[test]
     #[cfg(unix)]
     fn fetch_ignores_manifest_without_version() -> Result<()> {
@@ -1572,8 +1548,6 @@ mod test {
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         cache.put(repo_root_path, "legacy", &files, 50, None, None)?;
 
-        // Rewrite the manifest the way an older turbo wrote it: no version
-        // and no symlink entries.
         let manifest_path = cache
             .cache_directory()
             .join_component("legacy-manifest.json");
@@ -1613,10 +1587,6 @@ mod test {
         Ok(())
     }
 
-    /// When the manifest fast path fails because one file changed, the slow
-    /// path should still skip writing files that haven't changed. This
-    /// prevents unnecessary filesystem notifications (inotify/fsevents) for
-    /// unchanged outputs. See https://github.com/vercel/turborepo/issues/10875
     #[tokio::test]
     async fn test_slow_path_skips_unchanged_files() -> Result<()> {
         let repo_root = tempdir()?;
@@ -1629,8 +1599,8 @@ mod test {
         changing_file.create_with_contents("original")?;
 
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("stable.txt")?,
-            AnchoredSystemPathBuf::from_raw("changing.txt")?,
+            AnchoredSystemPathBuf::try_from("stable.txt")?,
+            AnchoredSystemPathBuf::try_from("changing.txt")?,
         ];
         let hash = "partial_change_test";
 
@@ -1639,27 +1609,19 @@ mod test {
 
         let stable_mtime_before = stable_file.symlink_metadata()?.modified()?;
 
-        // Ensure a measurable mtime gap so the overwrite (if any) is detectable.
         std::thread::sleep(Duration::from_millis(50));
 
-        // Modify the changing file so the manifest fast-path fails.
         changing_file.create_with_contents("modified")?;
 
-        // Fetch should hit the slow path (manifest validation fails because
-        // changing.txt has a different mtime) but pass the manifest through
-        // so stable.txt is skipped.
         let result = cache.fetch(repo_root_path, hash)?;
         assert!(result.is_some(), "Cache should still hit");
 
-        // stable.txt should NOT have been rewritten — its mtime must be
-        // identical to what it was before the fetch.
         let stable_mtime_after = stable_file.symlink_metadata()?.modified()?;
         assert_eq!(
             stable_mtime_before, stable_mtime_after,
             "Unchanged file should not be rewritten during slow-path restore"
         );
 
-        // changing.txt should be restored to its original cached content.
         assert_eq!(changing_file.read_to_string()?, "original");
 
         Ok(())
@@ -1671,17 +1633,18 @@ mod test {
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let output = repo_root_path.join_component("output.txt");
         output.create_with_contents("cached")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
         let hash = "lookup_outcomes";
 
+        let no_remap = ArchivePathRemap::none();
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         assert!(matches!(
-            cache.lookup(repo_root_path, hash, u64::MAX)?,
+            cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)?,
             LocalLookup::Miss
         ));
 
         cache.put(repo_root_path, hash, &files, 50, None, None)?;
-        match cache.lookup(repo_root_path, hash, u64::MAX)? {
+        match cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)? {
             LocalLookup::Unchanged(metadata, restored) => {
                 assert_eq!(metadata.time_saved, 50);
                 assert_eq!(restored, files);
@@ -1689,20 +1652,18 @@ mod test {
             _ => panic!("unchanged outputs should not need a restore"),
         }
         assert!(matches!(
-            cache.lookup(repo_root_path, hash, 1)?,
+            cache.lookup(repo_root_path, hash, 1, &no_remap)?,
             LocalLookup::ManifestTooLarge
         ));
 
-        // A changed output (different size) needs a restore, which keeps the
-        // manifest so unchanged files can still be skipped.
         output.create_with_contents("changed")?;
         let LocalLookup::Restore(Some(previous_manifest)) =
-            cache.lookup(repo_root_path, hash, u64::MAX)?
+            cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)?
         else {
             panic!("a changed output should need a restore with the manifest");
         };
         let (metadata, restored) = cache
-            .restore(repo_root_path, hash, Some(previous_manifest))?
+            .restore(repo_root_path, hash, Some(previous_manifest), &no_remap)?
             .expect("the archive exists");
         assert_eq!(metadata.time_saved, 50);
         assert_eq!(restored, files);
@@ -1711,38 +1672,31 @@ mod test {
         Ok(())
     }
 
-    /// The manifest of a restore must be on disk when `fetch` returns: turbo
-    /// can exit right after the last restore, and a manifest written later is
-    /// lost, so every following hit would restore every file again.
     #[test]
     fn fetch_writes_restore_manifest_before_returning() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let dist = repo_root_path.join_component("dist");
         dist.create_dir_all()?;
-        let mut files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let mut files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         for i in 0..2000 {
             let name = format!("f{i}.js");
             dist.join_component(&name)
                 .create_with_contents(format!("export const v = {i};\n"))?;
-            files.push(AnchoredSystemPathBuf::from_raw(format!("dist/{name}"))?);
+            files.push(AnchoredSystemPathBuf::try_from(format!("dist/{name}"))?);
         }
         let hash = "manifest_written_before_return";
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         cache.put(repo_root_path, hash, &files, 50, None, None)?;
 
-        // Outputs are gone, as after a branch switch or a clean: every file
-        // is restored and gets a new mtime.
         dist.remove_dir_all()?;
         let (_, restored) = cache.fetch(repo_root_path, hash)?.expect("cache hit");
         assert_eq!(restored.len(), files.len());
 
-        // Nothing changed since the restore, so the next lookup must take the
-        // fast path instead of restoring every file again.
         assert!(
             matches!(
-                cache.lookup(repo_root_path, hash, u64::MAX)?,
+                cache.lookup(repo_root_path, hash, u64::MAX, &ArchivePathRemap::none())?,
                 LocalLookup::Unchanged(..)
             ),
             "the restore manifest must describe the restored files"
@@ -1753,9 +1707,6 @@ mod test {
         Ok(())
     }
 
-    /// A restored archive refuses to write Git metadata but still restores a
-    /// link naming it, so one can be waiting in the cache directory. The
-    /// sidecars written after the restore must not write through it.
     #[cfg(unix)]
     #[test]
     fn fetch_does_not_write_sidecars_through_a_restored_link() -> Result<()> {
@@ -1768,7 +1719,7 @@ mod test {
         let dist = repo_root_path.join_component("dist");
         dist.create_dir_all()?;
         dist.join_component("a.js").create_with_contents("a\n")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         let hash = "restored_link_sidecar";
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
@@ -1793,9 +1744,6 @@ mod test {
         Ok(())
     }
 
-    /// Eviction parses archive names once instead of trimming `.tar.zst`
-    /// repeatedly, so a bare `.tar.zst` file or a double-suffixed name cannot
-    /// touch another entry's sidecars.
     #[test]
     fn test_evict_ignores_empty_hash_and_keeps_unrelated_sidecars() {
         let repo_root = tempdir().unwrap();
@@ -1842,7 +1790,7 @@ mod test {
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let output = repo_root_path.join_component("output.txt");
         output.create_with_contents("hello")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 

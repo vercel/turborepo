@@ -23,7 +23,6 @@ fn release(version: &str) -> Value {
             "version": raw, "sha256": SHA, "size": 1, "kind": "archive"})
     })
     .collect();
-    // Unrelated files (sources, installers, other targets) are never selected.
     files.push(
         json!({"filename": format!("{raw}.src.tar.gz"), "os": "", "arch": "",
         "version": raw, "sha256": "", "size": 1, "kind": "source"}),
@@ -96,7 +95,6 @@ fn locks_one_release_with_official_per_platform_archives() {
     };
     let lock = Lock::new(document(tool.clone())).unwrap();
     assert_eq!(Lock::parse(&lock.canonical_bytes().unwrap()).unwrap(), lock);
-    // The lock owns exact canonical Go identities, never language versions.
     for version in ["1.22", "go1.22.12", "1.22.012", "1.22.12-custom"] {
         let mut invalid = tool.clone();
         invalid.version = version.into();
@@ -116,7 +114,6 @@ fn exact_toolchain_omits_unpublished_targets_and_requires_sha256() {
     assert_eq!(tool.version, "1.22.3");
     assert!(!artifacts(&tool).contains_key(&Platform::WindowsX64));
     assert!(artifacts(&tool).contains_key(&Platform::MacosArm64));
-    // Historical SHA-1 values are not official SHA-256 checksums.
     partial["files"][0]["sha256"] = json!("da39a3ee5e6b4b0d3255bfef95601890afd80709");
     assert!(matches!(
         resolve(&exact, &index(&[partial.clone()])),
@@ -163,7 +160,6 @@ async fn transport_reads_only_the_bounded_official_index() {
     let transport = GoTransport::loopback_http_for_tests(server.origin()).unwrap();
     let tool = transport.resolve(&requirements("go 1.22\n")).await.unwrap();
     assert_eq!(tool.version, "1.22.3");
-    // Lock provenance stays official even through a fixture origin.
     assert!(artifacts(&tool).values().all(|parts| {
         parts["distribution"]
             .url

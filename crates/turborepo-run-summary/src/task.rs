@@ -4,6 +4,7 @@ use serde::Serialize;
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
 use turborepo_cache::CacheHitMetadata;
 use turborepo_env::EnvironmentVariableMap;
+use turborepo_log::{CacheOutcome, CacheSource};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, OutputLogsMode, TaskDefinition,
@@ -24,8 +25,6 @@ pub struct TaskExecutionSummary {
 
 impl TaskExecutionSummary {
     pub fn is_failure(&self) -> bool {
-        // We consider None as a failure as it indicates the task failed to start
-        // or was killed in a manner where we didn't collect an exit code.
         !matches!(self.exit_code, Some(0))
     }
 }
@@ -33,36 +32,16 @@ impl TaskExecutionSummary {
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCacheSummary {
-    // Deprecated, but keeping around for --dry=json
     pub local: bool,
-    // Deprecated, but keeping around for --dry=json
     pub remote: bool,
-    status: CacheStatus,
-    // Present unless a cache miss
+    status: CacheOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<CacheSource>,
-    // 0 if a cache miss
     time_saved: u64,
-    /// The HEAD commit SHA that produced the cache entry, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     sha: Option<String>,
-    /// A hash of uncommitted changes when the cache entry was produced.
     #[serde(skip_serializing_if = "Option::is_none")]
     dirty_hash: Option<String>,
-}
-
-#[derive(Debug, Serialize, Copy, Clone)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum CacheStatus {
-    Hit,
-    Miss,
-}
-
-#[derive(Debug, Serialize, Copy, Clone)]
-#[serde(rename_all = "UPPERCASE")]
-enum CacheSource {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -133,6 +112,8 @@ pub struct TaskEnvConfiguration {
 pub struct TaskSummaryTaskDefinition {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cargo_test_binaries: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cargo_test_libraries: BTreeMap<String, turborepo_types::CargoLibraryTests>,
     outputs: Vec<String>,
     cache: bool,
     depends_on: Vec<String>,
@@ -158,24 +139,21 @@ pub struct TaskEnvVarSummary {
 }
 
 impl TaskCacheSummary {
-    // Used in observability/otel.rs to populate TaskMetricsPayload.cache_status
-    pub(crate) fn status(&self) -> CacheStatus {
+    /// Whether the task's result came from a cache.
+    pub fn status(&self) -> CacheOutcome {
         self.status
     }
 
-    // Used in observability/otel.rs to populate TaskMetricsPayload.cache_source
-    pub(crate) fn cache_source_label(&self) -> Option<&'static str> {
-        self.source.map(|source| match source {
-            CacheSource::Local => "LOCAL",
-            CacheSource::Remote => "REMOTE",
-        })
+    /// Which cache held the task's result, when it was a cache hit.
+    pub fn source(&self) -> Option<CacheSource> {
+        self.source
     }
 
     pub fn cache_miss() -> Self {
         Self {
             local: false,
             remote: false,
-            status: CacheStatus::Miss,
+            status: CacheOutcome::Miss,
             time_saved: 0,
             source: None,
             sha: None,
@@ -188,15 +166,7 @@ impl From<Option<CacheHitMetadata>> for TaskCacheSummary {
     fn from(response: Option<CacheHitMetadata>) -> Self {
         match response {
             Some(cache_hit) => {
-                let source = CacheSource::from(cache_hit.source);
-                // Assign these deprecated fields Local and Remote based on the information
-                // available in the itemStatus. Note that these fields are
-                // problematic, because an ItemStatus isn't always the composite
-                // of both local and remote caches. That means that an ItemStatus might say it
-                // was a local cache hit, and we return remote: false here. That's misleading
-                // because it does not mean that there is no remote cache hit,
-                // it _could_ mean that we never checked the remote cache. These
-                // fields are being deprecated for this reason.
+                let source = cache_hit.source;
                 let (local, remote) = match source {
                     CacheSource::Local => (true, false),
                     CacheSource::Remote => (false, true),
@@ -204,7 +174,7 @@ impl From<Option<CacheHitMetadata>> for TaskCacheSummary {
                 Self {
                     local,
                     remote,
-                    status: CacheStatus::Hit,
+                    status: CacheOutcome::Hit,
                     source: Some(source),
                     time_saved: cache_hit.time_saved,
                     sha: cache_hit.sha,
@@ -228,7 +198,7 @@ impl From<Option<HashTrackerCacheHitMetadata>> for TaskCacheSummary {
                 Self {
                     local: metadata.local,
                     remote: metadata.remote,
-                    status: CacheStatus::Hit,
+                    status: CacheOutcome::Hit,
                     source: Some(source),
                     time_saved: metadata.time_saved,
                     sha: metadata.sha,
@@ -236,15 +206,6 @@ impl From<Option<HashTrackerCacheHitMetadata>> for TaskCacheSummary {
                 }
             }
             None => Self::cache_miss(),
-        }
-    }
-}
-
-impl From<turborepo_cache::CacheSource> for CacheSource {
-    fn from(value: turborepo_cache::CacheSource) -> Self {
-        match value {
-            turborepo_cache::CacheSource::Local => Self::Local,
-            turborepo_cache::CacheSource::Remote => Self::Remote,
         }
     }
 }
@@ -371,13 +332,11 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             interactive,
             env_mode,
             with: _,
-            // Not surfaced in the run summary; queryable via `turbo query`.
             experimental_ci: _,
-            // Surfaced through the summary's `command` display string
-            // instead (see the task factory).
             command: _,
             added_args: _,
             cargo_test_binaries,
+            cargo_test_libraries,
         } = value;
 
         let mut outputs = inclusions;
@@ -394,9 +353,6 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             depends_on.push(format!("^{}", topological_dependency.as_inner()));
         }
 
-        // These _should_ already be sorted when the TaskDefinition struct was
-        // unmarshaled, but we want to ensure they're sorted on the way out
-        // also, just in case something in the middle mutates the items.
         depends_on.sort();
         outputs.sort();
         env.sort();
@@ -405,6 +361,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
 
         Self {
             cargo_test_binaries,
+            cargo_test_libraries,
             outputs,
             cache,
             depends_on,
@@ -450,8 +407,8 @@ mod test {
         );
     }
 
-    #[test_case(CacheStatus::Hit, json!("HIT") ; "hit")]
-    #[test_case(CacheStatus::Miss, json!("MISS") ; "miss")]
+    #[test_case(CacheOutcome::Hit, json!("HIT") ; "hit")]
+    #[test_case(CacheOutcome::Miss, json!("MISS") ; "miss")]
     #[test_case(CacheSource::Local, json!("LOCAL") ; "local")]
     #[test_case(CacheSource::Remote, json!("REMOTE") ; "remote")]
     #[test_case(
@@ -468,7 +425,7 @@ mod test {
         TaskCacheSummary {
             local: true,
             remote: false,
-            status: CacheStatus::Hit,
+            status: CacheOutcome::Hit,
             source: Some(CacheSource::Local),
             time_saved: 6,
             sha: None,
@@ -487,7 +444,7 @@ mod test {
         TaskCacheSummary {
             local: true,
             remote: false,
-            status: CacheStatus::Hit,
+            status: CacheOutcome::Hit,
             source: Some(CacheSource::Local),
             time_saved: 6,
             sha: Some("abc123".to_string()),
@@ -624,7 +581,7 @@ mod test {
                 )]),
                 hash_of_external_dependencies: "external".to_string(),
                 cache: TaskCacheSummary::from(Some(CacheHitMetadata {
-                    source: turborepo_cache::CacheSource::Local,
+                    source: CacheSource::Local,
                     time_saved: 10,
                     sha: None,
                     dirty_hash: None,
@@ -639,7 +596,7 @@ mod test {
                 dependents: vec![TaskId::new("pkg", "lint")],
                 with: vec!["dev".to_string()],
                 resolved_task_definition: TaskSummaryTaskDefinition::default(),
-                expanded_outputs: vec![AnchoredSystemPathBuf::from_raw("dist/output.js").unwrap()],
+                expanded_outputs: vec![AnchoredSystemPathBuf::try_from("dist/output.js").unwrap()],
                 framework: "next".to_string(),
                 env_mode: EnvMode::Strict,
                 environment_variables: TaskEnvVarSummary {

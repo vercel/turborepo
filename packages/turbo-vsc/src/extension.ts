@@ -53,9 +53,6 @@ export function activate(context: ExtensionContext) {
 
   logs.appendLine("starting the turbo extension");
 
-  // Discovery spawns child processes with bounded timeouts; abort any
-  // in-flight probes when the extension deactivates so slow binaries and
-  // package-manager shims are killed instead of lingering.
   const discoveryAbort = new AbortController();
   context.subscriptions.push({
     dispose: () => {
@@ -77,9 +74,6 @@ export function activate(context: ExtensionContext) {
     }`
   ).fsPath;
 
-  // The probe runs asynchronously on the extension host's event loop. Command
-  // handlers and LSP startup await the shared promise, so activation never
-  // blocks on slow binaries.
   const installedTurboLspPromise = findInstalledTurboLsp({
     workspaceRoot,
     configuredTurboPath: turboPath,
@@ -254,9 +248,6 @@ export function activate(context: ExtensionContext) {
 
   toolbar = window.createStatusBarItem(StatusBarAlignment.Left, 100);
 
-  // If the extension is launched in debug mode then the debug server options are used
-  // Otherwise the run options are used
-
   void (async () => {
     const installedTurboLspPath = await installedTurboLspPromise;
     if (discoveryAbort.signal.aborted) {
@@ -290,9 +281,7 @@ export function activate(context: ExtensionContext) {
       }
     };
 
-    // Options to control the language client
     const clientOptions: LanguageClientOptions = {
-      // Register the server for turbo json documents
       documentSelector: [
         { scheme: "file", pattern: "**/turbo.json" },
         { scheme: "file", pattern: "**/turbo.jsonc" },
@@ -300,7 +289,6 @@ export function activate(context: ExtensionContext) {
       ]
     };
 
-    // Create the language client and start the client.
     client = new LanguageClient(
       "turboLSP",
       "Turborepo Language Server",
@@ -308,7 +296,6 @@ export function activate(context: ExtensionContext) {
       clientOptions
     );
 
-    // Start the client. This will also launch the server
     client.start();
   })();
 }

@@ -284,135 +284,79 @@ use crate::{
     lexer::{Lexer, TokKind},
 };
 
-/// What an import binding stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Imported {
-    /// `import {name as local}`.
     Name(String),
-    /// `import local from`.
     Default,
-    /// `import * as local from`.
     Namespace,
 }
 
-/// How a top-level binding is declared: what reading it at load time can do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Kind {
-    /// A `class` declaration: initialized where it stands, always a
-    /// constructor.
     Class,
-    /// A `function` declaration that is neither `async` nor a generator:
-    /// hoisted, always a constructor.
     Function,
-    /// `let` or `const`: initialized where it stands.
     Lexical,
-    /// An import.
     Import,
-    /// Anything else (`var`, enums, namespaces, `async` and generator
-    /// functions, merged declarations, types): hoisted, of any value.
     #[default]
     Other,
 }
 
-/// A top-level binding of the module.
 #[derive(Clone, Debug)]
 struct Binding {
-    /// How it is declared.
     kind: Kind,
-    /// For an import binding: where it comes from.
     import: Option<Import>,
-    /// What using it in a call chain does, when that only builds a value.
     pure: Option<Pure>,
-    /// A `const` with a primitive value.
     prim: bool,
 }
 
-/// A binding whose calls only build a value (see "Calls that only build a
-/// value").
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pure {
-    /// A function that is never reassigned.
     Function {
-        /// Calls in a row that only build a value: 1 for a function that
-        /// returns an unevaluated expression, 2 when that expression is
-        /// again such a function (`withX()(Component)`), and so on.
         depth: u8,
-        /// It spreads a parameter into an object literal: call sites must pass
-        /// literals.
         spreads: bool,
-        /// Builders its body calls: each must hold as well.
         needs: Vec<Cond>,
     },
-    /// A constant holding the result of a chain on another binding.
-    Alias { root: u32, steps: Vec<Step> },
+    Alias {
+        root: u32,
+        steps: Vec<Step>,
+    },
 }
 
-/// The origin of an import binding.
 #[derive(Clone, Debug)]
 struct Import {
-    /// Byte offset of the `import` keyword of its declaration.
     start: u32,
-    /// The specifier.
     spec: String,
-    /// The imported name.
     imported: Imported,
-    /// `import type` or an inline `type` specifier.
     type_only: bool,
 }
 
-/// One top-level statement.
 #[derive(Clone, Debug, Default)]
 struct Stmt {
-    /// Runs code at load time (see the module documentation).
     evaluated: Option<Evaluated>,
-    /// Top-level bindings it declares.
     declares: Vec<u32>,
-    /// Top-level bindings it refers to, anywhere inside.
     refs: Vec<Ref>,
-    /// Top-level bindings that classes it defines at load time extend. Defining
-    /// such a class throws when the binding does not hold a constructor.
     extends: Vec<u32>,
-    /// Imports it reads at load time, although it is not load-time code (a name
-    /// in an array or object literal, the root or an argument of a chain
-    /// that only builds a value). In a module that is part of an import
-    /// cycle such a read can find the import uninitialized.
     immediate: Vec<u32>,
-    /// For an enum or an object table (only kept for [`diff`]): its members.
     table: Option<Table>,
-    /// Its tokens (only kept for [`diff`]).
     text: String,
 }
 
-/// A reference of a statement to a top-level binding.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Ref {
     binding: u32,
-    /// Read or written as a value somewhere in the statement (not only named in
-    /// types).
     value: bool,
-    /// Every value use in the statement is a read of a static member
-    /// (`X.name`): the names. `None`: some use takes the binding as a
-    /// whole.
     members: Option<Vec<String>>,
 }
 
-/// The members of an enum or object-table statement, for a member-level
-/// comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Table {
-    /// The statement's tokens with the members left out.
     shell: String,
-    /// Member names with their tokens.
     members: Vec<(String, String)>,
 }
 
-/// Why a statement runs code at load time, and when it does not after all.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Evaluated {
-    /// The reason, for diagnostics.
     why: String,
-    /// Not empty: the statement is evaluated only because of these calls, and
-    /// is not when every callee only builds a value.
     unless: Vec<Cond>,
 }
 
@@ -426,35 +370,24 @@ pub enum Step {
     Member(String),
 }
 
-/// A condition on which a statement is not load-time code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cond {
-    /// The chain `steps` on the top-level binding `root` only builds a value.
     Builds {
         root: u32,
         steps: Vec<Step>,
-        /// Every argument of every call in the chain is a literal: an object
-        /// literal without accessors or spreads, an array literal, a
-        /// function, a primitive.
         literal_args: bool,
-        /// When the last call has one argument and that is an object literal of
-        /// plain properties: what each property holds.
         arg: Option<Vec<(String, PropFact)>>,
     },
-    /// The top-level binding holds a primitive.
-    Prim { binding: u32 },
+    Prim {
+        binding: u32,
+    },
 }
 
-/// What a property of an object-literal argument holds ([`Cond::Builds`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PropFact {
-    /// A function, an arrow function or a method.
     Function,
-    /// A chain of calls and members on a top-level binding.
     Chain { root: u32, steps: Vec<Step> },
-    /// A spread of a parameter of the function being judged.
     Spread,
-    /// Anything else.
     Other,
 }
 
@@ -536,17 +469,10 @@ impl Oracle for Alone {
     }
 }
 
-/// How many steps of a chain, calls of a function or hops between modules are
-/// followed.
 const FUEL: u8 = 8;
 
-/// How many checks of conditional evaluation one question may spend. `FUEL`
-/// bounds the depth of the walk; this bounds its size. A compact DAG of
-/// builders that call each other multiplies the checks of one statement by a
-/// large factor per level, and a file must not stall the analysis that way.
 const WORK_BUDGET: u32 = 20_000;
 
-/// The checks of conditional evaluation one question has left.
 struct Budget {
     left: u32,
 }
@@ -556,9 +482,6 @@ impl Budget {
         Budget { left: WORK_BUDGET }
     }
 
-    /// Takes one check; `false` once the budget is spent. The caller then
-    /// answers on the safe side: the condition does not hold, so the
-    /// statement counts as load-time code and the file as a whole.
     fn step(&mut self) -> bool {
         let Some(left) = self.left.checked_sub(1) else {
             return false;
@@ -568,16 +491,10 @@ impl Budget {
     }
 }
 
-/// What defines an export name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Export {
-    /// A top-level binding (`export const a`, `export {a as b}`, `export
-    /// default function f`).
     Binding(u32),
-    /// A statement without a binding (`export default <expression>`).
     Stmt(u32),
-    /// Another module (`export {a as b} from 'x'`, `export * as ns from 'x'`):
-    /// the fact.
     From(String),
 }
 
@@ -588,30 +505,11 @@ pub struct Module {
     stmts: Vec<Stmt>,
     bindings: Vec<Binding>,
     exports: BTreeMap<String, Export>,
-    /// The export names in the order of the statements that export them: the
-    /// order of the keys of the module object a CommonJS transpilation
-    /// builds.
     order: Vec<String>,
-    /// `export * from 'x'` specifiers, in order.
     stars: Vec<String>,
-    /// The specifiers of the imports a transpiler keeps whatever its settings
-    /// are, in order: imports without bindings, and imports of which some
-    /// binding is read as a value. An import whose bindings are all unused,
-    /// or used in types only, is dropped by most transpilers, and the
-    /// module is then not loaded.
     loads: Vec<String>,
-    /// [`Module::loads`] without the imports that only JSX may use: in a file
-    /// without a `@jsx` pragma the factory is a guess (the usual names, the
-    /// imports nothing else uses), and a transpiler that takes another one
-    /// drops such an import.
     written_loads: Vec<String>,
-    /// Directive comments (`@jsxImportSource`, `@jest-environment`,
-    /// triple-slash references), then directives (`'use client'`), each in
-    /// order.
     directives: Vec<String>,
-    /// An export hands out a function that reads `this`: called as a member of
-    /// a namespace (`ns.f()`), it reads whatever that namespace exports,
-    /// also the namespace of a barrel that re-exports it.
     reads_this: bool,
 }
 
@@ -671,14 +569,11 @@ pub struct Changed {
     pub reordered: bool,
 }
 
-/// The index of the statement containing `pos`.
 fn stmt_at(spans: &[Span], pos: u32) -> Option<u32> {
     let i = spans.partition_point(|s| s.end <= pos);
     spans.get(i).filter(|s| s.start <= pos).map(|_| i as u32)
 }
 
-/// The tokens of `src` as `(start, end, line break before)`, comments dropped.
-/// `None` when the lexer fails.
 fn tokens(path: &str, src: &str) -> Option<Vec<(u32, u32, bool)>> {
     let bytes = src.as_bytes();
     let mut lx = Lexer::new(bytes, Dialect::from_path(Path::new(path)));
@@ -707,8 +602,6 @@ fn tokens(path: &str, src: &str) -> Option<Vec<(u32, u32, bool)>> {
     Some(out)
 }
 
-/// The tokens of `span`, separated by a space or (where the source has a line
-/// break) a newline.
 fn span_text(src: &str, toks: &[(u32, u32, bool)], span: Span) -> String {
     let from = toks.partition_point(|t| t.0 < span.start);
     let mut out = String::new();
@@ -724,21 +617,15 @@ fn span_text(src: &str, toks: &[(u32, u32, bool)], span: Span) -> String {
     out
 }
 
-/// Why a statement counts as evaluated.
 #[derive(Copy, Clone, Debug)]
 enum Why {
-    /// A fixed reason.
     Is(&'static str),
-    /// A call: the callee.
     Call(Span),
-    /// A `new`: the constructor.
     New(Span),
-    /// A tagged template: the tag.
     Tag(Span),
 }
 
 impl Why {
-    /// The reason in words, with the callee as written (shortened).
     fn text(self, src: &str) -> String {
         let name = |span: Span| {
             let t = src
@@ -764,40 +651,24 @@ impl Why {
     }
 }
 
-/// A [`Cond`] being collected, with the span that names it in the reason.
 struct Pending {
     cond: Cond,
     span: Span,
 }
 
-/// Classifies expressions and statements as evaluated or not.
 struct Eval<'s> {
     scoping: &'s Scoping,
-    /// Top-level bindings by symbol.
     index: &'s HashMap<SymbolId, u32>,
-    /// Per top-level symbol: the statement that declares it (the first one),
-    /// and whether the binding is uninitialized before that statement ran
-    /// (`let`, `const`, `class`).
     declared: &'s HashMap<SymbolId, (u32, bool)>,
-    /// The statement being classified.
     current: Cell<u32>,
-    /// Top-level bindings that classes defined by the statement extend.
     extends: RefCell<Vec<u32>>,
-    /// Imports the statement reads at load time.
     immediate: RefCell<Vec<u32>>,
-    /// Top-level bindings known to hold a primitive (a `const` with a primitive
-    /// initializer).
     prims: BTreeSet<SymbolId>,
-    /// Conditions on which what was classified so far is unevaluated.
     conds: RefCell<Vec<Pending>>,
-    /// The parameters of the function whose body is being judged
-    /// ([`Eval::purity`]).
     params: RefCell<Vec<SymbolId>>,
-    /// That function spreads one of its parameters into an object literal.
     spreads: Cell<bool>,
 }
 
-/// `e` without parentheses and type-level wrappers.
 fn strip<'a, 'b>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
     loop {
         e = match e {
@@ -811,10 +682,6 @@ fn strip<'a, 'b>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
     }
 }
 
-/// Globals of the language and of every JavaScript runtime tests run in:
-/// reading one never throws. Any other global may not exist where the module is
-/// loaded (`window`, a constant a bundler defines), and reading it at load time
-/// then throws.
 const SAFE_GLOBALS: &[&str] = &[
     "undefined",
     "NaN",
@@ -886,7 +753,6 @@ const SAFE_GLOBALS: &[&str] = &[
     "Buffer",
 ];
 
-/// Globals that a class can extend: constructors that exist in every runtime.
 const GLOBAL_CLASSES: &[&str] = &[
     "Object",
     "Array",
@@ -915,8 +781,6 @@ const GLOBAL_CLASSES: &[&str] = &[
     "URLSearchParams",
 ];
 
-/// Whether `e` is a string or number literal: converting it to a string runs no
-/// code.
 fn plain_text(e: &Expression<'_>) -> bool {
     match strip(e) {
         Expression::StringLiteral(_) | Expression::NumericLiteral(_) => true,
@@ -925,8 +789,6 @@ fn plain_text(e: &Expression<'_>) -> bool {
     }
 }
 
-/// Whether a call argument is a literal: spreading it, or reading its
-/// properties, runs no code.
 fn literal_arg(e: &Expression<'_>) -> bool {
     match strip(e) {
         Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
@@ -956,9 +818,6 @@ impl Eval<'_> {
             .and_then(|r| self.scoping.get_reference(r).symbol_id())
     }
 
-    /// The top-level binding or global an identifier refers to: `Some(None)`
-    /// for a global, `None` for a binding that is not at the top level (a
-    /// parameter, a local).
     fn target(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Option<u32>> {
         match self.symbol(id) {
             None => Some(None),
@@ -966,10 +825,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Why reading the name `id` at load time is more than taking a value: the
-    /// name is a global that may not exist, or a `let`, `const` or `class`
-    /// binding of the module that is declared further down (reading it
-    /// throws). Records reads of imports.
     fn read(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Why> {
         let Some(s) = self.symbol(id) else {
             return (!SAFE_GLOBALS.contains(&id.name.as_str()))
@@ -989,7 +844,6 @@ impl Eval<'_> {
         None
     }
 
-    /// Why evaluating the arguments runs code.
     fn args(&self, args: &[Argument<'_>]) -> Option<Why> {
         args.iter().find_map(|a| match a.as_expression() {
             Some(x) => self.expr(x),
@@ -997,10 +851,6 @@ impl Eval<'_> {
         })
     }
 
-    /// The root of the chain that ends in the call `c`, with its steps appended
-    /// to `steps` (`literal`: every argument so far is a literal). The
-    /// error: an argument that runs code (the reason), or a shape that is
-    /// not a chain of calls and members on a name (`None`).
     fn chain_call<'a, 'b>(
         &self,
         c: &'b CallExpression<'a>,
@@ -1043,8 +893,6 @@ impl Eval<'_> {
         }
     }
 
-    /// A call: unevaluated on the condition that the chain it ends only builds
-    /// a value.
     fn call(&self, c: &CallExpression<'_>) -> Option<Why> {
         let runs = Some(Why::Call(c.callee.span()));
         let (mut steps, mut literal) = (Vec::new(), true);
@@ -1054,19 +902,14 @@ impl Eval<'_> {
             Err(why) => return why,
         };
         match self.target(root) {
-            // A global that only makes a value.
             Some(None) => {
                 let name = root.name.as_str();
-                // A symbol's description is converted to a string: only literal text is
-                // sure to run no code.
                 let text = c
                     .arguments
                     .iter()
                     .all(|a| a.as_expression().is_some_and(plain_text));
                 let pure = match steps.as_slice() {
                     [Step::Call] => name == "Symbol" && text,
-                    // `Object.freeze` of a literal: freezing a shared object would be an
-                    // effect on it.
                     [Step::Member(m), Step::Call] => match (name, m.as_str()) {
                         ("Symbol", "for") => text && c.arguments.len() == 1,
                         ("Object", "freeze") => literal,
@@ -1077,9 +920,6 @@ impl Eval<'_> {
                 if pure { None } else { runs }
             }
             Some(Some(b)) => {
-                // The callee has to exist when the statement runs: a binding of the module
-                // that is declared further down is not initialized yet, and a function
-                // declared further down may read bindings that are not.
                 if let Some(s) = self.symbol(root) {
                     if self.scoping.symbol_flags(s).is_import() {
                         self.immediate.borrow_mut().push(b);
@@ -1103,14 +943,10 @@ impl Eval<'_> {
                 });
                 None
             }
-            // A parameter or a local of a function: calling it runs it.
             None => runs,
         }
     }
 
-    /// The properties of the only argument of `c`, when that is an object
-    /// literal of plain properties (no spread, no accessor, no computed
-    /// key).
     fn object_arg(&self, c: &CallExpression<'_>) -> Option<Vec<(String, PropFact)>> {
         let [a] = c.arguments.as_slice() else {
             return None;
@@ -1157,8 +993,6 @@ impl Eval<'_> {
         Some(out)
     }
 
-    /// `new`: only the empty collections of the language are not load-time
-    /// code.
     fn construct(&self, n: &NewExpression<'_>) -> Option<Why> {
         let runs = Some(Why::New(n.callee.span()));
         let Expression::Identifier(id) = strip(&n.callee) else {
@@ -1169,8 +1003,6 @@ impl Eval<'_> {
             matches!(name, "Map" | "Set" | "WeakMap" | "WeakSet") && self.target(id) == Some(None);
         match n.arguments.as_slice() {
             [] if collection => None,
-            // The entries of a `Map` must be pairs (anything else throws), the members of a
-            // weak collection objects: only array literals of array literals, and sets.
             [a] if matches!(name, "Map" | "Set") && collection => {
                 match a.as_expression().map(strip) {
                     Some(e @ Expression::ArrayExpression(entries)) => {
@@ -1190,7 +1022,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Whether `e` is unevaluated without any condition.
     fn quiet(&self, e: &Expression<'_>) -> bool {
         let before = self.conds.borrow().len();
         let why = self.expr(e);
@@ -1200,8 +1031,6 @@ impl Eval<'_> {
         clean
     }
 
-    /// The symbols of plain identifier parameters; `None` when a parameter is a
-    /// pattern, has a default value or a decorator.
     fn plain_params(p: &FormalParameters<'_>) -> Option<Vec<SymbolId>> {
         let mut out = Vec::new();
         for i in &p.items {
@@ -1222,8 +1051,6 @@ impl Eval<'_> {
         Some(out)
     }
 
-    /// How many calls in a row of the function value `e` only build a value,
-    /// without any condition.
     fn depth(&self, e: &Expression<'_>) -> u8 {
         match strip(e) {
             Expression::ArrowFunctionExpression(a) => self.arrow_depth(a),
@@ -1232,9 +1059,6 @@ impl Eval<'_> {
         }
     }
 
-    /// The depth of a function that returns `value` after doing nothing else.
-    /// `strict`: the value must be unevaluated without conditions (else
-    /// conditions are collected).
     fn returning(&self, value: Option<&Expression<'_>>, strict: bool) -> u8 {
         match value {
             None => 1,
@@ -1253,8 +1077,6 @@ impl Eval<'_> {
         }
     }
 
-    /// The depth of a function with this body: constant declarations from
-    /// unevaluated expressions, then a `return` of one.
     fn body_depth(&self, body: &[Statement<'_>], strict: bool) -> u8 {
         let inert_vars = |s: &Statement<'_>| match s {
             Statement::VariableDeclaration(v) => v.declarations.iter().all(|d| {
@@ -1288,10 +1110,6 @@ impl Eval<'_> {
             return 0;
         }
         let d = self.body_depth(&body.statements, true);
-        // The result of a generator is not the returned value: nothing runs until it is
-        // iterated. An async function resolves its promise with what it returns, which
-        // reads and calls `then` of a thenable: calling it does more than build a
-        // value.
         if f.r#async && !f.generator {
             0
         } else if f.generator {
@@ -1311,15 +1129,9 @@ impl Eval<'_> {
                 .as_expression()
                 .map_or(0, |e| self.returning(Some(e), true)),
         };
-        // An async function hands what it returns to its promise (see
-        // `function_depth`).
         if a.r#async { 0 } else { d }
     }
 
-    /// What calling a top-level function does, when that only builds a value.
-    /// Its own body may call other builders (collected as `needs`) and
-    /// spread its parameters; the functions it returns must build values
-    /// without conditions.
     fn purity(
         &self,
         params: &FormalParameters<'_>,
@@ -1343,8 +1155,6 @@ impl Eval<'_> {
             .collect();
         let spreads = self.spreads.replace(spread);
         self.params.replace(outer);
-        // A class the function defines extends a binding of the module: calling the
-        // function throws when that is not a constructor.
         if !self.extends.borrow().is_empty() {
             self.extends.borrow_mut().clear();
             return None;
@@ -1356,9 +1166,6 @@ impl Eval<'_> {
         })
     }
 
-    /// [`Eval::purity`] of the value `e` of a constant: a function, or the
-    /// result of a chain on another top-level binding (then calling the
-    /// constant continues that chain).
     fn value_purity(&self, e: &Expression<'_>) -> Option<Pure> {
         match strip(e) {
             Expression::ArrowFunctionExpression(a) => {
@@ -1394,7 +1201,6 @@ impl Eval<'_> {
         self.purity(&f.params, Ok(body.statements.as_slice()), f.generator)
     }
 
-    /// Whether `e` names a parameter of the function being judged.
     fn is_param(&self, e: &Expression<'_>) -> bool {
         match strip(e) {
             Expression::Identifier(id) => self
@@ -1404,8 +1210,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Whether `e` is a primitive value that operators can combine without
-    /// running code.
     fn prim(&self, e: &Expression<'_>) -> bool {
         match e {
             Expression::BooleanLiteral(_)
@@ -1414,15 +1218,12 @@ impl Eval<'_> {
             | Expression::StringLiteral(_) => true,
             Expression::TemplateLiteral(t) => t.expressions.iter().all(|x| self.prim(x)),
             Expression::Identifier(id) => {
-                // `undefined`, `NaN` and `Infinity` are primitives as globals; a
-                // binding that shadows one may hold anything.
                 let Some(s) = self.symbol(id) else {
                     return matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity");
                 };
                 if self.prims.contains(&s) {
                     return true;
                 }
-                // An import: a primitive on the condition that its module says so.
                 match self.index.get(&s) {
                     Some(&binding) if self.scoping.symbol_flags(s).is_import() => {
                         self.immediate.borrow_mut().push(binding);
@@ -1440,7 +1241,6 @@ impl Eval<'_> {
             Expression::TSSatisfiesExpression(x) => self.prim(&x.expression),
             Expression::TSNonNullExpression(x) => self.prim(&x.expression),
             Expression::UnaryExpression(u) => match u.operator {
-                // `typeof` of a global that does not exist is `'undefined'`.
                 UnaryOperator::Typeof if matches!(strip(&u.argument), Expression::Identifier(id) if self.symbol(id).is_none()) => {
                     true
                 }
@@ -1466,7 +1266,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Why evaluating `e` runs code (`None`: it only builds a value).
     fn expr(&self, e: &Expression<'_>) -> Option<Why> {
         match e {
             Expression::BooleanLiteral(_)
@@ -1498,8 +1297,6 @@ impl Eval<'_> {
                 _ => el.as_expression().and_then(|x| self.expr(x)),
             }),
             Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| match p {
-                // A spread of a parameter of the function being judged runs no code when
-                // every call passes a literal (`spreads` of [`Pure::Function`]).
                 ObjectPropertyKind::SpreadProperty(s) if self.is_param(&s.argument) => {
                     self.spreads.set(true);
                     None
@@ -1513,7 +1310,6 @@ impl Eval<'_> {
                 }
             }),
             Expression::UnaryExpression(u) => match u.operator {
-                // `typeof` of a global that does not exist is `'undefined'`.
                 UnaryOperator::Typeof if matches!(strip(&u.argument), Expression::Identifier(id) if self.symbol(id).is_none()) => {
                     None
                 }
@@ -1563,13 +1359,10 @@ impl Eval<'_> {
         })
     }
 
-    /// Why declaring the class `c` runs code.
     fn class(&self, c: &Class<'_>) -> Option<Why> {
         if !c.decorators.is_empty() {
             return Some(Why::Is("a decorator"));
         }
-        // Defining a class reads what it extends, and throws when that is not a
-        // constructor.
         if let Some(h) = &c.heritage {
             match strip(&h.expression) {
                 Expression::NullLiteral(_) => {}
@@ -1585,7 +1378,6 @@ impl Eval<'_> {
                         }
                         match self.index.get(&s) {
                             Some(&b) => self.extends.borrow_mut().push(b),
-                            // A parameter or a local of a function: whatever it holds.
                             None => return Some(Why::Is("a class that extends a computed value")),
                         }
                     }
@@ -1602,8 +1394,6 @@ impl Eval<'_> {
             match el {
                 ClassElement::StaticBlock(_) => return Some(Why::Is("a static block")),
                 ClassElement::MethodDefinition(m) => {
-                    // A decorator of the method or of one of its parameters runs when the
-                    // class is defined.
                     if !m.decorators.is_empty()
                         || m.value
                             .params
@@ -1651,13 +1441,10 @@ impl Eval<'_> {
         None
     }
 
-    /// Why the `const` / `let` / `var` declaration runs code; records primitive
-    /// constants.
     fn vars(&mut self, v: &VariableDeclaration<'_>) -> Option<Why> {
         if v.declare {
             return None;
         }
-        // The value is disposed when the module has run.
         if v.kind.is_using() {
             return Some(Why::Is("a `using` declaration"));
         }
@@ -1671,7 +1458,6 @@ impl Eval<'_> {
             match self.expr(init) {
                 Some(w) => why = why.or(Some(w)),
                 None => {
-                    // A primitive without conditions (the probe's own are dropped).
                     let before = self.conds.borrow().len();
                     let prim = self.prim(init) && self.conds.borrow().len() == before;
                     self.conds.borrow_mut().truncate(before);
@@ -1724,7 +1510,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Why the top-level statement `s` runs code at load time.
     fn statement(&mut self, s: &Statement<'_>) -> Option<Why> {
         match s {
             Statement::ImportDeclaration(_)
@@ -1748,25 +1533,13 @@ impl Eval<'_> {
     }
 }
 
-/// What a program uses that the per-statement facts cannot express.
 #[derive(Default)]
 struct Scan {
-    /// A decorator: with decorator metadata, types are emitted as values.
     decorators: bool,
-    /// A call of `eval`: the code it runs can read every binding of the module.
     eval: bool,
-    /// JSX elements and fragments: each one calls the JSX factory, which the
-    /// code does not name.
     jsx: Vec<Span>,
-    /// `this` in a plain function (not a method of a class or of an object
-    /// literal, not a class body): for an exported function called as a
-    /// member of the module's namespace (`ns.f()`), `this` is the
-    /// namespace, and through it the function reads any export.
     this: Vec<Span>,
-    /// What `this` belongs to at the position of the walk: `true` for a plain
-    /// function, `false` for a class or a method.
     owners: Vec<bool>,
-    /// The function visited next is a method.
     method: bool,
 }
 
@@ -1819,8 +1592,6 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
-        // `{ f() {} }` and `{ f: function () {} }`: called as `o.f()`, `this` is the
-        // object.
         self.method = matches!(strip(&it.value), Expression::FunctionExpression(_));
         oxc_ast_visit::walk::walk_object_property(self, it);
         self.method = false;
@@ -1842,10 +1613,6 @@ pub fn import_redeclared(scoping: &Scoping) -> bool {
     })
 }
 
-/// The names a transpiler's configuration gives the JSX factory and the
-/// fragment when no pragma does (`jsxFactory: "h"`, `pragma: "createElement"`):
-/// a binding of one of these names is read by every statement with JSX,
-/// whatever else the file does with it.
 const JSX_FACTORIES: &[&str] = &[
     "React",
     "h",
@@ -1858,8 +1625,6 @@ const JSX_FACTORIES: &[&str] = &[
     "Preact",
 ];
 
-/// The names a `@jsx` or `@jsxFrag` pragma of a comment gives the JSX factory
-/// (`h` for `@jsx h`, `React` for `@jsx React.createElement`).
 fn jsx_pragmas(comment: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut words = comment.split_whitespace();
@@ -1873,9 +1638,6 @@ fn jsx_pragmas(comment: &str) -> Vec<&str> {
     out
 }
 
-/// The members of an enum whose members all have literal initializers, or of a
-/// `const` initialized with an object literal of plain keys: the span of the
-/// body and each member's name and span. `None` for any other statement.
 fn table_of(s: &Statement<'_>) -> Option<(Span, Vec<(String, Span)>)> {
     let d = match s {
         Statement::ExportDeclaration(e) => &e.declaration,
@@ -1890,7 +1652,6 @@ fn table_of(s: &Statement<'_>) -> Option<(Span, Vec<(String, Span)>)> {
                     oxc_ast::ast::TSEnumMemberName::String(s) => lit(s),
                     _ => return None,
                 };
-                // Without a literal initializer the value depends on the members before.
                 let literal = match m.initializer.as_ref().map(strip) {
                     Some(Expression::StringLiteral(_) | Expression::NumericLiteral(_)) => true,
                     Some(Expression::UnaryExpression(u)) => {
@@ -1923,8 +1684,6 @@ fn table_of(s: &Statement<'_>) -> Option<(Span, Vec<(String, Span)>)> {
                     PropertyKey::StringLiteral(s) => lit(s),
                     _ => return None,
                 };
-                // `__proto__: x` is not a member: it sets the prototype, whose properties
-                // every member read can fall through to.
                 if name == "__proto__" {
                     return None;
                 }
@@ -1940,7 +1699,6 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
     n.name().to_string()
 }
 
-/// The value of a string literal (a module specifier).
 fn lit(s: &StringLiteral<'_>) -> String {
     match s.value.as_str() {
         Some(v) => v.to_owned(),
@@ -1975,11 +1733,8 @@ pub const DIRECTIVES: &[&str] = &[
     "<amd-",
 ];
 
-/// Names of test-runner objects whose mock calls replace modules behind the
-/// import graph.
 const MOCKERS: &[&str] = &["jest", "vi", "vitest"];
 
-/// Names whose use means CommonJS exports or loads.
 const COMMONJS: &[&str] = &["module", "exports", "require"];
 
 impl Module {
@@ -1987,21 +1742,48 @@ impl Module {
     /// there are none. `texts`: keep the statements' tokens (needed for
     /// [`diff`], not for [`Module::taint`]).
     pub fn read(path: &str, src: &str, texts: bool) -> Result<Module, &'static str> {
+        Self::read_with_record(path, src, texts, |_, _| {})
+    }
+
+    fn read_spanned(
+        path: &str,
+        src: &str,
+        texts: bool,
+    ) -> Result<(Module, Vec<Span>), &'static str> {
+        Self::read_spanned_with(path, src, texts, |_, _| {})
+    }
+
+    fn read_with_record(
+        path: &str,
+        src: &str,
+        texts: bool,
+        record: impl FnOnce(&oxc_parser::ParserReturn<'_>, &oxc_semantic::Semantic<'_>),
+    ) -> Result<Module, &'static str> {
+        Self::read_spanned_with(path, src, texts, record).map(|(module, _)| module)
+    }
+
+    fn read_spanned_with(
+        path: &str,
+        src: &str,
+        texts: bool,
+        record: impl FnOnce(&oxc_parser::ParserReturn<'_>, &oxc_semantic::Semantic<'_>),
+    ) -> Result<(Module, Vec<Span>), &'static str> {
         let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
         let alloc = Allocator::default();
         let ret = Parser::new(&alloc, src, st).parse();
         if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
             return Err("parse errors");
         }
-        let program = ret.program;
+        let program = &ret.program;
         let sem = SemanticBuilder::new()
             .with_check_syntax_error(true)
             .with_build_nodes(true)
-            .build(&program);
-        if !sem.diagnostics.is_empty() {
+            .build(program);
+        if !sem.diagnostics.is_empty() || import_redeclared(sem.semantic.scoping()) {
             return Err("parse errors");
         }
         let semantic = sem.semantic;
+        record(&ret, &semantic);
         let scoping = semantic.scoping();
         for name in scoping.root_unresolved_references().keys() {
             let n = name.as_str();
@@ -2012,18 +1794,11 @@ impl Module {
                 return Err("test-runner mocks");
             }
         }
-        if import_redeclared(scoping) {
-            return Err("parse errors");
-        }
         let mut scan = Scan::default();
-        scan.visit_program(&program);
-        // Code handed to `eval` reads and writes the bindings of the module by name.
+        scan.visit_program(program);
         if scan.eval {
             return Err("a call of `eval`");
         }
-        // A statement owns everything from the end of the statement before it:
-        // decorators written before `export` are outside the span of the export
-        // declaration.
         let mut spans: Vec<Span> = Vec::with_capacity(program.body.len());
         let mut end = 0;
         for st in &program.body {
@@ -2032,7 +1807,6 @@ impl Module {
             end = span.end;
         }
         let root = scoping.root_scope_id();
-        // Decorator metadata turns the types of decorated members into values.
         let types_are_values = scan.decorators;
         let mut index: HashMap<SymbolId, u32> = HashMap::new();
         let mut m = Module {
@@ -2042,8 +1816,6 @@ impl Module {
         let mut symbols: Vec<SymbolId> = scoping.iter_bindings_in(root).collect();
         symbols.sort_unstable();
         let mut by_name: HashMap<&str, u32> = HashMap::new();
-        // Per symbol: the statement that declares it, and whether it is uninitialized
-        // before.
         let mut declared: HashMap<SymbolId, (u32, bool)> = HashMap::new();
         for s in &symbols {
             let b = m.bindings.len() as u32;
@@ -2067,7 +1839,6 @@ impl Module {
                 Kind::Other
             };
             if let Some(at) = stmt_at(&spans, scoping.symbol_span(*s).start) {
-                // A merged declaration counts as uninitialized when any part of it is.
                 let lexical = flags.is_class()
                     || flags.intersects(oxc_semantic::SymbolFlags::BlockScopedVariable);
                 declared.insert(*s, (at, lexical));
@@ -2079,7 +1850,6 @@ impl Module {
                 prim: false,
             });
         }
-        // Declarations and references per statement.
         for (&s, &b) in &index {
             let mut decl = |span: Span| {
                 if let Some(i) = stmt_at(&spans, span.start) {
@@ -2099,9 +1869,6 @@ impl Module {
                     continue;
                 };
                 let value = types_are_values || !r.flags().is_type_only();
-                // `X.name`, read: a use of one member. `X.name(...)` is not: the call hands
-                // the whole of `X` to the function as `this` (a method of the object, or
-                // one it inherits such as `hasOwnProperty`).
                 let nodes = semantic.nodes();
                 let member = match nodes.parent_kind(r.node_id()) {
                     AstKind::StaticMemberExpression(m)
@@ -2163,19 +1930,12 @@ impl Module {
                 }
             }
         }
-        // The JSX factory is named by a pragma or by the transpiler's configuration,
-        // never by the code: every statement with JSX reads the bindings the
-        // pragmas name, `React`, and every import nothing else in the file uses
-        // (`import { h } from './h'`). Bindings that some statement of the
-        // source reads as a value, before the reads that JSX stands for are
-        // added.
         let mut written_use = vec![false; m.bindings.len()];
         for st in &m.stmts {
             for r in st.refs.iter().filter(|r| r.value) {
                 written_use[r.binding as usize] = true;
             }
         }
-        // Without a `@jsx` pragma the factory is a guess (see below).
         let mut guessed_factory = false;
         if !scan.jsx.is_empty() {
             let pragmas: Vec<&str> = program
@@ -2188,8 +1948,6 @@ impl Module {
                     )
                 })
                 .collect();
-            // A pragma says what the factory is. Without one the configuration does, and
-            // the file does not: the usual names, and every import nothing else uses.
             guessed_factory = pragmas.is_empty();
             let mut factories: Vec<u32> = index
                 .iter()
@@ -2225,7 +1983,6 @@ impl Module {
                 }
             }
         }
-        // Imports, exports and evaluation, in source order.
         let mut eval = Eval {
             scoping,
             index: &index,
@@ -2238,7 +1995,6 @@ impl Module {
             params: RefCell::new(Vec::new()),
             spreads: Cell::new(false),
         };
-        // Bindings whose calls only build a value.
         let pure_fn = |m: &mut Module,
                        id: Option<&oxc_ast::ast::BindingIdentifier<'_>>,
                        pure: Option<Pure>| {
@@ -2253,8 +2009,6 @@ impl Module {
                 m.bindings[b as usize].pure = pure;
             }
         };
-        // Directive comments (JSX and test-environment pragmas, triple-slash
-        // references): they change what the whole file means.
         for c in &program.comments {
             let text = src
                 .get(c.span.start as usize..c.span.end as usize)
@@ -2266,20 +2020,21 @@ impl Module {
         for d in &program.directives {
             m.directives.push(d.directive.to_string());
         }
-        // Bindings that some statement reads as a value.
         let mut value_used = vec![false; m.bindings.len()];
         for st in &m.stmts {
             for r in st.refs.iter().filter(|r| r.value) {
                 value_used[r.binding as usize] = true;
             }
         }
-        // Records an export name, in source order.
-        fn export(m: &mut Module, name: String, def: Export) {
-            if !m.exports.contains_key(&name) {
+        let mut ambiguous = false;
+        let mut export = |m: &mut Module, name: String, def: Export| {
+            if let Some(prev) = m.exports.get(&name) {
+                ambiguous |= *prev != def;
+            } else {
                 m.order.push(name.clone());
+                m.exports.insert(name, def);
             }
-            m.exports.insert(name, def);
-        }
+        };
         for (i, s) in program.body.iter().enumerate() {
             let i = i as u32;
             eval.current.set(i);
@@ -2316,8 +2071,6 @@ impl Module {
                     if kept(&value_used) && !all_types {
                         m.loads.push(lit(&d.source));
                     }
-                    // Where the factory is a guess, an import that only the guess uses may
-                    // be dropped after all: both readings are kept.
                     let written = if guessed_factory {
                         &written_use
                     } else {
@@ -2409,7 +2162,6 @@ impl Module {
                 Statement::TSImportEqualsDeclaration(_) => return Err("`import =`"),
                 _ => {}
             }
-            // Functions the statement declares.
             let declared = match s {
                 Statement::ExportDeclaration(e) => Some(&e.declaration),
                 _ => s.as_declaration(),
@@ -2467,9 +2219,6 @@ impl Module {
         for (s, &b) in &index {
             m.bindings[b as usize].prim = eval.prims.contains(s);
         }
-        // A function that reads `this` and that an export hands out (the export is the
-        // function, a constant that holds it, or what a builder made of it) reads the
-        // namespace it is called on: `ns.f()`.
         let mut through_this: Vec<u32> = scan
             .this
             .iter()
@@ -2500,7 +2249,6 @@ impl Module {
             for e in m.exports.values() {
                 match e {
                     Export::Binding(b) => all.push(*b),
-                    // Not a binding a statement can be said to read.
                     Export::Stmt(_) | Export::From(_) => {
                         return Err("an exported function that reads `this`");
                     }
@@ -2526,11 +2274,6 @@ impl Module {
         }
         if texts {
             let toks = tokens(path, src).ok_or("not tokenizable")?;
-            // The lexer skims JSX: an attribute name, an attribute string and JSX text are
-            // in no token, so a change of markup alone would compare equal. The
-            // source of the outermost JSX elements of a span is part of its
-            // text, byte for byte: white space inside an attribute string or
-            // between two words of JSX text is output.
             let mut outer: Vec<Span> = Vec::new();
             let mut all = scan.jsx.clone();
             all.sort_unstable_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
@@ -2555,8 +2298,6 @@ impl Module {
             for (i, span) in spans.iter().enumerate() {
                 m.stmts[i].text = span_text(src, &toks, *span);
                 m.stmts[i].text.push_str(&markup(*span));
-                // An enum or an object table: the statement around its members, and each
-                // member.
                 if let Some((body, members)) = table_of(&program.body[i])
                     && m.stmts[i].evaluated.is_none()
                 {
@@ -2586,10 +2327,12 @@ impl Module {
             }
             s.refs.sort_unstable();
         }
-        Ok(m)
+        if ambiguous {
+            return Err("multiple definitions of an export");
+        }
+        Ok((m, spans))
     }
 
-    /// Statements that declare each binding.
     fn declared_in(&self) -> Vec<Vec<u32>> {
         let mut out = vec![Vec::new(); self.bindings.len()];
         for (i, s) in self.stmts.iter().enumerate() {
@@ -2600,15 +2343,10 @@ impl Module {
         out
     }
 
-    /// The canonical text of the definition closure of `roots` (statements) and
-    /// `bindings`: the closure's statements in source order, then the
-    /// imports it refers to.
     fn closure_text(&self, roots: &[u32], bindings: &[u32], declared_in: &[Vec<u32>]) -> String {
         self.closure_text_with(roots, bindings, declared_in, None)
     }
 
-    /// [`Module::closure_text`]; the table statement `shell` contributes only
-    /// what stands around its members.
     fn closure_text_with(
         &self,
         roots: &[u32],
@@ -2634,8 +2372,6 @@ impl Module {
         out
     }
 
-    /// The definition closure of `roots` (statements) and `bindings`: the
-    /// statements in it, and the imports it refers to.
     fn closure(
         &self,
         roots: &[u32],
@@ -2677,7 +2413,6 @@ impl Module {
         (in_closure, imports)
     }
 
-    /// The canonical definition of export `name`.
     fn export_text(&self, name: &str, declared_in: &[Vec<u32>]) -> Option<String> {
         Some(match self.exports.get(name)? {
             Export::Binding(b) => self.closure_text(&[], &[*b], declared_in),
@@ -2686,9 +2421,6 @@ impl Module {
         })
     }
 
-    /// For an export that is an enum or an object table declared by one
-    /// statement: that statement, its members, and the export's definition
-    /// without the members.
     fn export_table(
         &self,
         name: &str,
@@ -2701,8 +2433,6 @@ impl Module {
             return None;
         };
         let table = self.stmts[*at as usize].table.as_ref()?;
-        // A member that reads the table itself (`g: () => T.a`, or a helper that does)
-        // changes with the other members.
         let (in_closure, _) = self.closure(&[], &[*b], declared_in);
         if self
             .stmts
@@ -2718,20 +2448,6 @@ impl Module {
         ))
     }
 
-    /// The canonical text of everything the module does at load time; `load`:
-    /// the statements that are load-time code ([`Module::load_time`]).
-    ///
-    /// Statements that are not load-time code still do two things when the
-    /// module is loaded, and both are part of the text:
-    ///
-    /// - a class definition reads what it extends and throws when that is not a
-    ///   constructor: the imports and the bindings (other than classes and
-    ///   plain functions of the module, which always are constructors) that
-    ///   classes extend;
-    /// - `cyclic` (the module is part of an import cycle, so an import can be
-    ///   uninitialized while the module is loaded): the statements that read an
-    ///   import at load time;
-    /// - a read of an import that may be a getter ([`Module::getter_reads`]).
     fn evaluation_text(
         &self,
         declared_in: &[Vec<u32>],
@@ -2779,15 +2495,6 @@ impl Module {
         out
     }
 
-    /// The imports that statements other than load-time code read when the
-    /// module is loaded (`const table = { a, b }`, the callee of a chain
-    /// that only builds a value), and that do not come from an ES module of
-    /// the repository. Where modules are transpiled to CommonJS, reading an
-    /// import is reading a property of the module object: a CommonJS module
-    /// or a package may define it with a getter (a lazy `require`, a getter
-    /// that someone wrote), which then runs when this module loads.
-    /// Which of them a module reads is therefore part of what it does at load
-    /// time.
     fn getter_reads(&self, load: &[bool], oracle: &dyn Oracle) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for (s, _) in self.stmts.iter().zip(load).filter(|(_, l)| !**l) {
@@ -2802,8 +2509,6 @@ impl Module {
         out
     }
 
-    /// Whether loading the module runs code beyond declarations: the first
-    /// reason, chains that may turn out to only build a value included.
     #[cfg(test)]
     fn evaluated(&self) -> Option<&str> {
         self.stmts
@@ -2822,9 +2527,6 @@ impl Module {
         }
     }
 
-    /// Whether `c` holds. `tainted`: bindings that carry a change (a condition
-    /// on one of them does not hold: what changed may no longer build a
-    /// value the same way).
     fn holds(
         &self,
         c: &Cond,
@@ -2887,7 +2589,6 @@ impl Module {
         }
     }
 
-    /// Whether the chain `steps` on the local binding `b` only builds a value.
     fn local_builds(
         &self,
         b: u32,
@@ -2914,7 +2615,6 @@ impl Module {
                         .iter()
                         .all(|n| self.holds(n, None, oracle, fuel - 1, budget))
             }
-            // The chain goes on from the value an import's chain made.
             Some(Pure::Alias { root, steps: first })
                 if self.bindings[*root as usize].import.is_some() =>
             {
@@ -2923,7 +2623,6 @@ impl Module {
             }
             Some(Pure::Alias { root, steps: first }) => {
                 let all: Vec<Step> = first.iter().chain(steps).cloned().collect();
-                // The literal-ness of the first calls' arguments is not known here.
                 self.holds(
                     &Cond::Builds {
                         root: *root,
@@ -2940,9 +2639,6 @@ impl Module {
         }
     }
 
-    /// The chain `steps` on binding `b` as a chain on an import: `b` is an
-    /// import, or a constant that holds the result of a chain on one
-    /// (through other such constants).
     fn chain_on_import(&self, b: u32, steps: &[Step], fuel: u8) -> Option<(&Import, Vec<Step>)> {
         let binding = &self.bindings[b as usize];
         if let Some(i) = &binding.import {
@@ -3015,10 +2711,6 @@ impl Module {
         }
     }
 
-    /// Per statement: whether it is load-time code, given what `oracle` knows
-    /// about the chains and constants it depends on. `cyclic`: the module
-    /// is part of an import cycle; a chain then counts as load-time code
-    /// (what it calls may not be initialized).
     fn load_time(&self, oracle: &dyn Oracle, cyclic: bool) -> Vec<bool> {
         let mut budget = Budget::new();
         self.stmts
@@ -3036,11 +2728,6 @@ impl Module {
             .collect()
     }
 
-    /// What the module derives from tainted imports. `imports`: the `import`
-    /// declarations (by the byte offset of their keyword) of modules with
-    /// changed exports, each with the changed names (`None`: every name).
-    /// `None` when one of the imports is not an import declaration of this
-    /// module (a `require`, a re-export): the caller cannot narrow.
     #[cfg(test)]
     fn taint(
         &self,
@@ -3063,8 +2750,6 @@ impl Module {
         self.taint_members(&asked, &BTreeMap::new(), oracle)
     }
 
-    /// For each top-level binding, the `(stmt_index, ref_index)` value
-    /// references to it across the module.
     fn binding_refs(&self) -> Vec<Vec<(u32, u32)>> {
         let mut deps: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.bindings.len()];
         for (i, s) in self.stmts.iter().enumerate() {
@@ -3095,8 +2780,32 @@ impl Module {
         members: &BTreeMap<String, Vec<String>>,
         oracle: &dyn Oracle,
     ) -> Option<Taint> {
+        self.propagate(imports, members, oracle, &[])
+    }
+
+    /// Exports that can run a read at any of the given source offsets. A read
+    /// that can run at load time, or one we cannot locate, rules out pruning.
+    pub fn reader_exports(path: &str, src: &str, offsets: &[u32]) -> Option<Vec<String>> {
+        let dialect = crate::Dialect::from_path(std::path::Path::new(path));
+        crate::flow::guarded_parse(src.as_bytes(), dialect, |src| {
+            let (module, spans) = Self::read_spanned(path, src, false).ok()?;
+            let seeds = offsets
+                .iter()
+                .map(|&at| stmt_at(&spans, at))
+                .collect::<Option<Vec<_>>>()?;
+            let t = module.propagate(&[], &BTreeMap::new(), &Alone, &seeds)?;
+            (t.any && t.evaluation.is_none()).then_some(t.exports)
+        })
+    }
+
+    fn propagate(
+        &self,
+        imports: &[Asked<'_>],
+        members: &BTreeMap<String, Vec<String>>,
+        oracle: &dyn Oracle,
+        seeds: &[u32],
+    ) -> Option<Taint> {
         let mut tainted = vec![false; self.bindings.len()];
-        // Per binding: the changed members, when only those carry the change.
         let mut only: Vec<Option<&Vec<String>>> = vec![None; self.bindings.len()];
         let mut relinked = false;
         for Asked {
@@ -3131,12 +2840,9 @@ impl Module {
                 }
             }
             if !found {
-                // `import 'x'` binds nothing and reads nothing; anything else is not an
-                // import declaration this module knows.
                 return None;
             }
         }
-        // Whether the statement's use of a tainted binding reads the change.
         let reads =
             |r: &Ref, only: &[Option<&Vec<String>>]| match (only[r.binding as usize], &r.members) {
                 (Some(changed), Some(used)) => used.iter().any(|m| changed.contains(m)),
@@ -3145,6 +2851,12 @@ impl Module {
         let deps = self.binding_refs();
         let mut stmt_tainted = vec![false; self.stmts.len()];
         let mut worklist: Vec<u32> = Vec::new();
+        for &i in seeds {
+            if !stmt_tainted[i as usize] {
+                stmt_tainted[i as usize] = true;
+                worklist.push(i);
+            }
+        }
         for (b, &is_tainted) in tainted.iter().enumerate() {
             if !is_tainted {
                 continue;
@@ -3174,15 +2886,11 @@ impl Module {
                 }
             }
         }
-        // A chain that only builds a value is not load-time code, unless its root is
-        // what changed.
         let mut pure_calls = 0;
         let mut budget = Budget::new();
         let mut evaluation = relinked
             .then(|| "an import of a name that was added, removed or redeclared".to_owned());
         for (s, _) in self.stmts.iter().zip(&stmt_tainted).filter(|(_, t)| **t) {
-            // A class that extends a tainted value, other than a class or a plain function
-            // of this module (those stay constructors whatever they read).
             if evaluation.is_none()
                 && s.extends.iter().any(|&b| {
                     tainted[b as usize]
@@ -3192,7 +2900,8 @@ impl Module {
                 evaluation = Some("a class that extends a changed value".to_owned());
             }
             let Some(e) = &s.evaluated else { continue };
-            if !e.unless.is_empty()
+            if seeds.is_empty()
+                && !e.unless.is_empty()
                 && e.unless
                     .iter()
                     .all(|c| self.holds(c, Some(&tainted), oracle, FUEL, &mut budget))
@@ -3283,7 +2992,6 @@ pub fn diff(
         .filter(|n| base.export_text(n, &db) != head.export_text(n, &dh))
         .cloned()
         .collect();
-    // Enums and object tables that differ only in their members.
     let mut members = BTreeMap::new();
     for n in &exports {
         let (Some((mb, rest_b)), Some((mh, rest_h))) =
@@ -3296,7 +3004,6 @@ pub fn diff(
         }
         let text = |m: &[(String, String)], name: &str| {
             let mut it = m.iter().filter(|x| x.0 == name);
-            // A duplicate key is not a table.
             (it.next().map(|x| x.1.clone()), it.next().is_some())
         };
         let mut changed: Vec<String> = Vec::new();
@@ -3313,7 +3020,6 @@ pub fn diff(
             members.insert(n.clone(), changed);
         }
     }
-    // Names whose binding changed: at one version only, or declared in another way.
     let kind = |m: &Module, n: &str| {
         m.exports.get(n).map(|e| match e {
             Export::Binding(b) => Some(m.bindings[*b as usize].kind),
@@ -3326,7 +3032,6 @@ pub fn diff(
         .filter(|n| kind(base, n) != kind(head, n) || from(base, n) != from(head, n))
         .cloned()
         .collect();
-    // The order of the exports both versions have.
     let shared = |m: &Module, other: &Module| -> Vec<String> {
         m.order
             .iter()
@@ -3372,7 +3077,6 @@ mod tests {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// One import declaration with these changed names.
     fn ask(start: u32, names: &[String]) -> [Asked<'_>; 1] {
         [Asked {
             start,
@@ -3381,8 +3085,6 @@ mod tests {
         }]
     }
 
-    /// A utility module: one unused export and its import are removed, the
-    /// other exports are untouched.
     #[test]
     fn a_removed_export_changes_only_itself() {
         let base = "import { REGIONS, PURPOSES } from './constants';\nimport type { RegionKey, \
@@ -3416,19 +3118,14 @@ mod tests {
         let base = "const LIMIT = 3;\nfunction clamp(n: number) { return Math.min(n, LIMIT); \
                     }\nexport function a(n: number) { return clamp(n); }\nexport function b(n: \
                     number) { return n + 1; }\nexport const c = { a };\nexport default b;\n";
-        // A helper's body.
         let head = base.replace("Math.min", "Math.max");
         assert_eq!(ch(base, &head).exports, names(&["a", "c"]));
-        // A constant two steps away.
         let head = base.replace("LIMIT = 3", "LIMIT = 4");
         assert_eq!(ch(base, &head).exports, names(&["a", "c"]));
-        // The export itself; `default` is the same binding.
         let head = base.replace("n + 1", "n + 2");
         assert_eq!(ch(base, &head).exports, names(&["b", "default"]));
-        // Comments, blank lines and spacing inside a line are not changes.
         let head = base.replace("const LIMIT = 3;", "// the limit\n\nconst  LIMIT  =  3;");
         assert_eq!(ch(base, &head), Changed::default());
-        // A type that an export's signature names.
         let base2 =
             "type N = number;\nexport function a(n: N) { return n; }\nexport const k = 1;\n";
         let head2 = base2.replace("type N = number", "type N = number | string");
@@ -3439,15 +3136,12 @@ mod tests {
     fn an_import_is_compared_by_where_it_comes_from() {
         let base =
             "import { x, y } from './m';\nexport const a = () => x;\nexport const b = () => y;\n";
-        // Another name is added to the declaration: nothing that exists changed.
         let head = "import { x, y, z } from './m';\nexport const a = () => x;\nexport const b = \
                     () => y;\nexport const c = () => z;\n";
         assert_eq!(ch(base, head).exports, names(&["c"]));
-        // The same local name now comes from another module.
         let head = "import { y } from './m';\nimport { x } from './n';\nexport const a = () => \
                     x;\nexport const b = () => y;\n";
         assert_eq!(ch(base, head).exports, names(&["a"]));
-        // ... or is another export of the same module.
         let head = "import { w as x, y } from './m';\nexport const a = () => x;\nexport const b = \
                     () => y;\n";
         assert_eq!(ch(base, head).exports, names(&["a"]));
@@ -3458,7 +3152,6 @@ mod tests {
         let base = "const KEY = lookup('k');\nfunction make() { return create(); }\nconst cache = \
                     make();\nexport function get(k: string) { return cache.get(k) ?? KEY; \
                     }\nexport function other() { return 1; }\n";
-        // Only an export's body: load-time code is the same.
         let head = base.replace("return 1", "return 2");
         assert_eq!(
             ch(base, &head),
@@ -3470,7 +3163,6 @@ mod tests {
                 ..Changed::default()
             }
         );
-        // A function that load-time code calls.
         let head = base.replace("create()", "create(1)");
         let c = ch(base, &head);
         assert!(c.evaluation);
@@ -3478,7 +3170,6 @@ mod tests {
             c.load_time.as_deref(),
             Some("a declaration that load-time code uses changed")
         );
-        // The load-time statement itself.
         let head = base.replace("'k'", "'k2'");
         let c = ch(base, &head);
         assert!(c.evaluation);
@@ -3487,7 +3178,6 @@ mod tests {
             Some("a call of lookup is new or changed")
         );
         assert_eq!(c.exports, names(&["get"]));
-        // A new load-time statement.
         let head = format!("{base}console.log('loaded');\n");
         assert_eq!(
             ch(base, &head).load_time.as_deref(),
@@ -3497,7 +3187,6 @@ mod tests {
             ch(&head, base).load_time.as_deref(),
             Some("a call of console.log was removed")
         );
-        // A directive, and a directive comment (an ordinary comment is not a change).
         let head = format!("'use client';\n{base}");
         assert!(ch(base, &head).evaluation);
         let head = format!("/** @jest-environment jsdom */\n{base}");
@@ -3509,9 +3198,6 @@ mod tests {
         assert_eq!(ch(base, &head), Changed::default());
     }
 
-    /// A local that shadows `undefined`, `NaN` or `Infinity` can run code when
-    /// it is coerced, so changing it is a load-time change of the module
-    /// even when no export reads it.
     #[test]
     fn a_shadowed_primitive_global_is_load_time_code() {
         let base =
@@ -3629,7 +3315,6 @@ mod tests {
         }
     }
 
-    /// Every import builds a value for up to this many calls in a row.
     struct Calls(u8);
 
     impl Oracle for Calls {
@@ -3641,9 +3326,6 @@ mod tests {
         }
     }
 
-    /// React's builders (by name or as a member of the default import), `flag`
-    /// of `flags`, chains on `z` of `zod` that don't parse, and the
-    /// primitive constants of `./constants`.
     struct Known;
 
     impl Oracle for Known {
@@ -3684,6 +3366,23 @@ mod tests {
     }
 
     #[test]
+    fn reader_exports_include_every_site_and_follow_local_aliases() {
+        let src = "function read(p) { return fs.readFileSync(p); } export { read as load }; \
+                   export const other = p => fs.statSync(p); export const id = 2;";
+        let read = src.find("fs.read").expect("read site") as u32;
+        let stat = src.find("fs.stat").expect("stat site") as u32;
+        let exports = |text: &str, offsets: &[u32]| Module::reader_exports("a.ts", text, offsets);
+        assert_eq!(exports(src, &[read, stat]), Some(names(&["load", "other"])));
+        assert_eq!(exports(src, &[read, u32::MAX]), None);
+        let collision = format!(
+            "{src} export const alias = read; type T = string; export type {{ T as load }};"
+        );
+        assert_eq!(exports(&collision, &[read]), None);
+        assert_eq!(exports(&format!("{src} read(input);"), &[read, stat]), None);
+        assert_eq!(exports(&format!("{src} register(read);"), &[read]), None);
+    }
+
+    #[test]
     fn taint_follows_value_references_to_exports() {
         let src = "import { changed, same, type T } from './f';\nimport dflt, * as ns from \
                    './g';\nconst helper = (x: T) => changed(x);\nexport function uses() { return \
@@ -3694,12 +3393,10 @@ mod tests {
         let t = taint(src, "import { changed", &["changed"]).expect("taint");
         assert_eq!(t.evaluation, None);
         assert_eq!(t.exports, names(&["K", "table", "uses"]));
-        // A name the file does not import, and a type.
         let t = taint(src, "import { changed", &["missing", "T"]).expect("taint");
         assert_eq!(t, Taint::default());
         let t = taint(src, "import { changed", &["same"]).expect("taint");
         assert_eq!(t.exports, names(&["default", "free", "renamed"]));
-        // Default and namespace imports of another declaration are not touched.
         let t = taint(src, "import dflt", &["default"]).expect("taint");
         assert_eq!(t, Taint::default());
     }
@@ -3720,7 +3417,6 @@ mod tests {
                 any: true,
             }
         );
-        // Through a local function that load-time code calls.
         let src = "import { a } from './f';\nfunction init() { return a(); }\ninit();\nexport \
                    const x = 1;\n";
         assert_eq!(
@@ -3730,8 +3426,6 @@ mod tests {
                 .as_deref(),
             Some("a call of init")
         );
-        // In a file with decorators a type may be emitted as a value (decorator
-        // metadata).
         let src =
             "import { Dep } from './f';\nexport class Plain { constructor(private d: Dep) {} }\n";
         assert_eq!(
@@ -3743,8 +3437,6 @@ mod tests {
         let t = taint(src, "import {", &["Dep"]).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a decorator"));
         assert_eq!(t.exports, names(&["Svc"]));
-        // A namespace import is tainted by any name; an import the module does not have
-        // is unknown.
         let src =
             "import * as ns from './f';\nexport const f = () => ns.a();\nexport const g = 1;\n";
         assert_eq!(
@@ -3757,8 +3449,6 @@ mod tests {
 
     #[test]
     fn functions_that_only_build_a_value() {
-        // The longest row of calls of an export that only builds a value (arguments are
-        // literals, nothing is known about imports).
         let depth = |src: &str, name: &str| {
             let m = Module::read("a.tsx", src, false).expect("facts");
             (1..=4u8)
@@ -3766,11 +3456,9 @@ mod tests {
                 .find(|k| m.builds(name, &vec![Step::Call; usize::from(*k)], true, &Alone))
                 .unwrap_or(0)
         };
-        // A wrapper that returns a closure (the handler is not called).
         let wrap = "export function withTrace(handler, options) {\n  return (req, ctx) => \
                     trace(() => handler(req, ctx), options);\n}\n";
         assert_eq!(depth(wrap, "withTrace"), 1);
-        // A wrapper factory: two calls build values, the third runs the component.
         let hoc =
             "export function withPlugins<P>() {\n  return (plugins, create, options) => {\n    \
              return function Wrapped(props) {\n      return trace(() => create(props), \
@@ -3789,8 +3477,6 @@ mod tests {
                 1,
             ),
             ("export function noop() {}", "noop", 1),
-            // An async function hands what it returns to its promise: a thenable's `then`
-            // is read and called.
             ("export async function later(x) { return x; }", "later", 0),
             (
                 "export const curry = (a) => (b) => (c) => [a, b, c];",
@@ -3802,7 +3488,6 @@ mod tests {
                 "asyncCurry",
                 0,
             ),
-            // Runs something.
             ("export const call = (f) => f();", "call", 0),
             (
                 "export function reg(h) { handlers.push(h); return h; }",
@@ -3810,7 +3495,6 @@ mod tests {
                 0,
             ),
             ("export const get = (o) => o.value;", "get", 0),
-            // A spread of a parameter: fine as long as the call sites pass literals.
             (
                 "export const spread = (o) => ({ ...o, more: 1 });",
                 "spread",
@@ -3837,7 +3521,6 @@ mod tests {
                 0,
             ),
             ("export const tpl = (a) => `${a}`;", "tpl", 0),
-            // Not a function, or one that is replaced later.
             ("export const value = 1;", "value", 0),
             ("export let f = (x) => x;\nf = other;", "f", 0),
             ("export function g(x) { return x; }\ng = other;", "g", 0),
@@ -3851,7 +3534,6 @@ mod tests {
         )
         .expect("facts");
         assert!(!m.builds("spread", &[Step::Call], false, &Alone));
-        // `wrap(c)` and `wrap(c)()` both only hand a value back.
         assert_eq!(
             depth(
                 "export default function wrap(c) { return () => c; }",
@@ -3863,8 +3545,6 @@ mod tests {
 
     #[test]
     fn a_call_that_only_builds_a_value_is_not_load_time_code() {
-        // A local wrapper, a known builder of a package, and a member of its default
-        // import.
         let src = "import React, { cache } from 'react';\nimport { changed, other } from \
                    './f';\nconst wrap = (fn) => (...a) => fn(...a);\nexport const GET = \
                    wrap((req) => changed(req));\nexport const load = cache(async () => \
@@ -3875,18 +3555,14 @@ mod tests {
         assert_eq!(t.evaluation, None);
         assert_eq!(t.exports, names(&["GET", "View", "load"]));
         assert_eq!(t.pure_calls, 3);
-        // Without knowledge of the package only the local wrapper is known.
         let t = taint(src, "import { changed", &["changed"]).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a call of cache"));
-        // The wrapper itself is what changed: its calls are load-time code.
         let src = "import { wrap, handler } from './f';\nexport const GET = wrap(handler);\n";
         let pure = Calls(1);
         let t = taint_with(src, "import {", &["handler"], &pure).expect("taint");
         assert_eq!((t.evaluation, t.pure_calls), (None, 1));
         let t = taint_with(src, "import {", &["wrap"], &pure).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a call of wrap"));
-        // More calls in a row than the callee is known for, an evaluated argument, a
-        // callee that is not a plain name.
         let src = "import { wrap, handler } from './f';\nexport const GET = wrap()(handler);\n";
         let t = taint_with(src, "import {", &["handler"], &pure).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a call of wrap()"));
@@ -3902,8 +3578,6 @@ mod tests {
         assert_eq!(t.evaluation.as_deref(), Some("a call of reg.items[0]"));
     }
 
-    /// Builders `b0` to `b{levels}`, each calling the one before it `calls`
-    /// times, and an export that calls the last one.
     fn builder_dag(levels: usize, calls: usize) -> String {
         let mut src = String::from("function b0() { return 1; }\n");
         for i in 1..=levels {
@@ -3919,11 +3593,6 @@ mod tests {
 
     #[test]
     fn a_builder_dag_is_checked_within_a_budget() {
-        // Every builder calls the one before it twenty times: the checks of the
-        // one statement that calls the last builder multiply by twenty per
-        // level, so six levels are millions of them, all below `FUEL`. A file
-        // may be written to be exactly this, and the budget stops the walk and
-        // answers on the safe side: the call counts as load-time code.
         let dag = builder_dag(6, 20);
         let head = format!("{dag}export const changed = 1;\n");
         let base = "export const changed = 1;\n";
@@ -3933,7 +3602,6 @@ mod tests {
             c.load_time.as_deref(),
             Some("a call of b6 is new or changed")
         );
-        // Within the budget the walk is followed, and the call only builds a value.
         let dag = builder_dag(6, 1);
         let head = format!("{dag}export const changed = 1;\n");
         assert!(!ch(base, &head).evaluation);
@@ -3941,14 +3609,11 @@ mod tests {
 
     #[test]
     fn a_builder_may_call_other_builders_and_spread_its_parameter() {
-        // The shape of a flag declarator: it hands its argument, plus an adapter made
-        // by another builder, to a builder of a package.
         let declare = "import { flag } from 'flags';\nimport { adapter } from \
                        './adapter';\nimport { identify } from './identify';\nexport function \
                        declare(declaration) {\n  return flag({ ...declaration, adapter: \
                        adapter(), identify });\n}\n";
         let m = Module::read("declare.ts", declare, false).expect("facts");
-        // Both `flag` and `adapter()` have to build values.
         struct Both;
         impl Oracle for Both {
             fn builds(&self, c: Callee<'_>, steps: &[Step], _: bool) -> bool {
@@ -3971,7 +3636,6 @@ mod tests {
             !m.builds("declare", &[Step::Call, Step::Call], true, &Both),
             "a flag is called"
         );
-        // A constant holding what a builder made: calling it continues the chain.
         let adapter = "import { createAdapter } from 'pkg';\nimport { client } from \
                        './client';\nexport const adapter = createAdapter(client);\nexport { \
                        createAdapter as make };\n";
@@ -3979,7 +3643,6 @@ mod tests {
         assert!(m.builds("adapter", &[Step::Call], true, &Calls(2)));
         assert!(!m.builds("adapter", &[Step::Call], true, &Calls(1)));
         assert!(m.builds("adapter", &[], true, &Calls(1)));
-        // A re-exported import is the oracle's to judge.
         assert!(m.builds("make", &[Step::Call], true, &Calls(1)));
         assert!(!m.builds("make", &[Step::Call], true, &Alone));
         assert!(
@@ -3990,8 +3653,6 @@ mod tests {
 
     #[test]
     fn chains_and_constants_of_other_modules_hold_on_the_oracles_word() {
-        // A schema built by a chain on `z`, and a table with a label made from an
-        // imported constant.
         let src = "import { z } from 'zod';\nimport { NAME } from './constants';\nimport { inner, \
                    other } from './f';\nexport const schema = z.object({ a: z.string().min(1), \
                    inner }).optional();\nexport const table = { '/a': { label: `${NAME} credits`, \
@@ -4003,20 +3664,15 @@ mod tests {
         assert_eq!(t.evaluation, None);
         assert_eq!(t.exports, names(&["schema", "table"]));
         assert_eq!(t.pure_calls, 2);
-        // Nothing known about `zod` or `./constants`.
         let t = taint_with(src, "import { inner", &["inner"], &Alone).expect("taint");
         assert!(t.evaluation.is_some());
-        // A chain that parses runs the schema.
         let t = taint_with(src, "import { inner", &["other"], &Known).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a call of z.string().parse"));
-        // The constant is what changed: the template is evaluated with a new value,
-        // which only its own statement uses.
         let t = taint_with(src, "import { NAME", &["NAME"], &Known).expect("taint");
         assert_eq!(
             t.evaluation.as_deref(),
             Some("a template literal or operator over an imported value")
         );
-        // A local constant made from an import is not known to be primitive.
         let src = "import { NAME } from './constants';\nconst alias = NAME;\nexport const label = \
                    `${alias}!`;\n";
         assert_eq!(
@@ -4027,13 +3683,10 @@ mod tests {
 
     #[test]
     fn load_time_chains_that_build_values_are_compared_by_export() {
-        // The shape of a flag registry: one declaration per export.
         let base = "import { declare } from './declare';\nexport const a = declare({ key: 'a', \
                     defaultValue: false });\nexport const b = declare({ key: 'b', defaultValue: \
                     true });\nexport const c = declare({ key: 'c', defaultValue: false, decide() \
                     { return a(); } });\n";
-        // `b` goes away, `d` is new, `a` changes its default (and with it `c`, which
-        // calls it).
         let head = "import { declare } from './declare';\nexport const a = declare({ key: 'a', \
                     defaultValue: true });\nexport const c = declare({ key: 'c', defaultValue: \
                     false, decide() { return a(); } });\nexport const d = declare({ key: 'd', \
@@ -4050,27 +3703,23 @@ mod tests {
                 reordered: false,
             }
         );
-        // Nothing known about `declare`: every declaration is load-time code.
         let unknown = ch(base, head);
         assert!(unknown.evaluation);
         assert_eq!(
             unknown.load_time.as_deref(),
             Some("a call of declare is new or changed")
         );
-        // Known at one revision only (the declarator changed in between).
         assert!(
             changed("flags.ts", base, head, &Alone, &Calls(1), false)
                 .expect("facts")
                 .evaluation
         );
-        // A declaration that runs something in its argument stays load-time code.
         let head2 = format!("{head}export const e = declare({{ key: lookup() }});\n");
         let c = changed("flags.ts", head, &head2, &Calls(1), &Calls(1), false).expect("facts");
         assert_eq!(
             c.load_time.as_deref(),
             Some("a call of lookup is new or changed")
         );
-        // A declarator of the file itself, around a builder of a package.
         let local = |flags: &str| {
             format!(
                 "import {{ flag }} from 'flags';\nfunction declare(d) {{\n  return flag({{ ...d, \
@@ -4090,7 +3739,6 @@ mod tests {
         )
         .expect("facts");
         assert_eq!((c.evaluation, c.exports), (false, names(&["b"])));
-        // ... called with something that is not a literal: the spread may run a getter.
         let c = changed(
             "flags.ts",
             &local("export const a = declare({ key: 'a' });\n"),
@@ -4126,8 +3774,6 @@ mod tests {
                 "const Map = Object;\nexport const m = new Map();",
                 "a `new Map`",
             ),
-            // Entries that are not pairs throw; so do keys of a weak collection that are
-            // not objects, and a symbol description that cannot be converted.
             ("export const m = new Map([1]);", "a `new Map`"),
             ("export const m = new Map([['a', 1], x]);", "a `new Map`"),
             ("export const w = new WeakMap([[1, 2]]);", "a `new WeakMap`"),
@@ -4154,7 +3800,6 @@ mod tests {
 
     #[test]
     fn members_of_enums_and_tables_are_compared_one_by_one() {
-        // An enum of resources: one member is added.
         let base = "export enum Action { Read = 'read', Write = 'write' }\nexport enum Resource \
                     {\n  Tenant = 'tenant',\n  Project = 'project',\n}\nexport type Grants = \
                     Partial<Record<Resource, Action[]>>;\nexport const LIMITS = { free: 1, pro: \
@@ -4167,7 +3812,6 @@ mod tests {
         assert_eq!(c.exports, names(&["Grants", "Resource"]));
         assert_eq!(c.members.get("Resource"), Some(&names(&["Rules"])));
         assert_eq!(c.members.len(), 1);
-        // A changed value, a removed member; an object table.
         let head = base
             .replace("Tenant = 'tenant'", "Tenant = 'tenants'")
             .replace("  Project = 'project',\n", "")
@@ -4178,8 +3822,6 @@ mod tests {
             Some(&names(&["Project", "Tenant"]))
         );
         assert_eq!(c.members.get("LIMITS"), Some(&names(&["max", "pro"])));
-        // Not member by member: a member without a literal value (its value depends on
-        // its position), a change outside the members, an object with a spread.
         for (b, h) in [
             ("export enum E { A, B }\n", "export enum E { A, X, B }\n"),
             (
@@ -4223,7 +3865,6 @@ mod tests {
             m.taint_members(&ask(start, &tracked), &members, &Alone)
                 .expect("taint")
         };
-        // A new member: the reader of that member, and the uses of the enum as a whole.
         assert_eq!(
             with(&["Rules"]).exports,
             names(&["all", "canSeeRules", "check"])
@@ -4232,11 +3873,9 @@ mod tests {
             with(&["Team"]).exports,
             names(&["all", "canEditTeam", "check"])
         );
-        // A member nobody reads by name.
         let t = with(&["Billing"]);
         assert_eq!(t.exports, names(&["all", "check"]));
         assert!(t.any);
-        // Without member information every value use counts; a type use never does.
         let t = m
             .taint_members(&ask(start, &tracked), &BTreeMap::new(), &Alone)
             .expect("taint");
@@ -4244,7 +3883,6 @@ mod tests {
             t.exports,
             names(&["all", "canEditTeam", "canSeeRules", "check"])
         );
-        // A file that only reads other members is not touched at all.
         let src = "import { Resource } from './permissions';\ntest('t', () => \
                    expect(can(Resource.Team)).toBe(true));\n";
         let m = Module::read("a.test.ts", src, false).expect("facts");
@@ -4260,8 +3898,6 @@ mod tests {
             .taint_members(&ask(0, &tracked), &members, &Alone)
             .expect("taint");
         assert!(t.any && t.evaluation.is_some());
-        // A write to a member, and a member read through a wrapper, take the whole
-        // export.
         for src in [
             "import { T } from './t';\nexport const f = () => { T.a = 1; };\n",
             "import { T } from './t';\nexport const f = () => (T as any).a;\n",
@@ -4279,26 +3915,20 @@ mod tests {
 
     #[test]
     fn a_class_definition_reads_what_it_extends() {
-        // In the modified file: the base is compared, the body of the class is not.
         let base = "import { Base } from './base';\nconst local = Base;\nexport class A extends \
                     Base { m() { return 1; } }\nexport const other = 1;\n";
         let c = ch(base, &base.replace("return 1", "return 2"));
         assert!(!c.evaluation);
         assert_eq!(c.exports, names(&["A"]));
-        // A new class on a base that no class extended before, and a constant as base
-        // whose value changes.
         let head = format!("{base}const k: any = 1;\nexport class Z extends k {{}}\n");
         assert!(ch(base, &head).evaluation);
         let base2 = "const k: any = Object;\nexport class Z extends k {}\nexport const o = 1;\n";
         assert!(ch(base2, &base2.replace("= Object", "= 1")).evaluation);
-        // A class of the module stays a constructor whatever its body is.
         let base3 =
             "class B { m() { return 1; } }\nexport class Z extends B {}\nexport const o = 1;\n";
         let c = ch(base3, &base3.replace("return 1", "return 2"));
         assert!(!c.evaluation);
         assert_eq!(c.exports, names(&["Z"]));
-        // In an importer: a class that extends a changed import ends the walk, a class
-        // that extends a class of the importer does not.
         let src = "import { Base, helper } from './base';\nexport class A extends Base {}\nexport \
                    const other = 1;\n";
         let t = taint(src, "import {", &["Base"]).expect("taint");
@@ -4311,7 +3941,6 @@ mod tests {
         let t = taint(src, "import {", &["helper"]).expect("taint");
         assert_eq!(t.evaluation, None);
         assert_eq!(t.exports, names(&["A"]));
-        // A mixin's class extends its parameter: calling it is load-time code.
         let src = "const mix = (B: any) => class extends B {};\nexport const K = mix(Object);\n";
         let m = Module::read("a.ts", src, false).expect("facts");
         assert_eq!(m.evaluated(), Some("a call of mix"));
@@ -4320,8 +3949,6 @@ mod tests {
 
     #[test]
     fn a_rebound_export_is_read_by_every_import_of_its_name() {
-        // A function that becomes a constant, a removed and an added name are rebound;
-        // a changed body is not.
         let base = "export function f() { return 1; }\nexport function g() { return 1; }\nexport \
                     const gone = 1;\nexport class K {}\n";
         let head = "export const f = () => 1;\nexport function g() { return 2; }\nexport const \
@@ -4329,8 +3956,6 @@ mod tests {
         let c = ch(base, head);
         assert_eq!(c.exports, names(&["K", "f", "fresh", "g", "gone"]));
         assert_eq!(c.rebound, names(&["K", "f", "fresh", "gone"]));
-        // The importer: naming a rebound export is a load-time read, a type import is
-        // not.
         let src = "import { f, g } from './m';\nimport type { K } from './m';\nexport const a = \
                    () => g();\nexport const b = (k: K) => f();\n";
         let m = Module::read("a.ts", src, false).expect("facts");
@@ -4363,7 +3988,6 @@ mod tests {
         let c = ch(base, head);
         assert!(c.reordered && !c.evaluation);
         assert_eq!(c.exports, names(&[]));
-        // A new name between the others is not a reordering of what both versions have.
         let head = "export const a = 1;\nexport const n = 0;\nexport const b = 2;\nexport \
                     function c() {}\n";
         assert!(!ch(base, head).reordered);
@@ -4380,7 +4004,6 @@ mod tests {
 
     #[test]
     fn an_exported_function_that_reads_this_reads_the_namespace() {
-        // `ns.viaThis()` hands the namespace to the function.
         let base = "export function hidden() { return 1; }\nexport function viaThis(this: any) { \
                     return this.hidden(); }\nexport function plain() { return 1; }\n";
         let c = ch(
@@ -4391,14 +4014,11 @@ mod tests {
             ),
         );
         assert_eq!(c.exports, names(&["hidden", "viaThis"]));
-        // `this` of a method or of a class is not the namespace.
         let base = "export function hidden() { return 1; }\nexport const o = { m() { return this; \
                     }, f: function () { return this; } };\nexport class K { m() { return this; } \
                     }\n";
         let c = ch(base, &base.replace("return 1", "return 2"));
         assert_eq!(c.exports, names(&["hidden"]));
-        // With a default expression or a re-export there is no binding to name: no
-        // facts.
         assert_eq!(
             Module::read(
                 "a.ts",
@@ -4412,7 +4032,6 @@ mod tests {
 
     #[test]
     fn an_import_whose_last_value_use_goes_away_is_no_longer_loaded() {
-        // A transpiler drops an import no value reads: the module is then not loaded.
         let base = "import { a } from './a';\nimport { b } from './b';\nexport const x = () => \
                     a;\nexport const y = () => b;\n";
         let head =
@@ -4426,11 +4045,9 @@ mod tests {
                  import)"
             )
         );
-        // Another use of the same import goes away: nothing about loading changes.
         let head = "import { a } from './a';\nimport { b } from './b';\nexport const x = () => \
                     a;\nexport const y = () => [b, b];\n";
         assert!(!ch(base, head).evaluation);
-        // A use in a type only is no use.
         let head = "import { a } from './a';\nimport { b } from './b';\nexport const x = () => \
                     a;\nexport const y = (v: typeof b) => v;\n";
         assert!(ch(base, head).evaluation);
@@ -4438,7 +4055,6 @@ mod tests {
 
     #[test]
     fn jsx_reads_the_factory() {
-        // A pragma names the factory; an import nothing else uses may be one.
         let src = "/** @jsx h */\nimport { h } from './h';\nimport { other } from './o';\nexport \
                    const El = () => <a x=\"1\" />;\nexport const plain = () => other();\n";
         let m = Module::read("a.tsx", src, false).expect("facts");
@@ -4461,17 +4077,14 @@ mod tests {
     #[test]
     fn a_table_whose_members_see_each_other_is_one_value() {
         for (b, h) in [
-            // A member that reads the table by name.
             (
                 "export const T = { a: 1, g: () => T.a };",
                 "export const T = { a: 2, g: () => T.a };",
             ),
-            // ... through a helper.
             (
                 "function get() { return T.a; }\nexport const T = { a: 1, g: get };",
                 "function get() { return T.a; }\nexport const T = { a: 2, g: get };",
             ),
-            // The prototype.
             (
                 "export const T = { __proto__: { p: 1 }, a: 1 };",
                 "export const T = { __proto__: { p: 2 }, a: 1 };",
@@ -4483,8 +4096,6 @@ mod tests {
                 "{b} -> {h}: {c:?}"
             );
         }
-        // A call through a member hands the table to the function as `this`: it reads
-        // every member. A member that is only read does not.
         let src = "import { T } from './t';\nexport const viaThis = () => T.f();\nexport const \
                    inherited = () => T.hasOwnProperty('b');\nexport const tagged = () => \
                    T.tag`x`;\nexport const one = () => T.a;\nexport const wrapped = () => \
@@ -4503,7 +4114,6 @@ mod tests {
 
     #[test]
     fn a_module_on_an_import_cycle_is_compared_more_strictly() {
-        // A statement that only names an import, and a chain that only builds a value.
         let base =
             "import { x, wrap } from './m';\nexport const a = () => x;\nexport const k = 1;\n";
         let named = format!("{base}export const list = [x];\n");
@@ -4523,8 +4133,6 @@ mod tests {
         for head in [&named, &built] {
             let free = changed("a.ts", base, head, &Builds, &Builds, false).expect("facts");
             assert!(!free.evaluation, "{head}");
-            // An import of a package or of a CommonJS module may be a getter: reading it
-            // when the module loads is something the module does.
             struct Getters;
             impl Oracle for Getters {
                 fn builds(&self, _: Callee<'_>, _: &[Step], _: bool) -> bool {
@@ -4547,7 +4155,6 @@ mod tests {
             let cyclic = changed("a.ts", base, head, &Builds, &Builds, true).expect("facts");
             assert!(cyclic.evaluation, "{head}");
         }
-        // A function body is the same on a cycle.
         let head = base.replace("() => x", "() => [x]");
         assert!(
             !changed("a.ts", base, &head, &Builds, &Builds, true)

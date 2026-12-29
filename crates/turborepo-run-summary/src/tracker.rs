@@ -1,10 +1,5 @@
-//! Module for summarizing and tracking a run.
-//! We have two separate types of structs here: Trackers and Summaries.
-//! A tracker tracks the live data and then gets turned into a summary for
-//! displaying it. We have this split because the tracker representation is not
-//! exactly what we want to display to the user.
-
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io,
     io::Write,
@@ -18,6 +13,7 @@ use tabwriter::TabWriter;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 use turborepo_env::EnvironmentVariableMap;
+use turborepo_log::{CompletedTask, RunCompleted, RunEvent, RunEventSender};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::SCM;
 use turborepo_style::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
@@ -26,7 +22,7 @@ use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
 
 use crate::{
     GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,
-    execution::{ExecutionSummary, ExecutionTracker, TaskState},
+    execution::{ExecutionSummary, SummaryState, TaskState},
     observability::Handle as ObservabilityHandle,
     task::{SinglePackageTaskSummary, TaskSummary},
     task_factory::TaskSummaryFactory,
@@ -34,8 +30,12 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Failed to write run summary. Reason: {0}")]
-    IO(#[from] io::Error),
+    #[error("Failed to write run summary. Reason: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed to serialize run summary to JSON.")]
     Serde(#[from] serde_json::Error),
     #[error("Missing workspace: {0}")]
@@ -80,14 +80,9 @@ pub struct RunSummary<'a> {
     should_save: bool,
     run_type: RunType,
     observability_handle: Option<ObservabilityHandle>,
+    run_events: Option<RunEventSender>,
 }
 
-/// How a run summary appears in JSON.
-///
-/// One declaration serves both repository shapes. A monorepo lists its
-/// packages; a single package lists none, and names each task without a
-/// package prefix, so [`SinglePackageRunSummary`] differs only in the task list
-/// it renders.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunSummaryJson<'a, T> {
@@ -109,8 +104,6 @@ struct RunSummaryJson<'a, T> {
 }
 
 impl<'a> RunSummary<'a> {
-    /// This summary in the JSON shape, with the task list and package list the
-    /// caller renders.
     fn json<'b, T>(
         &'b self,
         tasks: Vec<T>,
@@ -140,16 +133,100 @@ impl<'a> Serialize for RunSummary<'a> {
     }
 }
 
+/// Owned, typed facts about one finished run.
+///
+/// [`RunSummary`] borrows the run's inputs while it prints or saves; this is
+/// the same data with no borrows, and nothing is printed or saved for it.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    exit_code: i32,
+    attempted: usize,
+    cached: usize,
+    success: usize,
+    failed: usize,
+    full_turbo: bool,
+    packages: Vec<PackageName>,
+    tasks: Vec<TaskSummary>,
+}
+
+impl RunReport {
+    fn from_summary(summary: &RunSummary<'_>) -> Self {
+        let execution = summary.execution.as_ref();
+        let mut tasks = summary.tasks.clone();
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        Self {
+            exit_code: execution.map_or(0, |execution| execution.exit_code),
+            attempted: execution.map_or(0, |execution| execution.attempted()),
+            cached: execution.map_or(0, |execution| execution.cached()),
+            success: execution.map_or(0, |execution| execution.success()),
+            failed: execution.map_or(0, |execution| execution.failed()),
+            full_turbo: execution.is_some_and(|execution| execution.is_full_turbo()),
+            packages: summary.packages.iter().map(|pkg| (*pkg).clone()).collect(),
+            tasks,
+        }
+    }
+
+    /// The exit code the run reports.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    /// How many tasks the run attempted.
+    pub fn attempted(&self) -> usize {
+        self.attempted
+    }
+
+    /// How many attempted tasks came from the cache.
+    pub fn cached(&self) -> usize {
+        self.cached
+    }
+
+    /// How many tasks succeeded without a cache hit.
+    pub fn success(&self) -> usize {
+        self.success
+    }
+
+    /// How many tasks failed.
+    pub fn failed(&self) -> usize {
+        self.failed
+    }
+
+    /// Whether every attempted task came from the cache.
+    pub fn full_turbo(&self) -> bool {
+        self.full_turbo
+    }
+
+    /// The packages in scope, sorted by name.
+    pub fn packages(&self) -> &[PackageName] {
+        &self.packages
+    }
+
+    /// The task summaries, sorted by task id.
+    pub fn tasks(&self) -> &[TaskSummary] {
+        &self.tasks
+    }
+
+    /// The summary of the task with this `package#task` identifier, when the
+    /// run planned it.
+    pub fn task(&self, task_id: &str) -> Option<&TaskSummary> {
+        self.tasks
+            .iter()
+            .find(|task| task.task_id.to_string() == task_id)
+    }
+}
+
 /// We use this to track the run, so it's constructed before the run.
 #[derive(Debug)]
 pub struct RunTracker {
     version: &'static str,
     started_at: DateTime<Local>,
-    execution_tracker: ExecutionTracker,
+    summary_state: Option<SummaryState>,
+    run_events: Option<RunEventSender>,
     user: Option<String>,
     synthesized_command: String,
     observability_handle: Option<ObservabilityHandle>,
     scm_state: Option<ScmStatePrefetch>,
+    want_report: bool,
 }
 
 /// The run summary's SCM state, resolved in the background. See
@@ -183,12 +260,20 @@ impl RunTracker {
         RunTracker {
             version,
             started_at,
-            execution_tracker: ExecutionTracker::new(),
+            summary_state: None,
+            run_events: None,
             user,
             synthesized_command,
             observability_handle,
             scm_state: None,
+            want_report: false,
         }
+    }
+
+    /// Also return the run's [`RunReport`] when the run finishes.
+    pub fn with_report(mut self, want_report: bool) -> Self {
+        self.want_report = want_report;
+        self
     }
 
     /// Use an SCM state resolved ahead of time instead of resolving it when
@@ -198,15 +283,23 @@ impl RunTracker {
         self
     }
 
+    /// Announce the finished run on the run's event stream.
+    pub fn with_run_events(mut self, events: &RunEventSender) -> Self {
+        self.run_events = Some(events.clone());
+        self
+    }
+
+    /// Use the task outcomes collected by the run to build this run's summary.
+    pub fn with_summary_state(mut self, state: SummaryState) -> Self {
+        self.summary_state = Some(state);
+        self
+    }
+
     #[expect(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(
-        repo_root,
-        package_inference_root,
-        summary,
-        packages,
-        global_hash_summary,
-        task_factory,
-    ))]
+    #[tracing::instrument(
+        skip_all,
+        fields(exit_code = exit_code, global_env_mode = ?global_env_mode)
+    )]
     pub async fn to_summary<'a, E, H>(
         self,
         repo_root: &'a AbsoluteSystemPath,
@@ -234,8 +327,6 @@ impl RunTracker {
             Some(DryRunMode::Text) => RunType::DryText,
         };
 
-        // Deferred to summary time so we don't pay the cost of git subprocess
-        // calls (branch + sha) during the critical path of task execution.
         let scm_state = match self.scm_state {
             Some(ScmStatePrefetch(handle)) => match handle.await {
                 Ok(state) => state,
@@ -244,11 +335,10 @@ impl RunTracker {
             None => SCMState::get(env_at_execution_start, scm, repo_root),
         };
 
-        let summary_state = self.execution_tracker.finish().await?;
+        let summary_state = self.summary_state.unwrap_or_default();
+        let run_events = self.run_events.clone();
 
-        // Build task summaries in parallel — each task_summary call is read-only
-        // on the engine, hash tracker, and package graph.
-        let tasks = turborepo_rayon_compat::block_in_place(|| {
+        let tasks = turborepo_blocking::block_in_place(|| {
             use rayon::prelude::*;
             let results: Vec<Result<TaskSummary, crate::task_factory::Error>> = summary_state
                 .tasks
@@ -288,6 +378,7 @@ impl RunTracker {
             should_save,
             run_type,
             observability_handle: self.observability_handle.clone(),
+            run_events,
         })
     }
 
@@ -320,25 +411,21 @@ impl RunTracker {
         scm: &SCM,
         is_watch: bool,
         external_deps_hashes: Option<&HashMap<String, String>>,
-    ) -> Result<(), Error>
+    ) -> Result<Option<RunReport>, Error>
     where
         E: EngineInfo + Sync,
         H: HashTrackerInfo + Sync,
     {
         let end_time = Local::now();
 
-        // For the common case (no --dry, no --summarize, no observability),
-        // skip the expensive TaskSummary construction, SCMState::get (a git
-        // subprocess), and full RunSummary assembly. We only need execution
-        // stats and failed task identification for terminal output.
-        if summary.dry_run.is_none() && !summary.should_save && self.observability_handle.is_none()
+        if !self.want_report
+            && summary.dry_run.is_none()
+            && !summary.should_save
+            && self.observability_handle.is_none()
         {
-            let summary_state = self.execution_tracker.finish().await?;
+            let summary_state = self.summary_state.clone().unwrap_or_default();
 
             if !is_watch {
-                // Extract failed tasks before moving summary_state into
-                // ExecutionSummary. SummaryState derives Clone, but we only
-                // need the task list for failure identification.
                 let failed_tasks: Vec<TaskState> = summary_state
                     .tasks
                     .iter()
@@ -359,9 +446,10 @@ impl RunTracker {
                 execution.print(ui, path, failed_tasks.iter().collect());
             }
 
-            return Ok(());
+            return Ok(None);
         }
 
+        let want_report = self.want_report;
         let task_factory = TaskSummaryFactory::new(
             pkg_dep_graph,
             engine,
@@ -388,13 +476,15 @@ impl RunTracker {
             )
             .await?;
 
+        let report = want_report.then(|| RunReport::from_summary(&run_summary));
         run_summary
             .finish(end_time, exit_code, pkg_dep_graph, ui, is_watch)
-            .await
+            .await?;
+        Ok(report)
     }
 
     pub fn track_task(&self, task_id: TaskId<'static>) -> TaskTracker<()> {
-        self.execution_tracker.task_tracker(task_id)
+        TaskTracker::new(self.run_events.clone(), task_id)
     }
 }
 
@@ -434,29 +524,26 @@ impl Serialize for SinglePackageRunSummary<'_> {
 }
 
 impl<'a> RunSummary<'a> {
-    // Used in observability/otel.rs to populate RunMetricsPayload.run_id
-    pub(crate) fn id(&self) -> &Ksuid {
-        &self.id
-    }
-
-    // Used in observability/otel.rs to populate RunMetricsPayload.turbo_version
-    pub(crate) fn turbo_version(&self) -> &'static str {
-        self.turbo_version
-    }
-
-    // Used in observability/otel.rs to access execution summary for metrics
-    pub(crate) fn execution_summary(&self) -> Option<&ExecutionSummary<'a>> {
-        self.execution.as_ref()
-    }
-
-    // Used in observability/otel.rs to iterate over tasks for TaskMetricsPayload
-    pub(crate) fn tasks(&self) -> &[TaskSummary] {
-        &self.tasks
-    }
-
-    // Used in observability/otel.rs to populate RunMetricsPayload SCM fields
-    pub(crate) fn scm_state(&self) -> &SCMState {
-        &self.scm
+    fn emit_completed(&self) {
+        let Some(execution) = self.execution.as_ref() else {
+            return;
+        };
+        let Some(run_events) = &self.run_events else {
+            return;
+        };
+        let event = RunCompleted {
+            run_id: self.id.to_string(),
+            turbo_version: self.turbo_version.to_string(),
+            duration_ms: execution.end_time - execution.start_time,
+            attempted_tasks: execution.attempted() as u64,
+            failed_tasks: execution.failed() as u64,
+            cached_tasks: execution.cached() as u64,
+            exit_code: execution.exit_code,
+            scm_branch: self.scm.branch().map(str::to_owned),
+            scm_revision: self.scm.sha().map(str::to_owned),
+            tasks: self.tasks.iter().map(completed_task).collect(),
+        };
+        run_events.emit(RunEvent::RunCompleted(event));
     }
 
     #[tracing::instrument(skip(self, pkg_dep_graph, ui))]
@@ -468,14 +555,9 @@ impl<'a> RunSummary<'a> {
         ui: ColorConfig,
         is_watch: bool,
     ) -> Result<(), Error> {
-        // Handle observability shutdown before the dry run check to ensure graceful
-        // cleanup even when metrics are not being emitted.
-        // Note: shutdown respects the configured timeout_ms (default 10s) to prevent
-        // hanging indefinitely on network issues.
         if let Some(handle) = self.observability_handle.take() {
-            // Only record metrics for actual runs, not dry runs
             if !matches!(self.run_type, RunType::DryJson | RunType::DryText) {
-                handle.record(&self);
+                self.emit_completed();
             }
             handle.shutdown();
         }
@@ -503,21 +585,6 @@ impl<'a> RunSummary<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn print_errors(errors: &[Error]) {
-        if errors.is_empty() {
-            return;
-        }
-
-        for error in errors {
-            turborepo_log::warn(
-                turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary),
-                format!("{error}"),
-            )
-            .emit();
-        }
-    }
-
     #[tracing::instrument(skip_all)]
     fn close_dry_run(
         &mut self,
@@ -535,7 +602,10 @@ impl<'a> RunSummary<'a> {
                 let summary = SinglePackageRunSummary::new(&*self);
                 write_pretty_json(&mut writer, &summary)?;
             }
-            writer.flush()?;
+            writer.flush().map_err(|source| crate::tracker::Error::IO {
+                operation: "close_dry_run",
+                source,
+            })?;
             return Ok(());
         }
 
@@ -550,15 +620,21 @@ impl<'a> RunSummary<'a> {
     ) -> Result<(), Error> {
         self.normalize();
 
-        // Render everything into one buffered handle on stdout. Writing
-        // through `io::stdout()` directly made every line its own write.
         let stdout = turborepo_stdio::stdout();
         let mut out = io::BufWriter::with_capacity(TEXT_OUTPUT_BUFFER_BYTES, stdout.lock());
 
         if self.monorepo {
-            writeln!(out, "\n{}", color!(ui, BOLD_CYAN, "Packages in Scope"))?;
+            writeln!(out, "\n{}", color!(ui, BOLD_CYAN, "Packages in Scope")).map_err(
+                |source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                },
+            )?;
             let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
-            writeln!(tab_writer, "Name\tPath\t")?;
+            writeln!(tab_writer, "Name\tPath\t").map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             for pkg in &self.packages {
                 if matches!(pkg, PackageName::Root) {
                     continue;
@@ -568,119 +644,246 @@ impl<'a> RunSummary<'a> {
                     .ok_or_else(|| Error::MissingWorkspace((*pkg).to_owned()))?
                     .directory();
 
-                writeln!(tab_writer, "{pkg}\t{dir}")?;
+                writeln!(
+                    tab_writer,
+                    "{}\t{}",
+                    escape_dry_run_text(pkg.as_str()),
+                    escape_dry_run_text(dir.as_str())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
-            tab_writer.flush()?;
+            tab_writer
+                .flush()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
         }
 
         let file_count = self.global_hash_summary.files.len();
 
-        cwriteln!(out, ui, BOLD_CYAN, "\nGlobal Hash Inputs")?;
+        cwriteln!(out, ui, BOLD_CYAN, "\nGlobal Hash Inputs").map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
         let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
-        cwriteln!(tab_writer, ui, GREY, "  Global Files\t=\t{}", file_count)?;
+        cwriteln!(tab_writer, ui, GREY, "  Global Files\t=\t{}", file_count).map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  External Dependencies Hash\t=\t{}",
-            self.global_hash_summary.hash_of_external_dependencies
-        )?;
+            escape_dry_run_text(self.global_hash_summary.hash_of_external_dependencies)
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Cache Key\t=\t{}",
-            self.global_hash_summary.root_key
-        )?;
+            escape_dry_run_text(self.global_hash_summary.root_key)
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Env Vars\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .specified
-                .env
-                .join(", ")
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .specified
+                    .env
+                    .join(", ")
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .configured
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .configured
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Inferred Global Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .inferred
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .inferred
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Passed Through Env Vars\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .specified
-                .pass_through_env
-                .unwrap_or_default()
-                .join(", ")
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .specified
+                    .pass_through_env
+                    .unwrap_or_default()
+                    .join(", ")
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Passed Through Env Vars Values\t=\t{}",
-            self.global_hash_summary
-                .environment_variables
-                .pass_through
-                .as_deref()
-                .unwrap_or_default()
-                .join(", ")
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .environment_variables
+                    .pass_through
+                    .as_deref()
+                    .unwrap_or_default()
+                    .join(", ")
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Engines Values\t=\t{}",
-            self.global_hash_summary
-                .engines
-                .as_ref()
-                .map(|engines| engines
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .join(", "))
-                .unwrap_or_default()
-        )?;
+            escape_dry_run_text(
+                &self
+                    .global_hash_summary
+                    .engines
+                    .as_ref()
+                    .map(|engines| engines
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .join(", "))
+                    .unwrap_or_default()
+            )
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
 
-        tab_writer.flush()?;
-        writeln!(out)?;
-        cwriteln!(out, ui, BOLD_CYAN, "Tasks to Run")?;
+        tab_writer
+            .flush()
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
+        writeln!(out).map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
+        cwriteln!(out, ui, BOLD_CYAN, "Tasks to Run").map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
 
         for task in &self.tasks {
             if self.monorepo {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id)?;
+                cwriteln!(
+                    out,
+                    ui,
+                    BOLD,
+                    "{}",
+                    escape_dry_run_text(&task.task_id.to_string())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             } else {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id.task())?;
+                cwriteln!(
+                    out,
+                    ui,
+                    BOLD,
+                    "{}",
+                    escape_dry_run_text(task.task_id.task())
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             };
 
             let mut tab_writer = TabWriter::new(&mut out).padding(1).minwidth(0);
-            cwriteln!(tab_writer, ui, GREY, "  Task\t=\t{}", task.task)?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Task\t=\t{}",
+                escape_dry_run_text(&task.task)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             if self.monorepo {
-                cwriteln!(tab_writer, ui, GREY, "  Package\t=\t{}", &task.package)?;
+                cwriteln!(
+                    tab_writer,
+                    ui,
+                    GREY,
+                    "  Package\t=\t{}",
+                    escape_dry_run_text(&task.package)
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
             let hash = task
                 .shared
@@ -688,51 +891,94 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .or(task.shared.hash_reason.as_deref())
                 .unwrap_or("<unknown>");
-            cwriteln!(tab_writer, ui, GREY, "  Hash\t=\t{}", hash)?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Hash\t=\t{}",
+                escape_dry_run_text(hash)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Cached (Local)\t=\t{}",
                 &task.shared.cache.local
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Cached (Remote)\t=\t{}",
                 &task.shared.cache.remote
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             if self.monorepo
                 && let Some(directory) = &task.shared.directory
             {
-                cwriteln!(tab_writer, ui, GREY, "  Directory\t=\t{}", directory)?;
+                cwriteln!(
+                    tab_writer,
+                    ui,
+                    GREY,
+                    "  Directory\t=\t{}",
+                    escape_dry_run_text(directory)
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Command\t=\t{}",
-                task.shared.command
-            )?;
+                escape_dry_run_text(&task.shared.command)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Outputs\t=\t{}",
-                task.shared
-                    .outputs
-                    .as_ref()
-                    .map_or_else(String::new, |outputs| outputs.join(", "))
-            )?;
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .outputs
+                        .as_ref()
+                        .map_or_else(String::new, |outputs| outputs.join(", "))
+                )
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Log File\t=\t{}",
-                task.shared.log_file.as_deref().unwrap_or_default()
-            )?;
+                escape_dry_run_text(task.shared.log_file.as_deref().unwrap_or_default())
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let dependencies = if !self.monorepo {
                 task.shared
@@ -744,7 +990,17 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependencies.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependencies\t=\t{}", dependencies)?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Dependencies\t=\t{}",
+                escape_dry_run_text(&dependencies)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let dependents = if !self.monorepo {
                 task.shared
@@ -756,10 +1012,30 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependents.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependents\t=\t{}", dependents)?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  Dependents\t=\t{}",
+                escape_dry_run_text(&dependents)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let with = task.shared.with.iter().join(", ");
-            cwriteln!(tab_writer, ui, GREY, "  With\t=\t{}", with)?;
+            cwriteln!(
+                tab_writer,
+                ui,
+                GREY,
+                "  With\t=\t{}",
+                escape_dry_run_text(&with)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             cwriteln!(
                 tab_writer,
@@ -767,56 +1043,86 @@ impl<'a> RunSummary<'a> {
                 GREY,
                 "  Inputs Files Considered\t=\t{}",
                 task.shared.inputs.len()
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Env Vars\t=\t{}",
-                task.shared.environment_variables.specified.env.join(", ")
-            )?;
+                escape_dry_run_text(&task.shared.environment_variables.specified.env.join(", "))
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Env Vars Values\t=\t{}",
-                task.shared.environment_variables.configured.join(", ")
-            )?;
+                escape_dry_run_text(&task.shared.environment_variables.configured.join(", "))
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Inferred Env Vars Values\t=\t{}",
-                task.shared.environment_variables.inferred.join(", ")
-            )?;
+                escape_dry_run_text(&task.shared.environment_variables.inferred.join(", "))
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Passed Through Env Vars\t=\t{}",
-                task.shared
-                    .environment_variables
-                    .specified
-                    .pass_through_env
-                    .as_ref()
-                    .map_or_else(String::new, |pass_through_env| pass_through_env.join(", "))
-            )?;
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .environment_variables
+                        .specified
+                        .pass_through_env
+                        .as_ref()
+                        .map_or_else(String::new, |pass_through_env| {
+                            pass_through_env.join(", ")
+                        })
+                )
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Passed Through Env Vars Values\t=\t{}",
-                task.shared
-                    .environment_variables
-                    .pass_through
-                    .as_ref()
-                    .map_or_else(String::new, |vars| vars.join(", "))
-            )?;
+                escape_dry_run_text(
+                    &task
+                        .shared
+                        .environment_variables
+                        .pass_through
+                        .as_ref()
+                        .map_or_else(String::new, |vars| vars.join(", "))
+                )
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
-            // If there's an error, we can silently ignore it, we don't need to block the
-            // entire print.
             if let Ok(task_definition_json) =
                 serde_json::to_string(&task.shared.resolved_task_definition)
             {
@@ -825,8 +1131,12 @@ impl<'a> RunSummary<'a> {
                     ui,
                     GREY,
                     "  Resolved Task Definition\t=\t{}",
-                    task_definition_json
-                )?;
+                    escape_dry_run_text(&task_definition_json)
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
 
             cwriteln!(
@@ -834,13 +1144,25 @@ impl<'a> RunSummary<'a> {
                 ui,
                 GREY,
                 "  Framework\t=\t{}",
-                task.shared.framework
-            )?;
+                escape_dry_run_text(&task.shared.framework)
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
-            tab_writer.flush()?;
+            tab_writer
+                .flush()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
         }
 
-        out.flush()?;
+        out.flush().map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         Ok(())
     }
 
@@ -850,30 +1172,24 @@ impl<'a> RunSummary<'a> {
         let mut rendered_json = if self.monorepo {
             serde_json::to_string_pretty(&self)
         } else {
-            // Deref coercion used to get an immutable reference from the mutable reference.
             let monorepo_rsm = SinglePackageRunSummary::new(&*self);
             serde_json::to_string_pretty(&monorepo_rsm)
         }?;
-        // Go produces an extra newline at the end of the JSON
         rendered_json.push('\n');
         Ok(rendered_json)
     }
 
     fn normalize(&mut self) {
-        // Remove execution summary for dry runs
         if matches!(self.run_type, RunType::DryJson) {
             self.execution = None;
         }
 
-        // For single packages, we don't need the packages
-        // and each task summary needs some cleaning
         if !self.monorepo {
             self.packages.clear();
         }
 
         self.tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
-        // Sort dependencies
         for task in &mut self.tasks {
             task.shared.dependencies.sort();
             task.shared.dependents.sort();
@@ -899,18 +1215,23 @@ impl<'a> RunSummary<'a> {
             .collect()
     }
 
-    /// Saves the run summary to disk asynchronously.
-    ///
-    /// Uses `tokio::task::spawn_blocking` to perform the file I/O on a
-    /// blocking thread pool, avoiding blocking the async runtime.
     async fn save(&mut self) -> Result<(), Error> {
         let json = self.format_json()?;
         let summary_path = self.get_path();
 
-        // Perform file I/O in a blocking task to avoid blocking the async runtime
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            summary_path.ensure_dir()?;
-            summary_path.create_with_contents(json)?;
+            summary_path
+                .ensure_dir()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "save",
+                    source,
+                })?;
+            summary_path.create_with_contents(json).map_err(|source| {
+                crate::tracker::Error::IO {
+                    operation: "save",
+                    source,
+                }
+            })?;
             Ok(())
         })
         .await
@@ -920,14 +1241,147 @@ impl<'a> RunSummary<'a> {
     }
 }
 
-/// Buffer size for the `--dry` text rendering. Its output is a few lines per
-/// task, so a large monorepo's dry run prints megabytes.
+fn completed_task(task: &TaskSummary) -> CompletedTask {
+    let execution = task.shared.execution.as_ref();
+    CompletedTask {
+        task_id: task.task_id.to_string(),
+        task: task.task.clone(),
+        package: task.package.clone(),
+        hash: task
+            .shared
+            .hash
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string),
+        external_inputs_hash: task.shared.hash_of_external_dependencies.clone(),
+        command: task.shared.command.clone(),
+        duration_ms: execution.map(|exec| exec.end_time - exec.start_time),
+        cache_status: task.shared.cache.status(),
+        cache_source: task.shared.cache.source(),
+        exit_code: execution.and_then(|exec| exec.exit_code),
+    }
+}
+
 const TEXT_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
 
+fn escape_dry_run_text(text: &str) -> Cow<'_, str> {
+    let needs_escape =
+        text.chars().any(is_unsafe_dry_run_char) || text.contains("::") || text.contains("##[");
+    if !needs_escape {
+        return Cow::Borrowed(text);
+    }
+
+    let mut escaped = String::with_capacity(text.len() + 8);
+    let mut previous = None;
+    let mut hashes = 0usize;
+    for c in text.chars() {
+        if is_unsafe_dry_run_char(c) {
+            escaped.extend(c.escape_default());
+            previous = None;
+            hashes = 0;
+        } else if c == ':' {
+            if previous == Some(':') {
+                escaped.push('\\');
+            }
+            escaped.push(':');
+            previous = Some(':');
+            hashes = 0;
+        } else if c == '#' {
+            escaped.push('#');
+            previous = Some('#');
+            hashes += 1;
+        } else if c == '[' && hashes >= 2 {
+            escaped.push('\\');
+            escaped.push('[');
+            previous = Some('[');
+            hashes = 0;
+        } else {
+            escaped.push(c);
+            previous = Some(c);
+            hashes = 0;
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn is_unsafe_dry_run_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+struct JsonDelimiterWriter<'a, W: Write> {
+    writer: &'a mut W,
+    previous_was_colon: bool,
+    hashes: usize,
+}
+
+impl<'a, W: Write> JsonDelimiterWriter<'a, W> {
+    fn new(writer: &'a mut W) -> Self {
+        Self {
+            writer,
+            previous_was_colon: false,
+            hashes: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for JsonDelimiterWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut start = 0;
+        for (index, &byte) in buf.iter().enumerate() {
+            match byte {
+                b':' if self.previous_was_colon => {
+                    self.writer.write_all(&buf[start..index])?;
+                    self.writer.write_all(b"\\u003a")?;
+                    start = index + 1;
+                }
+                b'[' if self.hashes >= 2 => {
+                    self.writer.write_all(&buf[start..index])?;
+                    self.writer.write_all(b"\\u005b")?;
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            match byte {
+                b':' => {
+                    self.previous_was_colon = true;
+                    self.hashes = 0;
+                }
+                b'#' => {
+                    self.previous_was_colon = false;
+                    self.hashes += 1;
+                }
+                _ => {
+                    self.previous_was_colon = false;
+                    self.hashes = 0;
+                }
+            }
+        }
+        self.writer.write_all(&buf[start..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn write_pretty_json(writer: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
-    serde_json::to_writer_pretty(&mut *writer, value)?;
-    // Match the two trailing newlines produced by `println!` and `format_json`.
-    writer.write_all(b"\n\n")?;
+    serde_json::to_writer_pretty(&mut JsonDelimiterWriter::new(writer), value)?;
+    writer
+        .write_all(b"\n\n")
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "write_pretty_json",
+            source,
+        })?;
     Ok(())
 }
 
@@ -1019,6 +1473,7 @@ mod tests {
             should_save: false,
             run_type: RunType::Real,
             observability_handle: None,
+            run_events: None,
         }
     }
 
@@ -1035,9 +1490,6 @@ mod tests {
             single.as_object().expect("view is an object"),
         );
 
-        // Both shapes render one declaration, so the view may only differ where
-        // a single package does: it has no package list, and a task is named
-        // without its package. Any other difference means the shapes drifted.
         assert!(
             !single.contains_key("packages"),
             "a single package lists none"
@@ -1074,6 +1526,24 @@ mod tests {
     }
 
     #[test]
+    fn pretty_json_neutralizes_workflow_delimiters_without_changing_values() {
+        let value = json!({
+            "command": "echo ::error::forged && echo ##[stop-commands]token"
+        });
+        let mut output = Vec::new();
+        write_pretty_json(&mut output, &value).unwrap();
+        let text = String::from_utf8(output).unwrap();
+
+        assert!(!text.contains("::"), "raw `::` remained in JSON: {text}");
+        assert!(
+            !text.contains("##["),
+            "raw legacy delimiter remained in JSON: {text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, value);
+    }
+
+    #[test]
     fn pretty_json_propagates_write_errors() {
         struct BrokenWriter;
 
@@ -1089,5 +1559,177 @@ mod tests {
 
         let error = write_pretty_json(&mut BrokenWriter, &serde_json::json!({})).unwrap_err();
         assert!(matches!(error, Error::Serde(_)));
+    }
+
+    #[test]
+    fn completed_task_carries_task_summary_facts() {
+        use turborepo_log::CacheOutcome;
+
+        let task = TaskSummary {
+            task_id: TaskId::from_static("example.com/api".to_string(), "build".to_string()),
+            task: "build".to_string(),
+            package: "example.com/api".to_string(),
+            shared: SharedTaskSummary {
+                hash: Some(Arc::from("task-hash")),
+                hash_reason: None,
+                inputs: BTreeMap::new(),
+                hash_of_external_dependencies: "go-resolution-hash".to_string(),
+                cache: TaskCacheSummary::cache_miss(),
+                command: "go build -o dist/api .".to_string(),
+                cli_arguments: Vec::new(),
+                outputs: Some(vec!["dist/api".to_string()]),
+                excluded_outputs: None,
+                log_file: None,
+                directory: Some("apps/api".to_string()),
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                with: Vec::new(),
+                resolved_task_definition: TaskSummaryTaskDefinition::default(),
+                expanded_outputs: Vec::new(),
+                framework: String::new(),
+                env_mode: EnvMode::Strict,
+                environment_variables: TaskEnvVarSummary {
+                    specified: TaskEnvConfiguration {
+                        env: Vec::new(),
+                        pass_through_env: None,
+                    },
+                    configured: Vec::new(),
+                    inferred: Vec::new(),
+                    pass_through: None,
+                },
+                execution: Some(crate::task::TaskExecutionSummary {
+                    start_time: 10,
+                    end_time: 20,
+                    error: None,
+                    exit_code: Some(0),
+                }),
+            },
+        };
+
+        let facts = completed_task(&task);
+        assert_eq!(facts.task_id, "example.com/api#build");
+        assert_eq!(facts.task, "build");
+        assert_eq!(facts.package, "example.com/api");
+        assert_eq!(facts.command, "go build -o dist/api .");
+        assert_eq!(facts.hash, "task-hash");
+        assert_eq!(facts.external_inputs_hash, "go-resolution-hash");
+        assert_eq!(facts.duration_ms, Some(10));
+        assert_eq!(facts.exit_code, Some(0));
+        assert_eq!(facts.cache_status, CacheOutcome::Miss);
+        assert_eq!(facts.cache_source, None);
+
+        let hit = TaskSummary {
+            shared: SharedTaskSummary {
+                cache: TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                    local: true,
+                    remote: false,
+                    time_saved: 5,
+                    sha: None,
+                    dirty_hash: None,
+                })),
+                execution: None,
+                ..task.shared
+            },
+            ..task
+        };
+        let facts = completed_task(&hit);
+        assert_eq!(facts.cache_status, CacheOutcome::Hit);
+        assert_eq!(facts.cache_source, Some(turborepo_log::CacheSource::Local));
+        assert_eq!(facts.duration_ms, None);
+        assert_eq!(facts.exit_code, None);
+    }
+
+    #[test]
+    fn run_summary_announces_completed_run_to_event_sinks() {
+        struct CaptureRunEvents(std::sync::Mutex<Vec<RunEvent>>);
+
+        impl turborepo_log::LogSink for CaptureRunEvents {
+            fn emit(&self, _event: &turborepo_log::LogEvent) {}
+
+            fn run_event(&self, event: &RunEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let capture = Arc::new(CaptureRunEvents(std::sync::Mutex::new(Vec::new())));
+        let events = RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![Box::new(
+            capture.clone(),
+        )])));
+        let package = PackageName::from("pkg");
+        let mut summary = single_package_summary(&package);
+        summary.id = Ksuid::new(None, None);
+        let start = Local::now();
+        let end = start + chrono::Duration::milliseconds(1500);
+        summary.execution = Some(ExecutionSummary::new(
+            "turbo run build".to_string(),
+            crate::execution::SummaryState {
+                attempted: 3,
+                failed: 1,
+                cached: 1,
+                success: 1,
+                tasks: Vec::new(),
+            },
+            None,
+            1,
+            start,
+            end,
+        ));
+        summary.scm = serde_json::from_value(json!({
+            "type": "git",
+            "sha": "abc123",
+            "branch": "main"
+        }))
+        .expect("scm state deserializes");
+        summary.run_events = Some(events.clone());
+        let expected_id = summary.id.to_string();
+        summary.emit_completed();
+
+        let announced = capture.0.lock().unwrap().clone();
+        let [RunEvent::RunCompleted(run)] = announced.as_slice() else {
+            panic!("expected one completed run event, got {announced:?}");
+        };
+        assert_eq!(run.run_id, expected_id);
+        assert_eq!(run.turbo_version, "2.0.0");
+        assert_eq!(run.duration_ms, 1500);
+        assert_eq!(run.attempted_tasks, 3);
+        assert_eq!(run.failed_tasks, 1);
+        assert_eq!(run.cached_tasks, 1);
+        assert_eq!(run.exit_code, 1);
+        assert_eq!(run.scm_branch.as_deref(), Some("main"));
+        assert_eq!(run.scm_revision.as_deref(), Some("abc123"));
+        assert_eq!(run.tasks.len(), 1);
+        assert_eq!(run.tasks[0].task_id, "pkg#build");
+        assert_eq!(run.tasks[0].task, "build");
+        assert_eq!(run.tasks[0].package, "pkg");
+        assert_eq!(run.tasks[0].hash, "hash");
+        assert_eq!(run.tasks[0].command, "echo build");
+        assert_eq!(run.tasks[0].duration_ms, None);
+        assert_eq!(run.tasks[0].cache_status, turborepo_log::CacheOutcome::Miss);
+
+        let mut no_execution = single_package_summary(&package);
+        no_execution.run_events = Some(events);
+        no_execution.emit_completed();
+        assert_eq!(
+            capture.0.lock().unwrap().len(),
+            1,
+            "a summary without execution announces nothing"
+        );
+    }
+
+    #[test]
+    fn dry_run_text_escapes_workflow_delimiters_and_control_characters() {
+        assert_eq!(escape_dry_run_text("echo build"), "echo build");
+        assert_eq!(
+            escape_dry_run_text("echo ::error::forged"),
+            "echo :\\:error:\\:forged"
+        );
+        assert_eq!(
+            escape_dry_run_text("echo ###[stop-commands]token"),
+            "echo ###\\[stop-commands]token"
+        );
+        assert_eq!(
+            escape_dry_run_text("echo ok\n\t\x1b[31m::stop-commands::token"),
+            "echo ok\\n\\t\\u{1b}[31m:\\:stop-commands:\\:token"
+        );
     }
 }

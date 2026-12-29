@@ -1,0 +1,133 @@
+//! Readiness only: re-hashes every installed tree the lock selects, and
+//! re-verifies any validated host-provided tools. This is NOT execution
+//! authorization.
+use turborepo_setup::{
+    activation::ActivationPlan,
+    execution_identity::{ExecutionContext, Libc},
+    host_tools::{HostToolConfig, HostTools},
+    lock::{Platform, Snapshot},
+    source_policy::ToolDownloadPolicy,
+};
+
+use super::{Error, Unsupported, root::Discovery};
+
+pub fn context() -> Result<ExecutionContext, Error> {
+    let platform = super::provision::platform()?;
+    let libc = match platform {
+        Platform::LinuxX64Gnu | Platform::LinuxArm64Gnu => Libc::Gnu { abi: "gnu".into() },
+        _ => Libc::None,
+    };
+    ExecutionContext::new(
+        turborepo_platform::Platform::current(),
+        libc,
+        "host-readiness".into(),
+        ["unprobed".into()].into(),
+    )
+    .map_err(|_| Error::Unsupported(Unsupported::CheckHostPlatform))
+}
+
+pub fn run(
+    discovery: &Discovery,
+    sources: Snapshot,
+    host_config: &HostToolConfig,
+    dependencies: &super::dependencies::Dependencies,
+    tool_store: Option<&std::path::Path>,
+    preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
+) -> Result<i32, Error> {
+    let context = context()?;
+    preflight()?;
+    let root = discovery.snapshot_root()?.as_std_path();
+    let Some(lock) = sources.previous_lock() else {
+        let _ = ActivationPlan::captured(&sources, context)?;
+        unreachable!("captured requires a lock");
+    };
+    let existing = super::trust::existing_user_store(tool_store, root)?;
+    let recorded = match &existing {
+        Some(store) => super::trust::TrustStore::new(store, root)
+            .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?
+            .current_host_tools()
+            .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?,
+        None => None,
+    };
+    let host_tools = if let Some(recorded) = recorded {
+        if !host_config.requested.is_empty() {
+            super::authorization::check_host_request_matches_recorded(
+                &host_config.requested,
+                &recorded,
+                lock,
+            )
+            .map_err(|_| Error::Unsupported(Unsupported::HostToolsMismatch))?;
+        }
+        recorded.verify_all()?;
+        recorded
+    } else if !host_config.requested.is_empty() {
+        let mut exclude_dirs = vec![root.join(".turbo/bin")];
+        if let Some(store) = existing {
+            exclude_dirs.push(store.root().to_owned());
+        } else if let Some(store) = tool_store {
+            exclude_dirs.push(store.to_owned());
+        } else if let Ok(default_store) = turborepo_tool_install::UserStore::default_root() {
+            exclude_dirs.push(default_store);
+        }
+        turborepo_setup::host_tools::probe_active_for_lock(
+            &sources,
+            lock,
+            host_config,
+            &exclude_dirs,
+        )?
+    } else {
+        HostTools::empty()
+    };
+    let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
+    super::trust::user_store(tool_store, root)?.check(plan.selection())?;
+    preflight()?;
+    if !discovery.revalidate()? {
+        return Err(Error::Unsupported(Unsupported::DiscoveryChangedDuringCheck));
+    }
+    sources.ensure_current()?;
+    for tool in plan.tools() {
+        if let Some(host) = host_tools.get(&tool.id) {
+            turborepo_stdio::stdoutln!(
+                "{} {}: ready (host: {})",
+                tool.id,
+                tool.version,
+                host.executable.display()
+            );
+        } else {
+            turborepo_stdio::stdoutln!("{} {}: ready", tool.id, tool.version);
+        }
+    }
+    if let Some(npm) = sources
+        .previous_lock()
+        .and_then(|lock| lock.tools().get("npm"))
+        && matches!(
+            npm.installation,
+            turborepo_setup::lock::Installation::Bundled { .. }
+        )
+    {
+        if host_tools.contains("node") {
+            turborepo_stdio::stdoutln!("npm {}: ready (bundled with host Node)", npm.version);
+        } else {
+            turborepo_stdio::stdoutln!("npm {}: ready (bundled with managed Node)", npm.version);
+        }
+    }
+    if let Some(lock) = sources.previous_lock() {
+        for line in dependencies.check(root, lock)? {
+            turborepo_stdio::stdoutln!("{line}");
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspection_context_selects_the_actual_qualified_host() {
+        match super::super::provision::platform() {
+            Ok(platform) => assert_eq!(context().unwrap().artifact_platform(), platform),
+            Err(_) => assert!(context().is_err()),
+        }
+    }
+}

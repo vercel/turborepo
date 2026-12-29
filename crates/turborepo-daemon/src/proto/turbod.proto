@@ -8,14 +8,13 @@ service Turbod {
   rpc Hello (HelloRequest) returns (HelloResponse);
   rpc Shutdown (ShutdownRequest) returns (ShutdownResponse);
   rpc Status (StatusRequest) returns (StatusResponse);
-  // Implement cache watching
-  rpc NotifyOutputsWritten (NotifyOutputsWrittenRequest) returns (NotifyOutputsWrittenResponse);
-  rpc GetChangedOutputs (GetChangedOutputsRequest) returns (GetChangedOutputsResponse);
 
-  // Request the list of packages that the daemon is aware of.
-  //
-  // Since 1.11.0
-  rpc DiscoverPackages (DiscoverPackagesRequest) returns (DiscoverPackagesResponse);
+  // Reserved removed RPC names (do not reuse):
+  // - NotifyOutputsWritten
+  // - GetChangedOutputs
+  // - DiscoverPackages
+  // - PackageChanges
+  // - GetFileHashes
 
   // Request the list of packages that the daemon is aware of.
   // This is a blocking call that will wait for the daemon to finish
@@ -25,10 +24,6 @@ service Turbod {
   //
   // Since 1.12.0
   rpc DiscoverPackagesBlocking (DiscoverPackagesRequest) returns (DiscoverPackagesResponse);
-
-  rpc PackageChanges (PackageChangesRequest) returns (stream PackageChangeEvent);
-
-  rpc GetFileHashes (GetFileHashesRequest) returns (GetFileHashesResponse);
 }
 
 message HelloRequest {
@@ -68,25 +63,6 @@ message StatusResponse {
   DaemonStatus daemonStatus = 1;
 }
 
-message NotifyOutputsWrittenRequest {
-  repeated string output_globs = 1;
-  string hash = 2;
-  repeated string output_exclusion_globs = 3;
-  uint64 time_saved = 4;
-}
-
-message NotifyOutputsWrittenResponse {}
-
-message GetChangedOutputsRequest {
-  repeated string output_globs = 1;
-  string hash = 2;
-}
-
-message GetChangedOutputsResponse {
-  repeated string changed_output_globs = 1;
-  uint64 time_saved = 2;
-}
-
 message DaemonStatus {
   string log_file = 1;
   uint64 uptime_msec = 2;
@@ -96,26 +72,12 @@ message DiscoverPackagesRequest {
 
 }
 
-message PackageChangesRequest {
-}
-
-message PackageChangeEvent {
-  oneof event {
-    PackageChanged package_changed = 1;
-    RediscoverPackages rediscover_packages = 2;
-    PackageChangeError error = 3;
-  }
-}
-
-message PackageChangeError {
-  string message = 1;
-}
-
-message PackageChanged {
-  string package_name = 1;
-}
-
-message RediscoverPackages {}
+// Reserved removed message names (do not reuse):
+// - NotifyOutputsWrittenRequest, NotifyOutputsWrittenResponse
+// - GetChangedOutputsRequest, GetChangedOutputsResponse
+// - PackageChangesRequest, PackageChangeEvent, PackageChangeError,
+//   PackageChanged, RediscoverPackages
+// - GetFileHashesRequest, GetFileHashesResponse
 
 message DiscoverPackagesResponse {
   repeated RepositoryScope scopes = 1;
@@ -134,16 +96,4 @@ message RepositoryWorkspaceRoot {
   string toolchain = 1;
   string kind = 2;
   string path = 3;
-}
-
-message GetFileHashesRequest {
-  // AnchoredSystemPathBuf
-  string package_path = 1;
-  repeated string input_globs = 2;
-  optional bool include_default = 3;
-}
-
-message GetFileHashesResponse {
-  // RelativeUnixPathBuf -> Hash
-  map<string, string> file_hashes = 1;
 }
