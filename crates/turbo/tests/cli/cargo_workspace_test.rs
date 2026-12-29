@@ -2081,6 +2081,239 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_tests_follow_source_consumers_across_mixed_edits() {
+    use serde_json::json;
+
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"tags":["ci"]},"app#build":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let app = dir.join("crates/app/src/main.rs");
+    let lib = dir.join("crates/lib-a/src/lib.rs");
+    fs::write(&lib, "// header\npub fn value() -> u32 { 1 }\n").unwrap();
+    fs::write(&app, "fn main() {}\n").unwrap();
+    commit_changes(dir);
+    let selected = || {
+        let out = inferred_test_run(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+        );
+        assert_command_success(&out, "query affected tasks");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["fullName"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    fs::write(&app, "fn main() { panic!() }\n").unwrap();
+    let code = workspace_test_command(dir);
+    let tasks = selected();
+    assert!(code.contains("--exclude lib-a"), "{code}");
+    assert!(
+        tasks.iter().any(|t| t.starts_with("acme#test")),
+        "{tasks:?}"
+    );
+    fs::write(&lib, "pub fn value() -> u32 { 1 }\n").unwrap();
+    assert_eq!(workspace_test_command(dir), code);
+    assert_eq!(selected(), tasks);
+    fs::write(&app, "fn main() {}\n").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    let prose = selected();
+    assert!(
+        !prose.iter().any(|t| t.starts_with("acme#test")),
+        "{prose:?}"
+    );
+    #[cfg(not(windows))]
+    {
+        let out = run_turbo_with_env(
+            dir,
+            &[
+                "trace",
+                "affected",
+                "--base",
+                "HEAD",
+                "--tests",
+                "cargo-test",
+                "--json",
+            ],
+            &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+        );
+        assert_command_success(&out, "trace source edit");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["affectedTests"]["length"], 0, "{json}");
+    }
+    fs::write(
+        &app,
+        "fn main() { let _ = include_str!(\"../../lib-a/src/lib.rs\"); }\n",
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(&lib, "// new header\npub fn value() -> u32 { 1 }\n").unwrap();
+    assert_eq!(workspace_test_command(dir), code);
+    assert!(selected().iter().any(|t| t.starts_with("acme#test")));
+
+    // Mirror a package-level CI query: a native build feeds a separate
+    // command and the workspace test inherits unrelated explicit inputs.
+    fs::write(&app, "fn main() {}\n").unwrap();
+    fs::write(dir.join("turbo.json"), json!({
+        "futureFlags":{"experimentalCargoWorkspaces":true,"experimentalTaskCommand":true},
+        "tasks":{
+            "acme#test":{"tags":["ci"], "inputs":["$TURBO_DEFAULT$", "$TURBO_ROOT$/version.txt"]},
+            "app#verify":{"tags":["ci"],"command":["echo", "verify"],"dependsOn":["lib-a#build"],"inputs":["version.txt"]}
+        }
+    }).to_string()).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, "pub fn value() -> u32 { 1 }\n").unwrap();
+    let prose = selected();
+    assert!(
+        !prose
+            .iter()
+            .any(|t| t.starts_with("acme#test") || t == "app#verify"),
+        "{prose:?}"
+    );
+    fs::write(&lib, "pub fn value() -> u32 { 2 }\n").unwrap();
+    let changed = selected();
+    assert!(changed.iter().any(|t| t == "app#verify"), "{changed:?}");
+    assert!(
+        changed.iter().any(|t| t.starts_with("acme#test")),
+        "{changed:?}"
+    );
+
+    // Configured inputs and command overrides are separate contracts, even
+    // if the task name happens to match the inferred workspace command.
+    fs::write(&app, "fn main() {}\n").unwrap();
+    for task in [
+        json!({"tags":["ci"], "inputs":["crates/**/*.rs"]}),
+        json!({"tags":["ci"], "command":["echo", "custom"]}),
+    ] {
+        let config = json!({
+            "futureFlags":{
+                "experimentalCargoWorkspaces":true,
+                "affectedUsingTaskInputs":true,
+                "experimentalTaskCommand":true
+            },
+            "tasks":{"acme#test":task}
+        });
+        fs::write(dir.join("turbo.json"), config.to_string()).unwrap();
+        commit_changes(dir);
+        let mut text = fs::read_to_string(&lib).unwrap();
+        text.push_str("// prose\n");
+        fs::write(&lib, text).unwrap();
+        let tasks = selected();
+        assert!(
+            tasks.iter().any(|t| t.starts_with("acme#test")),
+            "{config}: {tasks:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn query_test_selection_applies_trace_cache_retention() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let app = dir.join("crates/app/src/main.rs");
+    let lib = dir.join("crates/lib-a/src/lib.rs");
+    fs::write(&lib, "// header\npub fn value() -> u32 { 1 }\n").unwrap();
+    fs::write(&app, "fn main() {}\n").unwrap();
+    commit_changes(dir);
+    fs::write(&app, "fn main() { panic!() }\n").unwrap();
+
+    let xdg_cache = dir.join(".test-home").join("cache");
+    let xdg_cache_str = xdg_cache.to_str().unwrap();
+    let query = |extra_env: &[(&str, &str)]| -> Vec<String> {
+        let mut env = vec![("XDG_CACHE_HOME", xdg_cache_str)];
+        env.extend_from_slice(extra_env);
+        let output = inferred_test_run_with_env(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+            &env,
+        );
+        assert_command_success(&output, "query affected tasks");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut names: Vec<String> = json["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let cache = if cfg!(target_os = "macos") {
+        dir.join(".test-home/Library/Caches/turbo/trace")
+    } else {
+        xdg_cache.join("turbo/trace")
+    };
+    let first = query(&[]);
+    assert!(
+        first.iter().any(|name| name.starts_with("acme#test")),
+        "{first:?}"
+    );
+    let mut files = Vec::new();
+    walk_files(&cache, &mut files);
+    assert!(
+        files.iter().any(|name| name != "graph-dir"),
+        "query wrote no trace caches in {}: {files:?}",
+        cache.display()
+    );
+
+    let second = query(&[("TURBO_CACHE_MAX_SIZE", "1B")]);
+    assert_eq!(second, first);
+    let mut remaining = Vec::new();
+    walk_files(&cache, &mut remaining);
+    let remaining: Vec<String> = remaining
+        .into_iter()
+        .filter(|name| name != "graph-dir")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "query left trace cache files past cacheMaxSize: {remaining:?}"
+    );
+    assert!(dir.join(".turbo/trace/graph.json").is_file());
+}
+
+#[cfg(unix)]
+fn walk_files(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            walk_files(&entry.path(), out);
+        } else {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+}
+
+#[test]
 fn workspace_test_inputs_follow_harnesses() {
     let temp = cargo_tempdir();
     let dir = temp.path();
@@ -3212,13 +3445,19 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 /// The fixture is outside the checkout, so rustup cannot see the repo's
 /// nightly override. Use the same toolchain that built the tests.
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
+    inferred_test_run_with_env(dir, args, &[])
+}
+
+fn inferred_test_run_with_env(
+    dir: &Path,
+    args: &[&str],
+    environment: &[(&str, &str)],
+) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    run_turbo_with_env(
-        &dir,
-        args,
-        &[("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)],
-    )
+    let mut all = vec![("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)];
+    all.extend_from_slice(environment);
+    run_turbo_with_env(&dir, args, &all)
 }
 
 fn workspace_test_task(dir: &Path) -> serde_json::Value {

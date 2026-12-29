@@ -9,6 +9,8 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     engine: &Engine<'_, V>,
     base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
+    graph: &Graph,
+    probe_env: Option<&turborepo_repository::toolchain::ProbeEnv>,
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
     use turborepo_trace_graph::{ChangeKind, SourceEdit};
@@ -18,6 +20,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     let Some(read_base) = base.reader() else {
         return;
     };
+    let targets = graph.tests(Some("cargo-test"));
     let links = base.links_at_base();
     let mut remaining = MAX_CONFIG_FILE_BYTES;
     let mut candidates = Vec::new();
@@ -29,6 +32,20 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         let Some(n) = g.node_by_path(path) else {
             continue;
         };
+        // An arbitrary .rs fixture is data until Cargo or a module edge
+        // identifies it as a source input.
+        if g.lang(n) != Some("rust")
+            || (!production_target_root(g, n)
+                && !targets.contains(&n)
+                && !engine
+                    .reverse()
+                    .neighbors(n)
+                    .1
+                    .iter()
+                    .any(|edge| edge.kind() == RefKind::Mod))
+        {
+            continue;
+        }
         if links.iter().any(|link| link == path) {
             continue;
         }
@@ -45,7 +62,13 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     if !base.blobs_fit(&paths, MAX_CONFIG_FILE_BYTES) {
         return;
     }
+    if paths.is_empty() {
+        return;
+    }
     base.preload(&paths);
+    let observations = Observations::new(graph, engine);
+    let mut doc_lints = std::collections::HashMap::new();
+    let compiler_flags = std::cell::LazyCell::new(|| compiler_enforces_docs(root, probe_env));
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -58,7 +81,57 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             .iter()
             .zip(attrs)
             .any(|(_, attr)| attr.kind() == RefKind::Embed && attr.is_test());
-        let effect = if old != text && runtime_equivalent(&old, &text) {
+        if ["///", "//!", "/**", "/*!"]
+            .iter()
+            .any(|marker| old.contains(marker) || text.contains(marker))
+        {
+            let Some(dir) = crate_dir_of(g, n) else {
+                continue;
+            };
+            if *compiler_flags
+                || observations.docs.contains(&g.package(n))
+                || *doc_lints
+                    .entry(dir.clone())
+                    .or_insert_with(|| cargo_enforces_docs(root, g, &dir))
+            {
+                continue;
+            }
+        }
+        let local_type = |module: &str, name: &str| {
+            if module.is_empty()
+                || !module
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return false;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let sibling = format!("{parent}/{module}.rs");
+            let Some(id) = g.node_by_path(&sibling) else {
+                return false;
+            };
+            g.package(id) == g.package(n)
+                && observations
+                    .types
+                    .get(&id)
+                    .is_some_and(|names| names.contains(name))
+                && {
+                    let (parents, attrs) = engine.reverse().neighbors(n);
+                    parents.iter().zip(attrs).any(|(&parent, attr)| {
+                        attr.kind() == RefKind::Mod
+                            && !observations.remapped.contains(&NodeId(parent))
+                            && g.out_edges(NodeId(parent))
+                                .any(|e| e.kind() == RefKind::Mod && e.to == Some(id))
+                    })
+                }
+        };
+        let effect = if old != text
+            && (runtime_equivalent(&old, &text)
+                || (!observations.sensitive.contains(&g.package(n))
+                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text, &local_type)))
+        {
             // A test-only reader observes the bytes in its test build; keep
             // that seed in test scope instead of promoting it to production.
             if test_reader {
@@ -77,6 +150,9 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             if effect == SourceEdit::Tests && attr.kind() == RefKind::Embed && attr.is_test() {
                 continue;
             }
+            if effect == SourceEdit::Text && g.lang(NodeId(reader)) == Some("task-members") {
+                continue;
+            }
             if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
                 changes.seeds.push((
                     NodeId(reader),
@@ -86,6 +162,165 @@ pub(crate) fn scope_source_edits<V: GraphView>(
                 ));
             }
         }
+    }
+}
+
+#[cfg(feature = "rust")]
+fn compiler_enforces_docs(
+    root: &std::path::Path,
+    probe_env: Option<&turborepo_repository::toolchain::ProbeEnv>,
+) -> bool {
+    use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+    use turborepo_trace_lang_rust::manifest::{config_enforces_docs, flags_enforce_docs};
+    let Ok(absolute) = turbopath::AbsoluteSystemPathBuf::try_from(root) else {
+        return true;
+    };
+    let default_env = turborepo_repository::toolchain::ProbeEnv::default();
+    let probe = probe_env.unwrap_or(&default_env);
+    let enforced = |(key, value): (&str, &str)| {
+        (key.ends_with("RUSTFLAGS") || key.ends_with("RUSTDOCFLAGS")) && flags_enforce_docs(value)
+    };
+    turborepo_cargo::has_external_cargo_config(&absolute, probe)
+        || probe.vars().any(enforced)
+        || turborepo_env::EnvironmentVariableMap::infer()
+            .iter()
+            .any(|(key, value)| enforced((key, value)))
+        || [".cargo/config.toml", ".cargo/config"]
+            .iter()
+            .any(|config| {
+                let path = root.join(config);
+                if matches!(path.try_exists(), Ok(false)) {
+                    return false;
+                }
+                read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES)
+                    .map_or(true, |text| config_enforces_docs(&text))
+            })
+}
+
+#[cfg(feature = "rust")]
+fn cargo_enforces_docs(root: &std::path::Path, graph: &impl GraphView, dir: &str) -> bool {
+    use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+    let mut current = dir;
+    let mut remaining = MAX_CONFIG_FILE_BYTES;
+    loop {
+        let path = manifest_in(current);
+        if current == dir || graph.node_by_path(&path).is_some() {
+            let Ok(text) = read_regular_file_bounded(root.join(&path), remaining) else {
+                return true;
+            };
+            remaining -= text.len() as u64;
+            if let Some(enforced) =
+                turborepo_trace_lang_rust::manifest::enforces_docs(&text, current != dir)
+            {
+                return enforced;
+            }
+        }
+        if current.is_empty() {
+            return true;
+        }
+        current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+}
+
+#[cfg(feature = "rust")]
+#[derive(Default)]
+struct Observations {
+    remapped: std::collections::HashSet<NodeId>,
+    types: std::collections::HashMap<NodeId, std::collections::HashSet<String>>,
+    sensitive: std::collections::HashSet<turborepo_trace_graph::PackageId>,
+    docs: std::collections::HashSet<turborepo_trace_graph::PackageId>,
+}
+
+#[cfg(feature = "rust")]
+impl Observations {
+    fn new<V: GraphView>(graph: &Graph, engine: &Engine<'_, V>) -> Self {
+        use std::collections::{HashMap, HashSet};
+
+        use turborepo_trace_core::Fact;
+        use turborepo_trace_lang_rust::names::Observer;
+        let g = engine.graph();
+        let mut result = Self::default();
+        let mut callers = HashSet::new();
+        let mut hooks = HashSet::new();
+        let mut locations = HashSet::new();
+        for (node, observation) in graph.map_facts(Observer::TAG, &|node, raw| {
+            Some((node, Observer::decode(raw)?))
+        }) {
+            let package = g.package(node);
+            match observation {
+                Observer::Remapped => {
+                    result.remapped.insert(node);
+                }
+                Observer::LocalType(name) => {
+                    result.types.entry(node).or_default().insert(name);
+                }
+                Observer::Position => {
+                    result.sensitive.insert(package);
+                }
+                Observer::Caller | Observer::Derive => {
+                    callers.insert(package);
+                }
+                Observer::Hook => {
+                    hooks.insert(node);
+                }
+                Observer::Location => {
+                    locations.insert(node);
+                }
+                Observer::Docs => {
+                    result.docs.insert(package);
+                }
+            }
+        }
+        // Cargo edges connect target roots. Group modules by package so a
+        // sibling of the calling module can supply the observer too.
+        let mut dependencies = HashMap::new();
+        let mut dependents = HashMap::new();
+        for from in (0..g.node_count()).map(NodeId) {
+            if g.lang(from) != Some("rust") || g.is_external(from) {
+                continue;
+            }
+            let (targets, attrs) = engine.forward().neighbors(from);
+            for (&target, attr) in targets.iter().zip(attrs) {
+                if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
+                    continue;
+                }
+                let (a, b) = (g.package(from), g.package(NodeId(target)));
+                if a != b {
+                    dependencies.entry(a).or_insert_with(HashSet::new).insert(b);
+                    dependents.entry(b).or_insert_with(HashSet::new).insert(a);
+                }
+            }
+        }
+        // A caller-location helper observes its dependents. A panic hook
+        // observes the dependencies of the consumer that installs it.
+        let ancestors = |mut sites: HashSet<NodeId>| {
+            let mut pending: Vec<_> = sites.iter().copied().collect();
+            while let Some(id) = pending.pop() {
+                let (readers, attrs) = engine.reverse().neighbors(id);
+                for (&reader, attr) in readers.iter().zip(attrs) {
+                    if attr.kind() == RefKind::Mod && sites.insert(NodeId(reader)) {
+                        pending.push(NodeId(reader));
+                    }
+                }
+            }
+            sites
+        };
+        let panic_sites = ancestors(hooks)
+            .intersection(&ancestors(locations))
+            .map(|&id| g.package(id))
+            .collect::<HashSet<_>>();
+        for (mut seen, edges) in [(callers, dependents), (panic_sites, dependencies)] {
+            let mut pending: Vec<_> = seen.iter().copied().collect();
+            while let Some(package) = pending.pop() {
+                for &next in edges.get(&package).into_iter().flatten() {
+                    if seen.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+            result.sensitive.extend(seen);
+        }
+        result
     }
 }
 

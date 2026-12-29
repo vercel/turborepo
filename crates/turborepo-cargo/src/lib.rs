@@ -63,6 +63,7 @@ mod test;
 mod test_inputs;
 
 pub use contributor::CargoContributor;
+pub use layout::has_external_cargo_config;
 pub use metadata::{
     CargoCrate, Deliverable, DeliverableKind, DiscoveredWorkspace, TARGET_DIR, discover_crates,
     is_valid_crate_name,

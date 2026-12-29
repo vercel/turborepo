@@ -7,6 +7,7 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
 use turborepo_trace::{CargoTests, Packages, Repo, affected_cargo_packages};
 
@@ -20,6 +21,7 @@ fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-C", root.to_str().unwrap()])
         .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
@@ -31,8 +33,10 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn cargo(root: &Path, args: &[&str]) {
+    let home = tempfile::tempdir().unwrap();
     let out = Command::new("cargo")
         .current_dir(root)
+        .env("CARGO_HOME", home.path())
         .args(args)
         .output()
         .unwrap();
@@ -43,8 +47,9 @@ fn cargo(root: &Path, args: &[&str]) {
     );
 }
 
-fn members(root: &Path) -> HashMap<String, String> {
-    let out = Command::new("cargo")
+fn members(root: &Path, env: &ProbeEnv) -> HashMap<String, String> {
+    let out = env
+        .command("cargo", root)
         .current_dir(root)
         .args([
             "metadata",
@@ -82,6 +87,15 @@ fn members(root: &Path) -> HashMap<String, String> {
 }
 
 fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
+    let home = tempfile::tempdir().unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.path().to_str().unwrap().to_owned(),
+    )]);
+    selected_with_probe(root, &env)
+}
+
+fn selected_with_probe(root: &Path, env: &ProbeEnv) -> Option<BTreeMap<String, CargoTests>> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
     let packages = Packages::default();
@@ -97,11 +111,11 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
     };
     affected_cargo_packages(
         &repo,
-        &members(root),
+        &members(root, env),
         &[],
         Some("HEAD".to_owned()),
         None,
-        &turborepo_repository::toolchain::ProbeEnv::default(),
+        env,
     )
     .unwrap()
     .map(|selection| selection.packages)
@@ -308,6 +322,448 @@ fn changing_a_members_features_also_selects_other_consumers() {
         selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
         ["app", "consumer", "lib-a"]
     );
+}
+
+#[test]
+fn caller_locations_in_another_module_keep_the_call_site_live() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "mod helper; pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/lib-a/src/helper.rs",
+        "#[track_caller] pub fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift the call\n{source}"),
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "lib-a"]
+    );
+}
+
+#[test]
+fn a_dependency_can_observe_the_callers_position() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; pub use inner::here;\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub const fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn line() { assert_eq!(lib_a::greeting(), 1); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift\n{source}"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn a_sibling_module_can_install_the_consumers_panic_hook() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "pub fn div(a: u32, b: u32) -> u32 { a / b }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"mod hooks; fn main() {}
+        #[test] fn check() { assert_eq!(hooks::line(|| lib_a::div(1, 0)), 1); }"#,
+    );
+    write(
+        &root,
+        "crates/app/src/hooks.rs",
+        r#"use std::panic as p; pub fn line(f: fn() -> u32) -> u32 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = std::panic::take_hook();
+        p::set_hook(Box::new(move |info| tx.send(info.location().unwrap().line()).unwrap()));
+        let _ = std::panic::catch_unwind(f);
+        p::set_hook(old);
+        rx.try_recv().unwrap()
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn computed_source_readers_see_test_scoped_paths_and_directories() {
+    for body in [
+        r#"fn bytes(p: &str) -> String { std::fs::read_to_string(p).unwrap() }
+        #[test] fn check() { assert!(!bytes("src/lib.rs").contains("FORBIDDEN")); }"#,
+        r#"fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }
+        #[test] fn check() { check_dir("src"); }"#,
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(&root, "crates/lib-a/tests/reader.rs", body);
+        commit(&root, "base");
+        change(&root, "crates/lib-a/src/lib.rs", "// FORBIDDEN\n");
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{body}");
+    }
+}
+
+#[test]
+fn computed_directory_reads_in_a_library_keep_its_integration_test() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() { check_dir("src"); }
+        fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }"#,
+    );
+    write(
+        &root,
+        "crates/lib-a/tests/check.rs",
+        "#[test] fn check() { lib_a::greeting(); }",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "\n// FORBIDDEN\n");
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn a_workspace_macro_can_override_a_familiar_derive_name() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde={path='..\
+         /derive'}\n",
+    );
+    write(
+        &root,
+        "crates/derive/Cargo.toml",
+        "[package]\nname='serde'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        &root,
+        "crates/derive/src/lib.rs",
+        r#"extern crate proc_macro;
+        use proc_macro::TokenStream;
+        #[proc_macro_derive(Serialize)]
+        pub fn derive(input: TokenStream) -> TokenStream {
+            format!("impl Value {{ pub const DOC: bool = {}; }}", input.to_string().contains("old")).parse().unwrap()
+        }"#,
+    );
+    let code = "use serde::Serialize;\n/// old\n#[derive(Serialize)] pub struct Value;\npub fn \
+                greeting() -> bool { Value::DOC }\n";
+    write(&root, "crates/lib-a/src/lib.rs", code);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn docs() { assert!(lib_a::greeting()); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn cargo_documentation_lints_keep_removed_docs() {
+    for (manifest, workspace_lints) in [
+        ("[lints.rust]\nmissing_docs='deny'\n", ""),
+        (
+            "[lints]\nworkspace=true\n",
+            "[workspace.lints.rust]\nmissing_docs={level='forbid'}\n",
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            &format!("[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n{manifest}"),
+        );
+        change(&root, "Cargo.toml", workspace_lints);
+        let code =
+            "//! Crate docs.\n/// API docs\npub fn greeting() { helper(); } fn helper() {}\n";
+        write(&root, "crates/lib-a/src/lib.rs", code);
+        commit(&root, "base");
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &code.replace("/// API docs\n", ""),
+        );
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{manifest}");
+    }
+}
+
+#[test]
+fn cargo_home_and_parent_configs_can_deny_docs() {
+    let (_tmp, parent) = temp_repo();
+    let root = parent.join("workspace");
+    let home = parent.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.to_str().unwrap().to_owned(),
+    )]);
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert_eq!(selected_with_probe(&root, &env), Some(BTreeMap::new()));
+    for path in ["cargo-home/config.toml", ".cargo/config"] {
+        write(&parent, path, "[build]\nrustflags=['-D', 'missing-docs']\n");
+        assert!(
+            selected_with_probe(&root, &env)
+                .unwrap()
+                .contains_key("lib-a"),
+            "{path}"
+        );
+        std::fs::remove_file(parent.join(path)).unwrap();
+    }
+}
+
+#[test]
+fn cargo_rustflags_can_deny_missing_docs() {
+    for (path, config) in [
+        (
+            ".cargo/config.toml",
+            r#"[build]
+rustflags = ["-D", "missing-docs"]"#,
+        ),
+        (
+            ".cargo/config",
+            r#"[target.'cfg(unix)']
+rustflags = "--deny=missing_docs""#,
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, path, config);
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            "//! Crate.\nmod api; pub use api::greeting;\n",
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{config}");
+    }
+}
+
+#[test]
+fn cargo_and_source_lint_levels_apply_together() {
+    for (manifest, source) in [
+        ("missing_docs='warn'", "#![deny(warnings)]"),
+        ("warnings='forbid'", "#![warn(missing_docs)]"),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        change(
+            &root,
+            "crates/lib-a/Cargo.toml",
+            &format!("[lints.rust]\n{manifest}\n"),
+        );
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &format!("//! Crate.\n{source}\nmod api; pub use api::greeting;\n"),
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(
+            selected(&root).unwrap().contains_key("lib-a"),
+            "{manifest}: {source}"
+        );
+    }
+}
+
+#[test]
+fn public_wrapper_forwards_caller_location_to_restricted_helper() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; #[track_caller] pub fn here() -> u32 { inner::here() }\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub(super) fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn remapped_sibling_does_not_prove_a_derive_is_builtin() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"#[path="other.rs"] mod names;
+        #[path="names.rs"] mod other;
+        mod item; pub fn greeting() {}"#,
+    );
+    write(&root, "crates/lib-a/src/names.rs", "pub enum Debug { A }\n");
+    write(
+        &root,
+        "crates/lib-a/src/other.rs",
+        "pub use custom::Debug;\n",
+    );
+    let code = "use super::names::Debug;\n/// old\n#[derive(Debug)] pub struct Value;\n";
+    write(&root, "crates/lib-a/src/item.rs", code);
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/item.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn missing_docs_in_a_submodule_can_break_the_build() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\n#![deny(missing_docs)]\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn directory_names_and_test_membership_are_not_source_byte_reads() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let target = "crates/lib-a/tests/store/main.rs";
+    let test = "#[test] fn example() { assert_eq!(format!(\"{}\", 42), \"42\"); }\n";
+    write(&root, target, &format!("//! A store test.\n{test}"));
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let _ = std::fs::read_to_string(root.join(std::env::var("SETTINGS").unwrap()));
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, target, test);
+    assert_eq!(selected(&root), Some(BTreeMap::new()));
+    write(&root, target, &test.replace("42", "43"));
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
 }
 
 #[test]

@@ -62,13 +62,14 @@ pub struct AffectedTask {
 /// 4. **Graph propagation**: BFS from directly affected tasks through the task
 ///    dependency graph in O(V + E). If task A depends on task B and B is
 ///    affected, A is marked affected with a `DependencyTaskChanged` reason.
+#[cfg(test)]
 pub fn calculate_affected_tasks(
     run: &Arc<dyn QueryRun>,
     base: Option<String>,
     head: Option<String>,
 ) -> Result<Vec<AffectedTask>, Error> {
     let affected_packages = run.calculate_affected_packages(base.clone(), head.clone())?;
-    calculate_affected_tasks_with_packages(run, base, head, &affected_packages)
+    calculate_affected_tasks_with_packages(run, base, head, &affected_packages, &mut HashSet::new())
 }
 
 /// Whether a changed file is one the graph compares for external resolution.
@@ -117,6 +118,7 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     base: Option<String>,
     head: Option<String>,
     affected_packages: &HashMap<PackageName, PackageInclusionReason>,
+    spared: &mut HashSet<QueryTaskId>,
 ) -> Result<Vec<AffectedTask>, Error> {
     let global_deps_are_task_inputs = run
         .workspace()
@@ -341,6 +343,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             }
         }
     }
+
+    crate::test_selection::narrow(&**run, &mut affected, &changed_files, base, head, spared);
 
     let mut visited: HashSet<QueryTaskId> = affected.keys().cloned().collect();
     let mut queue: VecDeque<QueryTaskId> = affected.keys().cloned().collect();
@@ -2369,7 +2373,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 names,
-                expected.iter().map(|(name, _)| *name).collect(),
+                expected
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<HashSet<_>>(),
                 "{package}"
             );
             for (name, command) in expected {

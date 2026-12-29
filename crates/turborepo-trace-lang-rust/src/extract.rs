@@ -129,7 +129,25 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         c == "tests" || c == "benches"
     });
     let test_file = in_test_dir || crate::names::has_tests(src);
-    if !references && !test_file && memchr::memchr(b'"', src).is_none() {
+    if !references
+        && !test_file
+        && memchr::memchr(b'"', src).is_none()
+        && ![
+            "caller",
+            "line",
+            "column",
+            "hook",
+            "location",
+            "missing_docs",
+            "warnings",
+            "proc_macro",
+            "enum",
+            "struct",
+            "union",
+        ]
+        .iter()
+        .any(|key| memchr::memmem::find(src, key.as_bytes()).is_some())
+    {
         return;
     }
     SCRATCH.with(|s| {
@@ -137,6 +155,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         let (toks, issues) = &mut *s;
         issues.clear();
         tokenize(src, toks, issues);
+        crate::equivalent::observers(src, toks, |fact| out.fact(&fact));
         if references {
             for i in issues.iter() {
                 out.diagnostic(Uncertainty::new(
