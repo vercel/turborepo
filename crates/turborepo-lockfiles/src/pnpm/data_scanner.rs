@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 
-use saphyr_parser::{Event, ScalarStyle};
-
-use super::Unsupported;
+use super::{Event, ScalarStyle, Unsupported};
 
 type FResult<T> = Result<T, Unsupported>;
 
@@ -82,7 +80,7 @@ impl<'a> LineScanner<'a> {
                 return Err(Unsupported::here());
             }
             self.queue.push_back(Event::StreamStart);
-            self.queue.push_back(Event::DocumentStart(false));
+            self.queue.push_back(Event::DocumentStart);
             self.queue.push_back(Event::MappingStart(0, None));
             self.stack.push((0, Kind::Mapping));
             self.state = State::Body;
@@ -277,11 +275,19 @@ impl<'a> LineScanner<'a> {
     }
 
     fn block_scalar(&mut self, key_indent: usize, value: &'a str) -> FResult<()> {
-        let (literal, chomp_strip) = match value {
-            ">" => (false, false),
-            ">-" => (false, true),
-            "|" => (true, false),
-            "|-" => (true, true),
+        #[derive(Clone, Copy)]
+        enum Chomp {
+            Strip,
+            Clip,
+            Keep,
+        }
+        let (literal, chomp) = match value {
+            ">" => (false, Chomp::Clip),
+            ">-" => (false, Chomp::Strip),
+            ">+" => (false, Chomp::Keep),
+            "|" => (true, Chomp::Clip),
+            "|-" => (true, Chomp::Strip),
+            "|+" => (true, Chomp::Keep),
             _ => return Err(Unsupported::here()),
         };
 
@@ -312,6 +318,9 @@ impl<'a> LineScanner<'a> {
 
             if content.is_empty() {
                 if !saw_content {
+                    return Err(Unsupported::here());
+                }
+                if block_indent.is_some_and(|indent| line.len() > indent) {
                     return Err(Unsupported::here());
                 }
                 pending_breaks += 1;
@@ -355,8 +364,14 @@ impl<'a> LineScanner<'a> {
         if !saw_content {
             return Err(Unsupported::here());
         }
-        if !chomp_strip {
-            result.push('\n');
+        match chomp {
+            Chomp::Strip => {}
+            Chomp::Clip => result.push('\n'),
+            Chomp::Keep => {
+                for _ in 0..=pending_breaks {
+                    result.push('\n');
+                }
+            }
         }
         let style = if literal {
             ScalarStyle::Literal
@@ -396,7 +411,7 @@ fn is_sequence_item(content: &str) -> bool {
 }
 
 fn null_scalar() -> Event<'static> {
-    // What saphyr emits for a key with no value.
+    // The null scalar for a key with no value.
     Event::Scalar(Cow::Borrowed("~"), ScalarStyle::Plain, 0, None)
 }
 

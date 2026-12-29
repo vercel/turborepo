@@ -3,7 +3,6 @@ use std::{
     collections::{BTreeMap, HashMap},
 };
 
-use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
 use serde_yaml_ng::{Mapping, Number, Value};
 
 #[path = "data_scanner.rs"]
@@ -15,6 +14,27 @@ use super::{
     Snapshots,
 };
 use crate::pnpm::LockfileVersion;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
+}
+
+pub(super) enum Event<'a> {
+    Scalar(Cow<'a, str>, ScalarStyle, usize, Option<()>),
+    SequenceStart(usize, Option<()>),
+    SequenceEnd,
+    MappingStart(usize, Option<()>),
+    MappingEnd,
+    StreamStart,
+    StreamEnd,
+    DocumentStart,
+    DocumentEnd,
+}
 
 struct Unsupported;
 
@@ -51,7 +71,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<PnpmLockfile> {
         lockfile.leading_documents.push(leading);
         return Some(lockfile);
     }
-    parse_with_scanner(text).or_else(|| parse_with_saphyr(text))
+    parse_with_scanner(text)
 }
 
 fn parse_with_scanner(text: &str) -> Option<PnpmLockfile> {
@@ -61,7 +81,7 @@ fn parse_with_scanner(text: &str) -> Option<PnpmLockfile> {
         return Some(lockfile);
     }
     let mut events = Events {
-        source: Source::Lines(scanner::LineScanner::new(text)),
+        source: scanner::LineScanner::new(text),
         peeked: None,
     };
     parse_lockfile(&mut events).ok()
@@ -123,7 +143,7 @@ fn parse_fragment(fragment: &str) -> FResult<TopLevelFields> {
         return Ok(fields);
     }
     let mut events = Events {
-        source: Source::Lines(scanner::LineScanner::new(fragment)),
+        source: scanner::LineScanner::new(fragment),
         peeked: None,
     };
     let mut fields = TopLevelFields::default();
@@ -206,7 +226,7 @@ fn parse_fragment_chunked(fragment: &str, chunk_count: usize) -> Option<TopLevel
         .map(|(begin, end)| {
             let doc = format!("{header}{}", &fragment[begin..end]);
             let mut events = Events {
-                source: Source::Lines(scanner::LineScanner::new(&doc)),
+                source: scanner::LineScanner::new(&doc),
                 peeked: None,
             };
             let mut fields = TopLevelFields::default();
@@ -222,21 +242,8 @@ fn parse_fragment_chunked(fragment: &str, chunk_count: usize) -> Option<TopLevel
     Some(merged)
 }
 
-fn parse_with_saphyr(text: &str) -> Option<PnpmLockfile> {
-    let mut events = Events {
-        source: Source::Saphyr(Box::new(Parser::new_from_str(text))),
-        peeked: None,
-    };
-    parse_lockfile(&mut events).ok()
-}
-
-enum Source<'a> {
-    Saphyr(Box<Parser<'a, StrInput<'a>>>),
-    Lines(scanner::LineScanner<'a>),
-}
-
 struct Events<'a> {
-    source: Source<'a>,
+    source: scanner::LineScanner<'a>,
     peeked: Option<Event<'a>>,
 }
 
@@ -245,13 +252,7 @@ impl<'a> Events<'a> {
         if let Some(ev) = self.peeked.take() {
             return Ok(ev);
         }
-        match &mut self.source {
-            Source::Saphyr(parser) => match parser.next() {
-                Some(Ok((ev, _span))) => Ok(ev),
-                Some(Err(_)) | None => Err(Unsupported::here()),
-            },
-            Source::Lines(scanner) => scanner.next_event(),
-        }
+        self.source.next_event()
     }
 
     fn peek(&mut self) -> FResult<&Event<'a>> {
@@ -329,7 +330,6 @@ impl<'a> Events<'a> {
                         return Ok(());
                     }
                 }
-                Event::Alias(_) => return Err(Unsupported::here()),
                 _ => return Err(Unsupported::here()),
             }
         }
@@ -1127,7 +1127,7 @@ fn parse_root_mapping(events: &mut Events, fields: &mut TopLevelFields) -> FResu
         _ => return Err(Unsupported::here()),
     }
     match events.next()? {
-        Event::DocumentStart(_) => {}
+        Event::DocumentStart => {}
         _ => return Err(Unsupported::here()),
     }
 
@@ -1634,7 +1634,7 @@ snapshots:
     }
 
     #[test]
-    fn test_scanner_rejects_what_saphyr_rejects() {
+    fn test_scanner_rejects_malformed_yaml() {
         assert!(
             parse_with_scanner("lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: a: b\n").is_none()
         );
@@ -1669,12 +1669,36 @@ snapshots:
              resolution: {integrity: sha512-b}\n    deprecated: >-\n      folded last\n\n    \
              engines: {node: '>=10'}\n",
         );
-        assert!(
-            parse_with_scanner(
-                "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  a@1.0.0:\n    \
-                 resolution: {integrity: sha512-a}\n    deprecated: |+\n      kept\n\n"
+        assert_scanner_matches_serde(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  a@1.0.0:\n    resolution: \
+             {integrity: sha512-a}\n    deprecated: |+\n      kept\n\n",
+        );
+    }
+
+    #[test]
+    fn test_scanner_keep_chomping_matches_serde() {
+        let lockfile = |scalar: &str| {
+            format!(
+                "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  a@1.0.0:\n    \
+                 resolution: {{integrity: sha512-a}}\n    deprecated: {scalar}\n"
             )
-            .is_none()
+        };
+        for scalar in [
+            "|+\n      kept\n\n\n",
+            ">+\n      folded\n      lines\n\n",
+            "|+\n      a\n\n      b\n",
+            ">+\n      a\n\n      b\n",
+        ] {
+            assert_scanner_matches_serde(&lockfile(scalar));
+        }
+        // A whitespace-only line past the content indent is content, not a
+        // blank line, so the scanner declines it.
+        let spaced = lockfile("|+\n      a\n       \n      b");
+        assert!(parse_with_scanner(&spaced).is_none());
+        assert_falls_back(&spaced);
+        assert_eq!(
+            PnpmLockfile::from_bytes(spaced.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(spaced.as_bytes()).unwrap()
         );
     }
 
@@ -1696,7 +1720,11 @@ snapshots:
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsomeFutureRootField:\n  ? key\n  : \n",
         ] {
             assert!(parse_with_scanner(yaml).is_none());
-            assert_fast_matches_serde(yaml);
+            assert_falls_back(yaml);
+            assert_eq!(
+                PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap(),
+                PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).unwrap()
+            );
         }
     }
 
@@ -1712,7 +1740,11 @@ snapshots:
         assert_scanner_matches_serde("lockfileVersion: '9.0'\n# a comment\nimporters:\n  .: {}\n");
         let inline_comment = "lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: y # trailing\n";
         assert!(parse_with_scanner(inline_comment).is_none());
-        assert_fast_matches_serde(inline_comment);
+        assert_falls_back(inline_comment);
+        assert_eq!(
+            PnpmLockfile::from_bytes(inline_comment.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(inline_comment.as_bytes()).unwrap()
+        );
         let crlf = "lockfileVersion: '9.0'\r\nimporters:\r\n  .: {}\r\n";
         assert_scanner_matches_serde(crlf);
 
