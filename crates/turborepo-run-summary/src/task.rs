@@ -44,14 +44,24 @@ pub struct TaskCacheSummary {
     dirty_hash: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct TaskSummary {
     pub task_id: TaskId<'static>,
     pub task: String,
     pub package: String,
-    #[serde(flatten)]
     pub shared: SharedTaskSummary<TaskId<'static>>,
+}
+
+impl Serialize for TaskSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("TaskSummary", 23)?;
+        state.serialize_field("taskId", &self.task_id)?;
+        state.serialize_field("task", &self.task)?;
+        state.serialize_field("package", &self.package)?;
+        self.shared.serialize_fields(&mut state)?;
+        state.end()
+    }
 }
 
 impl TaskSummaryInfo for TaskSummary {
@@ -60,22 +70,29 @@ impl TaskSummaryInfo for TaskSummary {
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SinglePackageTaskSummary {
     pub task_id: String,
     pub task: String,
-    #[serde(flatten)]
     pub shared: SharedTaskSummary<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for SinglePackageTaskSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SinglePackageTaskSummary", 22)?;
+        state.serialize_field("taskId", &self.task_id)?;
+        state.serialize_field("task", &self.task)?;
+        self.shared.serialize_fields(&mut state)?;
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SharedTaskSummary<T> {
     /// The computed task hash. This is `null` in dry-run output when hashing
     /// is deferred until execution; `hashReason` explains why.
     pub hash: Option<Arc<str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_reason: Option<String>,
     pub inputs: BTreeMap<RelativeUnixPathBuf, String>,
     pub hash_of_external_dependencies: String,
@@ -84,9 +101,7 @@ pub struct SharedTaskSummary<T> {
     pub cli_arguments: Vec<String>,
     pub outputs: Option<Vec<String>>,
     pub excluded_outputs: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     pub dependencies: Vec<T>,
     pub dependents: Vec<T>,
@@ -96,8 +111,56 @@ pub struct SharedTaskSummary<T> {
     pub framework: String,
     pub env_mode: EnvMode,
     pub environment_variables: TaskEnvVarSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<TaskExecutionSummary>,
+}
+
+impl<T: Serialize> SharedTaskSummary<T> {
+    fn serialize_fields<S: serde::ser::SerializeStruct>(
+        &self,
+        state: &mut S,
+    ) -> Result<(), S::Error> {
+        state.serialize_field("hash", &self.hash)?;
+        if let Some(hash_reason) = &self.hash_reason {
+            state.serialize_field("hashReason", hash_reason)?;
+        }
+        state.serialize_field("inputs", &self.inputs)?;
+        state.serialize_field(
+            "hashOfExternalDependencies",
+            &self.hash_of_external_dependencies,
+        )?;
+        state.serialize_field("cache", &self.cache)?;
+        state.serialize_field("command", &self.command)?;
+        state.serialize_field("cliArguments", &self.cli_arguments)?;
+        state.serialize_field("outputs", &self.outputs)?;
+        state.serialize_field("excludedOutputs", &self.excluded_outputs)?;
+        if let Some(log_file) = &self.log_file {
+            state.serialize_field("logFile", log_file)?;
+        }
+        if let Some(directory) = &self.directory {
+            state.serialize_field("directory", directory)?;
+        }
+        state.serialize_field("dependencies", &self.dependencies)?;
+        state.serialize_field("dependents", &self.dependents)?;
+        state.serialize_field("with", &self.with)?;
+        state.serialize_field("resolvedTaskDefinition", &self.resolved_task_definition)?;
+        state.serialize_field("expandedOutputs", &self.expanded_outputs)?;
+        state.serialize_field("framework", &self.framework)?;
+        state.serialize_field("envMode", &self.env_mode)?;
+        state.serialize_field("environmentVariables", &self.environment_variables)?;
+        if let Some(execution) = &self.execution {
+            state.serialize_field("execution", execution)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Serialize> Serialize for SharedTaskSummary<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SharedTaskSummary", 20)?;
+        self.serialize_fields(&mut state)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -641,5 +704,132 @@ mod test {
         assert_eq!(single.shared.dependencies, vec!["build"]);
         assert_eq!(single.shared.dependents, vec!["lint"]);
         assert!(single.shared.directory.is_none());
+    }
+
+    #[test]
+    fn task_summary_serialization_preserves_special_characters() {
+        let special = "echo ::error::forged ##[stop-commands] \n\t\u{1b}[31m界e\u{301}";
+        let summary = TaskSummary {
+            task_id: TaskId::new("pkg", "build"),
+            task: special.to_string(),
+            package: special.to_string(),
+            shared: SharedTaskSummary {
+                hash: Some(Arc::from("hash")),
+                hash_reason: Some(special.to_string()),
+                inputs: BTreeMap::from([(
+                    RelativeUnixPathBuf::new("src/input.ts").unwrap(),
+                    special.to_string(),
+                )]),
+                hash_of_external_dependencies: special.to_string(),
+                cache: TaskCacheSummary::from(Some(CacheHitMetadata {
+                    source: CacheSource::Local,
+                    time_saved: 1,
+                    sha: Some(special.to_string()),
+                    dirty_hash: Some(special.to_string()),
+                })),
+                command: special.to_string(),
+                cli_arguments: vec![special.to_string()],
+                outputs: Some(vec![special.to_string()]),
+                excluded_outputs: Some(vec![special.to_string()]),
+                log_file: Some(special.to_string()),
+                directory: Some(special.to_string()),
+                dependencies: vec![TaskId::new("pkg", "dep")],
+                dependents: vec![TaskId::new("pkg", "dependent")],
+                with: vec![special.to_string()],
+                resolved_task_definition: TaskSummaryTaskDefinition::default(),
+                expanded_outputs: vec![AnchoredSystemPathBuf::try_from("dist/out.js").unwrap()],
+                framework: special.to_string(),
+                env_mode: EnvMode::Strict,
+                environment_variables: TaskEnvVarSummary {
+                    specified: TaskEnvConfiguration {
+                        env: vec![special.to_string()],
+                        pass_through_env: Some(vec![special.to_string()]),
+                    },
+                    configured: vec![special.to_string()],
+                    inferred: vec![special.to_string()],
+                    pass_through: Some(vec![special.to_string()]),
+                },
+                execution: Some(TaskExecutionSummary {
+                    start_time: 1,
+                    end_time: 2,
+                    error: Some(special.to_string()),
+                    exit_code: Some(0),
+                }),
+            },
+        };
+
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["taskId"], json!("pkg#build"));
+        assert_eq!(value["task"], json!(special));
+        assert_eq!(value["package"], json!(special));
+        assert_eq!(value["hashReason"], json!(special));
+        assert_eq!(value["command"], json!(special));
+        assert_eq!(value["logFile"], json!(special));
+        assert_eq!(value["directory"], json!(special));
+        assert_eq!(value["framework"], json!(special));
+        assert_eq!(value["cache"]["sha"], json!(special));
+        assert_eq!(value["cache"]["dirtyHash"], json!(special));
+        assert_eq!(
+            value["environmentVariables"]["specified"]["env"][0],
+            json!(special)
+        );
+        assert_eq!(value["execution"]["error"], json!(special));
+        assert_eq!(value["inputs"]["src/input.ts"], json!(special));
+
+        let single = serde_json::to_value(SinglePackageTaskSummary::from(summary)).unwrap();
+        assert_eq!(single["taskId"], json!("build"));
+        assert_eq!(single["task"], json!("build"));
+        assert_eq!(single["command"], json!(special));
+        assert!(single.get("shared").is_none());
+    }
+
+    #[test]
+    fn task_summary_serialization_omits_missing_optional_fields() {
+        let summary = TaskSummary {
+            task_id: TaskId::new("pkg", "build"),
+            task: "build".to_string(),
+            package: "pkg".to_string(),
+            shared: SharedTaskSummary {
+                hash: Some(Arc::from("hash")),
+                hash_reason: None,
+                inputs: BTreeMap::new(),
+                hash_of_external_dependencies: String::new(),
+                cache: TaskCacheSummary::cache_miss(),
+                command: "echo build".to_string(),
+                cli_arguments: Vec::new(),
+                outputs: None,
+                excluded_outputs: None,
+                log_file: None,
+                directory: None,
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                with: Vec::new(),
+                resolved_task_definition: TaskSummaryTaskDefinition::default(),
+                expanded_outputs: Vec::new(),
+                framework: String::new(),
+                env_mode: EnvMode::Strict,
+                environment_variables: TaskEnvVarSummary {
+                    specified: TaskEnvConfiguration {
+                        env: Vec::new(),
+                        pass_through_env: None,
+                    },
+                    configured: Vec::new(),
+                    inferred: Vec::new(),
+                    pass_through: None,
+                },
+                execution: None,
+            },
+        };
+
+        let value = serde_json::to_value(&summary).unwrap();
+        for omitted in ["hashReason", "logFile", "directory", "execution"] {
+            assert!(
+                value.get(omitted).is_none(),
+                "`{omitted}` should be omitted"
+            );
+        }
+        assert_eq!(value["hash"], json!("hash"));
+        assert!(value["outputs"].is_null());
+        assert!(value["excludedOutputs"].is_null());
     }
 }

@@ -43,7 +43,14 @@ pub struct Index {
     changed: HashSet<String>,
     isolated_test: bool,
     opaque: HashSet<String>,
+    types: HashMap<String, TypeInfo>,
     tests: BTreeMap<String, Vec<(String, String)>>,
+}
+
+#[derive(Default)]
+struct TypeInfo {
+    external: bool,
+    references: HashSet<String>,
 }
 
 struct Function {
@@ -60,6 +67,9 @@ struct File {
     aliases: Vec<(String, String)>,
     source_reads: HashSet<String>,
     source_aliases: HashMap<String, String>,
+    type_aliases: Vec<(String, HashSet<String>)>,
+    imports: Vec<String>,
+    types: Vec<(String, TypeInfo)>,
     tokens: Vec<Tok>,
 }
 
@@ -70,10 +80,15 @@ fn source_read(word: &str) -> bool {
             | "File"
             | "OpenOptions"
             | "Read"
+            | "open"
+            | "open_buffered"
             | "read"
             | "read_to_string"
             | "read_dir"
             | "read_to_end"
+            | "read_exact"
+            | "read_line"
+            | "read_until"
             | "copy"
             | "hard_link"
             | "metadata"
@@ -81,6 +96,36 @@ fn source_read(word: &str) -> bool {
 }
 
 impl File {
+    fn resolve_source_types(&mut self) {
+        loop {
+            let additions: Vec<(String, String)> = self
+                .type_aliases
+                .iter()
+                .filter(|(name, _)| !self.source_reads.contains(name))
+                .filter_map(|(name, references)| {
+                    let reference = references
+                        .iter()
+                        .find(|r| source_read(r) || self.source_reads.contains(r.as_str()))?;
+                    let canonical = if source_read(reference) {
+                        reference.clone()
+                    } else {
+                        self.source_aliases
+                            .get(reference)
+                            .cloned()
+                            .unwrap_or_else(|| reference.clone())
+                    };
+                    Some((name.clone(), canonical))
+                })
+                .collect();
+            if additions.is_empty() {
+                break;
+            }
+            for (name, canonical) in additions {
+                self.source_reads.insert(name.clone());
+                self.source_aliases.insert(name, canonical);
+            }
+        }
+    }
     fn resolved_import(&self, path: &[String]) -> Option<String> {
         let mut first = path.first()?.as_str();
         for _ in 0..32 {
@@ -136,6 +181,221 @@ fn builtin_macro(word: &str) -> bool {
             | "env"
             | "panic"
     )
+}
+
+// Only keywords reserved in every supported Rust edition may be skipped as
+// macro names. Edition-dependent spellings such as `gen`, `async`, `await`,
+// `dyn` and `try` can be valid macros in another edition.
+fn keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
+    let Some(prev) = bang.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    matches!(prev.kind, TokKind::Ident)
+        && std::str::from_utf8(prev.bytes(src)).is_ok_and(|word| !keyword(word))
+        && tokens
+            .get(bang + 1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
+}
+
+fn primitive(word: &str) -> bool {
+    matches!(
+        word,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn collect_generics(generics: &syn::Generics, info: &mut TypeInfo, names: &mut HashSet<String>) {
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Type(param) => {
+                names.insert(param.ident.to_string());
+                if let Some(default) = &param.default {
+                    collect_type(default, info, names);
+                }
+            }
+            syn::GenericParam::Const(param) => {
+                names.insert(param.ident.to_string());
+                if let Some(default) = &param.default
+                    && !matches!(default, syn::Expr::Lit(_))
+                {
+                    info.external = true;
+                }
+            }
+            syn::GenericParam::Lifetime(param) => {
+                names.insert(param.lifetime.ident.to_string());
+            }
+        }
+    }
+}
+
+fn collect_bounds(
+    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::token::Plus>,
+    info: &mut TypeInfo,
+    generics: &HashSet<String>,
+) {
+    for bound in bounds {
+        match bound {
+            syn::TypeParamBound::Trait(bound) => collect_path(&bound.path, info, generics),
+            syn::TypeParamBound::Lifetime(_) => {}
+            _ => info.external = true,
+        }
+    }
+}
+
+fn collect_path(path: &syn::Path, info: &mut TypeInfo, generics: &HashSet<String>) {
+    if path.leading_colon.is_some()
+        || (path.segments.len() > 1
+            && path.segments.first().is_some_and(|segment| {
+                !matches!(
+                    segment.ident.to_string().as_str(),
+                    "crate" | "self" | "Self" | "super"
+                )
+            }))
+    {
+        info.external = true;
+    }
+    for segment in &path.segments {
+        let ident = segment.ident.to_string();
+        if !matches!(ident.as_str(), "crate" | "self" | "Self" | "super")
+            && !generics.contains(&ident)
+        {
+            info.references.insert(ident);
+        }
+        match &segment.arguments {
+            syn::PathArguments::None => {}
+            syn::PathArguments::AngleBracketed(arguments) => {
+                for argument in &arguments.args {
+                    match argument {
+                        syn::GenericArgument::Lifetime(_) => {}
+                        syn::GenericArgument::Type(ty) => collect_type(ty, info, generics),
+                        syn::GenericArgument::AssocType(assoc) => {
+                            collect_type(&assoc.ty, info, generics);
+                            if assoc.generics.is_some() {
+                                info.external = true;
+                            }
+                        }
+                        syn::GenericArgument::Const(expr) => {
+                            if !matches!(expr, syn::Expr::Lit(_)) {
+                                info.external = true;
+                            }
+                        }
+                        _ => info.external = true,
+                    }
+                }
+            }
+            syn::PathArguments::Parenthesized(arguments) => {
+                for input in &arguments.inputs {
+                    collect_type(input, info, generics);
+                }
+                if let syn::ReturnType::Type(_, output) = &arguments.output {
+                    collect_type(output, info, generics);
+                }
+            }
+        }
+    }
+}
+
+fn collect_type(ty: &syn::Type, info: &mut TypeInfo, generics: &HashSet<String>) {
+    match ty {
+        syn::Type::Array(array) => collect_type(&array.elem, info, generics),
+        syn::Type::BareFn(bare) => {
+            for input in &bare.inputs {
+                collect_type(&input.ty, info, generics);
+            }
+            if let syn::ReturnType::Type(_, output) = &bare.output {
+                collect_type(output, info, generics);
+            }
+        }
+        syn::Type::Group(group) => collect_type(&group.elem, info, generics),
+        syn::Type::ImplTrait(imp) => collect_bounds(&imp.bounds, info, generics),
+        syn::Type::Infer(_) | syn::Type::Never(_) => {}
+        syn::Type::Paren(paren) => collect_type(&paren.elem, info, generics),
+        syn::Type::Path(path) => {
+            if path.qself.is_some() {
+                info.external = true;
+            }
+            collect_path(&path.path, info, generics);
+        }
+        syn::Type::Ptr(ptr) => collect_type(&ptr.elem, info, generics),
+        syn::Type::Reference(reference) => collect_type(&reference.elem, info, generics),
+        syn::Type::Slice(slice) => collect_type(&slice.elem, info, generics),
+        syn::Type::TraitObject(object) => collect_bounds(&object.bounds, info, generics),
+        syn::Type::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                collect_type(elem, info, generics);
+            }
+        }
+        syn::Type::Macro(_) | syn::Type::Verbatim(_) => info.external = true,
+        _ => info.external = true,
+    }
 }
 
 fn ordinary(attrs: &[Attribute]) -> Option<()> {
@@ -215,6 +475,7 @@ impl File {
         }
         ordinary(&parsed.attrs)?;
         file.items(&parsed.items, module, &mut Vec::new())?;
+        file.resolve_source_types();
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -236,16 +497,23 @@ impl File {
             }
             if matches!(token.kind, TokKind::Ident)
                 && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
-                && !file.tokens.get(index + 2).is_some_and(|t| t.is_punct(b'='))
+                && file
+                    .tokens
+                    .get(index + 2)
+                    .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
             {
                 let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
+                // A macro invocation is an identifier followed by `!` and a
+                // delimited token tree. Keywords can precede unary negation
+                // (`if !(flag)`), which is not a macro call.
                 // An opaque macro can expand to a non-local implementation or
                 // otherwise reference code outside this function. Without
                 // expanding it, no exact test exclusion is safe.
-                if !builtin_macro(word)
-                    || index
-                        .checked_sub(1)
-                        .is_some_and(|n| file.tokens[n].is_punct(b':'))
+                if !keyword(word)
+                    && (!builtin_macro(word)
+                        || index
+                            .checked_sub(1)
+                            .is_some_and(|n| file.tokens[n].is_punct(b':')))
                 {
                     return None;
                 }
@@ -293,8 +561,42 @@ impl File {
                 }
                 // A literal fixture cannot hide a function pointer.
                 Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
-                Item::Struct(s) => ordinary(&s.attrs)?,
-                Item::Type(t) => ordinary(&t.attrs)?,
+                Item::Struct(s) => {
+                    ordinary(&s.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&s.generics, &mut info, &mut generics);
+                    for field in s.fields.iter() {
+                        collect_type(&field.ty, &mut info, &generics);
+                    }
+                    self.types.push((s.ident.to_string(), info));
+                }
+                Item::Enum(e) => {
+                    ordinary(&e.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&e.generics, &mut info, &mut generics);
+                    for variant in &e.variants {
+                        if variant.discriminant.is_some() {
+                            info.external = true;
+                        }
+                        for field in variant.fields.iter() {
+                            collect_type(&field.ty, &mut info, &generics);
+                        }
+                    }
+                    self.types.push((e.ident.to_string(), info));
+                }
+                Item::Type(t) => {
+                    ordinary(&t.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&t.generics, &mut info, &mut generics);
+                    collect_type(&t.ty, &mut info, &generics);
+                    self.type_aliases
+                        .push((t.ident.to_string(), info.references.clone()));
+                    self.types.push((t.ident.to_string(), info));
+                    self.resolve_source_types();
+                }
                 // Trait dispatch, generated items, statics and constants may
                 // reference functions without an ordinary call expression.
                 _ => return None,
@@ -345,7 +647,11 @@ impl File {
                 }
             }
         };
-        (name != "test" && !builtin_macro(&name)).then_some(())
+        if name == "test" || builtin_macro(&name) {
+            return None;
+        }
+        self.imports.push(name);
+        Some(())
     }
 
     fn function(
@@ -443,9 +749,23 @@ impl Index {
         if let Some(old) = before {
             self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
         }
+        for import in file.imports {
+            self.unresolved.insert(import);
+        }
+        for (name, info) in file.types {
+            if let Some(existing) = self.types.get_mut(&name) {
+                existing.external = true;
+                existing.references.extend(info.references);
+            } else {
+                self.types.insert(name, info);
+            }
+        }
+        self.resolve_types();
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
-            self.definitions.insert(alias.clone());
+            if !self.definitions.insert(alias.clone()) {
+                self.unresolved.insert(alias.clone());
+            }
             self.callers.entry(from).or_default().push(alias);
         }
         let source_reads = file.source_reads;
@@ -453,7 +773,9 @@ impl Index {
         let mut start = 0;
         for function in file.functions {
             let name = function.name;
-            self.definitions.insert(name.clone());
+            if !self.definitions.insert(name.clone()) {
+                self.unresolved.insert(name.clone());
+            }
             if let Some(test) = function.test {
                 if !test.is_ascii() || test.contains('#') {
                     return None;
@@ -476,8 +798,49 @@ impl Index {
             start = end;
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
+                if token.is_punct(b'!') {
+                    // Unary `!` invokes `Not::not` implicitly. Accepted macro
+                    // calls (assertions, formatting, collection macros) can
+                    // also invoke traits in their expansion that the lexical
+                    // call graph cannot follow.
+                    if is_macro_bang(body, i, bytes) || !next.is_some_and(|t| t.is_punct(b'=')) {
+                        self.opaque.insert(name.clone());
+                    }
+                    continue;
+                }
+                if matches!(
+                    token.kind,
+                    TokKind::Punct(
+                        b'=' | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'.'
+                            | b'['
+                    )
+                ) {
+                    // Operators, assignment, `?`, indexing and dot access can
+                    // invoke implicit trait methods (`PartialEq`, `Add`,
+                    // `Try`, `Index`, `Deref`, ...) that the lexical call graph
+                    // cannot follow. Keep anything that can reach this function
+                    // live.
+                    self.opaque.insert(name.clone());
+                    continue;
+                }
+                if token.is_ident(bytes, "for") {
+                    // A `for` loop invokes `IntoIterator`.
+                    self.opaque.insert(name.clone());
+                    continue;
+                }
                 if !matches!(token.kind, TokKind::Ident) {
-                    if matches!(token.kind, TokKind::Punct(b')' | b']' | b'?' | b'}'))
+                    if matches!(token.kind, TokKind::Punct(b')' | b']' | b'}'))
                         && next.is_some_and(|t| t.is_punct(b'('))
                     {
                         self.opaque.insert(name.clone());
@@ -496,10 +859,15 @@ impl Index {
                         | "OpenOptions"
                         | "File"
                         | "Read"
+                        | "open"
+                        | "open_buffered"
                         | "read"
                         | "read_to_string"
                         | "read_dir"
                         | "read_to_end"
+                        | "read_exact"
+                        | "read_line"
+                        | "read_until"
                         | "fs"
                 ) || source_reads.contains(word)
                 {
@@ -534,6 +902,12 @@ impl Index {
                 if called {
                     self.calls.insert(word.into());
                 }
+                if qualified && !local {
+                    // Any non-local path may reference an external type whose
+                    // construction or destruction has implicit side effects
+                    // (for example a `Drop` implementation).
+                    self.opaque.insert(name.clone());
+                }
                 // A qualified or generic call can target an unindexed crate even
                 // when an unrelated indexed file defines the same bare name.
                 if ((called && qualified) || generic) && !local {
@@ -542,6 +916,45 @@ impl Index {
             }
         }
         Some(file.modules)
+    }
+
+    fn resolve_types(&mut self) {
+        let known: HashSet<String> = self.types.keys().cloned().collect();
+        let mut suspect: HashSet<String> = self
+            .types
+            .iter()
+            .filter_map(|(name, info)| {
+                let external = info.external
+                    || info.references.iter().any(|reference| {
+                        self.unresolved.contains(reference)
+                            || (!primitive(reference)
+                                && !matches!(
+                                    reference.as_str(),
+                                    "crate" | "self" | "Self" | "super"
+                                )
+                                && !known.contains(reference))
+                    });
+                external.then(|| name.clone())
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for (name, info) in &self.types {
+                if !suspect.contains(name)
+                    && info
+                        .references
+                        .iter()
+                        .any(|reference| suspect.contains(reference))
+                {
+                    suspect.insert(name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.unresolved.extend(suspect);
     }
 
     /// Close the reverse call graph. A candidate exclusion is invalid if the
@@ -660,10 +1073,10 @@ mod tests {
             fn total(n: u32) -> u32 { if n == 0 { subtotal() } else { total(n - 1) } }
             #[cfg(test)] mod tests {
                 use super::*;
-                #[test] fn recursive() { assert_eq!(total(2), 1); }
-                #[test] fn callback() { let f = Price::tax; assert_eq!(f(&Price), 1); }
+                #[test] fn recursive() { total(2); }
+                #[test] fn callback() { let f = Price::tax; f(&Price); }
                 #[test] fn opaque() { subtotal()(); }
-                #[test] fn independent() { assert_eq!("tax()", "tax()"); }
+                #[test] fn independent() { "tax()"; }
             }
         "#;
         let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
@@ -734,9 +1147,252 @@ mod tests {
     }
 
     #[test]
+    fn unary_negation_is_not_treated_as_a_macro() {
+        let source = r#"
+            fn ready(flag: bool) -> bool {
+                if !flag { return false; }
+                if !(flag) { return !flag; }
+                while !(flag) { return false; }
+                true
+            }
+            fn decide(flag: bool) -> bool {
+                match !(flag) { true => false, false => true }
+            }
+            fn price() -> u32 { 1 }
+            #[test] fn direct() { price(); }
+            #[test] fn unrelated() { ready(true); decide(false); }
+            #[test] fn independent() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected exact selection")
+        };
+        // Unary negation may invoke `Not::not`, so tests reaching those
+        // helpers stay selected, but unrelated tests still refine away.
+        assert_eq!(plan.skip, ["independent".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["direct", "unrelated"]);
+    }
+
+    #[test]
+    fn unary_negation_keeps_tests_that_may_call_not_impls() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn flag() { if !lib_b::Flag { return; } }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["flag"]);
+    }
+
+    #[test]
+    fn implicit_trait_operator_syntax_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn equality() { lib_b::Flag == lib_b::Flag; }
+            #[test] fn arithmetic() { lib_b::Amount + lib_b::Amount; }
+            #[test] fn indexed() { lib_b::Items[0]; }
+            #[test] fn fallible() { lib_b::Fallible?; }
+            #[test] fn dot() { lib_b::Value.get(); }
+            #[test] fn looped() { for _ in lib_b::Items {} }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(
+            plan.selected["app.rs"],
+            [
+                "arithmetic",
+                "dot",
+                "equality",
+                "fallible",
+                "indexed",
+                "looped"
+            ]
+        );
+    }
+
+    #[test]
+    fn type_alias_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            type G = lib_b::Guard;
+            type Wrapper = G;
+            struct Holder(G);
+            #[test] fn guard() { G; }
+            #[test] fn wrapped() { Wrapper; }
+            #[test] fn holder() { Holder; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard", "holder", "wrapped"]);
+    }
+
+    #[test]
+    fn qualified_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn guard() { lib_b::Guard; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard"]);
+    }
+
+    #[test]
+    fn imported_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            use lib_b::Guard;
+            #[test] fn guard() { Guard; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard"]);
+    }
+
+    #[test]
+    fn assertion_macros_keep_tests_that_may_call_trait_impls() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn compares() { assert_eq!(lib_b::Unit, lib_b::Unit); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["compares"]);
+    }
+
+    #[test]
+    fn imported_and_ambiguous_calls_stay_unresolved() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } pub fn duplicate() \
+                       -> u32 { 0 } #[test] fn direct() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            use lib_b::value;
+            use lib_b::forwarded as renamed;
+            fn duplicate() {}
+            #[test] fn imported_call() { value(); }
+            #[test] fn renamed_call() { renamed(); }
+            #[test] fn ambiguous() { duplicate(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(
+            plan.selected["app.rs"],
+            ["ambiguous", "imported_call", "renamed_call"]
+        );
+    }
+
+    #[test]
     fn unrecognized_and_qualified_macros_keep_the_original_plan() {
         let source = "fn price() { 1; } #[test] fn one() { price(); } #[test] fn two() {}";
-        for macro_call in ["external!();", "custom::external!();"] {
+        for macro_call in [
+            "external!();",
+            "custom::external!();",
+            "gen!();",
+            "custom::gen!();",
+        ] {
             let old = format!("{source} fn helper() {{ {macro_call} }}");
             assert!(
                 edit(&old, &old.replace("1;", "2;")).is_none(),
@@ -758,6 +1414,22 @@ mod tests {
             (
                 "use std::fs::File as Source;",
                 r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Source = std::fs::File;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::File as FileAlias; type Source = FileAlias;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Source = std::fs::File; type Open = Source;",
+                r#"Open::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Options = std::fs::OpenOptions; use std::io::Read;",
+                r#"Options::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
             ),
             (
                 "use std::fs as file_system;",
@@ -811,7 +1483,7 @@ mod tests {
         ] {
             let before = format!(
                 "{import}\n#[test] fn changed() {{ assert_eq!(1, 1); }}\n#[test] fn validates() \
-                 {{ let _ = {call}; }}\n#[test] fn independent() {{ assert_eq!(2 + 2, 4); }}\n"
+                 {{ let _ = {call}; }}\n#[test] fn independent() {{ 4; }}\n"
             );
             let after = before.replace("1, 1", "1, 2");
             let mut index = Index::isolated_test();
@@ -836,8 +1508,8 @@ mod tests {
     #[test]
     fn qualified_and_generic_calls_stay_unresolved_when_names_collide() {
         let mut index = Index::default();
-        let library = "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } #[test] fn direct() \
-                       { assert_eq!(tax(), 1); }";
+        let library =
+            "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } #[test] fn direct() { tax(); }";
         assert!(
             index
                 .add(
@@ -850,10 +1522,10 @@ mod tests {
         );
         let application = r#"
             fn helper() {}
-            #[test] fn qualified() { assert_eq!(lib_b::value(), 1); }
-            #[test] fn generic() { assert_eq!(lib_b::value::<u32>(), 1); }
-            #[test] fn local() { assert_eq!(super::helper(), 0); }
-            #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+            #[test] fn qualified() { lib_b::value(); }
+            #[test] fn generic() { lib_b::value::<u32>(); }
+            #[test] fn local() { super::helper(); }
+            #[test] fn unrelated() { 4; }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {

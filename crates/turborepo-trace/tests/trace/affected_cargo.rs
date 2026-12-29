@@ -1246,8 +1246,8 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
         "crates/app/tests/check.rs",
         r#"
         use lib_a::hello as message;
-        #[test] fn changed() { assert_eq!(message(), 1); }
-        #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+        #[test] fn changed() { message(); }
+        #[test] fn unrelated() { 4; }
     "#,
     );
     commit(&root, "base");
@@ -1296,6 +1296,24 @@ fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
     assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
         ),
         (
+            "type Source = std::fs::File; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::File as FileAlias; type Source = FileAlias; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
             "use std::fs::read_dir; const DIR: &str = \"tests\";",
             r#"let entries = read_dir(DIR).unwrap();
     assert!(entries.count() > 0);"#,
@@ -1331,7 +1349,7 @@ const BASE: &str = "abc";
 #[test] fn validates_source() {{
     {validator}
 }}
-#[test] fn unrelated() {{ assert!(String::from(BASE).starts_with('a')); }}
+#[test] fn unrelated() {{ 4; }}
 #[test] fn also_affected() {{ changed(); }}
 "#
         );
@@ -1376,7 +1394,7 @@ fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
     let path = "crates/app/tests/prices.rs";
     let source = r#"const BASE: &str = "abc";
 #[test] fn changed() { assert_eq!(BASE.len(), 3); }
-#[test] fn unrelated() { assert!(String::from(BASE).starts_with('a')); }
+#[test] fn unrelated() { 4; }
 #[test] fn also_affected() { changed(); }
 "#;
     write(&root, path, source);
@@ -1419,4 +1437,37 @@ fn integration_test_body_edits_still_select_source_readers() {
     let selected = selected(&root).unwrap();
     assert!(selected.contains_key("lib-a"), "{selected:?}");
     assert!(selected.contains_key("app"), "{selected:?}");
+}
+
+#[test]
+fn integration_test_body_edits_preserve_constant_directory_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"const DIR: &str = "../lib-a/tests";
+#[test] fn reads() {
+    for file in std::fs::read_dir(DIR).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.is_empty());
+    }
+}
+"#,
+    );
+    commit(&root, "test directory reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(
+        selected.contains_key("app"),
+        "directory reader with a constant path must not be skipped: {selected:?}"
+    );
 }
