@@ -1261,3 +1261,64 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
     write(&root, words, "pub fn greeting() -> u64 { 2 }\n");
     assert!(selection(&root, &env).unwrap().skip_exact.is_empty());
 }
+
+#[test]
+fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(BASE.len(), 3); }
+#[test] fn unrelated() { assert!(BASE.starts_with('a')); }
+#[test] fn also_affected() { changed(); }
+"#;
+    write(&root, path, source);
+    commit(&root, "integration suite");
+    write(&root, path, &source.replace("len(), 3", "len(), 4"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )])
+    );
+    assert_eq!(plan.skip_exact, ["unrelated".to_owned()].into(), "{plan:?}");
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
+fn integration_test_body_edits_still_select_source_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"#[test] fn reads() { assert!(include_str!("../../lib-a/tests/prices.rs").contains("1, 1")); }"#,
+    );
+    commit(&root, "test source reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(selected.contains_key("app"), "{selected:?}");
+}

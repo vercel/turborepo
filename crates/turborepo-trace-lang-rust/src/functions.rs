@@ -40,6 +40,7 @@ pub struct Index {
     definitions: HashSet<String>,
     calls: HashSet<String>,
     changed: HashSet<String>,
+    production_edit: bool,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -169,7 +170,7 @@ impl File {
             }
             if functions.peek().is_some_and(|f| f.body.start <= offset)
                 && (token.is_punct(b'#')
-                    || ["impl", "macro_rules", "use", "unsafe"]
+                    || ["impl", "macro_rules", "unsafe"]
                         .iter()
                         .any(|word| token.is_ident(text.as_bytes(), word)))
             {
@@ -216,6 +217,8 @@ impl File {
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
+                // A literal fixture cannot hide a function pointer.
+                Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => ordinary(&s.attrs)?,
                 Item::Type(t) => ordinary(&t.attrs)?,
                 // Trait dispatch, generated items, statics and constants may
@@ -269,7 +272,8 @@ impl File {
         before: &str,
         module: &str,
         changed: &mut HashSet<String>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
+        let mut only_tests = true;
         let old = Self::parse(before, module)?;
         if old.functions.len() != self.functions.len() {
             return None;
@@ -280,12 +284,22 @@ impl File {
                 return None;
             }
             if before.get(left.body.clone())? != text.get(right.body.clone())? {
+                only_tests &= right.test.is_some();
                 changed.insert(right.name.clone());
             }
             (a, b) = (left.body.end, right.body.end);
         }
-        (before.get(a..)? == text.get(b..)?).then_some(())
+        (before.get(a..)? == text.get(b..)?).then_some(only_tests)
     }
+}
+
+/// Rust removes `#[test]` functions from the production build. Only
+/// classify edits to their bodies, never attributes, signatures or helpers.
+pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
+    let mut changed = HashSet::new();
+    File::parse(after, "").and_then(|file| file.changed(after, before, "", &mut changed))
+        == Some(true)
+        && !changed.is_empty()
 }
 
 impl Index {
@@ -304,7 +318,7 @@ impl Index {
             return None;
         }
         if let Some(old) = before {
-            file.changed(text, old, module, &mut self.changed)?;
+            self.production_edit |= !file.changed(text, old, module, &mut self.changed)?;
         }
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
@@ -347,6 +361,14 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
+                // A block-local import can shadow an assertion macro. A
+                // subprocess can invoke another test by name, not by path.
+                if matches!(
+                    word,
+                    "use" | "current_exe" | "Command" | "fs" | "read_to_string"
+                ) {
+                    self.opaque.insert(name.clone());
+                }
                 // Follow references, not just calls: paths, method receivers,
                 // aliases, callbacks and assertion arguments all count.
                 self.callers
@@ -394,7 +416,11 @@ impl Index {
             return None;
         }
         live.extend(self.opaque);
-        live.extend(self.calls.difference(&self.definitions).cloned());
+        // Dependencies cannot link back to a #[test] function. References
+        // passed as callbacks and calls between tests were followed above.
+        if self.production_edit {
+            live.extend(self.calls.difference(&self.definitions).cloned());
+        }
         close(&mut live);
         let mut result = Selection {
             harness_names: Some(
