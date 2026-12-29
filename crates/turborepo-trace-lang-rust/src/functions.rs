@@ -9,6 +9,8 @@ use std::{
 
 use syn::{Attribute, Item, UseTree};
 
+mod dispatch;
+
 use crate::lexer::{Tok, TokKind, tokenize};
 
 /// A module declaration whose source is in another file.
@@ -35,6 +37,7 @@ pub struct Selection {
 /// One invocation, including all harnesses that share its filter arguments.
 #[derive(Default)]
 pub struct Index {
+    dispatch: Option<Selection>,
     tokens: usize,
     callers: HashMap<String, Vec<String>>,
     definitions: HashSet<String>,
@@ -56,6 +59,7 @@ struct Function {
 
 #[derive(Default)]
 struct File {
+    local_trait: Option<syn::File>,
     functions: Vec<Function>,
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
@@ -216,12 +220,21 @@ impl File {
                 }
             }
         }
+        if parsed
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Trait(_)))
+        {
+            file.local_trait = Some(parsed);
+        }
         Some(file)
     }
 
     fn items(&mut self, items: &[Item], module: &str, path: &mut Vec<String>) -> Option<()> {
         for item in items {
             match item {
+                // Local trait declarations require a closed dispatch analysis.
+                Item::Trait(_) if module.is_empty() => {}
                 Item::Fn(f) => self.function(&f.sig, &f.attrs, &f.block, module)?,
                 Item::Use(u) => {
                     ordinary(&u.attrs)?;
@@ -318,14 +331,8 @@ impl File {
         Some(())
     }
 
-    fn changed(
-        &self,
-        text: &str,
-        before: &str,
-        module: &str,
-        changed: &mut HashSet<String>,
-    ) -> Option<bool> {
-        let mut only_tests = true;
+    fn changed(&self, text: &str, before: &str, module: &str) -> Option<Vec<&Function>> {
+        let mut changed = Vec::new();
         let old = Self::parse(before, module)?;
         if old.functions.len() != self.functions.len() {
             return None;
@@ -336,22 +343,23 @@ impl File {
                 return None;
             }
             if before.get(left.body.clone())? != text.get(right.body.clone())? {
-                only_tests &= right.test.is_some();
-                changed.insert(right.name.clone());
+                changed.push(right);
             }
             (a, b) = (left.body.end, right.body.end);
         }
-        (before.get(a..)? == text.get(b..)?).then_some(only_tests)
+        (before.get(a..)? == text.get(b..)?).then_some(changed)
     }
 }
 
 /// Rust removes `#[test]` functions from the production build. Only
 /// classify edits to their bodies, never attributes, signatures or helpers.
 pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
-    let mut changed = HashSet::new();
-    File::parse(after, "").and_then(|file| file.changed(after, before, "", &mut changed))
-        == Some(true)
-        && !changed.is_empty()
+    File::parse(after, "").is_some_and(|file| {
+        file.local_trait.is_none()
+            && file.changed(after, before, "").is_some_and(|changed| {
+                !changed.is_empty() && changed.iter().all(|f| f.test.is_some())
+            })
+    })
 }
 
 impl Index {
@@ -375,13 +383,27 @@ impl Index {
         text: &str,
         before: Option<&str>,
     ) -> Option<Vec<Module>> {
+        if self.dispatch.is_some() {
+            return None;
+        }
         let file = File::parse(text, module)?;
+        if let Some(syntax) = &file.local_trait {
+            if self.tokens != 0 || !file.modules.is_empty() {
+                return None;
+            }
+            let changed = file.changed(text, before?, module)?;
+            self.dispatch = Some(dispatch::select(target, syntax, &changed)?);
+            return Some(Vec::new());
+        }
         self.tokens += file.tokens.len();
         if self.tokens > 262_144 {
             return None;
         }
         if let Some(old) = before {
-            self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
+            for function in file.changed(text, old, module)? {
+                self.isolated_test &= function.test.is_some();
+                self.changed.insert(function.name.clone());
+            }
         }
         self.trait_methods.extend(file.trait_methods);
         for (from, alias) in file.aliases {
@@ -518,6 +540,12 @@ impl Index {
     /// Close the reverse call graph. A candidate exclusion is invalid if the
     /// same exact name must run in even one other harness.
     pub fn finish(self, targets: &BTreeSet<&str>) -> Option<Selection> {
+        if let Some(result) = self.dispatch {
+            if targets.len() != 1 || !result.selected.contains_key(*targets.first()?) {
+                return None;
+            }
+            return result.bounded();
+        }
         if self.changed.is_empty() {
             return None;
         }
@@ -581,15 +609,21 @@ impl Index {
             names.sort();
             names.dedup();
         }
-        let bytes = result
+        result.bounded()
+    }
+}
+
+impl Selection {
+    fn bounded(self) -> Option<Self> {
+        let bytes = self
             .skip
             .iter()
             .map(|s| s.len() + " --skip=".len())
             .sum::<usize>();
-        if result.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
+        if self.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
             return None;
         }
-        Some(result)
+        Some(self)
     }
 }
 
@@ -797,5 +831,69 @@ mod tests {
         assert!(isolate(&source.replace("create_dir_all", "read_dir")).is_none());
         assert!(isolate(&source.replace("items: vec!", "items: custom::vec!")).is_none());
         assert!(edit(source, &source.replace("1, 1", "2, 1")).is_none());
+    }
+    #[test]
+    fn dispatch_distinguishes_methods_and_retains_unknown_receivers() {
+        let source = r#"
+            trait Store { fn save(&mut self); fn load(&mut self); }
+            struct A; struct B;
+            impl Store for A { fn save(&mut self) { 1; } fn load(&mut self) {} }
+            impl Store for B { fn save(&mut self) {} fn load(&mut self) { A.save(); } }
+            fn persist<S: Store>(s: &mut S) { s.save(); }
+            fn forward<S: Store>(s: &mut S) { persist(s); }
+            #[test] fn edited() { let mut db = A; forward(&mut db); }
+            #[test] fn same_receiver() { A.load(); }
+            #[test] fn same_method() { let mut db = B; forward(&mut db); }
+            #[test] fn delegates() { B.load(); }
+            #[test] fn unknown() { let db: &mut dyn Store = if true { &mut A } else { &mut B }; db.save(); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("expected dispatch selection")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["delegates", "edited", "unknown"]);
+        assert_eq!(
+            plan.skip,
+            ["same_method".into(), "same_receiver".into()].into()
+        );
+        assert!(edit(source, &source.replace("persist(s);", "s.load();")).is_none());
+        assert!(
+            edit(
+                source,
+                &source
+                    .replace("1;", "2;")
+                    .replace("struct A;", "pub struct A;")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn trait_dispatch_requires_a_closed_harness() {
+        let base = "trait Save { fn save(&self); } struct A; impl Save for A { fn save(&self) { \
+                    1; } } #[test] fn hit() { A.save(); } #[test] fn unrelated() {}";
+        for extra in [
+            "impl Drop for A { fn drop(&mut self) {} }",
+            "mod external;",
+            "use another::A;",
+            "trait Other { fn save(&self); }",
+            "fn helper() {} mod tests { #[test] fn helper() { super::A.save(); } }",
+        ] {
+            let source = format!("{base} {extra}");
+            assert!(
+                edit(&source, &source.replace("1;", "2;")).is_none(),
+                "{extra}"
+            );
+        }
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("lib.rs", "", &base.replace("1;", "2;"), Some(base))
+                .is_some()
+        );
+        assert!(
+            index
+                .add("other.rs", "", "#[test] fn unrelated() {}", None)
+                .is_none()
+        );
     }
 }
