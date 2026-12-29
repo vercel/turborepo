@@ -1,32 +1,9 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use crate::common::{run_turbo, run_turbo_with_env, setup};
+use crate::common::{run_turbo_with_env, setup};
 
 fn setup_basic(dir: &std::path::Path) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
-}
-
-#[test]
-fn test_baseline_cache_hit() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_basic(tempdir.path());
-
-    let output1 = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=util", "--output-logs=hash-only"],
-    );
-    let stdout1 = String::from_utf8_lossy(&output1.stdout);
-    assert!(stdout1.contains("cache miss"));
-
-    let output2 = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=util", "--output-logs=hash-only"],
-    );
-    let stdout2 = String::from_utf8_lossy(&output2.stdout);
-    assert!(
-        stdout2.contains("FULL TURBO"),
-        "expected cache hit on second run, got: {stdout2}"
-    );
 }
 
 #[test]

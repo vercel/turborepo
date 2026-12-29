@@ -11,8 +11,17 @@ import {
   partitionCrates
 } from "./partition-rust-tests.mjs";
 
-const CLI_FILTER =
-  "-- --skip experimental_trace_test:: --skip trace_task_definitions_test::";
+const CLI_FILTER = "-- --skip experimental_trace_test::";
+
+const WINDOWS_CLI_FILTERS = [
+  "cargo_workspace_test::",
+  "affected_test::",
+  "query_test::",
+  "go_workspace_test::",
+  "watch_test::",
+  "uv_workspace_test::",
+  "prune_test::"
+];
 
 const CRATES = [
   "turbo",
@@ -91,14 +100,15 @@ for (const total of [2, 3]) {
 }
 
 test("CI pauses experimental trace suites before partitioning", () => {
-  const all = cargoShardArgs({ crates: CRATES });
-  assert.equal(cargoShardArgs({ crates: CRATES, skipExact: ["case"] }), all);
+  const crates = [...CRATES, "turborepo-boundaries", "turborepo-query"];
+  const all = cargoShardArgs({ crates });
+  assert.equal(cargoShardArgs({ crates, skipExact: ["case"] }), all);
   assert.equal(
     all,
-    `-p turbo -p turbopath -p turborepo-cache -p wax ${CLI_FILTER}`
+    `-p turbo -p turbopath -p turborepo-boundaries -p turborepo-cache -p turborepo-query -p wax ${CLI_FILTER}`
   );
   const shards = [1, 2, 3].map((shard) =>
-    cargoShardArgs({ crates: CRATES, shard, total: 3 })
+    cargoShardArgs({ crates, shard, total: 3 })
   );
   assert.equal(shards[0], `-p turbo ${CLI_FILTER}`);
   assert.deepEqual(
@@ -111,10 +121,26 @@ test("CI pauses experimental trace suites before partitioning", () => {
           .map((name) => name.trim())
       )
       .sort(),
-    ["turbopath", "turborepo-cache", "wax"]
+    [
+      "turbopath",
+      "turborepo-boundaries",
+      "turborepo-cache",
+      "turborepo-query",
+      "wax"
+    ]
+  );
+  const traceOnly = [
+    "turborepo-trace",
+    "turborepo-trace-lang-js",
+    "turborepo-trace-tasks"
+  ];
+  assert.equal(cargoShardArgs({ crates: traceOnly }), SKIP);
+  assert.equal(
+    cargoShardArgs({ crates: traceOnly, shard: 1, total: 3 }),
+    SKIP
   );
   assert.equal(
-    cargoShardArgs({ crates: ["turborepo-trace", "turborepo-trace-lang-js"] }),
+    cargoShardArgs({ crates: traceOnly, shard: 1, total: 4, platform: "win32" }),
     SKIP
   );
   assert.equal(cargoShardArgs({ crates: ["wax"], shard: 2, total: 3 }), SKIP);
@@ -127,22 +153,19 @@ test("Windows splits only the CLI suite, keeping other tests and features", () =
         platform: "win32",
         shard,
         total: 4,
-        crates: ["turbo", "a", "b"],
+        crates: ["turbo", "a", "b", "turborepo-trace-tasks"],
         features: new Map([["turbo", ["--features=turbo/rustls-tls"]]]),
         ...options
       })
     );
   const [first, second, third, fourth] = shards();
   const pkg = "-p turbo --features=turbo/rustls-tls";
-  const filters = second
-    .slice(`${pkg} --test cli ${CLI_FILTER} `.length)
-    .split(" ");
-  assert.ok(second.startsWith(`${pkg} --test cli ${CLI_FILTER} `));
-  assert.ok(filters.includes("cargo_workspace_test::"));
+  const skipped = WINDOWS_CLI_FILTERS.map((filter) => `--skip ${filter}`);
   assert.equal(
-    first,
-    `${pkg} ${CLI_FILTER} --skip ${filters.join(" --skip ")}`
+    second,
+    `${pkg} --test cli ${CLI_FILTER} ${WINDOWS_CLI_FILTERS.join(" ")}`
   );
+  assert.equal(first, `${pkg} ${CLI_FILTER} ${skipped.join(" ")}`);
   assert.deepEqual([third, fourth], ["-p a", "-p b"]);
   assert.deepEqual(shards({ skipExact: ["tests::case"] }), [
     first,
@@ -151,7 +174,10 @@ test("Windows splits only the CLI suite, keeping other tests and features", () =
     "-p b -- --exact --skip=tests::case"
   ]);
   const selected = shards({ binaries: { turbo: ["cli", "other"] } });
-  assert.ok(selected[0].includes("--test cli --test other"));
+  assert.equal(
+    selected[0],
+    `${pkg} --test cli --test other ${CLI_FILTER} ${skipped.join(" ")}`
+  );
   assert.equal(selected[1], second);
   assert.deepEqual(shards({ binaries: { turbo: ["other"] } }), [
     `${pkg} --test other`,
@@ -160,6 +186,10 @@ test("Windows splits only the CLI suite, keeping other tests and features", () =
     SKIP
   ]);
   assert.deepEqual(shards({ crates: ["a"] }), ["-p a", SKIP, SKIP, SKIP]);
+  assert.deepEqual(
+    shards({ crates: ["turborepo-trace", "turborepo-trace-tasks"] }),
+    [SKIP, SKIP, SKIP, SKIP]
+  );
 });
 
 test("Windows keeps the two longest crate suites apart without dropping packages", () => {

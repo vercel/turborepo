@@ -126,17 +126,22 @@ pub(super) fn plan(
                     if text.contains("target-cpu=native") {
                         return None;
                     }
-                    let config = text.parse::<toml_edit::DocumentMut>().ok()?;
+                    let config = text.parse::<toml::Table>().ok()?;
                     offline |= config
                         .get("net")
+                        .and_then(toml::Value::as_table)
                         .and_then(|net| net.get("offline"))
-                        .and_then(toml_edit::Item::as_bool)
+                        .and_then(toml::Value::as_bool)
                         == Some(true);
-                    if config.get("build").is_some_and(|build| {
-                        ["build-dir", "rustc-wrapper", "rustc-workspace-wrapper"]
-                            .iter()
-                            .any(|key| build.get(key).is_some())
-                    }) {
+                    if config
+                        .get("build")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|build| {
+                            ["build-dir", "rustc-wrapper", "rustc-workspace-wrapper"]
+                                .iter()
+                                .any(|key| build.contains_key(*key))
+                        })
+                    {
                         return None;
                     }
                 }

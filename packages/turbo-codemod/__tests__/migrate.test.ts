@@ -587,6 +587,7 @@ describe("migrate", () => {
     });
 
     const packageManager = "pnpm";
+    const packageJson = readJson("package.json");
     const turboJson = readJson("turbo.json");
 
     const mockedCheckGitStatus = jest
@@ -621,8 +622,8 @@ describe("migrate", () => {
     });
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(readJson("package.json")).toStrictEqual(packageJson);
     expect(readJson("turbo.json")).toStrictEqual(turboJson);
-    expect(mockedGetCurrentVersion).toHaveBeenCalledTimes(2);
 
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
