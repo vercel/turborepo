@@ -341,10 +341,22 @@ impl<W> App<W> {
         self.persist_active_task().ok();
     }
 
+    fn max_task_list_scroll_offset(&self) -> usize {
+        let visible_rows = usize::from(self.size.task_list_visible_task_rows());
+        self.tasks.len().saturating_sub(visible_rows)
+    }
+
+    fn clamp_task_list_scroll(&mut self) {
+        let offset = self
+            .task_list_scroll
+            .offset()
+            .min(self.max_task_list_scroll_offset());
+        *self.task_list_scroll.offset_mut() = offset;
+    }
+
     fn scroll_task_list(&mut self, direction: Direction) -> Result<(), Error> {
         let lines = self.task_list_scroll_momentum.on_scroll_event(direction);
-        let visible_rows = usize::from(self.size.task_list_visible_task_rows());
-        let max_offset = self.tasks.len().saturating_sub(visible_rows);
+        let max_offset = self.max_task_list_scroll_offset();
         let offset = match direction {
             Direction::Down => self
                 .task_list_scroll
@@ -454,7 +466,7 @@ impl<W> App<W> {
             return Ok(());
         };
         results.modify_query(|s| s.push(c));
-        self.update_search_results();
+        self.reconcile_search_selection();
         Ok(())
     }
 
@@ -471,25 +483,36 @@ impl<W> App<W> {
         if query_was_empty {
             self.exit_search(true);
         } else {
-            self.update_search_results();
+            self.reconcile_search_selection();
         }
         Ok(())
     }
 
-    fn update_search_results(&mut self) {
-        let LayoutSections::Search { results, .. } = &self.section_focus else {
-            return;
-        };
-
-        if let Some(result) = results
+    fn first_match_from_selection(&self, results: &SearchResults) -> Option<String> {
+        results
             .first_match(
                 self.tasks
                     .names_in_displayed_order()
                     .skip(self.selected_index()),
             )
             .or_else(|| results.first_match(self.tasks.names_in_displayed_order()))
-        {
-            self.selected_task = Some(result.to_owned());
+            .map(str::to_owned)
+    }
+
+    fn reconcile_search_selection(&mut self) {
+        let next = match &self.section_focus {
+            LayoutSections::Search { results, .. } => self.first_match_from_selection(results),
+            LayoutSections::SearchLocked { results } => {
+                if self.active_task().is_ok_and(|task| results.is_match(task)) {
+                    return;
+                }
+                self.first_match_from_selection(results)
+            }
+            LayoutSections::TaskList | LayoutSections::Pane => return,
+        };
+
+        if let Some(result) = next {
+            self.selected_task = Some(result);
             self.sync_selection();
             self.cancel_selection_drag_if_task_changed();
         }
@@ -571,7 +594,9 @@ impl<W> App<W> {
         }
         self.sync_selection();
         self.update_search_tasks();
-        self.update_search_results();
+        self.reconcile_search_selection();
+        self.clamp_task_list_scroll();
+        self.cancel_selection_drag_if_task_changed();
 
         Ok(())
     }
@@ -590,6 +615,7 @@ impl<W> App<W> {
             debug!("was unable to find {highlighted_task} after restart");
             self.reset_scroll();
         }
+        self.reconcile_search_selection();
 
         Ok(())
     }
@@ -918,6 +944,7 @@ impl<W> App<W> {
     pub(crate) fn reset_scroll(&mut self) {
         self.selected_task = None;
         self.task_list_scroll.select(Some(0));
+        *self.task_list_scroll.offset_mut() = 0;
         self.reattach_task_list_scroll();
         self.cancel_selection_drag_if_task_changed();
     }
@@ -925,6 +952,7 @@ impl<W> App<W> {
     pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
         self.cancel_selection_drag();
         self.size.resize(rows, cols);
+        self.clamp_task_list_scroll();
         self.resize_task_outputs();
     }
 
@@ -3194,6 +3222,133 @@ mod test {
         app.previous();
         assert_eq!(app.active_task()?, "app-b");
 
+        Ok(())
+    }
+
+    fn test_app(
+        tasks: impl IntoIterator<Item = String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(App<()>, tempfile::TempDir), Error> {
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_app", source))
+        })?;
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let app = App::new_for_test(
+            rows,
+            cols,
+            tasks.into_iter().collect(),
+            PreferenceLoader::new(&repo_root),
+            2048,
+        );
+        Ok((app, repo_root_tmp))
+    }
+
+    #[test]
+    fn resize_clamps_detached_task_list_scroll() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app((0..20).map(|i| format!("task-{i:02}")), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+
+        app.resize(20, 100);
+
+        assert!(app.task_list_scroll_detached);
+        assert_eq!(app.task_list_scroll.offset(), app.max_task_list_scroll_offset());
+        Ok(())
+    }
+
+    #[test]
+    fn resize_keeps_last_page_visible_in_detached_task_list() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app((0..20).map(|i| format!("task-{i:02}")), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+        app.resize(20, 100);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20))
+            .map_err(|source| {
+                crate::Error::Io(turbopath::IoError::new(
+                    "resize_keeps_last_page_visible_in_detached_task_list",
+                    source,
+                ))
+            })?;
+        terminal
+            .draw(|frame| crate::view::view(&mut app, frame))
+            .map_err(|source| {
+                crate::Error::Io(turbopath::IoError::new(
+                    "resize_keeps_last_page_visible_in_detached_task_list",
+                    source,
+                ))
+            })?;
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..20)
+            .map(|row| {
+                (0..100)
+                    .map(|col| buffer[ratatui::layout::Position::new(col, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("task-03") && rendered.contains("task-19"),
+            "resize should keep the full last page of tasks visible"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_removal_clamps_task_list_scroll() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app(["a", "b", "c", "d", "e"].map(str::to_owned), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+        assert!(app.task_list_scroll.offset() > 0);
+
+        app.update_tasks(vec!["a".into(), "b".into()])?;
+
+        assert_eq!(app.task_list_scroll.offset(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn task_removal_cancels_selection_drag() -> Result<(), Error> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let (mut app, _tmp) = test_app(["a", "b", "c"].map(str::to_owned), 10, 80)?;
+        let pane_column = app.size.task_list_width();
+        let now = Instant::now();
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 2, pane_column),
+            now,
+        )?;
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, pane_column),
+            now,
+        )?;
+        assert!(app.selection_drag_task.is_some());
+        assert!(app.selection_autoscroll.is_some());
+
+        app.update_tasks(vec!["b".into(), "c".into()])?;
+
+        assert!(app.selection_drag_task.is_none());
+        assert!(app.selection_autoscroll.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_search_selects_a_match_after_task_removal() -> Result<(), Error> {
+        let (mut app, _tmp) =
+            test_app(["a-other", "b-app", "z-app"].map(str::to_owned), 10, 100)?;
+        app.enter_search()?;
+        for c in "app".chars() {
+            app.search_enter_char(c)?;
+        }
+        assert_eq!(app.active_task()?, "b-app");
+        app.lock_search();
+
+        app.update_tasks(vec!["a-other".into(), "z-app".into()])?;
+
+        assert_eq!(app.active_task()?, "z-app");
         Ok(())
     }
 }
