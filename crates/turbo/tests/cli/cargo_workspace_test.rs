@@ -2579,6 +2579,9 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
     .unwrap();
     let app = dir.join("crates/app");
     fs::create_dir_all(app.join("tests")).unwrap();
+    // Keep the sibling binary harness analyzable so function selection can
+    // safely inspect every harness sharing this invocation.
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     let source = app.join("tests/smoke.rs");
     let original = r#"fn value() -> usize { 1 }
 #[test] fn kept() { assert!(value() > 0); }
