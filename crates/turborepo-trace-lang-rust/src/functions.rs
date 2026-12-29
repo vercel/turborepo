@@ -61,6 +61,7 @@ struct File {
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
+    imports: Vec<(Vec<String>, String)>,
     read_aliases: HashSet<String>,
     qualifier_aliases: HashSet<String>,
     tokens: Vec<Tok>,
@@ -71,6 +72,84 @@ fn qualify(module: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{module}::{name}")
+    }
+}
+
+fn is_read_api(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "read_to_string"
+            | "read_dir"
+            | "copy"
+            | "hard_link"
+            | "metadata"
+            | "open"
+            | "open_buffered"
+    )
+}
+
+fn canonical_import_path(full: &[String], resolved: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let Some((first, rest)) = full.split_first() else {
+        return Vec::new();
+    };
+    let mut path = resolved
+        .get(first)
+        .cloned()
+        .unwrap_or_else(|| vec![first.clone()]);
+    path.extend(rest.iter().cloned());
+    if matches!(path.first().map(String::as_str), Some("std" | "core")) {
+        path.remove(0);
+    }
+    path
+}
+
+fn classify_import(
+    path: &[String],
+    local: &str,
+    read_aliases: &mut HashSet<String>,
+    qualifier_aliases: &mut HashSet<String>,
+) {
+    let root = path.first().map(String::as_str);
+    let next = path.get(1).map(String::as_str);
+    let last = path.last().map(String::as_str);
+    if matches!(root, Some("fs" | "fs_err")) {
+        if path.len() == 1 {
+            qualifier_aliases.insert(local.to_owned());
+        } else if next.is_some_and(is_read_api) {
+            read_aliases.insert(local.to_owned());
+        } else if matches!(next, Some("File" | "OpenOptions")) {
+            if path.len() > 2 && last.is_some_and(is_read_api) {
+                read_aliases.insert(local.to_owned());
+            } else {
+                qualifier_aliases.insert(local.to_owned());
+            }
+        } else if last.is_some_and(is_read_api) {
+            read_aliases.insert(local.to_owned());
+        }
+    } else if root == Some("io") {
+        if path.len() == 1 || matches!(next, Some("Read" | "BufRead" | "BufReader")) {
+            qualifier_aliases.insert(local.to_owned());
+        } else if next == Some("copy") || last.is_some_and(is_read_api) {
+            read_aliases.insert(local.to_owned());
+        }
+    } else if matches!(
+        root,
+        Some("File" | "OpenOptions" | "Read" | "BufRead" | "BufReader")
+    ) {
+        qualifier_aliases.insert(local.to_owned());
+    } else {
+        // An unresolved module path could still be an alias of fs or a type
+        // module, so classify the imported item name conservatively.
+        if last.is_some_and(is_read_api) {
+            read_aliases.insert(local.to_owned());
+        }
+        if matches!(
+            last,
+            Some("fs" | "fs_err" | "File" | "OpenOptions" | "Read" | "BufRead" | "BufReader")
+        ) {
+            qualifier_aliases.insert(local.to_owned());
+        }
     }
 }
 
@@ -168,6 +247,7 @@ impl File {
         }
         ordinary(&parsed.attrs)?;
         file.items(&parsed.items, module, &mut Vec::new())?;
+        file.resolve_imports();
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -266,7 +346,11 @@ impl File {
             UseTree::Rename(r) => {
                 let imported = r.ident.to_string();
                 let local = r.rename.to_string();
-                self.record_import(&imported, &local, path);
+                let mut full = path.clone();
+                if imported != "self" {
+                    full.push(imported.clone());
+                }
+                self.imports.push((full, local.clone()));
                 self.aliases.push((imported, local));
                 &r.rename
             }
@@ -285,34 +369,44 @@ impl File {
             UseTree::Glob(_) => return None,
             UseTree::Name(n) => {
                 let imported = n.ident.to_string();
-                self.record_import(&imported, &imported, path);
+                let mut full = path.clone();
+                if imported != "self" {
+                    full.push(imported.clone());
+                }
+                self.imports.push((full, imported));
                 &n.ident
             }
         };
         (name != "test" && !builtin_macro(&name.to_string())).then_some(())
     }
 
-    fn record_import(&mut self, imported: &str, local: &str, path: &[String]) {
-        let parent = path.last().map(String::as_str);
-        if matches!(parent, Some("fs" | "fs_err" | "File"))
-            && matches!(
-                imported,
-                "read"
-                    | "read_to_string"
-                    | "read_dir"
-                    | "copy"
-                    | "hard_link"
-                    | "metadata"
-                    | "open"
-                    | "open_buffered"
-            )
-        {
-            self.read_aliases.insert(local.to_owned());
+    fn resolve_imports(&mut self) {
+        let mut resolved: HashMap<String, Vec<String>> = HashMap::new();
+        let rounds = self.imports.len().saturating_add(1);
+        for _ in 0..rounds {
+            let mut changed = false;
+            for (full, local) in &self.imports {
+                let path = canonical_import_path(full, &resolved);
+                if resolved.get(local) != Some(&path) {
+                    resolved.insert(local.clone(), path);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
-        if matches!(imported, "fs" | "fs_err" | "File")
-            || (imported == "self" && matches!(parent, Some("fs" | "fs_err" | "File")))
-        {
-            self.qualifier_aliases.insert(local.to_owned());
+        for (full, local) in &self.imports {
+            let path = resolved
+                .get(local)
+                .cloned()
+                .unwrap_or_else(|| canonical_import_path(full, &resolved));
+            classify_import(
+                &path,
+                local,
+                &mut self.read_aliases,
+                &mut self.qualifier_aliases,
+            );
         }
     }
 
@@ -479,6 +573,16 @@ impl Index {
                             | "metadata"
                             | "open"
                             | "open_buffered"
+                            | "read_to_end"
+                            | "read_exact"
+                            | "read_line"
+                            | "read_vectored"
+                            | "read_buf"
+                            | "fill_buf"
+                            | "OpenOptions"
+                            | "Read"
+                            | "BufRead"
+                            | "BufReader"
                     );
                 let opaque = match word {
                     "current_exe" | "Command" => true,
@@ -861,6 +965,102 @@ use std::fs::File as FileAlias;
         assert_eq!(
             plan.selected["tests/reads.rs"],
             ["aliased_source_reader", "edited"]
+        );
+    }
+
+    #[test]
+    fn chained_module_and_function_aliases_disable_fixture_exemptions() {
+        for imports in [
+            "use std::fs as fs_alias;\nuse fs_alias::read as read_file;\n",
+            "use std::fs as f;\nuse f as g;\nuse g::read as read_file;\n",
+            "use std::fs as f;\nuse f as g;\nuse g as h;\nuse h::read as read_file;\n",
+            "use std::fs::{self as fs_alias, read as read_file};\n",
+            "use std::fs as f;\nuse f::{self as g, read as read_file};\n",
+            "use std::fs::read as first;\nuse first as read_file;\n",
+        ] {
+            let source = format!(
+                r#"{imports}
+#[test] fn edited() {{ assert_eq!(1, 1); }}
+#[test] fn aliased_source_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_file(&source).unwrap();
+}}
+#[test] fn fixture_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}}
+#[test] fn unrelated() {{}}
+"#
+            );
+            let fixture_reads = source
+                .match_indices("read_to_string")
+                .map(|(offset, _)| offset as u32)
+                .collect();
+            let after = source.replace("1, 1", "2, 1");
+            let mut index = Index::isolated_test(fixture_reads);
+            assert!(
+                index
+                    .add("tests/reads.rs", "", &after, Some(&source))
+                    .is_some(),
+                "{imports}"
+            );
+            let plan = index
+                .finish(&BTreeSet::from(["tests/reads.rs"]))
+                .expect("expected exact selection");
+            assert_eq!(
+                plan.skip,
+                ["fixture_reader".to_owned(), "unrelated".to_owned()].into(),
+                "{imports}"
+            );
+            assert_eq!(
+                plan.selected["tests/reads.rs"],
+                ["aliased_source_reader", "edited"],
+                "{imports}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_options_and_read_aliases_disable_fixture_exemptions() {
+        let source = r#"use std::fs as fs_alias;
+use fs_alias::OpenOptions as Options;
+use std::io::Read as Reader;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn open_options_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let _ = Options::new().read(true).open("tests/reads.rs").unwrap();
+}
+#[test] fn read_trait_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let mut file = std::fs::File::open("tests/reads.rs").unwrap();
+    let mut buf = Vec::new();
+    Reader::read_to_end(&mut file, &mut buf).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(
+            plan.selected["tests/reads.rs"],
+            ["edited", "open_options_reader", "read_trait_reader"]
         );
     }
 }
