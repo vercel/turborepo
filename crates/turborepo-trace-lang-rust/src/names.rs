@@ -121,6 +121,7 @@ use turborepo_trace_core::names::{
     Anchored, Collector, EVERYTHING_BELOW, MAX_STRING, MAX_UPS, Names, separates, ups_of, words,
 };
 
+pub use crate::equivalent::runtime_equivalent;
 use crate::lexer::{Tok, TokKind, tokenize};
 
 const MESSAGE_MACROS: &[&str] = &[

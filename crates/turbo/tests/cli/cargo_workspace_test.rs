@@ -2153,7 +2153,7 @@ fn workspace_test_inputs_follow_harnesses() {
     for (path, owner) in cases {
         let file = app.join(path);
         let original = fs::read_to_string(&file).unwrap();
-        fs::write(&file, format!("{original}\n// edit\n")).unwrap();
+        fs::write(&file, format!("{original}\nconst _: () = ();\n")).unwrap();
         let after = dry_run_task_hashes(dir, &args);
         for group in ["unit", "integration", "examples", "doc"] {
             assert_hash_change(

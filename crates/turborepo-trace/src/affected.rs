@@ -1209,7 +1209,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
         && let Some(base) = git.as_ref()
     {
-        crate::rustnames::scope_test_edits(root, engine, base, &mut cs);
+        crate::rustnames::scope_source_edits(root, engine, base, &mut cs);
     }
 
     let lock_elapsed = t_stage.elapsed();

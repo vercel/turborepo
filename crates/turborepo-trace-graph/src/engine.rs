@@ -722,19 +722,22 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 ChangeKind::Modified | ChangeKind::Added => {
                     if let Some(n) = node {
                         matched = true;
-                        if c.kind == ChangeKind::Modified
-                            && changes.test_only.contains(&n)
-                            && let Some(own) = test_seeds.as_deref_mut()
-                        {
-                            own.push(n);
-                        } else {
-                            add(
+                        match (
+                            c.kind,
+                            changes.source_edits.get(&n),
+                            test_seeds.as_deref_mut(),
+                        ) {
+                            (ChangeKind::Modified, Some(crate::SourceEdit::Text), _) => {}
+                            (ChangeKind::Modified, Some(crate::SourceEdit::Tests), Some(own)) => {
+                                own.push(n)
+                            }
+                            _ => add(
                                 n,
                                 &|| Cause::Modified {
                                     path: c.path.clone(),
                                 },
                                 &mut seeds,
-                            );
+                            ),
                         }
                     }
                 }
@@ -1040,9 +1043,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 witness.reverse();
                 let first = witness[0];
                 let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
-                    changes.test_only.contains(&first).then(|| Cause::Modified {
-                        path: g.path(first).to_owned(),
-                    })
+                    (changes.source_edits.get(&first) == Some(&crate::SourceEdit::Tests)).then(
+                        || Cause::Modified {
+                            path: g.path(first).to_owned(),
+                        },
+                    )
                 });
                 results.push(EntryResult {
                     entry: n,

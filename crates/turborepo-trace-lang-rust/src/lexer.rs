@@ -156,6 +156,15 @@ fn utf8_len(b: u8) -> usize {
 /// Tokenizes `src` into `out` (cleared first) and reports unterminated
 /// constructs.
 pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
+    tokenize_with_comments(src, out, issues, |_, _| {});
+}
+
+pub(crate) fn tokenize_with_comments(
+    src: &[u8],
+    out: &mut Vec<Tok>,
+    issues: &mut Vec<LexIssue>,
+    mut comment: impl FnMut(usize, std::ops::Range<usize>),
+) {
     out.clear();
     let n = src.len();
     let mut i = 0usize;
@@ -188,7 +197,9 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
         }
         match b {
             b'/' if src.get(i + 1) == Some(&b'/') => {
+                let start = i;
                 i = memchr(b'\n', &src[i..]).map_or(n, |p| i + p);
+                comment(out.len(), start..i);
             }
             b'/' if src.get(i + 1) == Some(&b'*') => {
                 let start = i;
@@ -210,6 +221,7 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
                                 depth -= 1;
                                 i = j + 2;
                                 if depth == 0 {
+                                    comment(out.len(), start..i);
                                     break;
                                 }
                             } else if src[j] == b'/' && src.get(j + 1) == Some(&b'*') {
@@ -245,10 +257,34 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
             }
             b'0'..=b'9' => {
                 let s = i;
+                let radix = src[s] == b'0'
+                    && matches!(
+                        src.get(s + 1),
+                        Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                    );
                 i += 1;
+                let mut suffix_started = false;
+                let mut seen_exponent = false;
                 loop {
                     while i < n && is_ident_continue(src[i]) {
+                        let exponent = !radix
+                            && !suffix_started
+                            && !seen_exponent
+                            && matches!(src[i], b'e' | b'E');
+                        if src[i].is_ascii_alphabetic() && !exponent {
+                            suffix_started = true;
+                        }
+                        if exponent {
+                            seen_exponent = true;
+                        }
                         i += 1;
+                        if exponent
+                            && i + 1 < n
+                            && matches!(src[i], b'+' | b'-')
+                            && (src[i + 1].is_ascii_digit() || src[i + 1] == b'_')
+                        {
+                            i += 1;
+                        }
                     }
                     if i + 1 < n && src[i] == b'.' && src[i + 1].is_ascii_digit() {
                         i += 1;
@@ -574,6 +610,29 @@ mod tests {
         assert_eq!(k[2], (TokKind::Num, "1.5e3".into()));
         assert_eq!(k[3], (TokKind::Num, "0x_ff".into()));
         assert_eq!(k[4], (TokKind::Num, "1".into()));
+    }
+
+    #[test]
+    fn signed_exponents_stay_in_one_number_token() {
+        let nums = |src: &str| {
+            kinds(src)
+                .into_iter()
+                .filter_map(|(kind, text)| (kind == TokKind::Num).then_some(text))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        assert_eq!(nums("1e+2"), "1e+2");
+        assert_eq!(nums("1.5E-3"), "1.5E-3");
+        assert_eq!(nums("1e2+3"), "1e2|3");
+        assert_eq!(nums("0x1e+2"), "0x1e|2");
+        assert_eq!(nums("1e + 2"), "1e|2");
+        assert_eq!(nums("1e+ 2"), "1e|2");
+        assert_eq!(nums("1e+_2"), "1e+_2");
+        assert_eq!(nums("1E-_2"), "1E-_2");
+        assert_eq!(nums("1e+ _2"), "1e");
+        assert_eq!(nums("1usize+_alias"), "1usize");
+        assert_eq!(nums("1isize-_alias"), "1isize");
+        assert_eq!(nums("1e2f64"), "1e2f64");
     }
 
     #[test]
