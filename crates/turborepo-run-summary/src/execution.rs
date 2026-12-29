@@ -222,12 +222,41 @@ impl TaskSummaryInfo for TaskState {
     }
 }
 
+/// A started attempt that owes its run exactly one terminal task event.
+struct OpenAttempt {
+    events: Option<RunEventSender>,
+    task_id: TaskId<'static>,
+    reported: bool,
+}
+
+impl OpenAttempt {
+    fn report(&mut self, outcome: TaskOutcome) {
+        if self.reported {
+            return;
+        }
+        self.reported = true;
+        if let Some(events) = &self.events {
+            events.emit(RunEvent::TaskFinished {
+                task: self.task_id.to_string(),
+                outcome,
+            });
+        }
+    }
+}
+
+impl Drop for OpenAttempt {
+    fn drop(&mut self) {
+        self.report(TaskOutcome::Canceled);
+    }
+}
+
 /// A tracker constructed for each task and used to communicate task events back
 /// to the execution summary.
 pub struct TaskTracker<T> {
     events: Option<RunEventSender>,
     started_at: T,
     task_id: TaskId<'static>,
+    attempt: Option<OpenAttempt>,
 }
 
 #[cfg(test)]
@@ -395,6 +424,7 @@ impl TaskTracker<()> {
             events,
             started_at: (),
             task_id,
+            attempt: None,
         }
     }
 
@@ -406,6 +436,7 @@ impl TaskTracker<()> {
             events: None,
             task_id,
             started_at: (),
+            attempt: None,
         }
     }
 
@@ -419,10 +450,16 @@ impl TaskTracker<()> {
                 task: task_id.to_string(),
             });
         }
+        let attempt = OpenAttempt {
+            events: events.clone(),
+            task_id: task_id.clone(),
+            reported: false,
+        };
         TaskTracker {
-            events,
+            events: None,
             started_at,
             task_id,
+            attempt: Some(attempt),
         }
     }
 
@@ -437,90 +474,55 @@ impl TaskTracker<()> {
 }
 
 impl TaskTracker<chrono::DateTime<Local>> {
-    pub fn cancel(self) {
-        if let Some(events) = &self.events {
-            events.emit(RunEvent::TaskFinished {
-                task: self.task_id.to_string(),
-                outcome: TaskOutcome::Canceled,
-            });
-        }
+    pub fn cancel(mut self) {
+        self.report(TaskOutcome::Canceled);
     }
 
-    pub async fn cached(self) -> TaskExecutionSummary {
-        let TaskTracker {
-            events,
-            started_at,
-            task_id,
-        } = self;
-
+    pub async fn cached(mut self) -> TaskExecutionSummary {
         let ended_at = Local::now();
         let execution = TaskExecutionSummary {
-            start_time: started_at.timestamp_millis(),
+            start_time: self.started_at.timestamp_millis(),
             end_time: ended_at.timestamp_millis(),
             exit_code: Some(0),
             error: None,
         };
-
-        if let Some(events) = &events {
-            events.emit(RunEvent::TaskFinished {
-                task: task_id.to_string(),
-                outcome: TaskOutcome::CacheHit,
-            });
-        }
+        self.report(TaskOutcome::CacheHit);
         execution
     }
 
-    pub async fn build_succeeded(self, exit_code: i32) -> TaskExecutionSummary {
-        let TaskTracker {
-            events,
-            started_at,
-            task_id,
-        } = self;
-
+    pub async fn build_succeeded(mut self, exit_code: i32) -> TaskExecutionSummary {
         let ended_at = Local::now();
         let execution = TaskExecutionSummary {
-            start_time: started_at.timestamp_millis(),
+            start_time: self.started_at.timestamp_millis(),
             end_time: ended_at.timestamp_millis(),
             exit_code: Some(exit_code),
             error: None,
         };
-
-        if let Some(events) = &events {
-            events.emit(RunEvent::TaskFinished {
-                task: task_id.to_string(),
-                outcome: TaskOutcome::Success { exit_code },
-            });
-        }
+        self.report(TaskOutcome::Success { exit_code });
         execution
     }
 
     pub async fn build_failed(
-        self,
+        mut self,
         exit_code: Option<i32>,
         error: impl fmt::Display,
     ) -> TaskExecutionSummary {
-        let TaskTracker {
-            events,
-            started_at,
-            task_id,
-        } = self;
-
         let ended_at = Local::now();
         let error = error.to_string();
         let execution = TaskExecutionSummary {
-            start_time: started_at.timestamp_millis(),
+            start_time: self.started_at.timestamp_millis(),
             end_time: ended_at.timestamp_millis(),
             exit_code,
             error: Some(error.clone()),
         };
-
-        if let Some(events) = &events {
-            events.emit(RunEvent::TaskFinished {
-                task: task_id.to_string(),
-                outcome: TaskOutcome::Failed { exit_code, error },
-            });
-        }
+        self.report(TaskOutcome::Failed { exit_code, error });
         execution
+    }
+
+    fn report(&mut self, outcome: TaskOutcome) {
+        if let Some(mut attempt) = self.attempt.take() {
+            attempt.report(outcome);
+        }
     }
 }
 
@@ -745,6 +747,64 @@ mod test {
         assert_eq!(state.success, 1);
         assert_eq!(state.tasks.len(), 1);
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct RunEventLog(std::sync::Mutex<Vec<RunEvent>>);
+
+    impl LogSink for RunEventLog {
+        fn emit(&self, _event: &LogEvent) {}
+
+        fn run_event(&self, event: &RunEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_started_tracker_reports_one_cancellation() {
+        let capture = Arc::new(RunEventLog::default());
+        let events = RunEventSender::new(Arc::new(Logger::new(vec![Box::new(capture.clone())])));
+        let task = TaskId::new("pkg", "build");
+        let tracker = TaskTracker::new(Some(events), task.clone());
+        let tracker = tracker.start().await;
+        drop(tracker);
+
+        let events = capture.0.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                RunEvent::TaskStarted {
+                    task: task.to_string()
+                },
+                RunEvent::TaskFinished {
+                    task: task.to_string(),
+                    outcome: TaskOutcome::Canceled,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_tracker_reports_one_terminal_outcome() {
+        let capture = Arc::new(RunEventLog::default());
+        let events = RunEventSender::new(Arc::new(Logger::new(vec![Box::new(capture.clone())])));
+        let task = TaskId::new("pkg", "build");
+        let tracker = TaskTracker::new(Some(events), task.clone());
+        tracker.start().await.build_succeeded(0).await;
+
+        let events = capture.0.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                RunEvent::TaskStarted {
+                    task: task.to_string()
+                },
+                RunEvent::TaskFinished {
+                    task: task.to_string(),
+                    outcome: TaskOutcome::Success { exit_code: 0 },
+                },
+            ]
+        );
     }
 
     #[tokio::test]
