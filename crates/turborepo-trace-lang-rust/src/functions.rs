@@ -519,6 +519,12 @@ impl Index {
                 if called {
                     self.calls.insert(word.into());
                 }
+                if qualified && !local {
+                    // Any non-local path may reference an external type whose
+                    // construction or destruction has implicit side effects
+                    // (for example a `Drop` implementation).
+                    self.opaque.insert(name.clone());
+                }
                 // A qualified or generic call can target an unindexed crate even
                 // when an unrelated indexed file defines the same bare name.
                 if ((called && qualified) || generic) && !local {
@@ -793,6 +799,59 @@ mod tests {
                 "looped"
             ]
         );
+    }
+
+    #[test]
+    fn qualified_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn guard() { lib_b::Guard; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard"]);
+    }
+
+    #[test]
+    fn imported_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            use lib_b::Guard;
+            #[test] fn guard() { Guard; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard"]);
     }
 
     #[test]
