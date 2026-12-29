@@ -41,6 +41,7 @@ pub struct Index {
     calls: HashSet<String>,
     unresolved: HashSet<String>,
     changed: HashSet<String>,
+    isolated_test: bool,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -55,6 +56,7 @@ struct Function {
 struct File {
     functions: Vec<Function>,
     modules: Vec<Module>,
+    local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
     tokens: Vec<Tok>,
 }
@@ -79,6 +81,7 @@ fn builtin_macro(word: &str) -> bool {
             | "debug_assert_ne"
             | "vec"
             | "format"
+            | "env"
             | "panic"
     )
 }
@@ -172,7 +175,8 @@ impl File {
                 continue;
             }
             if token.is_punct(b'#')
-                || ["impl", "macro_rules", "use", "unsafe"]
+                || (token.is_ident(text.as_bytes(), "use") && !file.local_imports.contains(&offset))
+                || ["impl", "macro_rules", "unsafe"]
                     .iter()
                     .any(|word| token.is_ident(text.as_bytes(), word))
             {
@@ -235,6 +239,8 @@ impl File {
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
+                // A literal fixture cannot hide a function pointer.
+                Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => ordinary(&s.attrs)?,
                 Item::Type(t) => ordinary(&t.attrs)?,
                 // Trait dispatch, generated items, statics and constants may
@@ -271,6 +277,16 @@ impl File {
         if sig.abi.is_some() || sig.unsafety.is_some() || sig.constness.is_some() {
             return None;
         }
+        // Validate block imports just like module imports. Nested imports
+        // not inspected here still cause the token scan to fall back.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(Item::Use(u)) = stmt {
+                ordinary(&u.attrs)?;
+                self.import(&u.tree)?;
+                self.local_imports
+                    .insert(u.use_token.span.byte_range().start);
+            }
+        }
         let name = sig.ident.to_string();
         let test = attrs
             .iter()
@@ -288,7 +304,8 @@ impl File {
         before: &str,
         module: &str,
         changed: &mut HashSet<String>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
+        let mut only_tests = true;
         let old = Self::parse(before, module)?;
         if old.functions.len() != self.functions.len() {
             return None;
@@ -299,15 +316,34 @@ impl File {
                 return None;
             }
             if before.get(left.body.clone())? != text.get(right.body.clone())? {
+                only_tests &= right.test.is_some();
                 changed.insert(right.name.clone());
             }
             (a, b) = (left.body.end, right.body.end);
         }
-        (before.get(a..)? == text.get(b..)?).then_some(())
+        (before.get(a..)? == text.get(b..)?).then_some(only_tests)
     }
 }
 
+/// Rust removes `#[test]` functions from the production build. Only
+/// classify edits to their bodies, never attributes, signatures or helpers.
+pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
+    let mut changed = HashSet::new();
+    File::parse(after, "").and_then(|file| file.changed(after, before, "", &mut changed))
+        == Some(true)
+        && !changed.is_empty()
+}
+
 impl Index {
+    /// Only for a standalone test binary with no importers. External crates
+    /// cannot refer to its test functions by a qualified or generic call.
+    pub fn isolated_test() -> Self {
+        Self {
+            isolated_test: true,
+            ..Self::default()
+        }
+    }
+
     /// Add one harness module. Discard the entire index on `None`. If the
     /// module changed, `before` must be its contents from the same SCM base.
     pub fn add(
@@ -323,7 +359,7 @@ impl Index {
             return None;
         }
         if let Some(old) = before {
-            file.changed(text, old, module, &mut self.changed)?;
+            self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
         }
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
@@ -366,6 +402,14 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
+                // A block-local import can shadow an assertion macro. A
+                // subprocess can invoke another test by name, not by path.
+                if matches!(
+                    word,
+                    "use" | "env" | "current_exe" | "Command" | "fs" | "read_to_string"
+                ) {
+                    self.opaque.insert(name.clone());
+                }
                 // Follow references, not just calls: paths, method receivers,
                 // aliases, callbacks and assertion arguments all count.
                 self.callers
@@ -431,8 +475,12 @@ impl Index {
             return None;
         }
         live.extend(self.opaque);
-        live.extend(self.calls.difference(&self.definitions).cloned());
-        live.extend(self.unresolved);
+        // A dependency cannot link back to a test-only function. Calls
+        // between tests and callbacks still have explicit reference edges.
+        if !self.isolated_test {
+            live.extend(self.calls.difference(&self.definitions).cloned());
+            live.extend(self.unresolved);
+        }
         close(&mut live);
         let mut result = Selection {
             harness_names: Some(
@@ -575,6 +623,9 @@ mod tests {
             "#[custom] fn wrapper() {}",
             "generate_tests!();",
             "use custom::assert_eq;",
+            "fn shadow() { use custom::assert; assert!(); }",
+            "fn shadow_env() { use custom::env; env!(); }",
+            "fn glob() { use custom::*; }",
             "fn nested() { impl Price { fn amount() {} } }",
             "impl Drop for Price { fn drop(&mut self) {} }",
         ] {
