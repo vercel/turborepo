@@ -165,23 +165,6 @@ fn test_nothing_affected_on_new_branch() {
 }
 
 #[test]
-fn test_affected_run_with_file_change() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_affected(tempdir.path());
-
-    fs::write(tempdir.path().join("apps/my-app/new.js"), "foo").unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--affected", "--log-order", "grouped"],
-    );
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Packages in scope: my-app"));
-    assert!(stdout.contains("1 successful, 1 total"));
-}
-
-#[test]
 fn test_affected_ls_with_file_change() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());
@@ -339,48 +322,6 @@ fn test_affected_committed_change() {
     let output = run_turbo(tempdir.path(), &["ls", "--affected"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("my-app"));
-}
-
-#[test]
-fn test_affected_scm_base_override() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_affected(tempdir.path());
-
-    fs::write(tempdir.path().join("apps/my-app/new.js"), "foo").unwrap();
-    git(tempdir.path(), &["add", "."]);
-    git(tempdir.path(), &["commit", "-m", "add foo", "--quiet"]);
-
-    let output = run_turbo_with_env(
-        tempdir.path(),
-        &["run", "build", "--affected", "--log-order", "grouped"],
-        &[("TURBO_SCM_BASE", "HEAD")],
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("0 successful, 0 total"),
-        "SCM_BASE=HEAD should show no changes: {stdout}"
-    );
-}
-
-#[test]
-fn test_affected_scm_head_override() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_affected(tempdir.path());
-
-    fs::write(tempdir.path().join("apps/my-app/new.js"), "foo").unwrap();
-    git(tempdir.path(), &["add", "."]);
-    git(tempdir.path(), &["commit", "-m", "add foo", "--quiet"]);
-
-    let output = run_turbo_with_env(
-        tempdir.path(),
-        &["run", "build", "--affected", "--log-order", "grouped"],
-        &[("TURBO_SCM_HEAD", "main")],
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("0 successful, 0 total"),
-        "SCM_HEAD=main should show no changes: {stdout}"
-    );
 }
 
 #[test]

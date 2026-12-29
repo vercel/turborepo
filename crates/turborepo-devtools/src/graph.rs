@@ -100,11 +100,6 @@ mod tests {
         (tempdir, graph)
     }
 
-    #[test]
-    fn test_root_package_id() {
-        assert_eq!(ROOT_PACKAGE_ID, "__ROOT__");
-    }
-
     #[tokio::test]
     async fn uses_knowledge_paths_and_preserves_root_serialization() {
         let (_tempdir, graph) = javascript_graph().await;
@@ -113,12 +108,18 @@ mod tests {
         let root = data
             .nodes
             .iter()
-            .find(|node| node.id == ROOT_PACKAGE_ID)
+            .find(|node| node.is_root)
             .expect("root JavaScript scope remains visible");
-        assert_eq!(root.name, "(root)");
-        assert_eq!(root.path, "");
-        assert_eq!(root.scripts, ["build"]);
-        assert!(root.is_root);
+        assert_eq!(
+            serde_json::to_value(root).expect("serialize root package node"),
+            json!({
+                "id": "__ROOT__",
+                "name": "(root)",
+                "path": "",
+                "scripts": ["build"],
+                "isRoot": true
+            })
+        );
 
         let web = data
             .nodes

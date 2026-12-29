@@ -241,13 +241,7 @@ function cargoInvocations({
       args.some((arg, i) => arg === "-p" && args[i + 1] === "turbo") &&
       (!args.includes("--test") || args.includes("cli"))
     ) {
-      args.push(
-        "--",
-        "--skip",
-        "experimental_trace_test::",
-        "--skip",
-        "trace_task_definitions_test::"
-      );
+      args.push("--", "--skip", "experimental_trace_test::");
       if (splitCli) {
         for (const filter of WINDOWS_CLI_FILTERS) {
           if (shard === 1) args.push("--skip");
