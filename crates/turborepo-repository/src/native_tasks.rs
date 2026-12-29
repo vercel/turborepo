@@ -229,6 +229,19 @@ impl NativeTask {
         let suffix = &mut template.arguments.suffix;
         let extra = format!(" {}", arguments.join(" "));
         if let Some((arg, byte)) = &mut template.harness_start {
+            // An explicit harness section replaces the fixed one. Inferred
+            // Cargo tests use it to translate configured skips to exact names.
+            if let Some(i) = arguments.iter().position(|a| a == &suffix[*arg]) {
+                suffix.truncate(*arg);
+                suffix.extend_from_slice(arguments);
+                *arg += i;
+                if let Some(display) = &mut self.display {
+                    display.truncate(*byte);
+                    display.push_str(&extra);
+                    *byte += arguments[..i].iter().map(|a| a.len() + 1).sum::<usize>();
+                }
+                return self;
+            }
             suffix.splice(*arg..*arg, arguments.iter().cloned());
             *arg += arguments.len();
             if let Some(display) = &mut self.display {

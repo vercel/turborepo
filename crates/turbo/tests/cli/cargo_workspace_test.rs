@@ -2579,12 +2579,16 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
     .unwrap();
     let app = dir.join("crates/app");
     fs::create_dir_all(app.join("tests")).unwrap();
+    // Keep the sibling binary harness analyzable so function selection can
+    // safely inspect every harness sharing this invocation.
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     let source = app.join("tests/smoke.rs");
-    fs::write(
-        &source,
-        "#[test] fn kept() {}\n#[test] fn paused_case() {}\n",
-    )
-    .unwrap();
+    let original = r#"fn value() -> usize { 1 }
+#[test] fn kept() { value(); }
+#[test] fn paused_case() { value(); }
+#[test] fn kep() {}
+"#;
+    fs::write(&source, original).unwrap();
     commit_changes(dir);
     let graph = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
     assert_eq!(graph.len(), 3);
@@ -2604,21 +2608,22 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
             "--force",
             "--",
             "--nocapture",
+            "kept",
         ],
     );
     assert_command_success(&output, "share the test harness separator");
     assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
-    // A body-only edit would otherwise introduce --exact, changing the
-    // configured substring skip and running paused_case.
-    fs::write(
-        &source,
-        "#[test] fn kept() { 4; }\n#[test] fn paused_case() {}\n",
-    )
-    .unwrap();
+    // `kep` is unrelated but overlaps `kept`. `paused_case` calls the
+    // changed function but the configured substring still excludes it.
+    fs::write(&source, original.replace("{ 1 }", "{ 2 }")).unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --locked --exclude lib-a --test smoke -- --skip paused"
+        "cargo test --workspace --locked --exclude lib-a --test smoke -- --exact --skip=kep \
+         --skip=paused_case"
     );
+    let output = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+    assert_command_success(&output, "skip both unrelated and paused tests");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
     fs::write(source, "#[test] fn edited() {}\n").unwrap();
     assert_eq!(
         workspace_test_command(dir),
