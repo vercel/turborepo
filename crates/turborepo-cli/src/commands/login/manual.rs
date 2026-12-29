@@ -90,7 +90,10 @@ impl ManualLoginOptions<'_> {
             Some(TeamIdentifier::Slug(slug)) => TeamIdentifier::Slug(slug.to_string()),
             None => {
                 let ask_for_team_id =
-                    prompt::select("How do you want to specify your team?", &["id", "slug"], 0)?
+                    prompt::select("How do you want to specify your team?", &["id", "slug"], 0)
+                        .map_err(|error| {
+                            turbopath::IoError::new("select_team_identifier", error)
+                        })?
                         == 0;
                 if ask_for_team_id {
                     TeamIdentifier::Id(Self::ask("Team Id", false)?)
@@ -114,9 +117,10 @@ impl ManualLoginOptions<'_> {
     fn ask(prompt: &'static str, pass: bool) -> Result<String, Error> {
         Ok(if pass {
             prompt::password(prompt)
+                .map_err(|error| turbopath::IoError::new("read_password", error))?
         } else {
-            prompt::input(prompt)
-        }?)
+            prompt::input(prompt).map_err(|error| turbopath::IoError::new("read_input", error))?
+        })
     }
 }
 

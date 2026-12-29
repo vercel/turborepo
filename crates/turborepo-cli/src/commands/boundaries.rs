@@ -65,11 +65,20 @@ impl CliCommand for Boundaries {
                             "Ignore this error by adding a {} comment?",
                             color!(run.color_config(), BOLD_GREEN, "@boundaries-ignore"),
                         );
-                        if prompt::confirm(&prompt, Some(false))? {
+                        if prompt::confirm(&prompt, Some(false)).map_err(|error| {
+                            turbopath::IoError::new("confirm_boundaries_ignore", error)
+                        })? {
                             if let Some(reason) = reason.clone() {
                                 Some(reason)
                             } else {
-                                Some(prompt::input("Reason for ignoring this error")?)
+                                Some(prompt::input("Reason for ignoring this error").map_err(
+                                    |error| {
+                                        turbopath::IoError::new(
+                                            "read_boundaries_ignore_reason",
+                                            error,
+                                        )
+                                    },
+                                )?)
                             }
                         } else {
                             None

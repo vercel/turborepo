@@ -20,7 +20,7 @@ use crate::{
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Failed to read user input. {0}")]
-    UserInput(#[from] std::io::Error),
+    UserInput(#[from] turbopath::IoError),
     #[error(transparent)]
     Config(#[from] crate::config::Error),
     #[error(transparent)]

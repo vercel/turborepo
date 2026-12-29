@@ -96,7 +96,7 @@ pub enum Error {
     #[error(transparent)]
     SignalListener(#[from] turborepo_signals::listeners::Error),
     #[error("Failed to read user input. {0}")]
-    UserInput(#[from] std::io::Error),
+    UserInput(#[from] turbopath::IoError),
     #[error("Task picker failed: {0}")]
     Picker(#[source] std::io::Error),
     #[error("Failed to write query output: {source}")]
