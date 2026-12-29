@@ -3543,3 +3543,79 @@ fn workspace_members_inherit_internal_dependencies_from_workspace() {
         }
     }
 }
+
+#[test]
+fn prune_root_manifest_preserves_comments_and_formatting() {
+    let manifest = r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/*"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+    # removed crate
+    "crates/gone",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+path-dep = { path = "crates/gone" }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert_eq!(
+        pruned,
+        r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/app"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+"#
+    );
+}
+
+#[test]
+fn prune_root_manifest_reports_invalid_toml_diagnostics() {
+    let error = prune_root_manifest("[workspace]\nmembers = [\n", &[]).unwrap_err();
+    assert!(matches!(error, Error::ManifestParse(_)));
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("failed to parse Cargo.toml"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("TOML parse error at line"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn prune_root_manifest_handles_repository_fixture() {
+    let manifest = include_str!("../../../Cargo.toml");
+    let pruned = prune_root_manifest(manifest, &["crates/turbopath".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let members = parsed["workspace"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].as_str(), Some("crates/turbopath"));
+    assert!(pruned.contains(
+        "# usage-derive 6.5.0 reads this table line by line to resolve the usage-rs facade"
+    ));
+    assert!(pruned.contains("[profile.release-turborepo]\ninherits = \"release\"\nstrip = true\n"));
+}

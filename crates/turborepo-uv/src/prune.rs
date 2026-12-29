@@ -6,59 +6,56 @@ pub fn prune_root_manifest(
     kept_dirs: &[String],
     kept_names: &HashSet<String>,
 ) -> Result<String, Error> {
-    let mut document: toml_edit::DocumentMut = contents.parse().map_err(Box::new)?;
+    let document: toml::Table = contents
+        .parse()
+        .map_err(|error| Error::ManifestEdit(Box::new(error)))?;
     let normalized_kept: HashSet<String> = kept_dirs.iter().map(|dir| normalize_dir(dir)).collect();
 
     let uv = document
-        .get_mut("tool")
-        .and_then(|item| item.as_table_like_mut())
-        .and_then(|tool| tool.get_mut("uv"))
-        .and_then(|item| item.as_table_like_mut())
+        .get("tool")
+        .and_then(toml::Value::as_table)
+        .and_then(|tool| tool.get("uv"))
+        .and_then(toml::Value::as_table)
         .ok_or(Error::NotAWorkspace)?;
+    uv.get("workspace")
+        .and_then(toml::Value::as_table)
+        .ok_or(Error::NotAWorkspace)?;
+    let mut editor = turborepo_toml::TomlEditor::new(contents)
+        .map_err(|error| Error::ManifestEdit(Box::new(error)))?;
 
-    {
-        let workspace = uv
-            .get_mut("workspace")
-            .and_then(|item| item.as_table_like_mut())
-            .ok_or(Error::NotAWorkspace)?;
-        let mut members = toml_edit::Array::new();
-        let mut sorted_dirs = kept_dirs.to_vec();
-        sorted_dirs.sort();
-        sorted_dirs.dedup();
-        for dir in &sorted_dirs {
-            members.push(dir.as_str());
-        }
-        workspace.insert("members", toml_edit::value(members));
-        workspace.remove("exclude");
+    let mut sorted_dirs = kept_dirs.to_vec();
+    sorted_dirs.sort();
+    sorted_dirs.dedup();
+    if !editor.set_string_array(&["tool", "uv", "workspace"], "members", &sorted_dirs) {
+        return Err(Error::NotAWorkspace);
     }
+    editor.remove_key(&["tool", "uv", "workspace"], "exclude");
 
-    if let Some(sources) = uv
-        .get_mut("sources")
-        .and_then(|item| item.as_table_like_mut())
-    {
+    if let Some(sources) = uv.get("sources").and_then(toml::Value::as_table) {
         let removed: Vec<String> = sources
             .iter()
             .filter(|(name, value)| {
+                let value = value.as_table();
                 let workspace_target = value
-                    .get("workspace")
-                    .and_then(|workspace| workspace.as_bool())
+                    .and_then(|value| value.get("workspace"))
+                    .and_then(toml::Value::as_bool)
                     .unwrap_or(false);
                 if workspace_target {
                     return !kept_names.contains(&normalize_name(name));
                 }
                 value
-                    .get("path")
-                    .and_then(|path| path.as_str())
+                    .and_then(|value| value.get("path"))
+                    .and_then(toml::Value::as_str)
                     .is_some_and(|path| !normalized_kept.contains(&normalize_dir(path)))
             })
             .map(|(name, _)| name.to_string())
             .collect();
         for name in removed {
-            sources.remove(&name);
+            editor.remove_table_entry(&["tool", "uv", "sources"], &name);
         }
     }
 
-    Ok(document.to_string())
+    Ok(editor.into_string())
 }
 
 pub(super) fn normalize_dir(dir: &str) -> String {

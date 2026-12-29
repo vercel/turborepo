@@ -23,59 +23,70 @@ use crate::{CARGO_LOCK, CARGO_TOML, Error, PRUNE_DOMAIN, metadata::CargoCrate};
 ///   workspace dependencies eagerly.
 ///
 /// Everything else — profiles, lints, `[patch]`, non-path workspace
-/// dependencies, comments, formatting — is preserved via `toml_edit`.
+/// dependencies, comments, formatting — is preserved via
+/// `turborepo_toml::TomlEditor`.
 pub fn prune_root_manifest(contents: &str, kept_dirs: &[String]) -> Result<String, Error> {
-    let mut doc: toml_edit::DocumentMut = contents.parse().map_err(Box::new)?;
+    let document: toml::Table = contents
+        .parse()
+        .map_err(|error| Error::ManifestParse(Box::new(error)))?;
     let normalized_kept: HashSet<String> = kept_dirs.iter().map(|d| normalize_dir(d)).collect();
 
-    let workspace = doc
-        .get_mut("workspace")
-        .and_then(|item| item.as_table_like_mut())
+    let workspace = document
+        .get("workspace")
+        .and_then(toml::Value::as_table)
         .ok_or(Error::NotAWorkspace)?;
+    let mut editor = turborepo_toml::TomlEditor::new(contents)
+        .map_err(|error| Error::ManifestParse(Box::new(error)))?;
 
-    let mut members = toml_edit::Array::new();
     let mut sorted_dirs = kept_dirs.to_vec();
     sorted_dirs.sort();
     sorted_dirs.dedup();
-    for dir in &sorted_dirs {
-        members.push(dir.as_str());
+    if !editor.set_string_array(&["workspace"], "members", &sorted_dirs) {
+        return Err(Error::NotAWorkspace);
     }
-    workspace.insert("members", toml_edit::value(members));
 
-    if let Some(default_members) = workspace
-        .get_mut("default-members")
-        .and_then(|item| item.as_array_mut())
-    {
-        default_members.retain(|entry| {
-            entry
-                .as_str()
-                .is_some_and(|dir| normalized_kept.contains(&normalize_dir(dir)))
-        });
-        if default_members.is_empty() {
-            workspace.remove("default-members");
+    if let Some(toml::Value::Array(default_members)) = workspace.get("default-members") {
+        let retained: Vec<String> = default_members
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .filter(|dir| normalized_kept.contains(&normalize_dir(dir)))
+            .map(str::to_owned)
+            .collect();
+        if retained.is_empty() {
+            editor.remove_key(&["workspace"], "default-members");
+        } else if editor
+            .retain_array(&["workspace"], "default-members", |entry| {
+                entry
+                    .as_str()
+                    .is_some_and(|dir| normalized_kept.contains(&normalize_dir(dir)))
+            })
+            .is_none()
+        {
+            editor.set_string_array(&["workspace"], "default-members", &retained);
         }
     }
 
     if let Some(dependencies) = workspace
-        .get_mut("dependencies")
-        .and_then(|item| item.as_table_like_mut())
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
     {
         let removed: Vec<String> = dependencies
             .iter()
             .filter(|(_, value)| {
                 value
-                    .get("path")
-                    .and_then(|path| path.as_str())
+                    .as_table()
+                    .and_then(|value| value.get("path"))
+                    .and_then(toml::Value::as_str)
                     .is_some_and(|path| !normalized_kept.contains(&normalize_dir(path)))
             })
             .map(|(name, _)| name.to_string())
             .collect();
         for name in removed {
-            dependencies.remove(&name);
+            editor.remove_table_entry(&["workspace", "dependencies"], &name);
         }
     }
 
-    Ok(doc.to_string())
+    Ok(editor.into_string())
 }
 
 /// Normalize a manifest-relative directory path for comparison: unix
