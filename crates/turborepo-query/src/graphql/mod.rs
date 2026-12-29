@@ -187,7 +187,7 @@ impl Args {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PathSeg {
-    Field(String),
+    Field(Arc<str>),
     Index(usize),
 }
 
@@ -231,7 +231,7 @@ impl ExecError {
                 .path
                 .iter()
                 .map(|segment| match segment {
-                    PathSeg::Field(name) => serde_json::Value::String(name.clone()),
+                    PathSeg::Field(name) => serde_json::Value::String(name.to_string()),
                     PathSeg::Index(index) => serde_json::Value::Number((*index as u64).into()),
                 })
                 .collect();

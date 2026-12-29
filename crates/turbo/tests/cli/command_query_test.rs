@@ -167,6 +167,65 @@ fn test_query_unknown_field_reports_error_and_exits_2() {
 }
 
 #[test]
+fn test_query_budget_exhaustion_reports_error_and_exits_2() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+
+    let alias = "a".repeat(128 * 1024);
+    let query = format!(
+        r#"query {{ __type(name: "PackagePredicate") {{ ...T0 }} }}
+fragment T0 on __Type {{
+  a: inputFields {{ ...I0 }}
+  b: inputFields {{ ...I0 }}
+  c: inputFields {{ ...I0 }}
+}}
+fragment I0 on __InputValue {{ type {{ ...T1 }} }}
+fragment T1 on __Type {{
+  a: inputFields {{ ...I1 }}
+  b: inputFields {{ ...I1 }}
+  c: inputFields {{ ...I1 }}
+}}
+fragment I1 on __InputValue {{ type {{ ...T2 }} }}
+fragment T2 on __Type {{
+  a: inputFields {{ ...I2 }}
+  b: inputFields {{ ...I2 }}
+  c: inputFields {{ ...I2 }}
+}}
+fragment I2 on __InputValue {{ type {{ ...T3 }} }}
+fragment T3 on __Type {{
+  a: inputFields {{ ...I3 }}
+  b: inputFields {{ ...I3 }}
+  c: inputFields {{ ...I3 }}
+}}
+fragment I3 on __InputValue {{ type {{ ...Leaf }} }}
+fragment Leaf on __Type {{ {alias}: name }}
+"#
+    );
+    let output = run_turbo(tempdir.path(), &["query", &query]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["errors"][0]["message"],
+        "Query exceeded the maximum execution budget."
+    );
+    assert!(
+        stderr.contains("Query exceeded the maximum execution budget."),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn test_query_from_file() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();

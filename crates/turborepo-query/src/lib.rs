@@ -1201,11 +1201,23 @@ fn query_result_from_response(response: &serde_json::Value) -> Result<QueryResul
             errors
                 .iter()
                 .filter_map(|error| {
-                    let location = error.get("locations")?.as_array()?.first()?;
+                    let message = error.get("message")?.as_str()?.to_string();
+                    let location = error
+                        .get("locations")
+                        .and_then(|value| value.as_array())
+                        .and_then(|locations| locations.first());
+                    let line = location
+                        .and_then(|location| location.get("line"))
+                        .and_then(|value| value.as_u64())
+                        .map(|value| value as usize);
+                    let column = location
+                        .and_then(|location| location.get("column"))
+                        .and_then(|value| value.as_u64())
+                        .map(|value| value as usize);
                     Some(QueryErrorLocation {
-                        message: error.get("message")?.as_str()?.to_string(),
-                        line: location.get("line")?.as_u64()? as usize,
-                        column: location.get("column")?.as_u64()? as usize,
+                        message,
+                        line,
+                        column,
                     })
                 })
                 .collect()
@@ -1514,5 +1526,26 @@ mod tests {
         let err = resolve_file_path(root, "link.txt".to_string()).unwrap_err();
 
         assert!(matches!(err, Error::FileOutsideRepository(_)));
+    }
+
+    #[test]
+    fn query_result_preserves_locationless_errors() {
+        let response = serde_json::json!({
+            "data": null,
+            "errors": [
+                { "message": "Query exceeded the maximum execution budget." },
+                { "message": "Located error", "locations": [{ "line": 2, "column": 3 }] }
+            ]
+        });
+        let result = super::query_result_from_response(&response).unwrap();
+        assert_eq!(result.errors.len(), 2);
+        assert_eq!(
+            result.errors[0].message,
+            "Query exceeded the maximum execution budget."
+        );
+        assert_eq!(result.errors[0].line, None);
+        assert_eq!(result.errors[0].column, None);
+        assert_eq!(result.errors[1].line, Some(2));
+        assert_eq!(result.errors[1].column, Some(3));
     }
 }

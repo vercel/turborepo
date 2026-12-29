@@ -240,6 +240,7 @@ fn unknown_field(typename: &str, field: &str) -> ResolveError {
 }
 
 const MAX_EXECUTION_WORK: usize = 250_000;
+const MAX_RESPONSE_KEY_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct ExecCtx {
     pub fragments: HashMap<String, Fragment>,
@@ -248,6 +249,7 @@ pub(crate) struct ExecCtx {
     errors: Mutex<Vec<ExecError>>,
     lookahead_memo: LookaheadMemo,
     work_budget: AtomicUsize,
+    response_key_budget: AtomicUsize,
     budget_exhausted: AtomicBool,
 }
 
@@ -257,14 +259,21 @@ impl ExecCtx {
         variables: HashMap<String, InputValue>,
         data: &'static SchemaData,
     ) -> Self {
-        Self::with_work_budget(fragments, variables, data, MAX_EXECUTION_WORK)
+        Self::with_budgets(
+            fragments,
+            variables,
+            data,
+            MAX_EXECUTION_WORK,
+            MAX_RESPONSE_KEY_BYTES,
+        )
     }
 
-    fn with_work_budget(
+    fn with_budgets(
         fragments: HashMap<String, Fragment>,
         variables: HashMap<String, InputValue>,
         data: &'static SchemaData,
         work_budget: usize,
+        response_key_budget: usize,
     ) -> Self {
         Self {
             fragments,
@@ -273,6 +282,7 @@ impl ExecCtx {
             errors: Mutex::new(Vec::new()),
             lookahead_memo: Mutex::new(HashMap::new()),
             work_budget: AtomicUsize::new(work_budget),
+            response_key_budget: AtomicUsize::new(response_key_budget),
             budget_exhausted: AtomicBool::new(false),
         }
     }
@@ -298,6 +308,24 @@ impl ExecCtx {
             .work_budget
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(units)
+            })
+            .is_err()
+        {
+            self.budget_exhausted.store(true, Ordering::Relaxed);
+            return Err(ExecError {
+                message: "Query exceeded the maximum execution budget.".to_string(),
+                locations: Vec::new(),
+                path: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn charge_response_key(&self, bytes: usize) -> Result<(), ExecError> {
+        if self
+            .response_key_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
             })
             .is_err()
         {
@@ -462,6 +490,8 @@ fn collect_fields(
                 if !directives_pass(&field.directives, ctx)? {
                     continue;
                 }
+                let response_key_len = field.alias.as_deref().map_or(field.name.len(), str::len);
+                ctx.charge_response_key(response_key_len)?;
                 let response_key = field.alias.clone().unwrap_or_else(|| field.name.clone());
                 if let Some(existing) = out
                     .iter_mut()
@@ -577,7 +607,7 @@ pub(crate) fn execute_selection_set<'a>(
         for field in collected {
             ctx.charge_work(1)?;
             let mut field_path = path.clone();
-            field_path.push(PathSeg::Field(field.response_key.clone()));
+            field_path.push(PathSeg::Field(field.response_key.clone().into()));
             if field.name == "__typename" {
                 map.insert(
                     field.response_key,
@@ -1401,8 +1431,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::{
-        Args, ExecCtx, Lookahead, Obj, Value, collect_fields, execute_selection_set,
-        parse_package_predicate, parse_task_predicate,
+        Args, ExecCtx, Lookahead, MAX_EXECUTION_WORK, MAX_RESPONSE_KEY_BYTES, Obj, Value,
+        collect_fields, execute_selection_set, parse_package_predicate, parse_task_predicate,
     };
     use crate::graphql::{
         InputValue, LookaheadMemo,
@@ -1604,7 +1634,13 @@ mod tests {
             .iter()
             .map(|fragment| (fragment.name.clone(), fragment.clone()))
             .collect();
-        let ctx = ExecCtx::with_work_budget(fragments, HashMap::new(), schema_data(), 200);
+        let ctx = ExecCtx::with_budgets(
+            fragments,
+            HashMap::new(),
+            schema_data(),
+            200,
+            MAX_RESPONSE_KEY_BYTES,
+        );
         let obj = Obj::Intro {
             typename: "__Type",
             json: crate::graphql::schema::find_type_json(schema_data(), "PackagePredicate")
@@ -1623,6 +1659,59 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[tokio::test]
+    async fn execution_budget_bounds_large_alias_fragment_expansion() {
+        let alias = "a".repeat(64);
+        let doc = parse(&format!(
+            r#"
+            query {{ ...T0 }}
+            fragment T0 on __Type {{
+              a: inputFields {{ ...I0 }}
+              b: inputFields {{ ...I0 }}
+            }}
+            fragment I0 on __InputValue {{ type {{ ...T1 }} }}
+            fragment T1 on __Type {{
+              a: inputFields {{ ...I1 }}
+              b: inputFields {{ ...I1 }}
+            }}
+            fragment I1 on __InputValue {{ type {{ ...Leaf }} }}
+            fragment Leaf on __Type {{ {alias}: name }}
+            "#
+        ))
+        .unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        let ctx = ExecCtx::with_budgets(
+            fragments,
+            HashMap::new(),
+            schema_data(),
+            MAX_EXECUTION_WORK,
+            100,
+        );
+        let obj = Obj::Intro {
+            typename: "__Type",
+            json: crate::graphql::schema::find_type_json(schema_data(), "PackagePredicate")
+                .expect("PackagePredicate exists in schema"),
+        };
+        let error = execute_selection_set(
+            obj,
+            doc.operations[0].selection_set.clone(),
+            &ctx,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("maximum execution budget"),
+            "{}",
+            error.message
+        );
+        assert!(ctx.budget_exhausted());
     }
 
     #[tokio::test]
