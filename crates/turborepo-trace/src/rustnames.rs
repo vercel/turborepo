@@ -66,6 +66,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     }
     base.preload(&paths);
     let observations = Observations::new(graph, engine);
+    let mut doc_lints = std::collections::HashMap::new();
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -78,13 +79,20 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             .iter()
             .zip(attrs)
             .any(|(_, attr)| attr.kind() == RefKind::Embed && attr.is_test());
-        if observations.docs.contains(&g.package(n))
-            && (old.contains("///")
-                || old.contains("//!")
-                || old.contains("/**")
-                || old.contains("/*!"))
+        if ["///", "//!", "/**", "/*!"]
+            .iter()
+            .any(|marker| old.contains(marker) || text.contains(marker))
         {
-            continue;
+            let Some(dir) = crate_dir_of(g, n) else {
+                continue;
+            };
+            if observations.docs.contains(&g.package(n))
+                || *doc_lints
+                    .entry(dir.clone())
+                    .or_insert_with(|| cargo_enforces_docs(root, g, &dir))
+            {
+                continue;
+            }
         }
         let local_type = |module: &str, name: &str| {
             if module.is_empty()
@@ -110,6 +118,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
                     let (parents, attrs) = engine.reverse().neighbors(n);
                     parents.iter().zip(attrs).any(|(&parent, attr)| {
                         attr.kind() == RefKind::Mod
+                            && !observations.remapped.contains(&NodeId(parent))
                             && g.out_edges(NodeId(parent))
                                 .any(|e| e.kind() == RefKind::Mod && e.to == Some(id))
                     })
@@ -154,8 +163,34 @@ pub(crate) fn scope_source_edits<V: GraphView>(
 }
 
 #[cfg(feature = "rust")]
+fn cargo_enforces_docs(root: &std::path::Path, graph: &impl GraphView, dir: &str) -> bool {
+    use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+    let mut current = dir;
+    let mut remaining = MAX_CONFIG_FILE_BYTES;
+    loop {
+        let path = manifest_in(current);
+        if current == dir || graph.node_by_path(&path).is_some() {
+            let Ok(text) = read_regular_file_bounded(root.join(&path), remaining) else {
+                return true;
+            };
+            remaining -= text.len() as u64;
+            if let Some(enforced) =
+                turborepo_trace_lang_rust::manifest::enforces_docs(&text, current != dir)
+            {
+                return enforced;
+            }
+        }
+        if current.is_empty() {
+            return true;
+        }
+        current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+}
+
+#[cfg(feature = "rust")]
 #[derive(Default)]
 struct Observations {
+    remapped: std::collections::HashSet<NodeId>,
     types: std::collections::HashMap<NodeId, std::collections::HashSet<String>>,
     sensitive: std::collections::HashSet<turborepo_trace_graph::PackageId>,
     docs: std::collections::HashSet<turborepo_trace_graph::PackageId>,
@@ -178,6 +213,9 @@ impl Observations {
         }) {
             let package = g.package(node);
             match observation {
+                Observer::Remapped => {
+                    result.remapped.insert(node);
+                }
                 Observer::LocalType(name) => {
                     result.types.entry(node).or_default().insert(name);
                 }

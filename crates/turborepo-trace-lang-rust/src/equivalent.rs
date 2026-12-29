@@ -42,6 +42,8 @@ pub enum Observer {
     Derive,
     /// A module-level type whose name is also a prelude derive.
     LocalType(String),
+    /// Module names need not match filenames in this scope.
+    Remapped,
 }
 
 impl turborepo_trace_core::Fact for Observer {
@@ -55,6 +57,7 @@ impl turborepo_trace_core::Fact for Observer {
     }
     fn decode(text: &str) -> Option<Self> {
         match text.strip_prefix(Self::TAG)? {
+            "Remapped" => Some(Self::Remapped),
             "Position" => Some(Self::Position),
             "Caller" => Some(Self::Caller),
             "Hook" => Some(Self::Hook),
@@ -75,6 +78,7 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
     let mut opaque = false;
     let mut position = false;
     let mut exported = false;
+    let mut forwards_caller = false;
     let mut deny = false;
     let mut hook = false;
     let mut location = false;
@@ -123,6 +127,13 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
             {
                 emit(Observer::Derive)
             }
+            Some(b"path")
+                if next.is_some_and(|t| t.is_punct(b'='))
+                    && prev.is_some_and(|t| t.is_punct(b'[') || t.is_punct(b',')) =>
+            {
+                emit(Observer::Remapped)
+            }
+            Some(b"track_caller") => forwards_caller = true,
             Some(b"macro_export") => exported = true,
             // Visibility can be followed by const, unsafe, extern or async.
             // Trait methods may have no explicit visibility at all.
@@ -175,7 +186,9 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
             ));
         }
     }
-    if position {
+    // A public wrapper can forward the original caller to a private helper
+    // in a different module without reading Location itself.
+    if position || (exported && forwards_caller) {
         emit(if exported {
             Observer::Caller
         } else {
@@ -306,7 +319,8 @@ fn has_examples(docs: &[(usize, &str)], test: bool) -> bool {
         return docs.iter().any(|(_, comment)| possible_code(comment));
     }
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
-    for group in docs.chunk_by(|a, b| a.0 == b.0) {
+    let inner = |text: &str| text.starts_with("//!") || text.starts_with("/*!");
+    for group in docs.chunk_by(|a, b| a.0 == b.0 && inner(a.1) == inner(b.1)) {
         if !group.iter().any(|(_, c)| possible_code(c)) {
             continue;
         }
@@ -696,6 +710,17 @@ mod tests {
     fn rustdoc_removes_only_shared_indentation() {
         let docs = "///Example:\n///\n///    assert_eq!(1, 1);\npub fn value() {}";
         assert!(!test_equivalent(docs, &docs.replace("1, 1", "1, 2")));
+    }
+
+    #[test]
+    fn crate_docs_do_not_hide_an_indented_item_example() {
+        for attr in ["", "#![allow(dead_code)]\n"] {
+            let docs = format!(
+                "//! Crate docs.\n{attr}///     assert_eq!(1, 1);\n/// returns one\npub fn f() \
+                 {{}}"
+            );
+            assert!(!test_equivalent(&docs, &docs.replace("1, 1", "1, 2")));
+        }
     }
 
     #[test]

@@ -502,6 +502,95 @@ fn a_workspace_macro_can_override_a_familiar_derive_name() {
 }
 
 #[test]
+fn cargo_documentation_lints_keep_removed_docs() {
+    for (manifest, workspace_lints) in [
+        ("[lints.rust]\nmissing_docs='deny'\n", ""),
+        (
+            "[lints]\nworkspace=true\n",
+            "[workspace.lints.rust]\nmissing_docs={level='forbid'}\n",
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            &format!("[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n{manifest}"),
+        );
+        change(&root, "Cargo.toml", workspace_lints);
+        let code =
+            "//! Crate docs.\n/// API docs\npub fn greeting() { helper(); } fn helper() {}\n";
+        write(&root, "crates/lib-a/src/lib.rs", code);
+        commit(&root, "base");
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &code.replace("/// API docs\n", ""),
+        );
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{manifest}");
+    }
+}
+
+#[test]
+fn public_wrapper_forwards_caller_location_to_restricted_helper() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; #[track_caller] pub fn here() -> u32 { inner::here() }\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub(super) fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn remapped_sibling_does_not_prove_a_derive_is_builtin() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"#[path="other.rs"] mod names;
+        #[path="names.rs"] mod other;
+        mod item; pub fn greeting() {}"#,
+    );
+    write(&root, "crates/lib-a/src/names.rs", "pub enum Debug { A }\n");
+    write(
+        &root,
+        "crates/lib-a/src/other.rs",
+        "pub use custom::Debug;\n",
+    );
+    let code = "use super::names::Debug;\n/// old\n#[derive(Debug)] pub struct Value;\n";
+    write(&root, "crates/lib-a/src/item.rs", code);
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/item.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
 fn missing_docs_in_a_submodule_can_break_the_build() {
     let (_tmp, root) = temp_repo();
     workspace(

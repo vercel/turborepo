@@ -235,6 +235,43 @@ pub struct Manifest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestError(pub String);
 
+/// Whether missing documentation can fail compilation. `None` requests the
+/// containing workspace manifest when the package inherits lint settings.
+pub fn enforces_docs(text: &str, workspace: bool) -> Option<bool> {
+    let Ok(manifest) = toml::from_str::<Table>(text) else {
+        return Some(true);
+    };
+    let local = manifest.get("lints");
+    let inherit = local
+        .and_then(|l| l.get("workspace"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let lints = if workspace || inherit {
+        if !workspace
+            && manifest
+                .get("package")
+                .and_then(|p| p.get("workspace"))
+                .is_some()
+        {
+            // An explicit workspace path need not be an ancestor.
+            return Some(true);
+        }
+        manifest.get("workspace")?.get("lints")
+    } else {
+        local
+    };
+    let rust = lints.and_then(|l| l.get("rust"));
+    let level = |name: &str| {
+        let value = rust?.get(name)?;
+        value.as_str().or_else(|| value.get("level")?.as_str())
+    };
+    let missing = level("missing_docs").or_else(|| level("missing-docs"));
+    Some(
+        matches!(missing, Some("deny" | "forbid"))
+            || (missing == Some("warn") && matches!(level("warnings"), Some("deny" | "forbid"))),
+    )
+}
+
 impl Manifest {
     /// Parses the manifest text of the `Cargo.toml` in `dir`.
     pub fn parse(dir: &Path, text: &str) -> Result<Manifest, ManifestError> {
