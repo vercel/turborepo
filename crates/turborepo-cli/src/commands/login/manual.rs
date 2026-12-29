@@ -5,7 +5,7 @@ use turborepo_json_rewrite::set_path;
 use turborepo_types::APIClientOpts;
 
 use super::{Error, write_token};
-use crate::commands::ConfigCtx;
+use crate::{cli::prompt, commands::ConfigCtx};
 
 #[derive(Default, Debug, PartialEq)]
 struct ManualLoginOptions<'a> {
@@ -89,12 +89,9 @@ impl ManualLoginOptions<'_> {
             Some(TeamIdentifier::Id(id)) => TeamIdentifier::Id(id.to_string()),
             Some(TeamIdentifier::Slug(slug)) => TeamIdentifier::Slug(slug.to_string()),
             None => {
-                let ask_for_team_id = dialoguer::Select::new()
-                    .with_prompt("How do you want to specify your team?")
-                    .items(["id", "slug"])
-                    .default(0)
-                    .interact()?
-                    == 0;
+                let ask_for_team_id =
+                    prompt::select("How do you want to specify your team?", &["id", "slug"], 0)?
+                        == 0;
                 if ask_for_team_id {
                     TeamIdentifier::Id(Self::ask("Team Id", false)?)
                 } else {
@@ -116,9 +113,9 @@ impl ManualLoginOptions<'_> {
 
     fn ask(prompt: &'static str, pass: bool) -> Result<String, Error> {
         Ok(if pass {
-            dialoguer::Password::new().with_prompt(prompt).interact()
+            prompt::password(prompt)
         } else {
-            dialoguer::Input::new().with_prompt(prompt).interact_text()
+            prompt::input(prompt)
         }?)
     }
 }

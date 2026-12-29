@@ -1556,19 +1556,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dialoguer"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25f104b501bf2364e78d0d3974cbc774f738f5865306ed128e1e0d7499c0ad96"
-dependencies = [
- "console 0.16.2",
- "fuzzy-matcher",
- "shell-words",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2154,15 +2141,6 @@ dependencies = [
  "pin-project-lite",
  "pin-utils",
  "slab",
-]
-
-[[package]]
-name = "fuzzy-matcher"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54614a3312934d066701a80f20f15fa3b56d67ac7722b39eea5b4c9dd1d66c94"
-dependencies = [
- "thread_local",
 ]
 
 [[package]]
@@ -7723,7 +7701,6 @@ dependencies = [
  "camino",
  "console 0.16.2",
  "dhat",
- "dialoguer",
  "dirs-next",
  "dunce",
  "find-msvc-tools",
@@ -8946,7 +8923,6 @@ name = "turborepo-style"
 version = "0.1.0"
 dependencies = [
  "console 0.16.2",
- "dialoguer",
  "indicatif",
  "turborepo-ci",
  "turborepo-stdio",
