@@ -10,6 +10,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
     graph: &Graph,
+    probe_env: Option<&turborepo_repository::toolchain::ProbeEnv>,
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
     use turborepo_trace_graph::{ChangeKind, SourceEdit};
@@ -67,7 +68,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     base.preload(&paths);
     let observations = Observations::new(graph, engine);
     let mut doc_lints = std::collections::HashMap::new();
-    let compiler_flags = std::cell::LazyCell::new(|| compiler_enforces_docs(root));
+    let compiler_flags = std::cell::LazyCell::new(|| compiler_enforces_docs(root, probe_env));
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -165,15 +166,25 @@ pub(crate) fn scope_source_edits<V: GraphView>(
 }
 
 #[cfg(feature = "rust")]
-fn compiler_enforces_docs(root: &std::path::Path) -> bool {
+fn compiler_enforces_docs(
+    root: &std::path::Path,
+    probe_env: Option<&turborepo_repository::toolchain::ProbeEnv>,
+) -> bool {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
     use turborepo_trace_lang_rust::manifest::{config_enforces_docs, flags_enforce_docs};
-    turborepo_env::EnvironmentVariableMap::infer()
-        .iter()
-        .any(|(key, value)| {
-            (key.ends_with("RUSTFLAGS") || key.ends_with("RUSTDOCFLAGS"))
-                && flags_enforce_docs(value)
-        })
+    let Ok(absolute) = turbopath::AbsoluteSystemPathBuf::try_from(root) else {
+        return true;
+    };
+    let default_env = turborepo_repository::toolchain::ProbeEnv::default();
+    let probe = probe_env.unwrap_or(&default_env);
+    let enforced = |(key, value): (&str, &str)| {
+        (key.ends_with("RUSTFLAGS") || key.ends_with("RUSTDOCFLAGS")) && flags_enforce_docs(value)
+    };
+    turborepo_cargo::has_external_cargo_config(&absolute, probe)
+        || probe.vars().any(enforced)
+        || turborepo_env::EnvironmentVariableMap::infer()
+            .iter()
+            .any(|(key, value)| enforced((key, value)))
         || [".cargo/config.toml", ".cargo/config"]
             .iter()
             .any(|config| {

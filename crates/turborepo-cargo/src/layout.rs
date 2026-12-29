@@ -471,6 +471,21 @@ pub(super) fn cargo_config_influence(
         }
     }
 
+    influence.external_present = external_config_present(repo_root, environment);
+    influence
+}
+
+/// Cargo also loads ancestor and home configuration outside the repository.
+/// Only check presence: those files can contain private registry settings.
+pub fn has_external_cargo_config(repo_root: &AbsoluteSystemPath, env: &ProbeEnv) -> bool {
+    external_config_present(repo_root, &CargoHomeEnvironment::from_probe_env(env))
+}
+
+fn external_config_present(
+    repo_root: &AbsoluteSystemPath,
+    environment: &CargoHomeEnvironment,
+) -> bool {
+    let repository_cargo = repo_root.as_std_path().join(".cargo");
     let ancestor_cargo_homes = repo_root
         .as_std_path()
         .ancestors()
@@ -483,11 +498,11 @@ pub(super) fn cargo_config_influence(
         }
         for name in ["config.toml", "config"] {
             match std::fs::symlink_metadata(cargo_home.join(name)) {
-                Ok(_) => influence.external_present = true,
+                Ok(_) => return true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => influence.external_present = true,
+                Err(_) => return true,
             }
         }
     }
-    influence
+    false
 }

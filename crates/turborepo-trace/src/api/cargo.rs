@@ -231,7 +231,7 @@ pub(crate) struct TestPlan {
     #[cfg(feature = "rust")]
     graph: UnitGraph,
     #[cfg(feature = "rust")]
-    probe_env: ProbeEnv,
+    pub(crate) probe_env: ProbeEnv,
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,

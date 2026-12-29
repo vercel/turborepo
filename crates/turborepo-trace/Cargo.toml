@@ -27,6 +27,7 @@ bench = false
 default = ["go", "rust"]
 go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
 rust = [
+  "dep:turborepo-cargo",
   "dep:turborepo-env",
   "dep:turborepo-trace-lang-rust",
   "turborepo-trace-frameworks/rust",
@@ -58,6 +59,7 @@ tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-blocking = { workspace = true }
 turborepo-cache = { workspace = true }
+turborepo-cargo = { workspace = true, optional = true }
 turborepo-ci = { workspace = true }
 turborepo-dirs = { workspace = true }
 turborepo-ecosystems = { workspace = true }

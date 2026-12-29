@@ -83,6 +83,13 @@ fn members(root: &Path) -> HashMap<String, String> {
 }
 
 fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
+    selected_with_probe(root, &Default::default())
+}
+
+fn selected_with_probe(
+    root: &Path,
+    env: &turborepo_repository::toolchain::ProbeEnv,
+) -> Option<BTreeMap<String, CargoTests>> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
     let packages = Packages::default();
@@ -102,7 +109,7 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
         &[],
         Some("HEAD".to_owned()),
         None,
-        &turborepo_repository::toolchain::ProbeEnv::default(),
+        env,
     )
     .unwrap()
     .map(|selection| selection.packages)
@@ -527,6 +534,47 @@ fn cargo_documentation_lints_keep_removed_docs() {
             &code.replace("/// API docs\n", ""),
         );
         assert!(selected(&root).unwrap().contains_key("lib-a"), "{manifest}");
+    }
+}
+
+#[test]
+fn cargo_home_and_parent_configs_can_deny_docs() {
+    use turborepo_repository::toolchain::ProbeEnv;
+    let (_tmp, parent) = temp_repo();
+    let root = parent.join("workspace");
+    let home = parent.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.to_str().unwrap().to_owned(),
+    )]);
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert_eq!(selected_with_probe(&root, &env), Some(BTreeMap::new()));
+    for path in ["cargo-home/config.toml", ".cargo/config"] {
+        write(&parent, path, "[build]\nrustflags=['-D', 'missing-docs']\n");
+        assert!(
+            selected_with_probe(&root, &env)
+                .unwrap()
+                .contains_key("lib-a"),
+            "{path}"
+        );
+        std::fs::remove_file(parent.join(path)).unwrap();
     }
 }
 

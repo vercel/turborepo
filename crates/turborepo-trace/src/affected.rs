@@ -917,6 +917,8 @@ struct EvaluateInput<'a, 'e, 'g> {
     steering_changes: &'a [Change],
     cargo_entries: Option<Entries>,
     #[cfg(feature = "rust")]
+    probe_env: Option<&'a turborepo_repository::toolchain::ProbeEnv>,
+    #[cfg(feature = "rust")]
     cargo_spared: Vec<(String, Vec<NodeId>)>,
     policy: Policy,
     aopts: &'a AffectedOptions,
@@ -983,6 +985,8 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env,
         policy,
         aopts,
         strict,
@@ -1213,7 +1217,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
         && let Some(base) = git.as_ref()
     {
-        crate::rustnames::scope_source_edits(root, engine, base, &mut cs, g);
+        crate::rustnames::scope_source_edits(root, engine, base, &mut cs, g, probe_env);
     }
 
     let text_only = |c: &Change| cs.text_edit(dg, c);
@@ -2390,6 +2394,8 @@ fn affected<H: HarnessOptions + ?Sized>(
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env: None,
         policy,
         aopts: &aopts,
         strict: cmd.strict,
@@ -2742,6 +2748,8 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env: cargo.map(|plan| &plan.probe_env),
         policy,
         aopts: &aopts,
         strict,
