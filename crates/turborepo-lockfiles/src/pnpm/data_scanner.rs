@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 
-use saphyr_parser::{Event, ScalarStyle};
-
-use super::Unsupported;
+use super::{Event, ScalarStyle, Unsupported};
 
 type FResult<T> = Result<T, Unsupported>;
 
@@ -82,7 +80,7 @@ impl<'a> LineScanner<'a> {
                 return Err(Unsupported::here());
             }
             self.queue.push_back(Event::StreamStart);
-            self.queue.push_back(Event::DocumentStart(false));
+            self.queue.push_back(Event::DocumentStart);
             self.queue.push_back(Event::MappingStart(0, None));
             self.stack.push((0, Kind::Mapping));
             self.state = State::Body;
@@ -277,11 +275,19 @@ impl<'a> LineScanner<'a> {
     }
 
     fn block_scalar(&mut self, key_indent: usize, value: &'a str) -> FResult<()> {
-        let (literal, chomp_strip) = match value {
-            ">" => (false, false),
-            ">-" => (false, true),
-            "|" => (true, false),
-            "|-" => (true, true),
+        #[derive(Clone, Copy)]
+        enum Chomp {
+            Strip,
+            Clip,
+            Keep,
+        }
+        let (literal, chomp) = match value {
+            ">" => (false, Chomp::Clip),
+            ">-" => (false, Chomp::Strip),
+            ">+" => (false, Chomp::Keep),
+            "|" => (true, Chomp::Clip),
+            "|-" => (true, Chomp::Strip),
+            "|+" => (true, Chomp::Keep),
             _ => return Err(Unsupported::here()),
         };
 
@@ -289,15 +295,16 @@ impl<'a> LineScanner<'a> {
         let mut block_indent: Option<usize> = None;
         let mut pending_breaks = 0usize;
         let mut saw_content = false;
+        let mut last_content_terminated = false;
 
         loop {
             let rest = &self.text[self.pos..];
             if rest.is_empty() {
                 break;
             }
-            let (line, next_pos) = match memchr::memchr(b'\n', rest.as_bytes()) {
-                Some(i) => (&rest[..i], self.pos + i + 1),
-                None => (rest, self.text.len()),
+            let (line, next_pos, terminated) = match memchr::memchr(b'\n', rest.as_bytes()) {
+                Some(i) => (&rest[..i], self.pos + i + 1, true),
+                None => (rest, self.text.len(), false),
             };
             let line = if line.contains('\r') {
                 strip_crlf(line, rest)?
@@ -314,7 +321,12 @@ impl<'a> LineScanner<'a> {
                 if !saw_content {
                     return Err(Unsupported::here());
                 }
-                pending_breaks += 1;
+                if block_indent.is_some_and(|indent| line.len() > indent) {
+                    return Err(Unsupported::here());
+                }
+                if terminated {
+                    pending_breaks += 1;
+                }
                 self.pos = next_pos;
                 continue;
             }
@@ -343,20 +355,30 @@ impl<'a> LineScanner<'a> {
                 }
             }
             pending_breaks = 0;
-            result.push_str(if literal {
-                text
-            } else {
-                text.trim_end_matches(' ')
-            });
+            result.push_str(text);
             saw_content = true;
+            last_content_terminated = terminated;
             self.pos = next_pos;
         }
 
         if !saw_content {
             return Err(Unsupported::here());
         }
-        if !chomp_strip {
-            result.push('\n');
+        match chomp {
+            Chomp::Strip => {}
+            Chomp::Clip => {
+                if last_content_terminated {
+                    result.push('\n');
+                }
+            }
+            Chomp::Keep => {
+                if last_content_terminated {
+                    result.push('\n');
+                }
+                for _ in 0..pending_breaks {
+                    result.push('\n');
+                }
+            }
         }
         let style = if literal {
             ScalarStyle::Literal
@@ -396,7 +418,7 @@ fn is_sequence_item(content: &str) -> bool {
 }
 
 fn null_scalar() -> Event<'static> {
-    // What saphyr emits for a key with no value.
+    // The null scalar for a key with no value.
     Event::Scalar(Cow::Borrowed("~"), ScalarStyle::Plain, 0, None)
 }
 

@@ -25,7 +25,6 @@ percent-encoding = "2.3.2"
 rayon = { workspace = true }
 regex = { workspace = true }
 rustc-hash = { workspace = true }
-saphyr-parser = "0.0.6"
 semver = "1.0.17"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = { workspace = true }
@@ -33,10 +32,10 @@ serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
-toml_edit = { workspace = true }
 tracing.workspace = true
 turbopath = { workspace = true }
 turborepo-spanned = { workspace = true }
+turborepo-toml = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1.3"
