@@ -80,16 +80,16 @@ fn builtin_macro(word: &str) -> bool {
     )
 }
 
+// Only keywords reserved in every supported Rust edition may be skipped as
+// macro names. Edition-dependent spellings such as `gen`, `async`, `await`,
+// `dyn` and `try` can be valid macros in another edition.
 fn keyword(word: &str) -> bool {
     matches!(
         word,
-        "as" | "async"
-            | "await"
-            | "break"
+        "as" | "break"
             | "const"
             | "continue"
             | "crate"
-            | "dyn"
             | "else"
             | "enum"
             | "extern"
@@ -125,17 +125,25 @@ fn keyword(word: &str) -> bool {
             | "box"
             | "do"
             | "final"
-            | "gen"
             | "macro"
-            | "macro_rules"
             | "override"
             | "priv"
-            | "try"
             | "typeof"
             | "unsized"
             | "virtual"
             | "yield"
     )
+}
+
+fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
+    let Some(prev) = bang.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    matches!(prev.kind, TokKind::Ident)
+        && std::str::from_utf8(prev.bytes(src)).is_ok_and(|word| !keyword(word))
+        && tokens
+            .get(bang + 1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
 }
 
 fn ordinary(attrs: &[Attribute]) -> Option<()> {
@@ -419,6 +427,17 @@ impl Index {
             start = end;
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
+                if token.is_punct(b'!')
+                    && !next.is_some_and(|t| t.is_punct(b'='))
+                    && !is_macro_bang(body, i, bytes)
+                {
+                    // Unary `!` invokes `Not::not` implicitly on non-primitive
+                    // operands, which can hide a dependency on a trait
+                    // implementation. Without type information, keep anything
+                    // that can reach this function live.
+                    self.opaque.insert(name.clone());
+                    continue;
+                }
                 if !matches!(token.kind, TokKind::Ident) {
                     if matches!(token.kind, TokKind::Punct(b')' | b']' | b'?' | b'}'))
                         && next.is_some_and(|t| t.is_punct(b'('))
@@ -655,18 +674,52 @@ mod tests {
             fn price() -> u32 { 1 }
             #[test] fn direct() { assert_eq!(price(), 1); }
             #[test] fn unrelated() { assert_eq!(ready(true), decide(false)); }
+            #[test] fn independent() { assert_eq!(2 + 2, 4); }
         "#;
         let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
             panic!("expected exact selection")
         };
+        // Unary negation may invoke `Not::not`, so tests reaching those
+        // helpers stay selected, but unrelated tests still refine away.
+        assert_eq!(plan.skip, ["independent".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["direct", "unrelated"]);
+    }
+
+    #[test]
+    fn unary_negation_keeps_tests_that_may_call_not_impls() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { assert!(tax() > 0); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn flag() { if !lib_b::Flag { panic!("changed"); } }
+            #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
         assert_eq!(plan.skip, ["unrelated".to_owned()].into());
-        assert_eq!(plan.selected["lib.rs"], ["direct"]);
+        assert_eq!(plan.selected["app.rs"], ["flag"]);
     }
 
     #[test]
     fn unrecognized_and_qualified_macros_keep_the_original_plan() {
         let source = "fn price() { 1; } #[test] fn one() { price(); } #[test] fn two() {}";
-        for macro_call in ["external!();", "custom::external!();"] {
+        for macro_call in [
+            "external!();",
+            "custom::external!();",
+            "gen!();",
+            "custom::gen!();",
+        ] {
             let old = format!("{source} fn helper() {{ {macro_call} }}");
             assert!(
                 edit(&old, &old.replace("1;", "2;")).is_none(),
