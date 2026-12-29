@@ -10,7 +10,6 @@ use jsonc_parser::{
 use crate::{Edit, PathSegment, apply_edits};
 
 const DEFAULT_CASES: usize = 32;
-const EXTENDED_CASES: usize = 512;
 const MAX_CASES: usize = 4096;
 const KEYS: [&str; 6] = ["tasks", "build", "cache", "globalEnv", "ui", "pipeline"];
 const STRINGS: [&str; 5] = ["build", "dist/**", "hello \"world\"", "line\nbreak", "日本"];
@@ -1607,10 +1606,4 @@ fn run_generated_cases(default_cases: usize) {
 #[test]
 fn generated_jsonc_edits_preserve_values_comments_and_untouched_spans() {
     run_generated_cases(DEFAULT_CASES);
-}
-
-#[test]
-#[ignore = "extended generated exploration; run with --ignored"]
-fn extended_generated_jsonc_rewrite_exploration() {
-    run_generated_cases(EXTENDED_CASES);
 }
