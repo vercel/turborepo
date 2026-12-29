@@ -15,7 +15,11 @@
 //! or tag carries text past it that the reader would see. It refuses a tag
 //! that YAML does not define, the one thing the reader decodes differently.
 
-use std::{collections::BTreeSet, fmt};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    fmt,
+};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use turborepo_turbo_json::MAX_PACKAGE_ID_BYTES;
@@ -216,6 +220,30 @@ fn expression(text: &str, words: &[&str], operators: &[&str]) -> Result<(), Limi
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum KeyId {
+    Null,
+    Bool(bool),
+    I64(i64),
+    I128(i128),
+    U64(u64),
+    U128(u128),
+    F64(u64),
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+struct WalkValue {
+    node: Node,
+    key: Option<KeyId>,
+}
+
+impl WalkValue {
+    fn value(node: Node) -> Self {
+        Self { node, key: None }
+    }
+}
+
 struct Walk<'a> {
     walked: &'a mut Walked,
     node: Node,
@@ -232,23 +260,26 @@ impl Walk<'_> {
 
 impl<'de> DeserializeSeed<'de> for Walk<'_> {
     /// What the value under this scalar is when the scalar is a key.
-    type Value = Node;
+    type Value = WalkValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<WalkValue, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Walk<'_> {
-    type Value = Node;
+    type Value = WalkValue;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a YAML value")
     }
 
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Node, E> {
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<WalkValue, E> {
         match self.walked.text(self.node, text) {
-            Ok(()) => Ok(Node::under(text)),
+            Ok(()) => Ok(WalkValue {
+                node: Node::under(text),
+                key: Some(KeyId::Str(text.to_owned())),
+            }),
             Err(limit) => {
                 self.walked.broken = Some(limit);
                 Err(E::custom(limit))
@@ -256,61 +287,111 @@ impl<'de> Visitor<'de> for Walk<'_> {
         }
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_string<E: de::Error>(self, text: String) -> Result<WalkValue, E> {
+        match self.walked.text(self.node, &text) {
+            Ok(()) => {
+                let node = Node::under(&text);
+                Ok(WalkValue {
+                    node,
+                    key: Some(KeyId::Str(text)),
+                })
+            }
+            Err(limit) => {
+                self.walked.broken = Some(limit);
+                Err(E::custom(limit))
+            }
+        }
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_bool<E>(self, value: bool) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::Bool(value)),
+        })
     }
 
-    fn visit_i128<E>(self, _: i128) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_i64<E>(self, value: i64) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::I64(value)),
+        })
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_i128<E>(self, value: i128) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::I128(value)),
+        })
     }
 
-    fn visit_u128<E>(self, _: u128) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_u64<E>(self, value: u64) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::U64(value)),
+        })
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_u128<E>(self, value: u128) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::U128(value)),
+        })
     }
 
-    fn visit_bytes<E>(self, _: &[u8]) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_f64<E>(self, value: f64) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::F64(value.to_bits())),
+        })
     }
 
-    fn visit_unit<E>(self) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_bytes<E>(self, value: &[u8]) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::Bytes(value.to_vec())),
+        })
     }
 
-    fn visit_none<E>(self) -> Result<Node, E> {
-        Ok(Node::Other)
+    fn visit_unit<E>(self) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::Null),
+        })
     }
 
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
+    fn visit_none<E>(self) -> Result<WalkValue, E> {
+        Ok(WalkValue {
+            node: Node::Other,
+            key: Some(KeyId::Null),
+        })
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<WalkValue, D::Error> {
         deserializer.deserialize_any(self)
     }
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<WalkValue, D::Error> {
         deserializer.deserialize_any(self)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Node, A::Error> {
+    fn visit_enum<A: de::EnumAccess<'de>>(self, _data: A) -> Result<WalkValue, A::Error> {
+        Err(de::Error::custom("YAML tag is not supported"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<WalkValue, A::Error> {
         let item = match self.node {
             Node::Packages => Node::Package,
             Node::Aliases => Node::AliasItem,
             _ => Node::Other,
         };
         while seq.next_element_seed(self.at(item))?.is_some() {}
-        Ok(Node::Other)
+        Ok(WalkValue::value(Node::Other))
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Node, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<WalkValue, A::Error> {
         if self.node == Node::AliasItem
             && let Err(limit) = self.walked.alias()
         {
@@ -321,8 +402,14 @@ impl<'de> Visitor<'de> for Walk<'_> {
         if package {
             self.walked.prefixes = Some(BTreeSet::new());
         }
-        while let Some(value) = map.next_key_seed(self.at(Node::Other))? {
-            let value = match value {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key_seed(self.at(Node::Other))? {
+            if let Some(id) = key.key
+                && !keys.insert(id)
+            {
+                return Err(<A::Error as de::Error>::custom("duplicate key"));
+            }
+            let value = match key.node {
                 Node::Packages if self.node != Node::Document => Node::Other,
                 value => value,
             };
@@ -331,7 +418,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
         if package {
             self.walked.prefixes = None;
         }
-        Ok(Node::Other)
+        Ok(WalkValue::value(Node::Other))
     }
 }
 
@@ -339,21 +426,11 @@ impl<'de> Visitor<'de> for Walk<'_> {
 /// decoder was, never the text.
 pub(super) fn check(yaml: &str) -> Result<(), Problem> {
     let mut walked = Walked::default();
-    // The options that the recipe reader decodes a registry with, and no tag
-    // that YAML does not define. The reader takes a node with such a tag as a
-    // mapping from the tag to the node, which would give the node a key that
-    // this walk does not see.
-    let options = serde_saphyr::options! {
-        strict_booleans: true,
-        reject_unsupported_tags: true,
-    };
     let walk = Walk {
         walked: &mut walked,
         node: Node::Document,
     };
-    let result = serde_saphyr::with_deserializer_from_str_with_options(yaml, options, |document| {
-        walk.deserialize(document)
-    });
+    let result = walk.deserialize(serde_yaml_ng::Deserializer::from_str(yaml));
     match (result, walked.broken) {
         (Ok(_), _) => Ok(()),
         (Err(error), Some(limit)) => Err(Problem::Limit {
@@ -364,4 +441,230 @@ pub(super) fn check(yaml: &str) -> Result<(), Problem> {
             at: Position::of(&error),
         }),
     }
+}
+
+/// Decodes `!!binary` scalars into the UTF-8 strings the recipe reader would
+/// see, so both the limits walk and the recipe parser read the same values.
+pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
+    if !yaml.contains("!!binary") {
+        return Ok(Cow::Borrowed(yaml));
+    }
+    let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    let mut out: Option<String> = None;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let Some(at) = tag_position(line) else {
+            if let Some(out) = out.as_mut() {
+                out.push_str(line);
+            }
+            index += 1;
+            continue;
+        };
+        let line_no = index + 1;
+        let column = line[..at].chars().count() + 1;
+        let after = &line[at + "!!binary".len()..];
+        let trimmed = after.trim_start_matches([' ', '\t']);
+        let (value_text, consumed_lines) = if let Some(rest) = trimmed.strip_prefix('"') {
+            let end = find_quote_end(rest, '"');
+            let Some(end) = end else {
+                return Err(Problem::Malformed {
+                    at: Some(Position {
+                        line: line_no as u64,
+                        column: column as u64,
+                    }),
+                });
+            };
+            (rest[..end].to_owned(), 1)
+        } else if let Some(rest) = trimmed.strip_prefix('\'') {
+            let end = rest.find('\'').unwrap_or(rest.len());
+            (rest[..end].to_owned(), 1)
+        } else if trimmed.starts_with('|') || trimmed.starts_with('>') || trimmed.is_empty() {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let mut block = String::new();
+            let mut used = 1;
+            while index + used < lines.len() {
+                let next = lines[index + used];
+                let next_indent = next.len() - next.trim_start_matches(' ').len();
+                if next.trim().is_empty() {
+                    block.push('\n');
+                    used += 1;
+                } else if next_indent > indent {
+                    block.push_str(next.trim());
+                    block.push('\n');
+                    used += 1;
+                } else {
+                    break;
+                }
+            }
+            (block, used)
+        } else {
+            let end = trimmed.find(" #").unwrap_or(trimmed.len());
+            (trimmed[..end].trim().to_owned(), 1)
+        };
+        let bytes = decode_base64(&value_text).map_err(|()| Problem::Malformed {
+            at: Some(Position {
+                line: line_no as u64,
+                column: column as u64,
+            }),
+        })?;
+        let decoded = String::from_utf8(bytes).map_err(|_| Problem::Malformed {
+            at: Some(Position {
+                line: line_no as u64,
+                column: column as u64,
+            }),
+        })?;
+        let prefix_len: usize = lines[..index].iter().map(|l| l.len()).sum();
+        let out = out.get_or_insert_with(|| yaml[..prefix_len].to_owned());
+        out.push_str(&line[..at]);
+        out.push_str(&yaml_quote(&decoded));
+        if let Some(newline) = line.strip_suffix('\n') {
+            let _ = newline;
+            out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+        }
+        for offset in 1..consumed_lines {
+            if let Some(line) = lines.get(index + offset)
+                && line.ends_with('\n')
+            {
+                out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+            }
+        }
+        index += consumed_lines;
+    }
+    Ok(match out {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(yaml),
+    })
+}
+
+fn tag_position(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            return None;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => in_comment = true,
+            b'!' if line[i..].starts_with("!!binary") => {
+                let boundary = i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b':' | b'-' | b'[' | b'{' | b','
+                    );
+                let after = bytes.get(i + "!!binary".len()).copied();
+                let ends = after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+                if boundary && ends {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_quote_end(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn yaml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn decode_base64(s: &str) -> Result<Vec<u8>, ()> {
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(());
+    }
+    let value = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 {
+            return Err(());
+        }
+        let a = value(chunk[0]).ok_or(())?;
+        let b = value(chunk[1]).ok_or(())?;
+        let c = if pad >= 2 {
+            0
+        } else {
+            value(chunk[2]).ok_or(())?
+        };
+        let d = if pad >= 1 {
+            0
+        } else {
+            value(chunk[3]).ok_or(())?
+        };
+        out.push((a << 2) | (b >> 4));
+        if pad < 2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if pad < 1 {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
 }

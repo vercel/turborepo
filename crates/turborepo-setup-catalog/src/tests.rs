@@ -1,5 +1,7 @@
 use super::*;
 
+mod differential;
+
 pub(super) fn request(id: &str, version: &str, from: Option<&str>) -> CatalogRequest {
     CatalogRequest {
         id: id.into(),
@@ -111,7 +113,10 @@ fn bundled_lookups_answer_as_the_recipe_reader_answers() {
         let ids = [recipe.name.clone(), Some(repository), recipe.path.clone()];
         for id in ids.into_iter().flatten().chain(row.aliases) {
             let expected = reader.package(&id).ok().as_ref().map(identity);
-            let found = recipes.recipe(&id).map(|(_, recipe)| identity(recipe));
+            let found = recipes.recipe(&id).map(|(_, recipe)| {
+                let repository = (recipe.repo_owner.clone(), recipe.repo_name.clone());
+                (recipe.name.clone(), repository, recipe.path.clone())
+            });
             assert_eq!(found, expected, "{id}");
             asked += 1;
         }
