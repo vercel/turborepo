@@ -58,7 +58,35 @@ struct File {
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
+    source_reads: HashSet<String>,
     tokens: Vec<Tok>,
+}
+
+impl File {
+    fn note_source_import(&mut self, path: &[String], local: &str) {
+        if local == "_" || local == "test" || builtin_macro(local) {
+            return;
+        }
+        let imported = path.last().map(String::as_str);
+        let parent = path.len().checked_sub(2).map(|i| path[i].as_str());
+        let reads = matches!(imported, Some("fs" | "fs_err"))
+            || (matches!(parent, Some("fs" | "fs_err"))
+                && matches!(
+                    imported,
+                    Some(
+                        "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "copy"
+                            | "hard_link"
+                            | "metadata"
+                            | "File"
+                    )
+                ));
+        if reads {
+            self.source_reads.insert(local.to_owned());
+        }
+    }
 }
 
 fn qualify(module: &str, name: &str) -> String {
@@ -252,18 +280,48 @@ impl File {
     }
 
     fn import(&mut self, tree: &UseTree) -> Option<()> {
+        self.import_path(Vec::new(), tree)
+    }
+
+    fn import_path(&mut self, mut path: Vec<String>, tree: &UseTree) -> Option<()> {
         let name = match tree {
             UseTree::Rename(r) => {
-                self.aliases
-                    .push((r.ident.to_string(), r.rename.to_string()));
-                &r.rename
+                let name = r.ident.to_string();
+                let local = r.rename.to_string();
+                self.aliases.push((name.clone(), local.clone()));
+                if name == "self" {
+                    self.note_source_import(&path, &local);
+                } else {
+                    path.push(name);
+                    self.note_source_import(&path, &local);
+                }
+                local
             }
-            UseTree::Group(group) => return group.items.iter().try_for_each(|t| self.import(t)),
-            UseTree::Path(p) => return self.import(&p.tree),
+            UseTree::Group(group) => {
+                return group
+                    .items
+                    .iter()
+                    .try_for_each(|t| self.import_path(path.clone(), t));
+            }
+            UseTree::Path(p) => {
+                path.push(p.ident.to_string());
+                return self.import_path(path, &p.tree);
+            }
             UseTree::Glob(_) => return None,
-            UseTree::Name(n) => &n.ident,
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if name == "self" {
+                    let local = path.last()?.clone();
+                    self.note_source_import(&path, &local);
+                    local
+                } else {
+                    path.push(name.clone());
+                    self.note_source_import(&path, &name);
+                    name
+                }
+            }
         };
-        (name != "test" && !builtin_macro(&name.to_string())).then_some(())
+        (name != "test" && !builtin_macro(&name)).then_some(())
     }
 
     fn function(
@@ -366,6 +424,7 @@ impl Index {
             self.definitions.insert(alias.clone());
             self.callers.entry(from).or_default().push(alias);
         }
+        let source_reads = file.source_reads;
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
@@ -407,7 +466,8 @@ impl Index {
                 if matches!(
                     word,
                     "use" | "env" | "current_exe" | "Command" | "fs" | "read_to_string"
-                ) {
+                ) || source_reads.contains(word)
+                {
                     self.opaque.insert(name.clone());
                 }
                 // Follow references, not just calls: paths, method receivers,
@@ -649,6 +709,51 @@ mod tests {
             );
             let with_macro = old.replace(macro_call, "assert_eq!(1, 1);");
             assert!(edit(&old, &with_macro).is_none(), "adding {macro_call}");
+        }
+    }
+
+    #[test]
+    fn isolated_test_body_edits_keep_module_imported_source_reads() {
+        for (import, call) in [
+            ("use std::fs::read;", r#"read("tests/prices.rs")"#),
+            (
+                "use std::fs::read as read_source;",
+                r#"read_source("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::File as Source;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs as file_system;",
+                r#"file_system::read("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::{self, read_to_string as rts};",
+                r#"rts("tests/prices.rs")"#,
+            ),
+        ] {
+            let before = format!(
+                "{import}\n#[test] fn changed() {{ assert_eq!(1, 1); }}\n#[test] fn validates() \
+                 {{ let _ = {call}; }}\n#[test] fn independent() {{ assert_eq!(2 + 2, 4); }}\n"
+            );
+            let after = before.replace("1, 1", "1, 2");
+            let mut index = Index::isolated_test();
+            assert!(
+                index
+                    .add("tests/prices.rs", "", &after, Some(&before))
+                    .is_some(),
+                "{import}"
+            );
+            let Some(plan) = index.finish(&BTreeSet::from(["tests/prices.rs"])) else {
+                panic!("expected exact selection for {import}")
+            };
+            assert_eq!(plan.skip, ["independent".to_owned()].into(), "{import}");
+            assert_eq!(
+                plan.selected["tests/prices.rs"],
+                ["changed", "validates"],
+                "{import}"
+            );
         }
     }
 

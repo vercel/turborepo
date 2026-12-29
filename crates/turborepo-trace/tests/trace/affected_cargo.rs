@@ -1263,6 +1263,64 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
 }
 
 #[test]
+fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
+    for (import, call) in [
+        ("use std::fs::read;", r#"read("tests/prices.rs")"#),
+        (
+            "use std::fs::read as read_source;",
+            r#"read_source("tests/prices.rs")"#,
+        ),
+    ] {
+        let (tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(
+            &root,
+            "crates/app/src/lib.rs",
+            "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+        );
+        let path = "crates/app/tests/prices.rs";
+        let source = format!(
+            r#"{import}
+const BASE: &str = "abc";
+#[test] fn changed() {{ assert_eq!(BASE.len(), 3); }}
+#[test] fn validates_source() {{
+    let source = {call}.unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));
+}}
+#[test] fn unrelated() {{ assert!(String::from(BASE).starts_with('a')); }}
+#[test] fn also_affected() {{ changed(); }}
+"#
+        );
+        write(&root, path, &source);
+        commit(&root, "integration suite");
+        write(&root, path, &source.replace("len(), 3", "len(), 4"));
+        let env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        )]);
+        let plan = selection(&root, &env).unwrap();
+        assert_eq!(
+            plan.packages,
+            BTreeMap::from([(
+                "app".into(),
+                CargoTests::Integration(["prices".to_owned()].into())
+            )]),
+            "{import}"
+        );
+        assert_eq!(
+            plan.skip_exact,
+            ["unrelated".to_owned()].into(),
+            "{import}: {plan:?}"
+        );
+        assert!(plan.harness_names.is_some(), "{import}");
+    }
+}
+
+#[test]
 fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
     let (tmp, root) = temp_repo();
     workspace(
