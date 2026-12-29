@@ -100,11 +100,46 @@ fn linux_long_os_version() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_page_size() -> Option<u64> {
+    macos_sysctl_u64(b"hw.pagesize\0")
+        .filter(|size| *size > 0)
+        .or_else(|| {
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            (size > 0).then_some(size as u64)
+        })
+}
+
+#[cfg(target_os = "macos")]
 fn macos_available_memory() -> Option<u64> {
-    let page_size = macos_sysctl_u64(b"hw.pagesize\0")?;
+    let page_size = macos_page_size()?;
+
+    // `vm.page_inactive_count` is not a macOS sysctl; ask Mach for the same
+    // page counts `vm_stat` reports. Speculative pages are already included in
+    // `free_count`.
+    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    #[allow(deprecated)]
+    let host = unsafe { libc::mach_host_self() };
+    let result = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut stats as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        )
+    };
+    if result == libc::KERN_SUCCESS {
+        let pages = u64::from(stats.free_count).saturating_add(u64::from(stats.inactive_count));
+        let available = pages.saturating_mul(page_size);
+        if available > 0 {
+            return Some(available);
+        }
+    }
+
+    // Fall back to the page counters exposed through sysctl.
     let free = macos_sysctl_u64(b"vm.page_free_count\0")?;
-    let inactive = macos_sysctl_u64(b"vm.page_inactive_count\0")?;
-    Some(free.saturating_add(inactive).saturating_mul(page_size))
+    let speculative = macos_sysctl_u64(b"vm.page_speculative_count\0").unwrap_or(0);
+    Some(free.saturating_add(speculative).saturating_mul(page_size))
 }
 
 #[cfg(target_os = "macos")]
