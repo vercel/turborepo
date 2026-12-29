@@ -432,6 +432,11 @@ impl Validator<'_> {
             return;
         };
         match (meta.kind, value) {
+            (_, AstValue::List(items)) => {
+                for item in items {
+                    self.validate_value(item, type_name, pos);
+                }
+            }
             (Kind::InputObject, AstValue::Object(fields)) => {
                 for (name, field_value) in fields {
                     match meta.input_fields.get(name) {
@@ -494,6 +499,33 @@ mod tests {
             errors
                 .iter()
                 .any(|error| error.message.contains("Unknown type \"Strng\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validates_predicate_objects_inside_input_lists() {
+        let doc = parse(
+            r#"{ packages(filter: {or: [{eqaul: {field: NAME, value: "my-app"}}]}) { length } }"#,
+        )
+        .unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors.iter().any(|error| error
+                .message
+                .contains("Unknown field \"eqaul\" on type \"PackagePredicate\"")),
+            "{errors:?}"
+        );
+
+        let doc = parse(
+            r#"{ tasks(filter: {or: [{eqaul: {field: NAME, value: "build"}}]}) { length } }"#,
+        )
+        .unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors.iter().any(|error| error
+                .message
+                .contains("Unknown field \"eqaul\" on type \"TaskPredicate\"")),
             "{errors:?}"
         );
     }

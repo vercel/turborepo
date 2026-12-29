@@ -3,11 +3,15 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use super::{
-    Args, ExecError, InputValue, Lookahead, MAX_TRAVERSAL_DEPTH, PathSeg, eval_ast_value,
+    Args, ExecError, InputValue, Lookahead, LookaheadMemo, MAX_TRAVERSAL_DEPTH, PathSeg,
+    eval_ast_value,
     parser::{AstValue, Fragment, Pos, Selection},
     schema::{self, SchemaData},
 };
@@ -235,11 +239,16 @@ fn unknown_field(typename: &str, field: &str) -> ResolveError {
     ResolveError::Message(format!("Unknown field \"{field}\" on type \"{typename}\"."))
 }
 
+const MAX_EXECUTION_WORK: usize = 250_000;
+
 pub(crate) struct ExecCtx {
     pub fragments: HashMap<String, Fragment>,
     pub variables: HashMap<String, InputValue>,
     pub data: &'static SchemaData,
     errors: Mutex<Vec<ExecError>>,
+    lookahead_memo: LookaheadMemo,
+    work_budget: AtomicUsize,
+    budget_exhausted: AtomicBool,
 }
 
 impl ExecCtx {
@@ -248,11 +257,23 @@ impl ExecCtx {
         variables: HashMap<String, InputValue>,
         data: &'static SchemaData,
     ) -> Self {
+        Self::with_work_budget(fragments, variables, data, MAX_EXECUTION_WORK)
+    }
+
+    fn with_work_budget(
+        fragments: HashMap<String, Fragment>,
+        variables: HashMap<String, InputValue>,
+        data: &'static SchemaData,
+        work_budget: usize,
+    ) -> Self {
         Self {
             fragments,
             variables,
             data,
             errors: Mutex::new(Vec::new()),
+            lookahead_memo: Mutex::new(HashMap::new()),
+            work_budget: AtomicUsize::new(work_budget),
+            budget_exhausted: AtomicBool::new(false),
         }
     }
 
@@ -270,6 +291,28 @@ impl ExecCtx {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+
+    pub(crate) fn charge_work(&self, units: usize) -> Result<(), ExecError> {
+        if self
+            .work_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(units)
+            })
+            .is_err()
+        {
+            self.budget_exhausted.store(true, Ordering::Relaxed);
+            return Err(ExecError {
+                message: "Query exceeded the maximum execution budget.".to_string(),
+                locations: Vec::new(),
+                path: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted.load(Ordering::Relaxed)
     }
 }
 
@@ -347,6 +390,33 @@ fn directives_pass(
     Ok(true)
 }
 
+fn keyed_values_equal(left: &[(String, AstValue)], right: &[(String, AstValue)]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left_by_name: HashMap<&str, Vec<&AstValue>> = HashMap::with_capacity(left.len());
+    let mut right_by_name: HashMap<&str, Vec<&AstValue>> = HashMap::with_capacity(right.len());
+    for (name, value) in left {
+        left_by_name.entry(name.as_str()).or_default().push(value);
+    }
+    for (name, value) in right {
+        right_by_name.entry(name.as_str()).or_default().push(value);
+    }
+    if left_by_name.len() != right_by_name.len() {
+        return false;
+    }
+    left_by_name.iter().all(|(name, left_values)| {
+        let Some(right_values) = right_by_name.get(name) else {
+            return false;
+        };
+        left_values.len() == right_values.len()
+            && left_values
+                .iter()
+                .zip(right_values.iter())
+                .all(|(left, right)| same_value(left, right))
+    })
+}
+
 fn same_value(left: &AstValue, right: &AstValue) -> bool {
     match (left, right) {
         (AstValue::Null, AstValue::Null) => true,
@@ -363,27 +433,13 @@ fn same_value(left: &AstValue, right: &AstValue) -> bool {
                     .zip(right.iter())
                     .all(|(left, right)| same_value(left, right))
         }
-        (AstValue::Object(left), AstValue::Object(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(name, value)| {
-                    right
-                        .iter()
-                        .find(|(other, _)| other == name)
-                        .is_some_and(|(_, other)| same_value(value, other))
-                })
-        }
+        (AstValue::Object(left), AstValue::Object(right)) => keyed_values_equal(left, right),
         _ => false,
     }
 }
 
 fn same_args(left: &[(String, AstValue)], right: &[(String, AstValue)]) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|(name, value)| {
-            right
-                .iter()
-                .find(|(other, _)| other == name)
-                .is_some_and(|(_, other)| same_value(value, other))
-        })
+    keyed_values_equal(left, right)
 }
 
 fn collect_fields(
@@ -505,6 +561,7 @@ pub(crate) fn execute_selection_set<'a>(
     path: Vec<PathSeg>,
 ) -> BoxFut<'a, Result<serde_json::Value, ExecError>> {
     Box::pin(async move {
+        ctx.charge_work(1)?;
         let typename = obj.typename();
         let mut collected = Vec::new();
         let mut visited_fragments = HashSet::new();
@@ -518,6 +575,7 @@ pub(crate) fn execute_selection_set<'a>(
         )?;
         let mut map = serde_json::Map::new();
         for field in collected {
+            ctx.charge_work(1)?;
             let mut field_path = path.clone();
             field_path.push(PathSeg::Field(field.response_key.clone()));
             if field.name == "__typename" {
@@ -530,7 +588,9 @@ pub(crate) fn execute_selection_set<'a>(
             let args = match eval_args(&field.args, ctx, field.pos) {
                 Ok(args) => args,
                 Err(error) => {
-                    if schema::field_non_null(ctx.data, typename, &field.name) {
+                    if ctx.budget_exhausted()
+                        || schema::field_non_null(ctx.data, typename, &field.name)
+                    {
                         return Err(error);
                     }
                     ctx.push_error(error);
@@ -560,6 +620,7 @@ pub(crate) fn execute_selection_set<'a>(
                     let lookahead = Lookahead {
                         fragments: &ctx.fragments,
                         selections: &field.selections,
+                        memo: &ctx.lookahead_memo,
                     };
                     obj.resolve_field(&field.name, &args, &lookahead).await
                 };
@@ -570,7 +631,9 @@ pub(crate) fn execute_selection_set<'a>(
                             map.insert(field.response_key, completed);
                         }
                         Err(error) => {
-                            if schema::field_non_null(ctx.data, typename, &field.name) {
+                            if ctx.budget_exhausted()
+                                || schema::field_non_null(ctx.data, typename, &field.name)
+                            {
                                 return Err(error);
                             }
                             ctx.push_error(error);
@@ -584,7 +647,9 @@ pub(crate) fn execute_selection_set<'a>(
                         locations: vec![field.pos],
                         path: field_path,
                     };
-                    if schema::field_non_null(ctx.data, typename, &field.name) {
+                    if ctx.budget_exhausted()
+                        || schema::field_non_null(ctx.data, typename, &field.name)
+                    {
                         return Err(exec_error);
                     }
                     ctx.push_error(exec_error);
@@ -603,6 +668,7 @@ fn complete_value<'a>(
     path: Vec<PathSeg>,
 ) -> BoxFut<'a, Result<serde_json::Value, ExecError>> {
     Box::pin(async move {
+        ctx.charge_work(1)?;
         match value {
             Value::Null => Ok(serde_json::Value::Null),
             Value::Bool(value) => Ok(serde_json::Value::Bool(value)),
@@ -1187,8 +1253,18 @@ fn parse_field_value_pair(value: &InputValue) -> Result<crate::FieldValuePair, S
 }
 
 fn parse_package_predicate(value: &InputValue) -> Result<PackagePredicate, String> {
-    if !matches!(value, InputValue::Object(_)) {
+    let InputValue::Object(fields) = value else {
         return Err("PackagePredicate must be an object".to_string());
+    };
+    for (key, _) in fields {
+        if !matches!(
+            key.as_str(),
+            "and" | "or" | "equal" | "notEqual" | "greaterThan" | "lessThan" | "not" | "has"
+        ) {
+            return Err(format!(
+                "Unknown field \"{key}\" on type \"PackagePredicate\"."
+            ));
+        }
     }
     let parse_many = |key: &str| -> Result<Option<Vec<PackagePredicate>>, String> {
         match value.get(key) {
@@ -1259,8 +1335,18 @@ fn parse_task_field_value_pair(value: &InputValue) -> Result<TaskFieldValuePair,
 }
 
 fn parse_task_predicate(value: &InputValue) -> Result<TaskPredicate, String> {
-    if !matches!(value, InputValue::Object(_)) {
+    let InputValue::Object(fields) = value else {
         return Err("TaskPredicate must be an object".to_string());
+    };
+    for (key, _) in fields {
+        if !matches!(
+            key.as_str(),
+            "and" | "or" | "equal" | "notEqual" | "not" | "has"
+        ) {
+            return Err(format!(
+                "Unknown field \"{key}\" on type \"TaskPredicate\"."
+            ));
+        }
     }
     let parse_many = |key: &str| -> Result<Option<Vec<TaskPredicate>>, String> {
         match value.get(key) {
@@ -1315,11 +1401,11 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::{
-        Args, ExecCtx, Lookahead, Obj, Value, collect_fields, parse_package_predicate,
-        parse_task_predicate,
+        Args, ExecCtx, Lookahead, Obj, Value, collect_fields, execute_selection_set,
+        parse_package_predicate, parse_task_predicate,
     };
     use crate::graphql::{
-        InputValue,
+        InputValue, LookaheadMemo,
         parser::{Selection, parse},
         schema::schema_data,
     };
@@ -1404,6 +1490,141 @@ mod tests {
         assert_eq!(predicate.or.unwrap().len(), 1);
     }
 
+    #[test]
+    fn rejects_unknown_predicate_keys() {
+        let package = InputValue::from_json(&serde_json::json!({
+            "eqaul": { "field": "NAME", "value": "my-app" }
+        }));
+        assert_eq!(
+            parse_package_predicate(&package)
+                .err()
+                .expect("expected error"),
+            "Unknown field \"eqaul\" on type \"PackagePredicate\"."
+        );
+
+        let package_list = InputValue::from_json(&serde_json::json!({
+            "or": [{ "eqaul": { "field": "NAME", "value": "my-app" } }]
+        }));
+        assert!(
+            parse_package_predicate(&package_list)
+                .err()
+                .expect("expected error")
+                .contains("Unknown field \"eqaul\"")
+        );
+
+        let task = InputValue::from_json(&serde_json::json!({
+            "eqaul": { "field": "NAME", "value": "build" }
+        }));
+        assert_eq!(
+            parse_task_predicate(&task).err().expect("expected error"),
+            "Unknown field \"eqaul\" on type \"TaskPredicate\"."
+        );
+    }
+
+    #[test]
+    fn collect_fields_compares_wide_object_arguments() {
+        let object = (0..300)
+            .map(|index| format!("key{index}: {index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            r#"
+            query {{
+              packages(filter: {{ equal: {{ field: NAME, value: {{ {object} }} }} }}) {{ length }}
+              packages(filter: {{ equal: {{ field: NAME, value: {{ {object} }} }} }}) {{ length }}
+            }}
+            "#
+        );
+        let (selection_set, fragments) = selections(&query);
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let mut collected = Vec::new();
+        let mut visited = HashSet::new();
+        collect_fields(
+            "RepositoryQuery",
+            &selection_set,
+            &ctx,
+            &mut collected,
+            &mut visited,
+            0,
+        )
+        .unwrap();
+        assert_eq!(collected.len(), 1);
+
+        let changed = format!("{object}, extra: 1");
+        let query = format!(
+            r#"
+            query {{
+              packages(filter: {{ equal: {{ field: NAME, value: {{ {object} }} }} }}) {{ length }}
+              packages(filter: {{ equal: {{ field: NAME, value: {{ {changed} }} }} }}) {{ length }}
+            }}
+            "#
+        );
+        let (selection_set, fragments) = selections(&query);
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let mut collected = Vec::new();
+        let mut visited = HashSet::new();
+        let error = collect_fields(
+            "RepositoryQuery",
+            &selection_set,
+            &ctx,
+            &mut collected,
+            &mut visited,
+            0,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("conflict"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn execution_budget_bounds_aliased_introspection_expansion() {
+        let doc = parse(
+            r#"
+            query { ...T0 }
+            fragment T0 on __Type {
+              a: inputFields { ...I0 }
+              b: inputFields { ...I0 }
+            }
+            fragment I0 on __InputValue { type { ...T1 } }
+            fragment T1 on __Type {
+              a: inputFields { ...I1 }
+              b: inputFields { ...I1 }
+            }
+            fragment I1 on __InputValue { type { ...T2 } }
+            fragment T2 on __Type {
+              a: inputFields { ...I2 }
+              b: inputFields { ...I2 }
+            }
+            fragment I2 on __InputValue { type { ...T3 } }
+            fragment T3 on __Type { name }
+            "#,
+        )
+        .unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        let ctx = ExecCtx::with_work_budget(fragments, HashMap::new(), schema_data(), 200);
+        let obj = Obj::Intro {
+            typename: "__Type",
+            json: crate::graphql::schema::find_type_json(schema_data(), "PackagePredicate")
+                .expect("PackagePredicate exists in schema"),
+        };
+        let error = execute_selection_set(
+            obj,
+            doc.operations[0].selection_set.clone(),
+            &ctx,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("maximum execution budget"),
+            "{}",
+            error.message
+        );
+    }
+
     #[tokio::test]
     async fn introspection_type_reference_resolves_complete_type() {
         let json = serde_json::json!({ "name": "RepositoryQuery" });
@@ -1412,9 +1633,11 @@ mod tests {
             json,
         };
         let fragments = HashMap::new();
+        let memo = LookaheadMemo::default();
         let lookahead = Lookahead {
             fragments: &fragments,
             selections: &[],
+            memo: &memo,
         };
         let kind = match obj
             .resolve_field("kind", &Args::default(), &lookahead)

@@ -4,7 +4,7 @@ pub(crate) mod schema;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use parser::{AstValue, Fragment, Pos, Selection, SelectionSet};
@@ -272,34 +272,53 @@ pub(crate) fn eval_ast_value(
     })
 }
 
+pub(crate) type LookaheadMemo = Mutex<HashMap<(String, Vec<String>), bool>>;
+
 pub(crate) struct Lookahead<'a> {
     pub fragments: &'a HashMap<String, Fragment>,
     pub selections: &'a [Selection],
+    pub memo: &'a LookaheadMemo,
 }
 
 impl Lookahead<'_> {
     pub(crate) fn has_field(&self, name: &str) -> bool {
-        selection_has_path(self.selections, &[name], self.fragments)
+        self.has_path(&[name])
     }
 
     pub(crate) fn has_path(&self, path: &[&str]) -> bool {
-        selection_has_path(self.selections, path, self.fragments)
+        selection_has_path(self.selections, path, self.fragments, self.memo)
     }
+}
+
+fn lookahead_memo_get(memo: &LookaheadMemo, key: &(String, Vec<String>)) -> Option<bool> {
+    memo.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn lookahead_memo_insert(memo: &LookaheadMemo, key: (String, Vec<String>), value: bool) {
+    memo.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, value);
 }
 
 fn selection_has_path(
     selections: &[Selection],
     path: &[&str],
     fragments: &HashMap<String, Fragment>,
+    memo: &LookaheadMemo,
 ) -> bool {
-    selection_has_path_inner(selections, path, fragments, &mut HashSet::new(), 0)
+    let mut in_progress = HashSet::new();
+    selection_has_path_inner(selections, path, fragments, memo, &mut in_progress, 0)
 }
 
 fn selection_has_path_inner(
     selections: &[Selection],
     path: &[&str],
     fragments: &HashMap<String, Fragment>,
-    visited_fragments: &mut HashSet<String>,
+    memo: &LookaheadMemo,
+    in_progress: &mut HashSet<(String, Vec<String>)>,
     depth: usize,
 ) -> bool {
     if depth > MAX_TRAVERSAL_DEPTH {
@@ -316,7 +335,8 @@ fn selection_has_path_inner(
                         &field.selection_set,
                         rest,
                         fragments,
-                        &mut HashSet::new(),
+                        memo,
+                        in_progress,
                         depth + 1,
                     )
                 {
@@ -328,23 +348,41 @@ fn selection_has_path_inner(
                     &fragment.selection_set,
                     path,
                     fragments,
-                    visited_fragments,
+                    memo,
+                    in_progress,
                     depth + 1,
                 ) {
                     return true;
                 }
             }
             Selection::FragmentSpread { name, .. } => {
-                if visited_fragments.insert(name.clone())
-                    && let Some(fragment) = fragments.get(name)
-                    && selection_has_path_inner(
+                let key = (
+                    name.clone(),
+                    path.iter().map(|segment| (*segment).to_string()).collect(),
+                );
+                if in_progress.contains(&key) {
+                    continue;
+                }
+                if let Some(result) = lookahead_memo_get(memo, &key) {
+                    if result {
+                        return true;
+                    }
+                    continue;
+                }
+                in_progress.insert(key.clone());
+                let result = fragments.get(name).is_some_and(|fragment| {
+                    selection_has_path_inner(
                         &fragment.selection_set,
                         path,
                         fragments,
-                        visited_fragments,
+                        memo,
+                        in_progress,
                         depth + 1,
                     )
-                {
+                });
+                in_progress.remove(&key);
+                lookahead_memo_insert(memo, key, result);
+                if result {
                     return true;
                 }
             }
@@ -539,10 +577,47 @@ mod tests {
             .iter()
             .map(|fragment| (fragment.name.clone(), fragment.clone()))
             .collect();
+        let memo = LookaheadMemo::default();
         let lookahead = Lookahead {
             fragments: &fragments,
             selections: &doc.operations[0].selection_set,
+            memo: &memo,
         };
         assert!(!lookahead.has_field("name"));
+    }
+
+    #[test]
+    fn lookahead_memoizes_shared_fragments_across_field_descent() {
+        let mut query = String::from("query { ...F }\nfragment F on X {");
+        for index in 0..40 {
+            query.push_str(&format!(" files{index}: files {{ ...G }}"));
+        }
+        query.push_str(" }\nfragment G on X {");
+        for index in 0..40 {
+            query.push_str(&format!(" items{index}: items {{ ...H }}"));
+        }
+        query.push_str(" }\nfragment H on X {");
+        for index in 0..40 {
+            query.push_str(&format!(" path{index}"));
+        }
+        query.push_str(" }");
+        let doc = parser::parse(&query).unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        let memo = LookaheadMemo::default();
+        let lookahead = Lookahead {
+            fragments: &fragments,
+            selections: &doc.operations[0].selection_set,
+            memo: &memo,
+        };
+        assert!(!lookahead.has_path(&["files", "items", "ast"]));
+        let memo = memo.lock().unwrap();
+        let expected: Vec<String> = ["G", "H"].into_iter().map(String::from).collect();
+        assert!(memo.keys().any(|(name, path)| {
+            expected.contains(name) && matches!(path.join(",").as_str(), "items,ast" | "ast")
+        }));
     }
 }
