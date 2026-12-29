@@ -238,7 +238,7 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
         );
         if height > super::MAX_TRAVERSAL_DEPTH {
             validator.error(operation.pos, "Query is too deeply nested.".to_string());
-            continue;
+            return validator.errors;
         }
         validator.validate_selection_set(&data.root_type, &operation.selection_set, 0);
     }
@@ -295,9 +295,8 @@ fn selection_set_height(
                         depth + 1,
                     );
                     active_fragments.remove(name.as_str());
-                    if fragment_height <= super::MAX_TRAVERSAL_DEPTH {
-                        fragment_heights.insert(name.clone(), fragment_height);
-                    }
+                    let fragment_height = fragment_height.min(super::MAX_TRAVERSAL_DEPTH + 1);
+                    fragment_heights.insert(name.clone(), fragment_height);
                     1 + fragment_height
                 } else {
                     0
@@ -636,6 +635,47 @@ mod tests {
                 .iter()
                 .any(|error| error.message.contains("too deeply nested")),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn depth_validation_aborts_and_caches_over_limit_shared_fragment() {
+        const WIDE_FIELDS: usize = 4_000;
+        const OPERATIONS: usize = 4_000;
+        let depth = super::super::MAX_TRAVERSAL_DEPTH + 10;
+        let mut query = String::new();
+        for index in 0..OPERATIONS {
+            query.push_str(&format!("query Op{index} {{ ...Over }}\n"));
+        }
+        query.push_str("fragment Over on RepositoryQuery {");
+        for index in 0..WIDE_FIELDS {
+            query.push_str(&format!(" f{index}: version"));
+        }
+        query.push_str(" ...Tail0 }\n");
+        for index in 0..depth {
+            if index + 1 < depth {
+                query.push_str(&format!(
+                    "fragment Tail{index} on RepositoryQuery {{ ...Tail{} }}\n",
+                    index + 1
+                ));
+            } else {
+                query.push_str(&format!(
+                    "fragment Tail{index} on RepositoryQuery {{ version }}\n"
+                ));
+            }
+        }
+        let start = std::time::Instant::now();
+        let doc = parse(&query).unwrap();
+        let errors = validate(&doc, schema_data());
+        let elapsed = start.elapsed();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].message.contains("too deeply nested"),
+            "{errors:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "depth validation took {elapsed:?}"
         );
     }
 }
