@@ -97,13 +97,24 @@ impl TomlEditor {
             return true;
         }
 
-        if let Some(entry) = exact_entry(&doc, table) {
-            let raw = self.text[entry.value_start..entry.value_end].to_owned();
-            if let Some(replacement) = set_inline_table_value(&raw, key, value) {
-                self.text
-                    .replace_range(entry.value_start..entry.value_end, &replacement);
-                return true;
-            }
+        let target_path: Vec<&str> = table.iter().copied().chain(std::iter::once(key)).collect();
+        let inline_ancestor = doc.entries.iter().find_map(|entry| {
+            let section_path = &doc.sections[entry.section].path;
+            let prefix_len = entry_prefix_len(section_path, &entry.key, &target_path)?;
+            self.text[entry.value_start..entry.value_end]
+                .starts_with('{')
+                .then_some((entry, prefix_len))
+        });
+        if let Some((entry, prefix_len)) = inline_ancestor {
+            let raw = &self.text[entry.value_start..entry.value_end];
+            let Some(replacement) =
+                set_inline_value_at_path(raw, &target_path[prefix_len..], value)
+            else {
+                return false;
+            };
+            self.text
+                .replace_range(entry.value_start..entry.value_end, &replacement);
+            return true;
         }
 
         let Some(section) = doc
@@ -249,9 +260,11 @@ impl TomlEditor {
                     end: entry.line_end,
                     replacement: String::new(),
                 });
-            } else if entry_path_eq(section_path, &entry.key, table_path)
-                && let Some(replacement) = filter_inline_table_value(
+            } else if let Some(prefix_len) = entry_prefix_len(section_path, &entry.key, table_path)
+                && self.text[entry.value_start..entry.value_end].starts_with('{')
+                && let Some(replacement) = remove_inline_table_entries_at_path(
                     &self.text[entry.value_start..entry.value_end],
+                    &table_path[prefix_len..],
                     &removed_keys,
                 )
             {
@@ -353,19 +366,17 @@ fn matching_entry<'a>(doc: &'a Document, table: &[&str], key: &str) -> Option<&'
     })
 }
 
-fn exact_entry<'a>(doc: &'a Document, path: &[&str]) -> Option<&'a Entry> {
-    doc.entries
+fn entry_prefix_len(section_path: &[String], entry_key: &[String], path: &[&str]) -> Option<usize> {
+    let len = section_path.len() + entry_key.len();
+    if len > path.len() {
+        return None;
+    }
+    section_path
         .iter()
-        .find(|entry| entry_path_eq(&doc.sections[entry.section].path, &entry.key, path))
-}
-
-fn entry_path_eq(section_path: &[String], entry_key: &[String], path: &[&str]) -> bool {
-    section_path.len() + entry_key.len() == path.len()
-        && section_path
-            .iter()
-            .map(String::as_str)
-            .chain(entry_key.iter().map(String::as_str))
-            .eq(path.iter().copied())
+        .map(String::as_str)
+        .chain(entry_key.iter().map(String::as_str))
+        .eq(path[..len].iter().copied())
+        .then_some(len)
 }
 
 fn semantic_table_exists(root: &Table, table: &[&str]) -> bool {
@@ -425,45 +436,11 @@ fn section_path_matches_removed(
         && removed_keys.contains(section_path[table_path.len()].as_str())
 }
 
-fn filter_inline_table_value(raw: &str, removed_keys: &HashSet<&str>) -> Option<String> {
-    let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
-    let segments = split_delimited(inner);
-    let count = segments.len();
-    let trailing_index =
-        (count > 1 && is_trivia_only(&inner[segments[count - 1].clone()])).then(|| count - 1);
-    let actual_count = trailing_index.unwrap_or(count);
-    let mut retained = Vec::with_capacity(actual_count);
-    let mut removed = false;
-    for segment in &segments[..actual_count] {
-        let raw_segment = &inner[segment.clone()];
-        let matches = unquoted_eq(raw_segment)
-            .and_then(|eq| parse_key_path(raw_segment[..eq].trim()))
-            .is_some_and(|path| {
-                path.first()
-                    .is_some_and(|first| removed_keys.contains(first.as_str()))
-            });
-        if matches {
-            removed = true;
-        } else {
-            retained.push(raw_segment);
-        }
-    }
-    if !removed {
-        return None;
-    }
-    let mut rebuilt = String::from("{");
-    rebuilt.push_str(&retained.join(","));
-    if !retained.is_empty()
-        && let Some(trailing) = trailing_index
-    {
-        rebuilt.push(',');
-        rebuilt.push_str(&inner[segments[trailing].clone()]);
-    }
-    rebuilt.push('}');
-    Some(rebuilt)
-}
-
-fn set_inline_table_value(raw: &str, key: &str, value: &str) -> Option<String> {
+fn remove_inline_table_entries_at_path(
+    raw: &str,
+    path: &[&str],
+    removed_keys: &HashSet<&str>,
+) -> Option<String> {
     let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
     let segments = split_delimited(inner);
     let count = segments.len();
@@ -472,46 +449,142 @@ fn set_inline_table_value(raw: &str, key: &str, value: &str) -> Option<String> {
     let actual_count = trailing_index.unwrap_or(count);
     let empty =
         actual_count == 0 || (actual_count == 1 && is_trivia_only(&inner[segments[0].clone()]));
+    if empty {
+        return None;
+    }
+
+    let mut retained = Vec::with_capacity(actual_count);
+    let mut removed = false;
+    let mut last_removed = false;
+    for (index, segment) in segments[..actual_count].iter().enumerate() {
+        let raw_segment = &inner[segment.clone()];
+        let Some(eq) = unquoted_eq(raw_segment) else {
+            retained.push(raw_segment.to_owned());
+            continue;
+        };
+        let Some(key_path) = parse_key_path(raw_segment[..eq].trim()) else {
+            retained.push(raw_segment.to_owned());
+            continue;
+        };
+        if key_path.len() > path.len()
+            && key_path[..path.len()]
+                .iter()
+                .map(String::as_str)
+                .eq(path.iter().copied())
+            && removed_keys.contains(key_path[path.len()].as_str())
+        {
+            removed = true;
+            last_removed = index + 1 == actual_count;
+            continue;
+        }
+        let range = inline_segment_value_range(raw_segment, eq);
+        let key_matches = key_path.len() <= path.len()
+            && key_path
+                .iter()
+                .map(String::as_str)
+                .eq(path[..key_path.len()].iter().copied());
+        if key_matches {
+            let raw_value = &raw_segment[range.clone()];
+            if let Some(updated) = remove_inline_table_entries_at_path(
+                raw_value,
+                &path[key_path.len()..],
+                removed_keys,
+            ) {
+                retained.push(replace_inline_segment_value(raw_segment, &range, &updated));
+                removed = true;
+                continue;
+            }
+        }
+        retained.push(raw_segment.to_owned());
+    }
+    if !removed {
+        return None;
+    }
+    let mut rebuilt = String::from("{");
+    rebuilt.push_str(&retained.join(","));
+    if !retained.is_empty() {
+        if let Some(trailing) = trailing_index {
+            rebuilt.push(',');
+            rebuilt.push_str(&inner[segments[trailing].clone()]);
+        } else if last_removed {
+            let trimmed = inner.trim_end_matches([' ', '\t', '\r', '\n']);
+            rebuilt.push_str(&inner[trimmed.len()..]);
+        }
+    }
+    rebuilt.push('}');
+    Some(rebuilt)
+}
+
+fn set_inline_value_at_path(raw: &str, path: &[&str], value: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
+    let segments = split_delimited(inner);
+    let count = segments.len();
+    let trailing_index =
+        (count > 1 && is_trivia_only(&inner[segments[count - 1].clone()])).then(|| count - 1);
+    let actual_count = trailing_index.unwrap_or(count);
+    let empty =
+        actual_count == 0 || (actual_count == 1 && is_trivia_only(&inner[segments[0].clone()]));
+    let key_source = path.join(".");
+
+    if empty {
+        let mut rebuilt = String::from("{");
+        if inner.is_empty() {
+            rebuilt.push_str(&key_source);
+            rebuilt.push_str(" = ");
+            rebuilt.push_str(value);
+        } else {
+            rebuilt.push(' ');
+            rebuilt.push_str(&key_source);
+            rebuilt.push_str(" = ");
+            rebuilt.push_str(value);
+            rebuilt.push(' ');
+        }
+        rebuilt.push('}');
+        return Some(rebuilt);
+    }
 
     let mut parts = Vec::with_capacity(actual_count + 1);
     let mut found = false;
-    if !empty {
-        for segment in &segments[..actual_count] {
-            let raw_segment = &inner[segment.clone()];
-            let matches = unquoted_eq(raw_segment)
-                .and_then(|eq| parse_key_path(raw_segment[..eq].trim()))
-                .is_some_and(|path| path.as_slice() == [key]);
-            if matches {
+    for segment in &segments[..actual_count] {
+        let raw_segment = &inner[segment.clone()];
+        let Some(eq) = unquoted_eq(raw_segment) else {
+            parts.push(raw_segment.to_owned());
+            continue;
+        };
+        let Some(key_path) = parse_key_path(raw_segment[..eq].trim()) else {
+            parts.push(raw_segment.to_owned());
+            continue;
+        };
+        let key_matches = key_path.len() <= path.len()
+            && key_path
+                .iter()
+                .map(String::as_str)
+                .eq(path[..key_path.len()].iter().copied());
+        let range = inline_segment_value_range(raw_segment, eq);
+        if key_matches && key_path.len() == path.len() {
+            parts.push(replace_inline_segment_value(raw_segment, &range, value));
+            found = true;
+        } else if key_matches {
+            let raw_value = &raw_segment[range.clone()];
+            if let Some(updated) =
+                set_inline_value_at_path(raw_value, &path[key_path.len()..], value)
+            {
+                parts.push(replace_inline_segment_value(raw_segment, &range, &updated));
                 found = true;
-                let trimmed_start = raw_segment.trim_start_matches([' ', '\t', '\r', '\n']);
-                let leading_len = raw_segment.len() - trimmed_start.len();
-                let trimmed_end = trimmed_start.trim_end_matches([' ', '\t', '\r', '\n']);
-                let trailing = &trimmed_start[trimmed_end.len()..];
-                parts.push(format!(
-                    "{}{key} = {value}{trailing}",
-                    &raw_segment[..leading_len]
-                ));
             } else {
                 parts.push(raw_segment.to_owned());
             }
+        } else {
+            parts.push(raw_segment.to_owned());
         }
     }
 
     let trailing = trailing_index.map(|index| &inner[segments[index].clone()]);
     let mut rebuilt = String::from("{");
-    if empty {
-        if inner.is_empty() {
-            rebuilt.push_str(key);
-            rebuilt.push_str(" = ");
-            rebuilt.push_str(value);
-        } else {
-            rebuilt.push(' ');
-            rebuilt.push_str(key);
-            rebuilt.push_str(" = ");
-            rebuilt.push_str(value);
-            rebuilt.push(' ');
-        }
-    } else if found {
+    if found {
         rebuilt.push_str(&parts.join(","));
         if let Some(trailing) = trailing {
             rebuilt.push(',');
@@ -522,7 +595,7 @@ fn set_inline_table_value(raw: &str, key: &str, value: &str) -> Option<String> {
         let trimmed_len = last.trim_end_matches([' ', '\t', '\r', '\n']).len();
         let tail_ws = last[trimmed_len..].to_owned();
         last.truncate(trimmed_len);
-        parts.push(format!(" {key} = {value}"));
+        parts.push(format!(" {key_source} = {value}"));
         rebuilt.push_str(&parts.join(","));
         rebuilt.push_str(&tail_ws);
         if let Some(trailing) = trailing {
@@ -532,6 +605,24 @@ fn set_inline_table_value(raw: &str, key: &str, value: &str) -> Option<String> {
     }
     rebuilt.push('}');
     Some(rebuilt)
+}
+
+fn inline_segment_value_range(raw: &str, eq: usize) -> Range<usize> {
+    let bytes = raw.as_bytes();
+    let mut start = eq + 1;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let end = start + raw[start..].trim_end_matches([' ', '\t', '\r', '\n']).len();
+    start..end
+}
+
+fn replace_inline_segment_value(raw: &str, range: &Range<usize>, value: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + value.len());
+    out.push_str(&raw[..range.start]);
+    out.push_str(value);
+    out.push_str(&raw[range.end..]);
+    out
 }
 
 fn relative_key(section_path: &[String], table: &[&str], key: &str) -> String {
@@ -1297,6 +1388,52 @@ sources = { gone = { workspace = true }, other = { workspace = true }, kept = { 
 
         let mut missing = TomlEditor::new("[project]\nname = \"x\"\n").unwrap();
         assert!(!missing.set_key(&["workspace"], "members", "[]"));
+    }
+
+    #[test]
+    fn edits_nested_inline_ancestor_tables() {
+        let source = "[tool]\nuv = { workspace = { members = [\"packages/app\", \
+                      \"packages/gone\"], exclude = [\"packages/skipped\"] } }\n";
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.set_string_array(
+            &["tool", "uv", "workspace"],
+            "members",
+            &["packages/app".to_string()]
+        ));
+        assert_eq!(
+            editor.into_string(),
+            "[tool]\nuv = { workspace = { members = [\"packages/app\"], exclude = \
+             [\"packages/skipped\"] } }\n"
+        );
+
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.remove_key(&["tool", "uv", "workspace"], "exclude"));
+        assert_eq!(
+            editor.into_string(),
+            "[tool]\nuv = { workspace = { members = [\"packages/app\", \"packages/gone\"] } }\n"
+        );
+    }
+
+    #[test]
+    fn removes_entries_nested_in_inline_ancestors() {
+        let source = r#"workspace = { members = ["crates/app", "crates/gone"], dependencies = { kept = { path = "crates/app" }, gone = { path = "crates/gone" } } }
+"#;
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.remove_table_entries(&["workspace", "dependencies"], &["gone".to_string()]));
+        let edited = editor.into_string();
+        assert_eq!(
+            edited,
+            r#"workspace = { members = ["crates/app", "crates/gone"], dependencies = { kept = { path = "crates/app" } } }
+"#
+        );
+        let parsed: Table = edited.parse().unwrap();
+        assert_eq!(
+            parsed["workspace"]["dependencies"]
+                .as_table()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

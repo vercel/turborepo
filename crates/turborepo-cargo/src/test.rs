@@ -3668,6 +3668,23 @@ serde = "1"
 }
 
 #[test]
+fn prune_root_manifest_updates_inline_workspace_and_dependencies() {
+    let manifest = r#"workspace = { members = ["crates/app", "crates/gone"], dependencies = { kept = { path = "crates/app" }, gone = { path = "crates/gone" } } }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
 fn prune_root_manifest_handles_repository_fixture() {
     let manifest = include_str!("../../../Cargo.toml");
     let pruned = prune_root_manifest(manifest, &["crates/turbopath".to_string()]).unwrap();

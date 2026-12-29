@@ -3050,3 +3050,29 @@ kind = "workspace"
         Some("workspace")
     );
 }
+
+#[test]
+fn test_prune_root_manifest_nested_inline_tables() {
+    let manifest = r#"[project]
+name = "root-project"
+version = "0.1.0"
+
+[tool]
+uv = { workspace = { members = ["packages/app", "packages/gone"], exclude = ["packages/skipped"] }, sources = { gone = { workspace = true }, py-app = { workspace = true } } }
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned =
+        prune_root_manifest(manifest, &["packages/py-app".to_string()], &kept_names).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+        Some("packages/py-app")
+    );
+    assert!(parsed["tool"]["uv"]["workspace"].get("exclude").is_none());
+    let sources = parsed["tool"]["uv"]["sources"].as_table().unwrap();
+    assert_eq!(
+        sources.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["py-app"]
+    );
+    assert_eq!(sources["py-app"]["workspace"].as_bool(), Some(true));
+}
