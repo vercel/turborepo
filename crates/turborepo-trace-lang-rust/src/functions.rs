@@ -44,6 +44,7 @@ pub struct Index {
     isolated_test: bool,
     fixture_reads: BTreeSet<u32>,
     opaque: HashSet<String>,
+    trait_methods: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
 
@@ -58,6 +59,7 @@ struct File {
     functions: Vec<Function>,
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
+    trait_methods: HashSet<String>,
     aliases: Vec<(String, String)>,
     tokens: Vec<Tok>,
 }
@@ -68,6 +70,11 @@ fn qualify(module: &str, name: &str) -> String {
     } else {
         format!("{module}::{name}")
     }
+}
+
+// A field initializer like `items: vec![]` has a single colon, not `::`.
+fn qualified(tokens: &[Tok], index: usize) -> bool {
+    index >= 2 && tokens[index - 2].is_punct(b':') && tokens[index - 1].is_punct(b':')
 }
 
 fn builtin_macro(word: &str) -> bool {
@@ -91,6 +98,19 @@ fn ordinary(attrs: &[Attribute]) -> Option<()> {
     attrs
         .iter()
         .all(|a| {
+            if a.path().is_ident("cfg_attr") {
+                // Only lint allowances, never conditional code generation.
+                type Args = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
+                let Ok(args) = a.parse_args_with(Args::parse_terminated) else {
+                    return false;
+                };
+                let mut args = args.iter();
+                return matches!(args.next(), Some(syn::Meta::Path(path)) if path.is_ident("test"))
+                    && args.len() > 0
+                    && args.all(
+                        |arg| matches!(arg, syn::Meta::List(list) if list.path.is_ident("allow")),
+                    );
+            }
             if a.path().is_ident("cfg") {
                 return a
                     .parse_args::<syn::Ident>()
@@ -191,11 +211,7 @@ impl File {
                 // An opaque macro can expand to a non-local implementation or
                 // otherwise reference code outside this function. Without
                 // expanding it, no exact test exclusion is safe.
-                if !builtin_macro(word)
-                    || index
-                        .checked_sub(1)
-                        .is_some_and(|n| file.tokens[n].is_punct(b':'))
-                {
+                if !builtin_macro(word) || qualified(&file.tokens, index) {
                     return None;
                 }
             }
@@ -231,12 +247,15 @@ impl File {
                     }
                     path.pop();
                 }
-                Item::Impl(i) if i.trait_.is_none() => {
+                Item::Impl(i) if i.unsafety.is_none() => {
                     ordinary(&i.attrs)?;
                     for member in &i.items {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
                         };
+                        if i.trait_.is_some() {
+                            self.trait_methods.insert(f.sig.ident.to_string());
+                        }
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
@@ -244,7 +263,7 @@ impl File {
                 Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => ordinary(&s.attrs)?,
                 Item::Type(t) => ordinary(&t.attrs)?,
-                // Trait dispatch, generated items, statics and constants may
+                // Generated items, statics and non-literal constants may
                 // reference functions without an ordinary call expression.
                 _ => return None,
             }
@@ -364,6 +383,7 @@ impl Index {
         if let Some(old) = before {
             self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
         }
+        self.trait_methods.extend(file.trait_methods);
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
             self.definitions.insert(alias.clone());
@@ -430,12 +450,24 @@ impl Index {
                             })
                     }
                     "fs" => {
-                        !fixture
-                            || !body.get(i + 1..i + 4).is_some_and(|path| {
-                                path[0].is_punct(b':')
-                                    && path[1].is_punct(b':')
-                                    && self.fixture_reads.contains(&path[2].start)
+                        // Creating a directory cannot observe a change to a
+                        // test's contents. Calls in its arguments still count.
+                        let mkdir = self.isolated_test
+                            && i >= 3
+                            && qualified(body, i)
+                            && body[i - 3].is_ident(bytes, "std")
+                            && !qualified(body, i - 3)
+                            && body.get(i + 3).is_some_and(|t| {
+                                t.is_ident(bytes, "create_dir_all")
+                                    || t.is_ident(bytes, "create_dir")
                             })
+                            && body.get(i + 4).is_some_and(|t| t.is_punct(b'('));
+                        !body.get(i + 1..i + 4).is_some_and(|path| {
+                            path[0].is_punct(b':')
+                                && path[1].is_punct(b':')
+                                && (mkdir
+                                    || (fixture && self.fixture_reads.contains(&path[2].start)))
+                        })
                     }
                     "read_to_string" | "read" => {
                         !fixture || !self.fixture_reads.contains(&token.start)
@@ -452,8 +484,7 @@ impl Index {
                     .or_default()
                     .push(name.clone());
                 let called = next.is_some_and(|t| t.is_punct(b'('));
-                let qualified = i.checked_sub(1).is_some_and(|n| body[n].is_punct(b':'))
-                    && i.checked_sub(2).is_some_and(|n| body[n].is_punct(b':'));
+                let qualified = qualified(body, i);
                 // Turbofish calls like `value::<u32>()` do not have `(` right
                 // after the identifier, so detect the `::<` spelling too.
                 let generic = next.is_some_and(|t| t.is_punct(b':'))
@@ -517,6 +548,14 @@ impl Index {
             live.extend(self.unresolved);
         }
         close(&mut live);
+        // Drop, operators and other trait calls need not name their method.
+        // We can exclude tests only if the edit is isolated to a test binary
+        // and no trait method can reach an edited test or an opaque read.
+        if !self.trait_methods.is_empty()
+            && (!self.isolated_test || !self.trait_methods.is_disjoint(&live))
+        {
+            return None;
+        }
         let mut result = Selection {
             harness_names: Some(
                 self.tests
@@ -718,5 +757,45 @@ mod tests {
             ["local".to_owned(), "unrelated".to_owned()].into()
         );
         assert_eq!(plan.selected["app.rs"], ["generic", "qualified"]);
+    }
+
+    #[test]
+    fn trait_implementations_only_allow_isolated_edits_outside_implicit_calls() {
+        fn isolate(source: &str) -> Option<Selection> {
+            let mut index = Index::isolated_test(BTreeSet::new());
+            index.add(
+                "tests/prices.rs",
+                "",
+                &source.replace("1, 1", "2, 1"),
+                Some(source),
+            )?;
+            index.finish(&BTreeSet::from(["tests/prices.rs"]))
+        }
+        let source = r#"#![cfg_attr(test, allow(clippy::unwrap_used))]
+            struct Guard;
+            struct State { items: Vec<usize> }
+            impl Drop for Guard { fn drop(&mut self) { cleanup(); } }
+            fn cleanup() {}
+            #[test] fn edited() { assert_eq!(1, 1); }
+            #[test] fn other() {
+                let _guard = Guard;
+                let _state = State { items: vec![] };
+                let _ = std::fs::create_dir_all("tmp");
+            }
+        "#;
+        let Some(plan) = isolate(source) else {
+            panic!("unrelated trait method blocked selection")
+        };
+        assert_eq!(plan.skip, ["other".to_string()].into());
+        assert!(
+            isolate(&source.replace("fn cleanup() {}", "fn cleanup() { edited(); }")).is_none()
+        );
+        assert!(
+            isolate(&source.replace("allow(clippy::unwrap_used)", "custom_attribute")).is_none()
+        );
+        assert!(isolate(&source.replace("cleanup();", "assert_eq!(1, 1);")).is_none());
+        assert!(isolate(&source.replace("create_dir_all", "read_dir")).is_none());
+        assert!(isolate(&source.replace("items: vec!", "items: custom::vec!")).is_none());
+        assert!(edit(source, &source.replace("1, 1", "2, 1")).is_none());
     }
 }
