@@ -206,7 +206,8 @@ fragment I3 on __InputValue {{ type {{ ...Leaf }} }}
 fragment Leaf on __Type {{ {alias}: name }}
 "#
     );
-    let output = run_turbo(tempdir.path(), &["query", &query]);
+    fs::write(tempdir.path().join("query.gql"), query).unwrap();
+    let output = run_turbo(tempdir.path(), &["query", "query.gql"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
