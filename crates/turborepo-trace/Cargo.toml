@@ -26,7 +26,11 @@ bench = false
 [features]
 default = ["go", "rust"]
 go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
-rust = ["dep:turborepo-env", "dep:turborepo-trace-lang-rust", "turborepo-trace-frameworks/rust"]
+rust = [
+  "dep:turborepo-env",
+  "dep:turborepo-trace-lang-rust",
+  "turborepo-trace-frameworks/rust",
+]
 debug-knobs = ["turborepo-trace-core/debug-knobs"]
 lint-harness = ["dep:toml"]
 
