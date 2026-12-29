@@ -5086,7 +5086,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d37c51ca738a55da99dc0c4a34860fd675453b8b36209178c2249bb13651284"
 dependencies = [
- "toml_edit 0.21.1",
+ "toml_edit",
 ]
 
 [[package]]
@@ -7057,17 +7057,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_edit"
-version = "0.22.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d59a3a72298453f564e2b111fa896f8d07fabb36f51f06d7e875fc5e0b5a3ef1"
-dependencies = [
- "indexmap",
- "toml_datetime 0.6.6",
- "winnow 0.6.26",
-]
-
-[[package]]
 name = "toml_parser"
 version = "1.1.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7681,11 +7670,11 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit 0.22.15",
  "tracing",
  "turbopath",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-toml",
  "turborepo-trace-core",
  "turborepo-trace-lang-rust",
  "which",
@@ -7943,7 +7932,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "tokio",
- "toml_edit 0.22.15",
+ "toml",
  "tracing",
  "turbopath",
  "turborepo-cargo",
@@ -8146,10 +8135,10 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "toml",
- "toml_edit 0.22.15",
  "tracing",
  "turbopath",
  "turborepo-spanned",
+ "turborepo-toml",
 ]
 
 [[package]]
@@ -8473,7 +8462,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit 0.22.15",
  "tracing",
  "ts-rs",
  "turbopath",
@@ -9159,6 +9147,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-toml"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "turborepo-tool-install"
 version = "0.1.0"
 dependencies = [
@@ -9563,12 +9558,12 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit 0.22.15",
  "tracing",
  "turbopath",
  "turborepo-javascript",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-toml",
  "which",
 ]
 
@@ -10597,15 +10592,6 @@ name = "winnow"
 version = "0.5.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
-version = "0.6.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e90edd2ac1aa278a5c4599b1d89cf03074b610800f866d4026dc199d7929a28"
 dependencies = [
  "memchr",
 ]

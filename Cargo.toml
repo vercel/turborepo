@@ -102,6 +102,7 @@ turbopath = { path = "crates/turbopath" }
 turborepo-analytics = { path = "crates/turborepo-analytics" }
 turborepo-archive = { path = "crates/turborepo-archive" }
 turborepo-tool-install = { path = "crates/turborepo-tool-install" }
+turborepo-toml = { path = "crates/turborepo-toml" }
 turborepo-api-client = { path = "crates/turborepo-api-client" }
 turborepo-boundaries = { path = "crates/turborepo-boundaries" }
 turborepo-build-info = { path = "crates/turborepo-build-info" }
@@ -317,7 +318,6 @@ thiserror = "2.0.18"
 tokio = "1.47.1"
 tokio-util = "0.7.10"
 toml = "0.9.5"
-toml_edit = "0.22.15"
 tracing = "0.1.37"
 tracing-appender = "0.2.2"
 tracing-subscriber = "0.3.20"
