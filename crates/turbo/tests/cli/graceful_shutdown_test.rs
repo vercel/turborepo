@@ -34,6 +34,9 @@ mod unix {
     const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
     const MAX_PTY_OUTPUT_BYTES: usize = 256 * 1024;
     const FIXTURE_WATCHDOG_SECS: u64 = 60;
+    /// Bound for a repeated stop request to show it escalated before verifying
+    /// it did not.
+    const NO_ESCALATION_HOLD: Duration = Duration::from_millis(500);
 
     struct ChildGuard {
         child: Option<Child>,
@@ -323,7 +326,7 @@ mod unix {
         format!(
             r#"#!/usr/bin/env bash
 set -u
-trap 'printf "{label} cleanup start\n"; : > cleanup.started; deadline=$((SECONDS + {watchdog})); while [ ! -f release ]; do if [ "$SECONDS" -ge "$deadline" ]; then kill -KILL 0; fi; sleep 0.1; done; : > descendant.release; wait "$child"; printf "{label} cleanup done\n"; exit 0' INT
+trap 'printf "{label} cleanup start\n"; : > cleanup.started; deadline=$((SECONDS + {watchdog})); while [ ! -f release ]; do if [ "$SECONDS" -ge "$deadline" ]; then kill -KILL 0; fi; sleep 0.1; done; : > descendant.release; wait "$child"; : > cleanup.done; printf "{label} cleanup done\n"; exit 0' INT
 (
   trap '' INT TERM
   : > descendant.ready
@@ -812,33 +815,24 @@ while true; do sleep 0.2 || true; done
 
     #[test]
     fn node_wrapper_waits_for_graceful_shutdown_on_sigint() {
-        let (_tempdir, test_dir) = setup_shutdown_fixture(
-            "slow-graceful.sh",
-            r#"#!/usr/bin/env bash
-set -u
-trap 'printf "wrapper cleanup start\n"; sleep 2; : > cleanup.done; printf "wrapper cleanup done\n"; exit 0' INT
-printf "wrapper ready\n"
-: > ready
-while true; do sleep 0.2 || true; done
-"#,
-        );
-
-        let ready_file = test_dir.join("apps/app-a/ready");
-        let cleanup_file = test_dir.join("apps/app-a/cleanup.done");
+        let (_tempdir, test_dir) =
+            setup_shutdown_fixture("wrapper-graceful.sh", &blocked_cleanup_script("wrapper"));
+        let app_dir = test_dir.join("apps/app-a");
+        let ready_file = app_dir.join("ready");
+        let cleanup_started_file = app_dir.join("cleanup.started");
+        let cleanup_file = app_dir.join("cleanup.done");
 
         let mut child = spawn_noninteractive_turbo_via_node_wrapper(&test_dir);
+        let release = ReleaseGuard::new(&test_dir);
         child.wait_for_startup_marker(&ready_file, START_TIMEOUT);
 
         let wrapper_pid = child.child_mut().id() as i32;
+        let mut group_guard = TaskTreeGuard::new(wrapper_pid);
         send_signal_to_process_group(wrapper_pid, Signal::SIGINT);
-        thread::sleep(Duration::from_secs(1));
+        child.wait_for_startup_marker(&cleanup_started_file, START_TIMEOUT);
+        child.assert_still_running();
 
-        let exited_early = child
-            .child_mut()
-            .try_wait()
-            .expect("failed waiting for node wrapper")
-            .is_some();
-
+        drop(release);
         let output = child.into_output(EXIT_TIMEOUT);
         let combined = normalize_output(&format!(
             "{}{}",
@@ -846,10 +840,6 @@ while true; do sleep 0.2 || true; done
             String::from_utf8_lossy(&output.stderr)
         ));
 
-        assert!(
-            !exited_early,
-            "node wrapper exited before turbo finished graceful shutdown\n{combined}"
-        );
         assert!(
             output.status.success(),
             "graceful shutdown via node wrapper should exit 0\n{combined}"
@@ -862,41 +852,31 @@ while true; do sleep 0.2 || true; done
             combined.contains("wrapper cleanup done"),
             "expected cleanup completion log after signal\n{combined}"
         );
+        group_guard.disarm();
     }
 
     #[test]
     fn node_wrapper_forwards_sigterm_to_turbo() {
         let (_tempdir, test_dir) = setup_shutdown_fixture(
-            "slow-sigterm.sh",
-            r#"#!/usr/bin/env bash
-set -u
-trap 'printf "wrapper sigterm cleanup start\n"; sleep 2; : > cleanup.done; printf "wrapper sigterm cleanup done\n"; exit 0' INT
-printf "wrapper term ready\n"
-: > ready
-while true; do sleep 0.2 || true; done
-"#,
+            "wrapper-sigterm.sh",
+            &blocked_cleanup_script("wrapper sigterm"),
         );
-
-        let ready_file = test_dir.join("apps/app-a/ready");
-        let cleanup_file = test_dir.join("apps/app-a/cleanup.done");
+        let app_dir = test_dir.join("apps/app-a");
+        let ready_file = app_dir.join("ready");
+        let cleanup_started_file = app_dir.join("cleanup.started");
+        let cleanup_file = app_dir.join("cleanup.done");
 
         let mut child = spawn_noninteractive_turbo_via_node_wrapper(&test_dir);
+        let release = ReleaseGuard::new(&test_dir);
         child.wait_for_startup_marker(&ready_file, START_TIMEOUT);
 
         let wrapper_pid = child.child_mut().id() as i32;
+        let mut group_guard = TaskTreeGuard::new(wrapper_pid);
         send_signal(wrapper_pid, Signal::SIGTERM);
-        thread::sleep(Duration::from_secs(1));
+        child.wait_for_startup_marker(&cleanup_started_file, START_TIMEOUT);
+        child.assert_still_running();
 
-        let exited_early = child
-            .child_mut()
-            .try_wait()
-            .expect("failed waiting for node wrapper")
-            .is_some();
-
-        if exited_early {
-            let _ = signal::kill(Pid::from_raw(-wrapper_pid), Signal::SIGKILL);
-        }
-
+        drop(release);
         let output = child.into_output(EXIT_TIMEOUT);
         let combined = normalize_output(&format!(
             "{}{}",
@@ -904,10 +884,6 @@ while true; do sleep 0.2 || true; done
             String::from_utf8_lossy(&output.stderr)
         ));
 
-        assert!(
-            !exited_early,
-            "node wrapper exited before turbo finished graceful shutdown on SIGTERM\n{combined}"
-        );
         assert!(
             output.status.success(),
             "graceful shutdown via node wrapper should exit 0 on SIGTERM\n{combined}"
@@ -920,6 +896,7 @@ while true; do sleep 0.2 || true; done
             combined.contains("wrapper sigterm cleanup done"),
             "expected cleanup completion log after signal\n{combined}"
         );
+        group_guard.disarm();
     }
 
     #[test]
@@ -946,7 +923,11 @@ while true; do sleep 0.2 || true; done
         let task_child_pid = wait_for_pid_file(&child_pid_file, START_TIMEOUT);
 
         child.send_ctrl_c();
-        thread::sleep(Duration::from_millis(2500));
+        child.wait_for_output(
+            "Press CTRL+C again to exit forcefully.",
+            Duration::from_secs(5),
+        );
+        child.wait_for_output("1 task shutting down...", Duration::from_secs(5));
         child.send_ctrl_c();
 
         let transcript = child.finish(Duration::from_secs(5));
@@ -1639,7 +1620,7 @@ process.exit(Number(process.env.PARITY_EXIT));
                         // count is not checked: pnpm forwards SIGINT to its
                         // script, as it does for Ctrl+C on `pnpm run` without
                         // turbo, so the trap may run twice either way.
-                        thread::sleep(Duration::from_millis(500));
+                        thread::sleep(NO_ESCALATION_HOLD);
                         run.assert_running("while cleanup was blocked");
                         assert!(!app.join("descendant.release").exists());
                         drop(release);
@@ -1683,7 +1664,7 @@ process.exit(Number(process.env.PARITY_EXIT));
                     let entrypoint = run.pid();
                     send_signal_to_process_group(entrypoint, sig);
                     run.wait_for(&app.join("cleanup.started"));
-                    thread::sleep(Duration::from_millis(500));
+                    thread::sleep(NO_ESCALATION_HOLD);
                     run.assert_running("while cleanup was blocked");
                     assert!(!app.join("descendant.release").exists());
                     drop(release);
@@ -1720,7 +1701,7 @@ process.exit(Number(process.env.PARITY_EXIT));
                 run.wait_for(&app.join("cleanup.started"));
                 run.assert_running("before the repeated group signal");
                 send_signal_to_process_group(entrypoint, sig);
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(NO_ESCALATION_HOLD);
                 run.assert_running("after the repeated group signal");
                 assert!(!app.join("descendant.release").exists());
                 drop(release);
@@ -1785,7 +1766,7 @@ process.exit(Number(process.env.PARITY_EXIT));
                 run.wait_for(&app.join("cleanup.started"));
                 run.assert_running("before the second SIGTERM");
                 run.stop(Stop::Term);
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(NO_ESCALATION_HOLD);
                 run.assert_running("after the second SIGTERM");
                 assert!(!app.join("descendant.release").exists());
                 drop(release);
@@ -1821,7 +1802,7 @@ process.exit(Number(process.env.PARITY_EXIT));
                     run.wait_for(&app.join("cleanup.started"));
                     run.assert_running("before the second request");
                     run.stop(second);
-                    thread::sleep(Duration::from_millis(500));
+                    thread::sleep(NO_ESCALATION_HOLD);
                     run.assert_running("after the second request");
                     assert!(!app.join("descendant.release").exists());
                     drop(release);

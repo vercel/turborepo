@@ -1812,13 +1812,7 @@ async fn test_process_tree_cleanup(use_pty: bool) {
     );
 
     child.stop().await;
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    assert!(
-        !is_process_alive(grandchild_pid),
-        "grandchild process {grandchild_pid} should have been killed"
-    );
+    wait_for_process_exit(grandchild_pid).await;
 }
 
 #[test_case(false)]
@@ -1870,12 +1864,7 @@ async fn test_force_kill_process_tree_cleanup(use_pty: bool) {
     );
 
     assert_eq!(child.kill().await, Some(ChildExit::Killed));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    assert!(
-        !is_process_alive(grandchild_pid),
-        "grandchild process {grandchild_pid} should have been force killed"
-    );
+    wait_for_process_exit(grandchild_pid).await;
 }
 
 #[cfg(unix)]
@@ -1969,7 +1958,6 @@ async fn test_grandchild_inherits_child_process_group() {
     );
 
     child.stop().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
 #[cfg(unix)]
@@ -2027,13 +2015,7 @@ async fn test_sigint_to_process_group_reaches_grandchild() {
         libc::kill(pgid, libc::SIGINT);
     }
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    assert!(
-        !is_process_alive(grandchild_pid),
-        "grandchild should be dead after SIGINT to process group"
-    );
-
+    wait_for_process_exit(grandchild_pid).await;
     child.wait().await;
 }
 
@@ -2067,6 +2049,17 @@ async fn test_child_is_not_session_leader() {
     );
 
     child.stop().await;
+}
+
+async fn wait_for_process_exit(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_process_alive(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} should have exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn is_process_alive(pid: u32) -> bool {
