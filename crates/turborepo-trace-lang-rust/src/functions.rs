@@ -39,7 +39,14 @@ pub struct Index {
     unresolved: HashSet<String>,
     changed: HashSet<String>,
     opaque: HashSet<String>,
+    types: HashMap<String, TypeInfo>,
     tests: BTreeMap<String, Vec<(String, String)>>,
+}
+
+#[derive(Default)]
+struct TypeInfo {
+    external: bool,
+    references: HashSet<String>,
 }
 
 struct Function {
@@ -54,6 +61,7 @@ struct File {
     modules: Vec<Module>,
     aliases: Vec<(String, String)>,
     imports: Vec<String>,
+    types: Vec<(String, TypeInfo)>,
     tokens: Vec<Tok>,
 }
 
@@ -145,6 +153,155 @@ fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
         && tokens
             .get(bang + 1)
             .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
+}
+
+fn primitive(word: &str) -> bool {
+    matches!(
+        word,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn collect_generics(generics: &syn::Generics, info: &mut TypeInfo, names: &mut HashSet<String>) {
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Type(param) => {
+                names.insert(param.ident.to_string());
+                if let Some(default) = &param.default {
+                    collect_type(default, info, names);
+                }
+            }
+            syn::GenericParam::Const(param) => {
+                names.insert(param.ident.to_string());
+                if let Some(default) = &param.default
+                    && !matches!(default, syn::Expr::Lit(_))
+                {
+                    info.external = true;
+                }
+            }
+            syn::GenericParam::Lifetime(param) => {
+                names.insert(param.lifetime.ident.to_string());
+            }
+        }
+    }
+}
+
+fn collect_bounds(
+    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::token::Plus>,
+    info: &mut TypeInfo,
+    generics: &HashSet<String>,
+) {
+    for bound in bounds {
+        match bound {
+            syn::TypeParamBound::Trait(bound) => collect_path(&bound.path, info, generics),
+            syn::TypeParamBound::Lifetime(_) => {}
+            _ => info.external = true,
+        }
+    }
+}
+
+fn collect_path(path: &syn::Path, info: &mut TypeInfo, generics: &HashSet<String>) {
+    if path.leading_colon.is_some()
+        || (path.segments.len() > 1
+            && path.segments.first().is_some_and(|segment| {
+                !matches!(
+                    segment.ident.to_string().as_str(),
+                    "crate" | "self" | "Self" | "super"
+                )
+            }))
+    {
+        info.external = true;
+    }
+    for segment in &path.segments {
+        let ident = segment.ident.to_string();
+        if !matches!(ident.as_str(), "crate" | "self" | "Self" | "super")
+            && !generics.contains(&ident)
+        {
+            info.references.insert(ident);
+        }
+        match &segment.arguments {
+            syn::PathArguments::None => {}
+            syn::PathArguments::AngleBracketed(arguments) => {
+                for argument in &arguments.args {
+                    match argument {
+                        syn::GenericArgument::Lifetime(_) => {}
+                        syn::GenericArgument::Type(ty) => collect_type(ty, info, generics),
+                        syn::GenericArgument::AssocType(assoc) => {
+                            collect_type(&assoc.ty, info, generics);
+                            if assoc.generics.is_some() {
+                                info.external = true;
+                            }
+                        }
+                        syn::GenericArgument::Const(expr) => {
+                            if !matches!(expr, syn::Expr::Lit(_)) {
+                                info.external = true;
+                            }
+                        }
+                        _ => info.external = true,
+                    }
+                }
+            }
+            syn::PathArguments::Parenthesized(arguments) => {
+                for input in &arguments.inputs {
+                    collect_type(input, info, generics);
+                }
+                if let syn::ReturnType::Type(_, output) = &arguments.output {
+                    collect_type(output, info, generics);
+                }
+            }
+        }
+    }
+}
+
+fn collect_type(ty: &syn::Type, info: &mut TypeInfo, generics: &HashSet<String>) {
+    match ty {
+        syn::Type::Array(array) => collect_type(&array.elem, info, generics),
+        syn::Type::BareFn(bare) => {
+            for input in &bare.inputs {
+                collect_type(&input.ty, info, generics);
+            }
+            if let syn::ReturnType::Type(_, output) = &bare.output {
+                collect_type(output, info, generics);
+            }
+        }
+        syn::Type::Group(group) => collect_type(&group.elem, info, generics),
+        syn::Type::ImplTrait(imp) => collect_bounds(&imp.bounds, info, generics),
+        syn::Type::Infer(_) | syn::Type::Never(_) => {}
+        syn::Type::Paren(paren) => collect_type(&paren.elem, info, generics),
+        syn::Type::Path(path) => {
+            if path.qself.is_some() {
+                info.external = true;
+            }
+            collect_path(&path.path, info, generics);
+        }
+        syn::Type::Ptr(ptr) => collect_type(&ptr.elem, info, generics),
+        syn::Type::Reference(reference) => collect_type(&reference.elem, info, generics),
+        syn::Type::Slice(slice) => collect_type(&slice.elem, info, generics),
+        syn::Type::TraitObject(object) => collect_bounds(&object.bounds, info, generics),
+        syn::Type::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                collect_type(elem, info, generics);
+            }
+        }
+        syn::Type::Macro(_) | syn::Type::Verbatim(_) => info.external = true,
+        _ => info.external = true,
+    }
 }
 
 fn ordinary(attrs: &[Attribute]) -> Option<()> {
@@ -306,8 +463,39 @@ impl File {
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
-                Item::Struct(s) => ordinary(&s.attrs)?,
-                Item::Type(t) => ordinary(&t.attrs)?,
+                Item::Struct(s) => {
+                    ordinary(&s.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&s.generics, &mut info, &mut generics);
+                    for field in s.fields.iter() {
+                        collect_type(&field.ty, &mut info, &generics);
+                    }
+                    self.types.push((s.ident.to_string(), info));
+                }
+                Item::Enum(e) => {
+                    ordinary(&e.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&e.generics, &mut info, &mut generics);
+                    for variant in &e.variants {
+                        if variant.discriminant.is_some() {
+                            info.external = true;
+                        }
+                        for field in variant.fields.iter() {
+                            collect_type(&field.ty, &mut info, &generics);
+                        }
+                    }
+                    self.types.push((e.ident.to_string(), info));
+                }
+                Item::Type(t) => {
+                    ordinary(&t.attrs)?;
+                    let mut info = TypeInfo::default();
+                    let mut generics = HashSet::new();
+                    collect_generics(&t.generics, &mut info, &mut generics);
+                    collect_type(&t.ty, &mut info, &generics);
+                    self.types.push((t.ident.to_string(), info));
+                }
                 // Trait dispatch, generated items, statics and constants may
                 // reference functions without an ordinary call expression.
                 _ => return None,
@@ -404,6 +592,15 @@ impl Index {
         for import in file.imports {
             self.unresolved.insert(import);
         }
+        for (name, info) in file.types {
+            if let Some(existing) = self.types.get_mut(&name) {
+                existing.external = true;
+                existing.references.extend(info.references);
+            } else {
+                self.types.insert(name, info);
+            }
+        }
+        self.resolve_types();
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
             if !self.definitions.insert(alias.clone()) {
@@ -533,6 +730,45 @@ impl Index {
             }
         }
         Some(file.modules)
+    }
+
+    fn resolve_types(&mut self) {
+        let known: HashSet<String> = self.types.keys().cloned().collect();
+        let mut suspect: HashSet<String> = self
+            .types
+            .iter()
+            .filter_map(|(name, info)| {
+                let external = info.external
+                    || info.references.iter().any(|reference| {
+                        self.unresolved.contains(reference)
+                            || (!primitive(reference)
+                                && !matches!(
+                                    reference.as_str(),
+                                    "crate" | "self" | "Self" | "super"
+                                )
+                                && !known.contains(reference))
+                    });
+                external.then(|| name.clone())
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for (name, info) in &self.types {
+                if !suspect.contains(name)
+                    && info
+                        .references
+                        .iter()
+                        .any(|reference| suspect.contains(reference))
+                {
+                    suspect.insert(name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.unresolved.extend(suspect);
     }
 
     /// Close the reverse call graph. A candidate exclusion is invalid if the
@@ -799,6 +1035,37 @@ mod tests {
                 "looped"
             ]
         );
+    }
+
+    #[test]
+    fn type_alias_guard_drop_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            type G = lib_b::Guard;
+            type Wrapper = G;
+            struct Holder(G);
+            #[test] fn guard() { G; }
+            #[test] fn wrapped() { Wrapper; }
+            #[test] fn holder() { Holder; }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["guard", "holder", "wrapped"]);
     }
 
     #[test]
