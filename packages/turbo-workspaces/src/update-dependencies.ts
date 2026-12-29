@@ -126,7 +126,7 @@ export function updateDependencies({
   if (
     INTERCHANGEABLE_MANAGERS.includes(to.name) &&
     INTERCHANGEABLE_MANAGERS.includes(project.packageManager) &&
-    (readsWorkspaceProtocol(to) || to.name === project.packageManager)
+    readsWorkspaceProtocol(to)
   ) {
     return;
   }
