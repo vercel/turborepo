@@ -43,6 +43,8 @@ pub struct Index {
     changed: HashSet<String>,
     isolated_test: bool,
     fixture_reads: BTreeSet<u32>,
+    read_aliases: HashSet<String>,
+    qualifier_aliases: HashSet<String>,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -59,6 +61,8 @@ struct File {
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
+    read_aliases: HashSet<String>,
+    qualifier_aliases: HashSet<String>,
     tokens: Vec<Tok>,
 }
 
@@ -253,18 +257,63 @@ impl File {
     }
 
     fn import(&mut self, tree: &UseTree) -> Option<()> {
+        let mut path = Vec::new();
+        self.import_tree(tree, &mut path)
+    }
+
+    fn import_tree(&mut self, tree: &UseTree, path: &mut Vec<String>) -> Option<()> {
         let name = match tree {
             UseTree::Rename(r) => {
-                self.aliases
-                    .push((r.ident.to_string(), r.rename.to_string()));
+                let imported = r.ident.to_string();
+                let local = r.rename.to_string();
+                self.record_import(&imported, &local, path);
+                self.aliases.push((imported, local));
                 &r.rename
             }
-            UseTree::Group(group) => return group.items.iter().try_for_each(|t| self.import(t)),
-            UseTree::Path(p) => return self.import(&p.tree),
+            UseTree::Group(group) => {
+                return group
+                    .items
+                    .iter()
+                    .try_for_each(|tree| self.import_tree(tree, path));
+            }
+            UseTree::Path(p) => {
+                path.push(p.ident.to_string());
+                let result = self.import_tree(&p.tree, path);
+                path.pop();
+                return result;
+            }
             UseTree::Glob(_) => return None,
-            UseTree::Name(n) => &n.ident,
+            UseTree::Name(n) => {
+                let imported = n.ident.to_string();
+                self.record_import(&imported, &imported, path);
+                &n.ident
+            }
         };
         (name != "test" && !builtin_macro(&name.to_string())).then_some(())
+    }
+
+    fn record_import(&mut self, imported: &str, local: &str, path: &[String]) {
+        let parent = path.last().map(String::as_str);
+        if matches!(parent, Some("fs" | "fs_err" | "File"))
+            && matches!(
+                imported,
+                "read"
+                    | "read_to_string"
+                    | "read_dir"
+                    | "copy"
+                    | "hard_link"
+                    | "metadata"
+                    | "open"
+                    | "open_buffered"
+            )
+        {
+            self.read_aliases.insert(local.to_owned());
+        }
+        if matches!(imported, "fs" | "fs_err" | "File")
+            || (imported == "self" && matches!(parent, Some("fs" | "fs_err" | "File")))
+        {
+            self.qualifier_aliases.insert(local.to_owned());
+        }
     }
 
     fn function(
@@ -369,6 +418,8 @@ impl Index {
             self.definitions.insert(alias.clone());
             self.callers.entry(from).or_default().push(alias);
         }
+        self.read_aliases.extend(file.read_aliases);
+        self.qualifier_aliases.extend(file.qualifier_aliases);
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
@@ -416,6 +467,19 @@ impl Index {
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
                 // Check each read separately. A resolved fixture alongside
                 // a dynamic read or a read of the changed test isn't enough.
+                let read_qualifier = word == "fs" || self.qualifier_aliases.contains(word);
+                let read_direct = self.read_aliases.contains(word)
+                    || matches!(
+                        word,
+                        "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "copy"
+                            | "hard_link"
+                            | "metadata"
+                            | "open"
+                            | "open_buffered"
+                    );
                 let opaque = match word {
                     "current_exe" | "Command" => true,
                     "use" => !fixture,
@@ -429,7 +493,7 @@ impl Index {
                                     && args[3].is_punct(b')')
                             })
                     }
-                    "fs" => {
+                    _ if read_qualifier => {
                         !fixture
                             || !body.get(i + 1..i + 4).is_some_and(|path| {
                                 path[0].is_punct(b':')
@@ -437,9 +501,7 @@ impl Index {
                                     && self.fixture_reads.contains(&path[2].start)
                             })
                     }
-                    "read_to_string" | "read" => {
-                        !fixture || !self.fixture_reads.contains(&token.start)
-                    }
+                    _ if read_direct => !fixture || !self.fixture_reads.contains(&token.start),
                     _ => false,
                 };
                 if opaque {
@@ -718,5 +780,87 @@ mod tests {
             ["local".to_owned(), "unrelated".to_owned()].into()
         );
         assert_eq!(plan.selected["app.rs"], ["generic", "qualified"]);
+    }
+
+    #[test]
+    fn module_imported_read_aliases_disable_fixture_exemptions() {
+        let source = r#"use std::fs::read as read_file;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_file(&source).unwrap();
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert_eq!(
+            plan.skip,
+            ["fixture_reader".to_owned(), "unrelated".to_owned()].into()
+        );
+        assert_eq!(
+            plan.selected["tests/reads.rs"],
+            ["aliased_source_reader", "edited"]
+        );
+    }
+
+    #[test]
+    fn module_imported_fs_and_file_aliases_disable_fixture_exemptions() {
+        let source = r#"use std::fs as fs_alias;
+use std::fs::File as FileAlias;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = fs_alias::read_to_string(&fixture).unwrap();
+    let _ = FileAlias::open("tests/reads.rs").unwrap();
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = fs_alias::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert_eq!(
+            plan.skip,
+            ["fixture_reader".to_owned(), "unrelated".to_owned()].into()
+        );
+        assert_eq!(
+            plan.selected["tests/reads.rs"],
+            ["aliased_source_reader", "edited"]
+        );
     }
 }

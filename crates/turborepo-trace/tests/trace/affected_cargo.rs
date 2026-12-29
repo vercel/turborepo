@@ -1322,3 +1322,44 @@ fn integration_test_body_edits_still_select_source_readers() {
     assert!(selected.contains_key("lib-a"), "{selected:?}");
     assert!(selected.contains_key("app"), "{selected:?}");
 }
+
+#[test]
+fn module_imported_read_aliases_disable_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"use std::fs::read as read_file;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_file(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("aliased_source_reader"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
