@@ -7,6 +7,7 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
 use turborepo_trace::{CargoTests, Packages, Repo, affected_cargo_packages};
 
@@ -32,8 +33,10 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn cargo(root: &Path, args: &[&str]) {
+    let home = tempfile::tempdir().unwrap();
     let out = Command::new("cargo")
         .current_dir(root)
+        .env("CARGO_HOME", home.path())
         .args(args)
         .output()
         .unwrap();
@@ -44,8 +47,9 @@ fn cargo(root: &Path, args: &[&str]) {
     );
 }
 
-fn members(root: &Path) -> HashMap<String, String> {
-    let out = Command::new("cargo")
+fn members(root: &Path, env: &ProbeEnv) -> HashMap<String, String> {
+    let out = env
+        .command("cargo", root)
         .current_dir(root)
         .args([
             "metadata",
@@ -83,13 +87,15 @@ fn members(root: &Path) -> HashMap<String, String> {
 }
 
 fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
-    selected_with_probe(root, &Default::default())
+    let home = tempfile::tempdir().unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.path().to_str().unwrap().to_owned(),
+    )]);
+    selected_with_probe(root, &env)
 }
 
-fn selected_with_probe(
-    root: &Path,
-    env: &turborepo_repository::toolchain::ProbeEnv,
-) -> Option<BTreeMap<String, CargoTests>> {
+fn selected_with_probe(root: &Path, env: &ProbeEnv) -> Option<BTreeMap<String, CargoTests>> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
     let packages = Packages::default();
@@ -105,7 +111,7 @@ fn selected_with_probe(
     };
     affected_cargo_packages(
         &repo,
-        &members(root),
+        &members(root, env),
         &[],
         Some("HEAD".to_owned()),
         None,
@@ -539,7 +545,6 @@ fn cargo_documentation_lints_keep_removed_docs() {
 
 #[test]
 fn cargo_home_and_parent_configs_can_deny_docs() {
-    use turborepo_repository::toolchain::ProbeEnv;
     let (_tmp, parent) = temp_repo();
     let root = parent.join("workspace");
     let home = parent.join("cargo-home");
