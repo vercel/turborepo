@@ -1,15 +1,17 @@
-//! [`MemGraph`]: an in-memory [`GraphView`] with a builder, used by tests and JSON import.
-
 use std::collections::HashMap;
 
+use turborepo_trace_core::glob::Glob;
+
 use crate::{
-    glob::Glob,
     set::NodeSet,
     view::{
         Adjacency, Edge, GraphView, Membership, NodeId, PackageId, PackageInfo, PackageVersion,
         Span, Uncertainty,
     },
-    vocab::{EdgeAttr, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind},
+    vocab::{
+        EdgeAttr, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+        UncertaintyKind,
+    },
 };
 
 const NONE: u32 = u32::MAX;
@@ -21,13 +23,13 @@ struct Pkg {
     root: Box<str>,
 }
 
-/// Per-edge details kept out of the hot adjacency arrays.
 #[derive(Copy, Clone, Debug)]
 struct EdgeDetail {
     line: u32,
     span_start: u32,
     span_end: u32,
     spec: u32,
+    mark: EdgeMark,
     request: u32,
 }
 
@@ -46,15 +48,13 @@ struct UncRec {
     line: u32,
     span: Option<Span>,
     detail: Box<str>,
-    /// Covered: scope directory and pattern.
     scope: Option<(Box<str>, Box<str>)>,
     effect: Effect,
     origin: Origin,
-    /// See [`Uncertainty::loading_file`].
+    assumption: Option<ReadAssumption>,
     loading_file: Option<u32>,
 }
 
-/// A grouped list: items of node `i` are `items[off[i]..off[i + 1]]`.
 #[derive(Clone, Debug, Default)]
 struct Grouped<T> {
     off: Vec<u32>,
@@ -62,8 +62,6 @@ struct Grouped<T> {
 }
 
 impl<T> Grouped<T> {
-    /// Groups `pairs` by key, keeping insertion order within a key. Pairs added
-    /// in key order (the common case) are not moved.
     fn build(n: u32, mut pairs: Vec<(u32, T)>) -> Self {
         if !pairs.is_sorted_by_key(|p| p.0) {
             pairs.sort_by_key(|p| p.0);
@@ -109,7 +107,6 @@ pub struct MemGraph {
     members: Grouped<(StrRef, StrRef)>,
 }
 
-/// A `start..end` range into a string arena.
 type StrRef = (u32, u32);
 
 fn arena_push(buf: &mut String, s: &str) -> StrRef {
@@ -150,8 +147,10 @@ pub struct EdgeSpec {
     pub line: u32,
     /// Byte span.
     pub span: Option<Span>,
-    /// Specifier as written.
+    /// Specifier or display label without [`EdgeSpec::mark`]'s prefix.
     pub specifier: Option<String>,
+    /// Typed mark of the display label.
+    pub mark: EdgeMark,
     /// Original module request, when `specifier` is a human-readable label.
     pub request: Option<String>,
 }
@@ -167,6 +166,7 @@ impl EdgeSpec {
             line: 0,
             span: None,
             specifier: None,
+            mark: EdgeMark::None,
             request: None,
         }
     }
@@ -192,6 +192,12 @@ impl EdgeSpec {
     /// Sets the specifier.
     pub fn specifier(mut self, s: impl Into<String>) -> Self {
         self.specifier = Some(s.into());
+        self
+    }
+
+    /// Sets the typed mark of the display specifier.
+    pub fn mark(mut self, mark: EdgeMark) -> Self {
+        self.mark = mark;
         self
     }
 
@@ -255,7 +261,6 @@ impl Default for GraphBuilder {
     }
 }
 
-/// Strips a leading `./` and trailing `/`.
 pub(crate) fn normalize(path: &str) -> &str {
     let p = path.strip_prefix("./").unwrap_or(path);
     let p = if p == "." { "" } else { p };
@@ -358,6 +363,9 @@ impl GraphBuilder {
             edge.span,
             edge.specifier.as_deref(),
         );
+        if edge.mark != EdgeMark::None {
+            self.edge_mark(edge.mark);
+        }
         if let Some(req) = edge.request.as_deref() {
             self.edge_request(req);
         }
@@ -396,8 +404,17 @@ impl GraphBuilder {
             span_start: span.map_or(NONE, |s| s.start),
             span_end: span.map_or(NONE, |s| s.end),
             spec,
+            mark: EdgeMark::None,
             request: NONE,
         });
+        self
+    }
+
+    /// Sets [`Edge::mark`] on the edge most recently added to this builder.
+    pub fn edge_mark(&mut self, mark: EdgeMark) -> &mut Self {
+        if let Some(d) = self.e_detail.last_mut() {
+            d.mark = mark;
+        }
         self
     }
 
@@ -428,9 +445,18 @@ impl GraphBuilder {
                 scope: None,
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                assumption: None,
                 loading_file: None,
             },
         ));
+        self
+    }
+
+    /// Sets the most recently recorded uncertainty's read assumption.
+    pub fn uncertainty_assumption(&mut self, assumption: ReadAssumption) -> &mut Self {
+        if let Some((_, u)) = self.uncs.last_mut() {
+            u.assumption = Some(assumption);
+        }
         self
     }
 
@@ -476,6 +502,7 @@ impl GraphBuilder {
                 scope: Some((normalize(dir).into(), pattern.into())),
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                assumption: None,
                 loading_file: None,
             },
         ));
@@ -549,7 +576,6 @@ impl GraphBuilder {
             }
         }
 
-        // Resolved edges: counting sort by source into CSR (stable).
         let mut offsets = vec![0u32; n as usize + 1];
         let mut unresolved = Vec::new();
         for (i, (&f, &t)) in self.e_from.iter().zip(&self.e_to).enumerate() {
@@ -571,6 +597,7 @@ impl GraphBuilder {
                 span_start: NONE,
                 span_end: NONE,
                 spec: NONE,
+                mark: EdgeMark::None,
                 request: NONE,
             };
             m
@@ -695,6 +722,7 @@ impl GraphView for MemGraph {
                     line: d.line,
                     span: d.span(),
                     specifier: spec(d),
+                    mark: d.mark,
                     request: req(d),
                 });
         let unresolved = self.unresolved.get(n).iter().map(move |(attr, d)| Edge {
@@ -703,6 +731,7 @@ impl GraphView for MemGraph {
             line: d.line,
             span: d.span(),
             specifier: spec(d),
+            mark: d.mark,
             request: req(d),
         });
         resolved.chain(unresolved)
@@ -714,6 +743,7 @@ impl GraphView for MemGraph {
             line: u.line,
             span: u.span,
             detail: &u.detail,
+            assumption: u.assumption,
             scope: u
                 .scope
                 .as_ref()

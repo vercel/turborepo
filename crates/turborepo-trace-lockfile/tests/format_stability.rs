@@ -1,12 +1,3 @@
-//! Property tests: formatting-only rewrites of every fixture parse to the same
-//! model and diff empty. Rewrites are semantics-preserving text transforms:
-//! entry reordering at every mapping level, key and value requoting,
-//! flow-to-block expansion, comments and blank lines, re-indentation and CRLF
-//! line endings (YAML); key reordering, compact/pretty layout, escaped
-//! slashes and trailing commas (JSON); entry and field reordering, requoting
-//! and CRLF (yarn v1).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -22,7 +13,6 @@ fn fixture(rel: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-/// xorshift64*, seeded by proptest.
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -51,10 +41,6 @@ fn is_blank_or_comment(line: &str) -> bool {
     t.is_empty() || t.starts_with('#')
 }
 
-// ---------------------------------------------------------------- YAML
-
-/// Shuffles the entries of the block mapping in `lines` whose keys sit at
-/// `indent`, recursively.
 fn shuffle_mapping(lines: &[String], indent: usize, rng: &mut Rng) -> Vec<String> {
     let mut prefix = Vec::new();
     let mut entries: Vec<Vec<String>> = Vec::new();
@@ -84,8 +70,6 @@ fn shuffle_mapping(lines: &[String], indent: usize, rng: &mut Rng) -> Vec<String
             body.insert(0, head);
             *e = body;
         }
-        // Keep at least one separator line so shuffled entries stay readable;
-        // not required.
     }
     rng.shuffle(&mut entries);
     prefix
@@ -94,8 +78,6 @@ fn shuffle_mapping(lines: &[String], indent: usize, rng: &mut Rng) -> Vec<String
         .collect()
 }
 
-/// Position of the key/value separator in a block-mapping line's content, if
-/// any.
 fn key_colon(content: &str) -> Option<usize> {
     if content.starts_with(['\'', '"', '{', '[', '-', '#']) {
         return None;
@@ -126,7 +108,9 @@ fn requote_line(line: &str, keys: bool, values: bool, rng: &mut Rng) -> String {
     };
     let value = rest.trim_start();
     let plain_value = !value.is_empty()
-        && !value.starts_with(['{', '[', '\'', '"', '|', '>', '&', '*', '!', '#']);
+        && !value.starts_with(['{', '[', '\'', '"', '|', '>', '&', '*', '!', '#'])
+        && !matches!(value, "true" | "false" | "null" | "~")
+        && value.parse::<f64>().is_err();
     let value = if values && plain_value && rng.coin() {
         quote(value, rng)
     } else {
@@ -139,7 +123,6 @@ fn requote_line(line: &str, keys: bool, values: bool, rng: &mut Rng) -> String {
     }
 }
 
-/// `key: {a: b, c: d}` → block mapping; `key: [a, b]` → block sequence.
 fn expand_flow_line(line: &str) -> Vec<String> {
     let ind = indent_of(line);
     let content = &line[ind..];
@@ -260,8 +243,6 @@ const YAML_FIXTURES: [(&str, LockfileKind); 5] = [
     ("yarn/berry-v6/yarn.lock", LockfileKind::YarnBerry),
 ];
 
-// ---------------------------------------------------------------- JSON
-
 fn emit_json(
     v: &Value,
     rng: &mut Rng,
@@ -339,8 +320,6 @@ fn emit_json(
     }
 }
 
-/// Removes trailing commas (bun.lock is JSONC) so serde_json can read the
-/// fixture.
 fn strip_trailing_commas(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -371,8 +350,6 @@ fn strip_trailing_commas(s: &str) -> String {
     }
     out
 }
-
-// ---------------------------------------------------------------- yarn classic
 
 fn restyle_yarn_classic(src: &str, rng: &mut Rng, quote_flip: bool, crlf: bool) -> String {
     let mut header = Vec::new();
@@ -406,8 +383,6 @@ fn restyle_yarn_classic(src: &str, rng: &mut Rng, quote_flip: bool, crlf: bool) 
             );
         }
         out.push(head);
-        // Fields (indent 2) with their nested blocks, shuffled; nested dependency lines
-        // too.
         let mut fields: Vec<Vec<String>> = Vec::new();
         for l in &e[1..] {
             if indent_of(l) == 2 {
@@ -431,8 +406,6 @@ fn restyle_yarn_classic(src: &str, rng: &mut Rng, quote_flip: bool, crlf: bool) 
     s
 }
 
-/// `key "value"` ↔ `key value` (only when the value has no spaces); bare names
-/// get quoted.
 fn flip_yarn_value(line: &str) -> String {
     let ind = indent_of(line);
     let content = &line[ind..];
@@ -442,12 +415,22 @@ fn flip_yarn_value(line: &str) -> String {
     let Some((key, value)) = content.split_once(' ') else {
         return line.to_string();
     };
-    let value = if let Some(v) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        if v.contains(' ') || v.is_empty() {
-            value.to_string()
-        } else {
-            v.to_string()
-        }
+    // Yarn's SYML scalars stop at `:`, `,` and `#` unless quoted, and only
+    // some first characters are valid unquoted, so flip only scalars that are
+    // valid in both forms.
+    let unquoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let inner = unquoted.unwrap_or(value);
+    if inner.contains([' ', ':', ',', '#'])
+        || inner.is_empty()
+        || !inner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/')
+    {
+        return line.to_string();
+    }
+    let value = if unquoted.is_some() {
+        inner.to_string()
     } else {
         format!("\"{value}\"")
     };
@@ -504,8 +487,6 @@ fn rewrites_really_change_the_text() {
         "{out}"
     );
 }
-
-// ---------------------------------------------------------------- properties
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]

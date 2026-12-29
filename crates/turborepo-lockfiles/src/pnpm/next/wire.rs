@@ -54,7 +54,6 @@ pub(in crate::pnpm::data) fn declares_next_format(bytes: &[u8]) -> bool {
     })
 }
 
-/// Port of pnpm `json_lockfile_version`.
 fn json_lockfile_version(document: &str) -> Option<&str> {
     let mut depth = 0usize;
     let mut expecting_key = false;
@@ -168,8 +167,6 @@ pub(super) fn entries<'a>(
 
 pub(super) type Bindings<'a> = BTreeMap<&'a str, NextRef<'a>>;
 
-/// A reference: `"1.0.0"`, `"name@1.0.0"` (alias), `"link:..."`, or
-/// `{version, with: {peer: reference}}`. Never carries peer or patch groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NextRef<'a> {
     pub version: &'a str,
@@ -197,12 +194,10 @@ impl<'a> NextRef<'a> {
         }
     }
 
-    pub fn peers(&self) -> Option<&Bindings<'a>> {
+    pub(crate) fn peers(&self) -> Option<&Bindings<'a>> {
         self.with.as_ref()
     }
 
-    /// References this reference carries, all of which every copy of it
-    /// duplicates.
     fn size(&self) -> usize {
         let peers = self.with.as_ref().map_or(0, |with| {
             with.values()
@@ -212,15 +207,15 @@ impl<'a> NextRef<'a> {
         1usize.saturating_add(peers)
     }
 
-    pub fn resolve(&self, alias: &str) -> Option<String> {
+    pub(crate) fn resolve(&self, alias: &str) -> Option<String> {
         key::resolve(alias, self.version)
     }
 
-    pub fn as_link_target(&self) -> Option<&'a str> {
+    pub(crate) fn as_link_target(&self) -> Option<&'a str> {
         key::as_link_target(self.version)
     }
 
-    pub fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         match &self.with {
             None => Value::from(self.version),
             Some(with) => {
@@ -259,7 +254,6 @@ fn parse_refs<'a>(
         .transpose()
 }
 
-/// Port of pnpm `names_binding`.
 pub(super) fn names_binding(wanted: &NextRef<'_>, binding: &NextRef<'_>) -> bool {
     wanted.version == key::without_groups(binding.version)
         && wanted.peers().is_none_or(|wanted| match binding.peers() {
@@ -280,7 +274,7 @@ pub(super) struct SnapshotEntry<'a> {
 }
 
 impl<'a> SnapshotEntry<'a> {
-    pub fn bindings(&self) -> impl Iterator<Item = (&'a str, &NextRef<'a>)> {
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = (&'a str, &NextRef<'a>)> {
         self.peer_dependencies
             .iter()
             .chain(self.transitive_peer_dependencies.iter())
@@ -288,8 +282,6 @@ impl<'a> SnapshotEntry<'a> {
             .map(|(name, reference)| (*name, reference))
     }
 
-    /// References this entry carries, which every snapshot inheriting it
-    /// copies.
     fn references(&self) -> impl Iterator<Item = &NextRef<'a>> {
         [
             &self.dependencies,
@@ -309,7 +301,7 @@ impl<'a> SnapshotEntry<'a> {
             .fold(unbound, usize::saturating_add)
     }
 
-    pub fn reference_in_scope(&self, name: &str) -> Option<&NextRef<'a>> {
+    pub(crate) fn reference_in_scope(&self, name: &str) -> Option<&NextRef<'a>> {
         [
             &self.dependencies,
             &self.optional_dependencies,
@@ -320,7 +312,6 @@ impl<'a> SnapshotEntry<'a> {
         .find_map(|map| map.as_ref()?.get(name))
     }
 
-    /// Port of pnpm `NextSnapshotEntry::over`.
     fn over(mut self, shared: &SnapshotEntry<'a>) -> SnapshotEntry<'a> {
         for (map, shared_map) in [
             (&mut self.dependencies, &shared.dependencies),
@@ -387,19 +378,12 @@ impl<'a> SnapshotEntry<'a> {
     }
 }
 
-/// Every snapshot of a package inherits a copy of the dependencies the package
-/// hoists for all of them, so a document of linear size restores to a model
-/// whose dependency entries grow with its square. Each copy is charged against
-/// a budget that grows with the entries the package declares itself, so a
-/// package that would exhaust memory is refused instead.
 struct SnapshotInheritance {
     package: String,
     spent: usize,
     limit: usize,
 }
 
-/// Snapshot entries a package may materialize per entry it declares. Every pnpm
-/// v13 lockfile in `lockfile-tests/fixtures` spends under a twentieth of it.
 const INHERITANCE_BUDGET_FACTOR: usize = 32;
 
 impl SnapshotInheritance {
@@ -441,7 +425,7 @@ pub(super) struct PeerBinding<'a> {
 }
 
 impl<'a> PeerEntry<'a> {
-    pub fn parse(value: &'a Value, what: &str) -> Result<Self, NextFormatError> {
+    pub(crate) fn parse(value: &'a Value, what: &str) -> Result<Self, NextFormatError> {
         let map = match value {
             Value::String(specifier) => {
                 return Ok(PeerEntry {
@@ -541,13 +525,13 @@ pub(super) enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 3] = [
+    pub(crate) const ALL: [Section; 3] = [
         Section::Dependencies,
         Section::DevDependencies,
         Section::OptionalDependencies,
     ];
 
-    pub fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Section::Dependencies => "dependencies",
             Section::DevDependencies => "devDependencies",
@@ -686,7 +670,6 @@ impl<'a> Settings<'a> {
     }
 }
 
-/// Port of pnpm `catalogs::resolve`.
 fn catalog_entry(
     catalog: &str,
     name: &str,
@@ -732,7 +715,7 @@ pub(super) struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
-    pub fn parse(tree: &'a Value) -> Result<Self, NextFormatError> {
+    pub(crate) fn parse(tree: &'a Value) -> Result<Self, NextFormatError> {
         let root = as_map(tree, "the main document")?;
         let projects = get(root, "projects")
             .map(|projects| {

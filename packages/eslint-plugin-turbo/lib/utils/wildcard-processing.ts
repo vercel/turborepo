@@ -27,12 +27,10 @@ function parsePattern(pattern: string): Array<PatternToken> {
   for (let i = 0; i < pattern.length; i++) {
     const char = pattern[i];
     if (char === wildcard) {
-      // Collapse adjacent wildcards into a single one.
       if (tokens.at(-1)?.kind !== "wildcard") {
         tokens.push({ kind: "wildcard" });
       }
     } else if (char === wildcardEscape && pattern[i + 1] === wildcard) {
-      // Found a literal *
       tokens.push({ kind: "literal", char: wildcard });
       i++;
     } else {
@@ -43,9 +41,6 @@ function parsePattern(pattern: string): Array<PatternToken> {
   return tokens;
 }
 
-// matches reports whether `input` matches `tokens`. It backtracks only to the
-// most recently seen wildcard, and moves that wildcard forward one character at
-// a time, so the work stays bounded by the pattern length times the input length.
 function matches(tokens: Array<PatternToken>, input: string): boolean {
   let tokenIndex = 0;
   let inputIndex = 0;
@@ -62,8 +57,6 @@ function matches(tokens: Array<PatternToken>, input: string): boolean {
       wildcardInputIndex = inputIndex;
       tokenIndex++;
     } else if (wildcardTokenIndex !== -1) {
-      // Let the last wildcard consume one more character and retry from the
-      // token after it.
       wildcardInputIndex++;
       inputIndex = wildcardInputIndex;
       tokenIndex = wildcardTokenIndex + 1;
@@ -72,7 +65,6 @@ function matches(tokens: Array<PatternToken>, input: string): boolean {
     }
   }
 
-  // Any remaining tokens must all be wildcards, which match the empty rest.
   while (tokens[tokenIndex]?.kind === "wildcard") {
     tokenIndex++;
   }
@@ -106,7 +98,6 @@ export interface WildcardTests {
   exclusions: Testable;
 }
 
-// wildcardTests returns a WildcardSet after processing wildcards against it.
 export function wildcardTests(
   wildcardPatterns: Array<EnvWildcard>
 ): WildcardTests {

@@ -1,6 +1,7 @@
 import fs from "fs-extra";
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import { transformer } from "../src/transforms/add-package-manager";
@@ -19,7 +20,7 @@ interface TestCase {
   existingDevEnginesPackageManager:
     | { name: string; version: string }
     | undefined;
-  packageManager: turboUtils.PackageManager;
+  packageManager: PackageManager;
   packageManagerVersion: string;
   options: TransformerOptions;
   result: {
@@ -168,12 +169,10 @@ describe("add-package-manager-2", () => {
       options,
       result
     }) => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture });
 
-      // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -193,7 +192,6 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      // verify package manager
       const beforePackageJson = JSON.parse(read("package.json"));
       expect(beforePackageJson.packageManager).toEqual(
         existingPackageManagerString
@@ -202,7 +200,6 @@ describe("add-package-manager-2", () => {
         existingDevEnginesPackageManager
       );
 
-      // run the transformer
       const transformerResult = await transformer({
         root,
         options
@@ -235,10 +232,8 @@ describe("add-package-manager-2", () => {
         });
       }
 
-      // result should be correct
       expect(transformerResult.changes).toMatchObject(result.changes);
 
-      // run the transformer again to ensure nothing changes on a second run
       const repeatResult = await transformer({
         root,
         options
@@ -253,16 +248,13 @@ describe("add-package-manager-2", () => {
 
   describe("errors", () => {
     it("unable to determine workspace manager", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const mockGetWorkspaceDetails = jest
         .spyOn(turboWorkspaces, "getWorkspaceDetails")
         .mockRejectedValue(undefined);
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
@@ -270,7 +262,6 @@ describe("add-package-manager-2", () => {
 
       expect(mockGetWorkspaceDetails).toHaveBeenCalledTimes(1);
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         /Unable to determine package manager for .*?/
       );
@@ -279,11 +270,10 @@ describe("add-package-manager-2", () => {
     });
 
     it("unable to determine package manager version", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: undefined,
           npm: undefined,
@@ -303,9 +293,7 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
@@ -314,7 +302,6 @@ describe("add-package-manager-2", () => {
       expect(mockGetAvailablePackageManagers).toHaveBeenCalledTimes(1);
       expect(mockGetWorkspaceDetails).toHaveBeenCalledTimes(1);
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         /Unable to determine package manager version for .*?/
       );
@@ -324,15 +311,13 @@ describe("add-package-manager-2", () => {
     });
 
     it("unable to write json", async () => {
-      // load the fixture for the test
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const packageManager = "pnpm";
       const packageManagerVersion = "1.2.3";
 
-      // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManagerVersion,
           npm: undefined,
@@ -352,24 +337,20 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      const mockWriteJsonSync = jest
-        .spyOn(fs, "writeJsonSync")
+      const mockWriteFileSync = jest
+        .spyOn(fs, "writeFileSync")
         .mockImplementation(() => {
           throw new Error("could not write file");
         });
 
-      // package manager should not exist
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
-      // run the transformer
       const result = await transformer({
         root,
         options: { force: false, dryRun: false, print: false }
       });
 
-      // package manager should still not exist (we couldn't write it)
       expect(JSON.parse(read("package.json")).packageManager).toBeUndefined();
 
-      // result should be correct
       expect(result.fatalError?.message).toMatch(
         "Encountered an error while transforming files"
       );
@@ -378,13 +359,13 @@ describe("add-package-manager-2", () => {
           "package.json": {
             "action": "error",
             "additions": 1,
-            "deletions": 0,
+            "deletions": 1,
             "error": [Error: could not write file],
           },
         }
       `);
 
-      mockWriteJsonSync.mockRestore();
+      mockWriteFileSync.mockRestore();
       mockGetAvailablePackageManagers.mockRestore();
       mockGetWorkspaceDetails.mockRestore();
     });

@@ -41,13 +41,15 @@
 
 use crate::{
     NodeId,
-    audit::TASK_LANG,
     change::{Cause, ChangeSet},
     engine::Engine,
     set::NodeSet,
     view::GraphView,
     vocab::{EdgeFilter, RefFlags},
 };
+
+/// Language id of build-task nodes in the composed graph.
+pub const TASK_LANG: &str = "task";
 
 /// The traversal filter of task mode over `base`.
 pub fn filter(base: EdgeFilter) -> EdgeFilter {
@@ -75,12 +77,6 @@ pub fn split<G: GraphView + ?Sized>(g: &G, entries: &NodeSet) -> Option<(NodeSet
 }
 
 impl<G: GraphView> Engine<'_, G> {
-    /// The readers, over [`RefFlags::BYTES`] edges that `base` accepts, of
-    /// every node whose own bytes change: the changed files of `changes`,
-    /// and the `seeds` whose cause is a change of the node itself
-    /// (modified, deleted, or a file of a changed package). Readers already
-    /// in `seeded` are left out. Each is a seed of a task-mode pass, with
-    /// the change of what it reads as its cause.
     pub(crate) fn byte_readers(
         &self,
         changes: &ChangeSet,

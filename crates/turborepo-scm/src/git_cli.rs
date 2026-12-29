@@ -1,5 +1,6 @@
 use std::{
     ffi::OsStr,
+    fs,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -11,8 +12,9 @@ use crate::Error;
 /// Single gateway for building `git` subprocesses in a repository.
 ///
 /// Holds the located `git` binary and the repository root. Every command drops
-/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections and
-/// sets `GIT_OPTIONAL_LOCKS=0` so queries answer for the directory they run in.
+/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections,
+/// drops pathspec-environment overrides, and sets `GIT_OPTIONAL_LOCKS=0` so
+/// queries answer for the directory they run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCli {
     bin: PathBuf,
@@ -84,7 +86,11 @@ impl GitCli {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS");
         command
     }
 
@@ -103,7 +109,15 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.command_in(dir).args(args).output()?;
+        let output =
+            self.command_in(dir)
+                .args(args)
+                .output()
+                .map_err(|source| crate::Error::Io {
+                    operation: "output_in",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             return Err(Error::git_error(stderr));
@@ -111,10 +125,25 @@ impl GitCli {
         Ok(output.stdout)
     }
 
+    /// Ask git where one of its own paths lives, such as `index` or
+    /// `info/exclude`.
+    pub fn git_path(&self, name: &str) -> Option<PathBuf> {
+        let stdout = self.output(["rev-parse", "--git-path", name]).ok()?;
+        resolve_path(&self.root, stdout.split(|byte| *byte == b'\n').next()?)
+    }
+
     /// Resolve the Git repository root containing [`Self::root`] via
     /// `git rev-parse --show-cdup`, preserving any symlinks in [`Self::root`].
     pub fn find_git_root(&self) -> Result<PathBuf, Error> {
-        let rev_parse = self.command().args(["rev-parse", "--show-cdup"]).output()?;
+        let rev_parse = self
+            .command()
+            .args(["rev-parse", "--show-cdup"])
+            .output()
+            .map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if !rev_parse.status.success() {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
             return Err(Error::git_error(format!(
@@ -124,7 +153,11 @@ impl GitCli {
         let cursor = std::io::Cursor::new(rev_parse.stdout);
         let mut lines = cursor.byte_lines();
         if let Some(line) = lines.next() {
-            let tail = cdup_bytes_to_path(line?)?;
+            let tail = cdup_bytes_to_path(line.map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?)?;
             Ok(normalize_lexically(&self.root.join(tail)))
         } else {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
@@ -145,6 +178,53 @@ fn cdup_bytes_to_path(raw: Vec<u8>) -> Result<PathBuf, Error> {
     {
         let line = String::from_utf8(raw)?;
         Ok(PathBuf::from(line.replace('/', "\\")))
+    }
+}
+
+pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if raw.is_empty() {
+        return None;
+    }
+    let path = bytes_to_path(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    Some(normalize_path(&path))
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            let mut normalized = canonical;
+            for component in suffix.iter().rev() {
+                normalized.push(component);
+            }
+            return normalize_lexically(&normalized);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                suffix.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return normalize_lexically(path),
+        }
+    }
+}
+
+fn bytes_to_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        PathBuf::from(OsString::from_vec(raw.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
     }
 }
 
@@ -203,6 +283,10 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
 
         let other = root.join_component("sub");
         let sub_cmd = cli.command_in(&other);
@@ -267,10 +351,10 @@ mod tests {
         let cli = GitCli::with_bin(missing, root);
 
         let root_err = cli.find_git_root().unwrap_err();
-        assert_matches!(root_err, Error::Io(_, _));
+        assert_matches!(root_err, Error::Io { .. });
 
         let output_err = cli.output(["status"]).unwrap_err();
-        assert_matches!(output_err, Error::Io(_, _));
+        assert_matches!(output_err, Error::Io { .. });
     }
 
     #[test]
@@ -303,7 +387,7 @@ mod tests {
         let dir_err = cli
             .output_in(&non_existent_dir, ["rev-parse", "--show-toplevel"])
             .unwrap_err();
-        assert_matches!(dir_err, Error::Io(_, _));
+        assert_matches!(dir_err, Error::Io { .. });
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -369,5 +453,9 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
     }
 }

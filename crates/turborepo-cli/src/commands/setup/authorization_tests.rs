@@ -21,7 +21,6 @@ fn context() -> ExecutionContext {
         | turborepo_setup::lock::Platform::LinuxArm64Gnu => Libc::Gnu { abi: "gnu".into() },
         _ => Libc::None,
     };
-    // Fixture context only, not runtime ABI/CPU qualification.
     ExecutionContext::new(
         turborepo_platform::Platform::current(),
         libc,
@@ -60,7 +59,6 @@ fn record(f: &Fixture) -> PathBuf {
 #[derive(Debug, PartialEq, Eq)]
 struct Entry(PathBuf, u32, SystemTime, Vec<u8>, Option<PathBuf>);
 
-// Include all owned state: repo, Git index, locks and the tool store.
 fn snapshot(root: &Path) -> Vec<Entry> {
     fn visit(path: &Path, entries: &mut Vec<Entry>) {
         let metadata = fs::symlink_metadata(path).unwrap();
@@ -135,7 +133,6 @@ fn authorization_success_is_readonly_and_rechecks_at_every_use_without_locks() {
     assert_eq!(u.hits(), 3);
     f.no_execution();
 
-    // Neither inspection nor use may acquire producer locks.
     let sources = f.sources().unwrap();
     let writer = sources.guard().unwrap();
     let installed = Installed::open(&f.owned);
@@ -174,7 +171,6 @@ fn removed_corrupt_stale_or_unsafe_external_records_never_authorize() {
             3 => {
                 value["lock_sha256"] = json!("0".repeat(64));
             }
-            // Another environment, even one that exists, is not this one.
             4 => {
                 value["env"] = json!("0".repeat(64));
             }
@@ -230,8 +226,6 @@ fn lock_declaration_and_captured_source_drift_fail_closed() {
         let called = Cell::new(false);
         assert!(selected.with_current(|_, _| called.set(true)).is_err());
         assert!(!called.get());
-        // Policy gating is future caller work; recapture can inspect a changed
-        // non-declaration config, but the original selection must reject it.
         if case != 5 {
             assert!(inspect(&f).is_err());
         }
@@ -253,9 +247,7 @@ fn a_directory_restored_on_another_device_authorizes_while_other_identity_change
             0 => value["device"] = json!(value["device"].as_u64().unwrap() + 1),
             // A re-clone at the same path has a new inode.
             1 => value["inode"] = json!(value["inode"].as_u64().unwrap() + 1),
-            // A changed turbo.lock is a different resolution.
             2 => value["lock_sha256"] = json!("0".repeat(64)),
-            // A different canonical path is a different repository.
             _ => value["root"] = json!(f.owned.home()),
         }
         fs::write(&path, value.to_string()).unwrap();
@@ -315,7 +307,6 @@ fn damaged_contents_are_left_to_setup_verification() {
         assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
         assert_eq!(fs::read(record(&f)).unwrap(), evidence);
 
-        // `turbo setup --check` re-hashes the trees and names the damage.
         let error = f.check(super::checks::CHECK).unwrap_err().to_string();
         assert!(
             error.contains("turbo setup --force"),
@@ -351,7 +342,6 @@ fn forced_reverification_keeps_an_existing_selection_usable() {
     let called = Cell::new(false);
     selected.with_current(|_, _| called.set(true)).unwrap();
     assert!(called.get());
-    // Healthy trees are re-hashed, never downloaded again.
     assert_eq!(u.hits(), 3);
     f.no_execution();
 }
@@ -386,7 +376,6 @@ fn missing_user_state_is_not_created_or_replaced_by_ancestor_evidence() {
         Authorization::inspect(f.owned.root(), Some(&home), context(), Default::default()),
         Err(AuthorizationError::Untrusted)
     ));
-    // Reading never creates the store, not even its root.
     assert!(!home.exists());
     assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
     assert_eq!(u.hits(), 3);

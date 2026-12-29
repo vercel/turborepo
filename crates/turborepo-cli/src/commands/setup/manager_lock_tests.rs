@@ -84,14 +84,12 @@ fn journey(id: &str, first: &str, second: &str, routes: fn(&str) -> Routes) {
     assert!(f.run(&empty, FROZEN).is_err());
     assert_eq!(empty.hits(), 0);
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
-    // Only the changed manager resolves; Node keeps its exact selection.
     let update =
         LoopbackServer::new(routes(second), |p| assert!(!p.starts_with("/dist/"))).unwrap();
     assert_eq!(f.run(&update, LOCAL).unwrap(), 0);
     let updated = selected(&f);
     assert_eq!(updated.tools()[id].version, second);
     assert_eq!(updated.tools()["node"], created.tools()["node"]);
-    // Explicit refresh re-resolves through the same adapter path.
     let mut all = super::routes(&f, "24.0.0", "10.0.0");
     all.extend(routes(second));
     let refresh = LoopbackServer::new(all, |_| {}).unwrap();
@@ -127,7 +125,6 @@ fn bun_lock_lifecycle_and_preserved_variants_are_validated() {
     all.extend(bun_routes("1.2.23"));
     let u = LoopbackServer::new(all, |_| {}).unwrap();
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-    // A tampered non-host variant fails before any resolver traffic.
     let path = f.owned.root().join("turbo.lock");
     let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     value["tools"]["bun"]["installation"]["artifacts"]["windows-x64"]["distribution"]["url"] =
@@ -165,7 +162,6 @@ fn bun_only_repositories_set_up_without_node() {
         assert_eq!(f.run(&empty, flags).unwrap(), 0);
     }
     assert_eq!(empty.hits(), 0);
-    // Declaring Node adds only its entry, and removing it drops only that.
     fs::write(f.owned.root().join(".nvmrc"), "24.x").unwrap();
     assert!(f.run(&empty, FROZEN).is_err());
     let node = LoopbackServer::new(super::routes(&f, "24.0.0", "10.0.0"), |p| {

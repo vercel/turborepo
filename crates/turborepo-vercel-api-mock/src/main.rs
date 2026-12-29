@@ -5,6 +5,6 @@ use turborepo_vercel_api_mock::start_test_server;
 async fn main() -> Result<()> {
     let port =
         turborepo_vercel_api_mock::request_open_port().context("failed to find open port")?;
-    tokio::task::block_in_place(|| start_test_server(port, None)).await?;
+    turborepo_blocking::block_in_place(|| start_test_server(port, None)).await?;
     Ok(())
 }

@@ -64,7 +64,6 @@ export function updateDependencies({
   logger: Logger;
   options?: Options;
 }): void {
-  // this step isn't required if moving between yarn / npm / bun
   if (
     ["yarn", "npm", "bun"].includes(to.name) &&
     ["yarn", "npm", "bun"].includes(project.packageManager)
@@ -72,12 +71,10 @@ export function updateDependencies({
     return;
   }
 
-  // update all dependencies
   const workspacePackageJson = getPackageJson({
     workspaceRoot: workspace.paths.root
   });
 
-  // collect stats as we go for consolidated output at the end
   const stats: Record<keyof DependencyGroups, Array<string>> = {
     dependencies: [],
     devDependencies: [],

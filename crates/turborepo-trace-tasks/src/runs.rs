@@ -46,7 +46,7 @@
 
 use std::{cell::Cell, path::Path};
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::Fsx;
 
 use crate::{
     registry::{CommandReport, Recognition, RecognizeCx},
@@ -70,10 +70,6 @@ pub fn mark(out: &TaskSpec) -> Mark {
     }
 }
 
-/// Recognizers that run a script file with an interpreter and nothing else: the
-/// entries they add are the program the task executes (not configs written in
-/// code, and not what commands inside a shell script add; shell scripts record
-/// themselves when inlined).
 const SCRIPT_RUNNERS: &[&str] = &["node", "python", "deno", "go", "script-file", "bin-package"];
 
 /// What a launch word stands for.
@@ -85,20 +81,13 @@ pub enum Launch {
     Any,
 }
 
-/// Whether a value was computed at run time (an unexpanded variable or
-/// substitution).
 fn computed(s: &str) -> bool {
     s.contains('$') || s.contains('`')
 }
 
-/// Whether `text[i..i + len]` is a word: not part of a longer name, path or
-/// package name. The path of an installed binary (`node_modules/.bin/<word>`)
-/// names the word.
 fn is_word(text: &str, i: usize, len: usize) -> bool {
     let b = text.as_bytes();
     let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
-    // An installed binary named by its path is the program all the same
-    // (`./node_modules/.bin/jest`).
     let before = i == 0
         || !(name(b[i - 1]) || matches!(b[i - 1], b'/' | b'@'))
         || text[..i].ends_with("node_modules/.bin/");
@@ -130,8 +119,6 @@ pub fn launch_word(text: &str) -> Option<(&'static str, Launch)> {
         ("mocha", "mocha"),
         ("cypress", "cypress"),
     ];
-    // A runner started through another program, on one line: `go test`,
-    // `spawn('pnpm', ['run', 'test:unit'])`, `turbo run test`.
     const WITH_TEST: &[(&str, Option<&str>)] = &[
         ("go", Some("gotest")),
         ("cargo", Some("cargo-test")),
@@ -166,10 +153,11 @@ pub fn launch_word(text: &str) -> Option<(&'static str, Launch)> {
     any.map(|w| (w, Launch::Any))
 }
 
-/// A turbo pipeline task named on a line with `turbo` that runs a test task
-/// (its `dependsOn` closure in the root config has a task with `test` in its
-/// name): `turbo ci:verify`.
-fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
+fn turbo_test_task(
+    text: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+) -> Option<String> {
     for line in text.lines().filter(|l| has_word(l, "turbo")) {
         let words = line
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '#')))
@@ -177,7 +165,7 @@ fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
             .take(32);
         for w in words {
             let name = w.rsplit('#').next().unwrap_or(w);
-            if turbo_pipeline(repo_root, name)
+            if turbo_pipeline(repo_root, model, name)
                 .iter()
                 .any(|(_, n, _)| n.contains("test"))
             {
@@ -189,22 +177,26 @@ fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
 }
 
 /// Scans `text` (shown as `what`) for a launch word and records what it found.
-pub fn scan_text(text: &str, what: &str, repo_root: &Path, out: &mut TaskSpec) {
+pub fn scan_text(
+    fs: &Fsx,
+    text: &str,
+    what: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    out: &mut TaskSpec,
+) {
+    let _ = fs;
     match launch_word(text) {
         Some((_, Launch::Framework(fw))) => out.test_run(fw, repo_root),
         Some((w, Launch::Any)) => out.runs_unknown(format!("{what} names `{w}` with a test task")),
         None => {
-            if let Some(task) = turbo_test_task(text, repo_root) {
+            if let Some(task) = turbo_test_task(text, repo_root, model) {
                 out.runs_unknown(format!("{what} names the turbo task `{task}`"));
             }
         }
     }
 }
 
-/// The text of the JS/TS script at `path` with everything that is not code
-/// blanked: comments (and JSX text), byte for byte, so lines stay lines. `None`
-/// when the lexer had to recover somewhere: then nothing says what is a
-/// comment, and the whole text counts.
 fn js_code(path: &Path, text: &str) -> Option<String> {
     use turborepo_trace_lang_js::lexer::{Lexer, TokKind};
     let src = text.as_bytes();
@@ -217,7 +209,6 @@ fn js_code(path: &Path, text: &str) -> Option<String> {
         let t = lexer.next_token();
         match t.kind {
             TokKind::Eof => break,
-            // A `///` comment before any code.
             TokKind::TripleSlash => continue,
             _ => {}
         }
@@ -234,7 +225,13 @@ fn js_code(path: &Path, text: &str) -> Option<String> {
 
 /// Scans the parts of a command line the shell parser does not model: command
 /// substitutions (`$(…)`, backticks) and `eval`.
-pub fn scan_unsupported_shell(line: &str, repo_root: &Path, out: &mut TaskSpec) {
+pub fn scan_unsupported_shell(
+    fs: &Fsx,
+    line: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    out: &mut TaskSpec,
+) {
     let b = line.as_bytes();
     let mut hidden = String::new();
     let mut i = 0;
@@ -277,29 +274,19 @@ pub fn scan_unsupported_shell(line: &str, repo_root: &Path, out: &mut TaskSpec) 
         }
     }
     if !hidden.is_empty() {
-        scan_text(&hidden, "a command substitution", repo_root, out);
+        scan_text(fs, &hidden, "a command substitution", repo_root, model, out);
     }
 }
 
-/// The task names turbo runs for task `name` beyond `name` itself: the
-/// `dependsOn` closure in the root turbo config. `true` marks names reached
-/// through another package (`^x`), which then run in other packages than the
-/// selected ones; `pkg#x` entries name their package.
-fn turbo_pipeline(repo_root: &Path, name: &str) -> Vec<(Option<String>, String, bool)> {
-    // Not recorded: every task of a turbo repository is keyed by the root config
-    // already.
-    let Some((_, Some(doc))) =
-        turborepo_trace_core::record::pause(|| crate::sources::turbo::read_turbo(repo_root))
-    else {
+fn turbo_pipeline(
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    name: &str,
+) -> Vec<(Option<String>, String, bool)> {
+    let root = model.get().turbo_root(repo_root);
+    if root.error.is_some() {
         return Vec::new();
-    };
-    let Some(tasks) = doc
-        .get("tasks")
-        .or_else(|| doc.get("pipeline"))
-        .and_then(|t| t.as_object())
-    else {
-        return Vec::new();
-    };
+    }
     let mut out: Vec<(Option<String>, String, bool)> = Vec::new();
     let mut todo: Vec<(String, bool)> = vec![(name.to_string(), false)];
     let mut seen: Vec<(String, bool)> = Vec::new();
@@ -308,29 +295,24 @@ fn turbo_pipeline(repo_root: &Path, name: &str) -> Vec<(Option<String>, String, 
             continue;
         }
         seen.push((n.clone(), up));
-        // The definition for every package, and any package-specific one (`web#build`).
-        for (key, def) in tasks {
-            let applies = key == &n || key.rsplit_once('#').is_some_and(|(_, k)| k == n);
+        for entry in &root.entries {
+            let key = entry.name.as_str();
+            let applies = key == n || key.rsplit_once('#').is_some_and(|(_, k)| k == n);
             if !applies {
                 continue;
             }
-            let Some(deps) = def.get("dependsOn").and_then(|d| d.as_array()) else {
-                continue;
-            };
-            for d in deps.iter().filter_map(|d| d.as_str()) {
-                if d.starts_with('$') {
-                    continue;
-                }
-                if let Some(x) = d.strip_prefix('^') {
-                    out.push((None, x.to_string(), true));
-                    todo.push((x.to_string(), true));
-                } else if let Some((p, x)) = d.split_once('#') {
+            for x in &entry.topological_dependencies {
+                out.push((None, x.clone(), true));
+                todo.push((x.clone(), true));
+            }
+            for d in &entry.task_dependencies {
+                if let Some((p, x)) = d.split_once('#') {
                     let p = if p == "//" { "." } else { p };
                     out.push((Some(p.to_string()), x.to_string(), up));
                     todo.push((x.to_string(), true));
                 } else {
-                    out.push((None, d.to_string(), up));
-                    todo.push((d.to_string(), up));
+                    out.push((None, d.clone(), up));
+                    todo.push((d.clone(), up));
                 }
             }
         }
@@ -341,13 +323,9 @@ fn turbo_pipeline(repo_root: &Path, name: &str) -> Vec<(Option<String>, String, 
 }
 
 thread_local! {
-    /// Set while the rest of an unknown program's command line is being recognized.
     static IN_WRAPPED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// An unknown program that wraps a recognized command (`timeout 600
-/// pnpm test`, `retry 3 jest`): what the wrapped command runs. `false` when no
-/// rest of the command line maps to a run.
 fn wrapped_runs(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> bool {
     if IN_WRAPPED.get() {
         return false;
@@ -389,7 +367,6 @@ pub fn observe(
     out: &mut TaskSpec,
 ) {
     let recognizer = rep.recognizer.unwrap_or("");
-    // 1. Task references.
     let deps: Vec<TaskRef> = out.task_deps[m.deps.min(out.task_deps.len())..]
         .iter()
         .map(|d| d.target.clone())
@@ -406,8 +383,6 @@ pub fn observe(
                 continue;
             }
         };
-        // turbo passes the words after `--` on to the tasks (`turbo build -- --mode
-        // "$M"`): they are arguments, not task names.
         if recognizer == "turbo" {
             let split = cmd.argv.iter().position(|w| w.text == "--");
             let passed_on = split.is_some_and(|i| {
@@ -419,10 +394,6 @@ pub fn observe(
             }
         }
         if computed(&name) {
-            // Which task runs is decided at run time: a test task if the command says so,
-            // else only for a task that is otherwise known to run tests. One command has
-            // one classification, so record it once instead of copying its text per
-            // computed reference.
             if !computed_recorded {
                 computed_recorded = true;
                 let reason = format!("`{}` runs a computed task", rep.text.trim());
@@ -441,7 +412,7 @@ pub fn observe(
             out.runs_task(target.clone());
         }
         if recognizer == "turbo" {
-            for (pkg, n, upstream) in turbo_pipeline(cx.repo_root, &name) {
+            for (pkg, n, upstream) in turbo_pipeline(cx.repo_root, &cx.workspace.model, &name) {
                 let t = match (pkg, &target) {
                     (Some(package), _) => TaskRef::Package { package, name: n },
                     (None, TaskRef::Package { package, .. }) if !upstream && !all => {
@@ -457,23 +428,18 @@ pub fn observe(
             }
         }
     }
-    // 2. `node --test`: the built-in runner (its files are tests, not tooling).
     if recognizer == "node"
         && cmd.argv.iter().any(|w| w.text == "--test")
         && crate::recognizers::nodetest::record(cmd, cx, out)
     {
         return;
     }
-    // 3. Scripts run by an interpreter: the script defines the task; its text may
-    //    start tests.
     if SCRIPT_RUNNERS.contains(&recognizer) {
         let entries: Vec<_> = out.entries[m.entries.min(out.entries.len())..]
             .iter()
             .map(|e| (e.path.clone(), e.lang))
             .collect();
         for (p, lang) in entries {
-            // An installed package, by the path below the root (the root may be below a
-            // directory called `node_modules`).
             if p.strip_prefix(cx.repo_root).map_or(true, |rel| {
                 rel.components().any(|c| c.as_os_str() == "node_modules")
             }) {
@@ -483,9 +449,7 @@ pub fn observe(
             if lang == EntryLang::Auto && recognizer != "script-file" {
                 continue;
             }
-            // Recorded: the script's text decides what the task runs.
-            if let Ok(text) = fsx::read_to_string(&p) {
-                // A comment starts nothing.
+            if let Ok(text) = cx.fs.read_to_string(&p) {
                 let code = (lang == EntryLang::Js || EntryLang::of(&p) == EntryLang::Js)
                     .then(|| js_code(&p, &text))
                     .flatten();
@@ -495,13 +459,17 @@ pub fn observe(
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                scan_text(&text, &format!("script {shown}"), cx.repo_root, out);
+                scan_text(
+                    cx.fs,
+                    &text,
+                    &format!("script {shown}"),
+                    cx.repo_root,
+                    &cx.workspace.model,
+                    out,
+                );
             }
         }
     }
-    // 4. Commands that mapped nothing and that the recognizers can't see
-    // through. A computed task reference leaves literal launch words in the
-    // command text to scan.
     let only_computed = out.runs.len() > m.runs
         && out.runs[m.runs..]
             .iter()
@@ -517,9 +485,11 @@ pub fn observe(
         || only_computed;
     if opaque {
         scan_text(
+            cx.fs,
             &rep.text,
             &format!("`{}`", rep.text.trim()),
             cx.repo_root,
+            &cx.workspace.model,
             out,
         );
     }
@@ -541,7 +511,6 @@ mod tests {
             Some(("jest", Launch::Framework("jest")))
         );
         assert_eq!(launch_word("import cfg from './jest.config.js'"), None);
-        // An installed binary by its path, not another file of the package.
         assert_eq!(
             launch_word("./node_modules/.bin/jest \"$@\""),
             Some(("jest", Launch::Framework("jest")))
@@ -564,8 +533,6 @@ mod tests {
             launch_word("execa('pnpm', ['run', 'test:unit'])"),
             Some(("pnpm", Launch::Any))
         );
-        // A task runner alone is no evidence of a test launch: a build or scoring
-        // script.
         assert_eq!(
             launch_word("execSync('turbo run build --filter=web')"),
             None
@@ -592,21 +559,18 @@ mod tests {
         assert!(code.contains("start(`${url}/x`);"), "{code}");
         assert_eq!(launch_word(&code), None);
         assert!(launch_word(src).is_some());
-        // A launch in code stays one, whatever the comments say.
         let src = "// no tests here\nspawnSync('jest', ['--ci']); // run them\n";
         let code = js_code(ts, src).expect("lexes");
         assert_eq!(
             launch_word(&code),
             Some(("jest", Launch::Framework("jest")))
         );
-        // A string or a template is code.
         let src = "const cmd = `pnpm run test:unit`; /* x */ const s = \"a // jest\";\n";
         let code = js_code(ts, src).expect("lexes");
         assert_eq!(
             launch_word(&code),
             Some(("jest", Launch::Framework("jest")))
         );
-        // Input the lexer has to recover from: nothing says what a comment is.
         assert_eq!(js_code(ts, "const s = 'unterminated\n// jest\n"), None);
         assert_eq!(js_code(ts, "/* never closed: jest"), None);
     }
@@ -615,14 +579,22 @@ mod tests {
     fn substitutions() {
         let mut out = TaskSpec::default();
         scan_unsupported_shell(
+            crate::test_fs(),
             "X=$(pnpm --silent test:list)\necho $X",
             Path::new("/r"),
+            &turborepo_trace_core::repo::Model::default(),
             &mut out,
         );
         assert_eq!(out.runs.len(), 1);
         assert!(is_unknown(&out.runs[0]));
         let mut out = TaskSpec::default();
-        scan_unsupported_shell("X=$(date +%s)\necho $((1 + 2))", Path::new("/r"), &mut out);
+        scan_unsupported_shell(
+            crate::test_fs(),
+            "X=$(date +%s)\necho $((1 + 2))",
+            Path::new("/r"),
+            &turborepo_trace_core::repo::Model::default(),
+            &mut out,
+        );
         assert!(out.runs.is_empty());
     }
 }

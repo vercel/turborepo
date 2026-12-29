@@ -3,14 +3,13 @@ use std::{borrow::Cow, collections::HashMap, str::FromStr};
 use biome_json_parser::JsonParserOptions;
 use biome_json_syntax::{JsonSyntaxKind, JsonSyntaxNode};
 use itertools::Itertools as _;
-use turborepo_errors::ParseDiagnostic;
+use turborepo_spanned::ParseDiagnostic;
 
-use super::{BunLockfile, BunLockfileData, Error, LockfileVersion, PackageIndex};
+use super::{
+    BunLockfile, BunLockfileData, Error, LockfileVersion, MAX_INSTALL_DEPTH, PackageIndex,
+    types::install_depth,
+};
 
-// Biome has already validated the document, including the positions of trailing
-// commas. Keep the original bytes (and avoid an allocation for strict JSON)
-// while omitting only comma tokens immediately before a closing array or
-// object.
 fn strip_trailing_commas<'a>(input: &'a str, syntax: &JsonSyntaxNode) -> Cow<'a, str> {
     let mut output: Option<String> = None;
     let mut last_end = 0;
@@ -45,20 +44,9 @@ fn strip_trailing_commas<'a>(input: &'a str, syntax: &JsonSyntaxNode) -> Cow<'a,
     }
 }
 
-/// Removes the same trailing commas as [`strip_trailing_commas`] without
-/// building a syntax tree: a comma is dropped only when the previous
-/// significant token ends a value and the next one closes an array or
-/// object. On any input biome accepts, that is exactly the set of comma
-/// tokens biome's tree places before `]`/`}`, so the output is identical.
-/// Inputs biome would reject are never fixed up into valid JSON by this
-/// (e.g. `[,]` keeps its comma), so the caller can treat a strict-JSON parse
-/// failure of the output as "use the biome path". Returns `None` for an
-/// unterminated string.
 fn strip_trailing_commas_fast(input: &str) -> Option<Cow<'_, str>> {
     let bytes = input.as_bytes();
     let mut removed: Vec<usize> = Vec::new();
-    // Whether the last significant token ended a value (scalar, string,
-    // `]` or `}`), and the offset of a comma that directly followed one.
     let mut after_value = false;
     let mut candidate: Option<usize> = None;
     let mut i = 0;
@@ -143,9 +131,6 @@ impl FromStr for BunLockfile {
     type Err = crate::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Fast path: strip trailing commas lexically and parse as strict JSON,
-        // skipping biome's syntax tree. Anything the strict parse rejects goes
-        // through the biome path, which owns validation and error reporting.
         let fast = strip_trailing_commas_fast(s.strip_prefix('\u{feff}').unwrap_or(s))
             .and_then(|strict_json| serde_json::from_str::<BunLockfileData>(&strict_json).ok());
         let data = match fast {
@@ -157,9 +142,6 @@ impl FromStr for BunLockfile {
             if data.lockfile_version < LockfileVersion::LATEST.as_i32() {
                 return Err(crate::Error::UnsupportedBunVersion(data.lockfile_version));
             }
-            // Bun lockfile revisions have only ever added to the schema, and the
-            // deserialization above already succeeded, so treat a newer version
-            // like the latest one we know instead of discarding the lockfile.
             tracing::warn!(
                 "bun.lock has lockfileVersion {}, newer than the latest supported version {}; \
                  treating it as version {}",
@@ -169,6 +151,7 @@ impl FromStr for BunLockfile {
             );
         }
 
+        validate_install_depths(&data)?;
         validate_ident_checksums(&data.packages)?;
         let index = PackageIndex::new(&data.packages);
 
@@ -176,8 +159,20 @@ impl FromStr for BunLockfile {
     }
 }
 
-/// One ident can be installed at several keys, but every installation of it
-/// must come from the same artifact.
+fn validate_install_depths(data: &BunLockfileData) -> Result<(), Error> {
+    for key in data.packages.keys() {
+        if install_depth(key) > MAX_INSTALL_DEPTH {
+            return Err(Error::InstallKeyDepth);
+        }
+    }
+    for workspace in data.workspaces.values() {
+        if install_depth(&workspace.name) > MAX_INSTALL_DEPTH {
+            return Err(Error::InstallKeyDepth);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_ident_checksums(
     packages: &super::Map<String, super::PackageEntry>,
 ) -> Result<(), Error> {
@@ -281,8 +276,6 @@ mod tests {
 
     #[test]
     fn fast_comma_stripping_never_repairs_invalid_json() {
-        // Commas biome rejects (not preceded by a value) are kept, so the
-        // strict parse fails and the biome path reports the error.
         for invalid in [r#"[,]"#, r#"{,}"#, r#"[1,,]"#, r#"{"a":,}"#, r#"{"a":1},"#] {
             let stripped = super::strip_trailing_commas_fast(invalid).expect("lexes");
             assert!(

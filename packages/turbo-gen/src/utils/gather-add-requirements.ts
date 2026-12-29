@@ -9,7 +9,6 @@ export async function gatherAddRequirements({
 }: TurboGeneratorArguments) {
   let source: Workspace | undefined;
 
-  // suggestion for the name based on the (optional) example path
   const suggestion =
     opts.method === "copy" && opts.copy.type === "external"
       ? opts.examplePath?.split("/").pop() || opts.copy.source.split("/").pop()
@@ -29,7 +28,6 @@ export async function gatherAddRequirements({
     suggestion
   });
 
-  // if we're copying an internal workspace, we need to know which one
   if (opts.method === "copy" && opts.copy.type === "internal") {
     const { answer } = await prompts.source({
       override: opts.copy.source,

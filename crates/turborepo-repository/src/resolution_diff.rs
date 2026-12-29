@@ -1,11 +1,3 @@
-//! Ecosystem-owned comparison of a changed external-resolution file.
-//!
-//! A [`ResolutionDiff`] answers one question for one ecosystem: given a
-//! resolution file's contents at the start of a run and the same file on disk
-//! now, which packages' external resolution changed? Core dispatches on the
-//! file a diff declares, so the package graph names no ecosystem and a new one
-//! adds a diff without editing core.
-
 use std::fmt::Debug;
 
 use turbopath::AbsoluteSystemPath;
@@ -84,6 +76,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
     use crate::{
+        change_knowledge::ChangeObservation,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
             ExternalResolutionDomainId, PackageResolution, PackageResolutionChange,
@@ -95,9 +88,8 @@ mod test {
         relationships::{DependencyKind, Relationship},
         resolution_diff::{ResolutionDiff, ResolutionDiffContext},
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-            WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+            ToolchainId, WorkspaceRoot,
         },
     };
 
@@ -113,70 +105,73 @@ mod test {
             ToolchainId::new("gleam")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let app = DiscoveredPackage::package(
-                    Some("gleam-app".to_string()),
-                    self.root.join_components(&["apps", "app", "gleam.toml"]),
-                )
-                .with_native_relationships(vec![Relationship::internal(
-                    "gleam-lib",
-                    DependencyKind::Production,
-                )]);
-                let lib = DiscoveredPackage::package(
-                    Some("gleam-lib".to_string()),
-                    self.root
-                        .join_components(&["packages", "lib", "gleam.toml"]),
-                )
-                .with_native_relationships(Vec::new());
-                let workspace = DiscoveredPackage::aggregate(
-                    "gleam-workspace".to_string(),
-                    self.root.join_component("gleam.toml"),
-                )
-                .with_native_relationships(vec![
-                    Relationship::internal("gleam-app", DependencyKind::Production),
-                    Relationship::internal("gleam-lib", DependencyKind::Production),
-                ]);
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
+            let app = DiscoveredPackage::package(
+                Some("gleam-app".to_string()),
+                self.root.join_components(&["apps", "app", "gleam.toml"]),
+            )
+            .with_native_relationships(vec![Relationship::internal(
+                "gleam-lib",
+                DependencyKind::Production,
+            )]);
+            let lib = DiscoveredPackage::package(
+                Some("gleam-lib".to_string()),
+                self.root
+                    .join_components(&["packages", "lib", "gleam.toml"]),
+            )
+            .with_native_relationships(Vec::new());
+            let workspace = DiscoveredPackage::aggregate(
+                "gleam-workspace".to_string(),
+                self.root.join_component("gleam.toml"),
+            )
+            .with_native_relationships(vec![
+                Relationship::internal("gleam-app", DependencyKind::Production),
+                Relationship::internal("gleam-lib", DependencyKind::Production),
+            ]);
 
-                Ok(DiscoveredPackages::new(
-                    vec![app, lib, workspace],
-                    vec![WorkspaceRoot::new("gleam", self.root.clone())],
-                )
-                .with_external_resolution(ExternalResolutionDomain::new(
-                    self.domain.clone(),
-                    ToolchainId::new("gleam"),
-                    AnchoredSystemPathBuf::default(),
-                    ["gleam-app", "gleam-lib", "gleam-workspace"].map(String::from),
-                    [AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap()],
-                    ExternalResolutionData::Resolved {
-                        completeness: ResolutionCompleteness::Complete,
-                        packages: vec![
-                            PackageResolution::new(
-                                "gleam-app",
-                                [ExternalPackageIdentity::new("alpha", "1.0.0")],
-                            ),
-                            PackageResolution::new(
-                                "gleam-lib",
-                                [ExternalPackageIdentity::new("beta", "1.0.0")],
-                            ),
-                            PackageResolution::new(
-                                "gleam-workspace",
-                                Vec::<ExternalPackageIdentity>::new(),
-                            ),
-                        ],
-                    },
-                )))
-            })
+            Ok(DiscoveredPackages::new(
+                vec![app, lib, workspace],
+                vec![WorkspaceRoot::new("gleam", self.root.clone())],
+            )
+            .with_external_resolution(ExternalResolutionDomain::new(
+                self.domain.clone(),
+                ToolchainId::new("gleam"),
+                AnchoredSystemPathBuf::default(),
+                ["gleam-app", "gleam-lib", "gleam-workspace"].map(String::from),
+                [AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap()],
+                ExternalResolutionData::Resolved {
+                    completeness: ResolutionCompleteness::Complete,
+                    packages: vec![
+                        PackageResolution::new(
+                            "gleam-app",
+                            [ExternalPackageIdentity::new("alpha", "1.0.0")],
+                        ),
+                        PackageResolution::new(
+                            "gleam-lib",
+                            [ExternalPackageIdentity::new("beta", "1.0.0")],
+                        ),
+                        PackageResolution::new(
+                            "gleam-workspace",
+                            Vec::<ExternalPackageIdentity>::new(),
+                        ),
+                    ],
+                },
+            ))
+            .with_change_observation(
+                ChangeObservation::new().with_resolution_file(GLEAM_LOCK, self.domain.clone()),
+            ))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let discovered = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    discovered.packages(),
-                    discovered.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
+            let discovered = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                discovered.packages(),
+                discovered.workspace_roots(),
+            ))
         }
     }
 
@@ -207,7 +202,10 @@ mod test {
                 .root()
                 .join_component(GLEAM_LOCK)
                 .read_to_string()
-                .map_err(crate::package_manager::Error::Io)?;
+                .map_err(|source| crate::package_manager::Error::Io {
+                    operation: "changed_packages",
+                    source,
+                })?;
             if previous == current {
                 return Ok(Vec::new());
             }
@@ -229,18 +227,26 @@ mod test {
         }
     }
 
-    async fn gleam_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+    async fn gleam_graph_with_diffs(
+        root: &AbsoluteSystemPathBuf,
+        diffs: Vec<Arc<dyn ResolutionDiff>>,
+    ) -> PackageGraph {
         let domain = ExternalResolutionDomainId::new("gleam");
-        PackageGraphBuilder::new_optional(root, None)
+        let mut builder = PackageGraphBuilder::new_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(GleamContributor {
                 root: root.clone(),
-                domain: domain.clone(),
-            }))
-            .with_resolution_diff(Arc::new(GleamResolutionDiff { domain }))
-            .build()
-            .await
-            .unwrap()
+                domain,
+            }));
+        for diff in diffs {
+            builder = builder.with_resolution_diff(diff);
+        }
+        builder.build().await.unwrap()
+    }
+
+    async fn gleam_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+        let domain = ExternalResolutionDomainId::new("gleam");
+        gleam_graph_with_diffs(root, vec![Arc::new(GleamResolutionDiff { domain })]).await
     }
 
     #[tokio::test]
@@ -264,7 +270,7 @@ mod test {
                 .contains(&PackageNode::Workspace(PackageName::from("gleam-lib")))
         );
 
-        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
         let changed = graph
             .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
             .unwrap();
@@ -295,10 +301,106 @@ mod test {
 
         assert!(matches!(
             graph.changed_packages_from_lockfile_contents(
-                &AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap(),
+                &AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap(),
                 b""
             ),
             Err(ChangedPackagesError::NoLockfile)
         ));
+    }
+
+    #[tokio::test]
+    async fn domain_without_comparison_selects_all_its_own_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(GLEAM_LOCK)
+            .create_with_contents("alpha 1.0.0\n")
+            .unwrap();
+        let graph = gleam_graph_with_diffs(&root, Vec::new()).await;
+
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
+        for previous in [b"alpha 0.9.0\n".as_slice(), b"alpha 1.0.0\n".as_slice()] {
+            let selected = graph
+                .changed_packages_from_lockfile_contents(&path, previous)
+                .unwrap();
+            let selected: Vec<(&str, String)> = selected
+                .iter()
+                .map(|change| {
+                    (
+                        change.package.name.as_str(),
+                        change.package.path.to_unix().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                selected,
+                [
+                    ("gleam-app", "apps/app".to_string()),
+                    ("gleam-lib", "packages/lib".to_string()),
+                    ("gleam-workspace", String::new()),
+                ],
+                "an uncompared domain selects every package it owns"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct WrongComparison {
+        domain: ExternalResolutionDomainId,
+        file: &'static str,
+    }
+
+    impl ResolutionDiff for WrongComparison {
+        fn domain(&self) -> &ExternalResolutionDomainId {
+            &self.domain
+        }
+
+        fn resolution_file(&self) -> &str {
+            self.file
+        }
+
+        fn changed_packages(
+            &self,
+            _context: &ResolutionDiffContext<'_>,
+            _previous_contents: &[u8],
+        ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+            panic!("a resolution file must only use its owning domain's comparison");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolution_file_only_uses_its_owning_domains_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(GLEAM_LOCK)
+            .create_with_contents("alpha 1.0.0\n")
+            .unwrap();
+        let graph = gleam_graph_with_diffs(
+            &root,
+            vec![
+                Arc::new(WrongComparison {
+                    domain: ExternalResolutionDomainId::new("other"),
+                    file: GLEAM_LOCK,
+                }),
+                Arc::new(WrongComparison {
+                    domain: ExternalResolutionDomainId::new("gleam"),
+                    file: "other.lock",
+                }),
+            ],
+        )
+        .await;
+
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
+        let selected = graph
+            .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
+            .unwrap();
+        let selected: Vec<&str> = selected
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            ["gleam-app", "gleam-lib", "gleam-workspace"],
+            "a comparison for another domain or file must not intercept the change"
+        );
     }
 }

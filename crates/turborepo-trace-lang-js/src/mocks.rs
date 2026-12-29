@@ -7,9 +7,9 @@
 //! Whether a replacement holds depends on what the test, its setup files and
 //! the helpers it loads do with the same APIs: one `jest.requireActual('./db')`
 //! anywhere and the real module runs after all. [`scan`] finds every use of the
-//! APIs in [`MOCK_APIS`] in a file; [`MockScan::encode`] is the fact
-//! (`mock:{...}`) the extractor records for first-party files, so that the
-//! graph layer reads it without the source.
+//! APIs in [`MOCK_APIS`] in a file; its [`Fact`] (`mock:{...}`) is the
+//! fact the extractor records for first-party files, so that the graph layer
+//! reads it without the source.
 //!
 //! # Matching
 //!
@@ -23,7 +23,10 @@
 
 use std::borrow::Cow;
 
-use turborepo_trace_core::lexkit::{EscapeRules, decode};
+use turborepo_trace_core::{
+    Fact,
+    lexkit::{EscapeRules, decode},
+};
 
 use crate::lexer::{Dialect, Kw, Lexer, NEWLINE_BEFORE, TokKind, Token};
 
@@ -46,9 +49,12 @@ pub enum MockRole {
     /// Undoes a replacement (`jest.unmock`, `jest.dontMock`, `vi.unmock`,
     /// `vi.doUnmock`).
     Unmock,
-    /// Switches automocking of every module for the file
+    /// Turns automocking of every module on for the file
     /// (`jest.enableAutomock`).
     Automock,
+    /// Turns automocking of every module off for the file
+    /// (`jest.disableAutomock`).
+    AutomockOff,
     /// Clears the module registry. Registered replacements stay
     /// (`jest.resetModules`, `jest.isolateModules`, `vi.resetModules`).
     Registry,
@@ -97,7 +103,7 @@ pub const MOCK_APIS: &[MockApi] = &[
     api("jest", "jest", "deepUnmock", MockRole::Unmock),
     api("jest", "jest", "unstable_unmockModule", MockRole::Unmock),
     api("jest", "jest", "enableAutomock", MockRole::Automock),
-    api("jest", "jest", "disableAutomock", MockRole::Automock),
+    api("jest", "jest", "disableAutomock", MockRole::AutomockOff),
     api("jest", "jest", "resetModules", MockRole::Registry),
     api("jest", "jest", "isolateModules", MockRole::Registry),
     api("jest", "jest", "isolateModulesAsync", MockRole::Registry),
@@ -117,10 +123,38 @@ pub const MOCK_APIS: &[MockApi] = &[
     api("vitest", "vitest", "resetModules", MockRole::Registry),
 ];
 
-/// Method names that are not ordinary words: used on any receiver, as a value
-/// or in a way [`scan`] cannot read as a call of [`MOCK_APIS`], they still
-/// count ([`MockScan::loose`]). `mock` and `doMock` count on an unknown
-/// receiver only when called with a literal request.
+impl MockApi {
+    /// Whether the first argument is a module request (`jest.mock('./a')`,
+    /// `jest.unmock('./a')`, ...). The automock and registry calls take no
+    /// module.
+    pub fn takes_module(&self) -> bool {
+        !matches!(
+            self.role,
+            MockRole::Automock | MockRole::AutomockOff | MockRole::Registry
+        )
+    }
+}
+
+/// The table row for a call on `object` named `method`, if any.
+pub fn find_api(object: &str, method: &str) -> Option<&'static MockApi> {
+    MOCK_APIS
+        .iter()
+        .find(|a| a.object == object && a.method == method)
+}
+
+/// Whether `object` is one of the runner objects of [`MOCK_APIS`].
+pub fn is_object(object: &[u8]) -> bool {
+    MOCK_APIS.iter().any(|a| a.object.as_bytes() == object)
+}
+
+/// Whether `method` is an API of [`MOCK_APIS`] whose first argument is a
+/// module request.
+pub fn takes_module(method: &[u8]) -> bool {
+    MOCK_APIS
+        .iter()
+        .any(|a| a.method.as_bytes() == method && a.takes_module())
+}
+
 fn distinctive(name: &[u8]) -> bool {
     MOCK_APIS.iter().any(|a| {
         a.method.as_bytes() == name
@@ -217,7 +251,7 @@ pub struct MockScan {
     pub loose: Vec<LooseUse>,
 }
 
-/// The tag of the fact ([`MockScan::encode`]).
+/// The tag of the fact (its [`Fact::TAG`]).
 pub const MOCK_FACT_TAG: &str = "mock:";
 
 impl MockScan {
@@ -225,9 +259,14 @@ impl MockScan {
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty() && self.loose.is_empty()
     }
+}
 
-    /// The scan as a tagged fact string (`mock:{"calls":[...],"loose":[...]}`).
-    pub fn encode(&self) -> String {
+impl Fact for MockScan {
+    const TAG: &'static str = MOCK_FACT_TAG;
+
+    type Decoded<'a> = MockScan;
+
+    fn encode(&self) -> String {
         let calls: Vec<serde_json::Value> = self
             .calls
             .iter()
@@ -254,9 +293,7 @@ impl MockScan {
         )
     }
 
-    /// Parses a fact string. `None` for facts of other kinds and for malformed
-    /// input (also a call of an API this table does not have).
-    pub fn decode(s: &str) -> Option<MockScan> {
+    fn decode(s: &str) -> Option<MockScan> {
         let v: serde_json::Value = serde_json::from_str(s.strip_prefix(MOCK_FACT_TAG)?).ok()?;
         let mut out = MockScan::default();
         for c in v.get("calls")?.as_array()? {
@@ -293,19 +330,13 @@ impl MockScan {
 /// word. `mockReturnValue`, `mockFn` or `Actually` in a comment are
 /// not, and most test files have nothing else.
 pub fn may_mock(src: &[u8]) -> bool {
-    // A byte of an identifier (any non-ASCII byte counts: the word is then no API
-    // name).
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
-    // A word longer than every API method cannot be one. The boundary walk stops
-    // there, so each match costs a constant amount and a run is examined once.
     let max_name = MOCK_APIS
         .iter()
         .filter(|a| a.role != MockRole::Registry)
         .map(|a| a.method.len())
         .max()
         .unwrap_or(0);
-    // Backstop if a later edit reintroduces a repeated walk. Past it, scan the
-    // file: skipping a mock would drop a real `requireActual`.
     const MAX_VISITS: usize = 1_000_000;
     let mut visits = 0usize;
     for needle in [b"mock".as_slice(), b"Mock", b"Actual"] {
@@ -353,8 +384,6 @@ pub fn may_mock(src: &[u8]) -> bool {
     false
 }
 
-/// Matching `)` of each `(`, or `toks.len()` when unclosed. One pass; later
-/// scans do not search again.
 fn paren_closers(toks: &[Token]) -> Vec<usize> {
     let mut close = vec![toks.len(); toks.len()];
     let mut stack: Vec<usize> = Vec::new();
@@ -375,8 +404,6 @@ fn paren_closers(toks: &[Token]) -> Vec<usize> {
     close
 }
 
-/// The literal request at `toks[j]`: a string, a template without
-/// substitutions, or `import('x')`. Returns it with the index after it.
 fn literal_request(src: &[u8], toks: &[Token], j: usize) -> Option<(String, usize)> {
     let lit = |t: &Token| {
         t.literal_content(src)
@@ -401,23 +428,33 @@ fn literal_request(src: &[u8], toks: &[Token], j: usize) -> Option<(String, usiz
 /// `Known` is a mock API called at `paren`. `Hazard` is a computed access on a
 /// runner object whose key is not a literal spelling of a mock API: the
 /// replacement must not be assumed to hold.
-enum Bracket<'a> {
+pub enum Bracket<'a> {
+    /// A known mock API called at `paren`.
     Known {
+        /// The API.
         api: &'a MockApi,
+        /// The index of the `(` that opens the arguments.
         paren: usize,
     },
     /// A known method on a receiver this scan does not name
-    /// (`helper['requireActual']`).
+    /// (`helper['requireActual']`), called at `paren` when it is a call.
     Loose {
+        /// The method name.
         name: String,
-        paren: usize,
+        /// The index of the `(` that opens the arguments, if it is a call.
+        paren: Option<usize>,
     },
+    /// A computed access on a runner object whose key or call is not known:
+    /// the replacement must not be assumed to hold.
     Hazard,
+    /// A literal method on a runner object that is not a mock API.
+    UnknownLiteral,
+    /// Not a computed access this scan reads.
     No,
 }
 
 /// `toks[i]` is an identifier. A following `[` is a computed property.
-fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
+pub fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     let mut j = i + 1;
     if toks.get(j).is_some_and(|t| t.kind == TokKind::OptChain) {
         j += 1;
@@ -433,12 +470,11 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     if close.is_none_or(|t| t.kind != TokKind::RBracket) {
         return Bracket::Hazard;
     }
-    let method = key
-        .literal_content(src)
-        .and_then(|raw| decode(raw, EscapeRules::JS).ok());
+    let raw_literal = key.literal_content(src);
+    let escaped = raw_literal.is_some_and(|raw| raw.contains(&b'\\'));
+    let method = raw_literal.and_then(|raw| decode(raw, EscapeRules::JS).ok());
     let Some(method) = method else {
-        // `jest[name]` and `jest[obj.method]` are not a known API.
-        return if is_runner(toks[i].text(src)) {
+        return if is_object(toks[i].text(src)) {
             Bracket::Hazard
         } else {
             Bracket::No
@@ -451,6 +487,10 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     {
         return match call_paren(toks, j + 3) {
             Some(paren) => Bracket::Known { api, paren },
+            None if distinctive(api.method.as_bytes()) => Bracket::Loose {
+                name: api.method.to_owned(),
+                paren: None,
+            },
             None => Bracket::No,
         };
     }
@@ -458,24 +498,28 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         if let Some(paren) = call_paren(toks, j + 3) {
             return Bracket::Loose {
                 name: api.method.to_owned(),
-                paren,
+                paren: Some(paren),
             };
         }
-        return Bracket::No;
+        return if distinctive(api.method.as_bytes()) {
+            Bracket::Loose {
+                name: api.method.to_owned(),
+                paren: None,
+            }
+        } else {
+            Bracket::No
+        };
     }
-    if is_runner(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
-        return Bracket::Hazard;
+    if is_object(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
+        return if escaped {
+            Bracket::Hazard
+        } else {
+            Bracket::UnknownLiteral
+        };
     }
     Bracket::No
 }
 
-fn is_runner(name: &[u8]) -> bool {
-    matches!(name, b"jest" | b"vi" | b"vitest")
-}
-
-/// The index of the `(` that opens the arguments of a call whose callee ends at
-/// `toks[j - 1]`: `toks[j]` itself, or the token after TypeScript type
-/// arguments (`requireActual<typeof import('./a')>('./a')`).
 fn call_paren(toks: &[Token], j: usize) -> Option<usize> {
     let t = toks.get(j)?;
     if t.kind == TokKind::LParen {
@@ -486,8 +530,6 @@ fn call_paren(toks: &[Token], j: usize) -> Option<usize> {
     }
     let mut angle = 1usize;
     let mut k = j + 1;
-    // Type arguments are short; a comparison chain that happens to follow the name
-    // is not followed far.
     while k < toks.len() && k < j + 200 {
         match toks[k].kind {
             TokKind::Lt => angle += 1,
@@ -497,7 +539,6 @@ fn call_paren(toks: &[Token], j: usize) -> Option<usize> {
                     return (toks.get(k + 1)?.kind == TokKind::LParen).then_some(k + 1);
                 }
             }
-            // `>>` and other operators, statements: not type arguments this reads.
             TokKind::Op | TokKind::Semi | TokKind::Assign | TokKind::LBrace | TokKind::RBrace => {
                 return None;
             }
@@ -508,8 +549,6 @@ fn call_paren(toks: &[Token], j: usize) -> Option<usize> {
     None
 }
 
-/// What follows the request of a replacing call: `toks[j]` is the token after
-/// the request.
 fn second_arg(src: &[u8], toks: &[Token], closers: &[usize], j: usize) -> MockArg {
     let Some(c) = toks.get(j) else {
         return MockArg::Other;
@@ -546,8 +585,6 @@ fn second_arg(src: &[u8], toks: &[Token], closers: &[usize], j: usize) -> MockAr
         }
     };
     if t.kind == TokKind::LParen {
-        // `() =>` or `(a) =>`: an arrow function when the matching `)` is followed by
-        // `=>`.
         let c = closers.get(k).copied().unwrap_or(toks.len());
         if toks.get(c + 1).is_some_and(|a| a.kind == TokKind::Arrow) {
             return params(k).unwrap_or(MockArg::Other);
@@ -567,15 +604,12 @@ fn second_arg(src: &[u8], toks: &[Token], closers: &[usize], j: usize) -> MockAr
         }
         return MockArg::Other;
     }
-    // `x => ...`: one parameter.
     if t.kind == TokKind::Ident && toks.get(k + 1).is_some_and(|a| a.kind == TokKind::Arrow) {
         return MockArg::FactoryWithParam;
     }
     MockArg::Other
 }
 
-/// Whether the statement that starts with `toks[i]` (at depth 0) is at the top
-/// level: the token before it ends a statement.
 fn statement_start(toks: &[Token], i: usize) -> bool {
     let t = &toks[i];
     if t.depth != 0 {
@@ -627,15 +661,9 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
         }
         line
     };
-    // Method tokens that are part of a call read below.
     let mut read = vec![false; toks.len()];
     let closers = paren_closers(&toks);
-    // Replacing calls whose arguments still enclose the cursor. Completed calls
-    // are dropped as `i` passes their `)`, so a file of sequential mocks does
-    // not rescan every earlier interval.
     let mut active: Vec<(usize, Option<String>)> = Vec::new();
-    // One charge per token plus the paren pass. A repeat would trip it; the
-    // loose `requireActual` keeps a replaced module from being cut.
     let budget = toks.len().saturating_mul(8).saturating_add(1024);
     let mut work = toks.len();
     for i in 0..toks.len() {
@@ -684,8 +712,9 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                     }
                     continue;
                 }
-                Bracket::Loose { name, paren: lp } => {
-                    let request = literal_request(src, &toks, lp + 1).map(|(r, _)| r);
+                Bracket::Loose { name, paren } => {
+                    let request =
+                        paren.and_then(|lp| literal_request(src, &toks, lp + 1).map(|(r, _)| r));
                     out.loose.push(LooseUse {
                         name,
                         request,
@@ -701,9 +730,8 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                     });
                     continue;
                 }
-                Bracket::No => {}
+                Bracket::UnknownLiteral | Bracket::No => {}
             }
-            // `<object>.<method>(`.
             let (Some(d), Some(m)) = (toks.get(i + 1), toks.get(i + 2)) else {
                 continue;
             };
@@ -723,14 +751,8 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                         None if toks.get(lp + 1).is_some_and(|a| a.kind == TokKind::RParen) => {
                             (None, MockArg::Bare)
                         }
-                        None => {
-                            // A computed request: the argument after it, if the request is
-                            // one token.
-                            (None, second_arg(src, &toks, &closers, lp + 2))
-                        }
+                        None => (None, second_arg(src, &toks, &closers, lp + 2)),
                     };
-                    // The innermost replacing call this one stands in. `active` is that
-                    // stack: an inner call is pushed after this read.
                     let within = active.last().and_then(|(_, r)| r.clone());
                     if matches!(api.role, MockRole::Replace | MockRole::ReplaceLate) {
                         let close = closers.get(lp).copied().unwrap_or(toks.len());
@@ -765,8 +787,6 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
             && let Some(lp) = call_paren(&toks, i + 1)
             && let Some((request, _)) = literal_request(src, &toks, lp + 1)
         {
-            // A replacing call on a receiver this scan does not know (an alias of the
-            // runner's object, a chained call).
             out.loose.push(LooseUse {
                 name: String::from_utf8_lossy(name).into_owned(),
                 request: Some(request),
@@ -932,13 +952,33 @@ mod tests {
     }
 
     #[test]
+    fn bare_bracket_access_of_a_mock_api_is_a_loose_use() {
+        let src =
+            "const real = jest['requireActual'];\nconst undo = helper['unmock'];\njest['mock'];\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        assert!(s.calls.is_empty(), "{:?}", s.calls);
+        let loose: Vec<(&str, Option<&str>)> = s
+            .loose
+            .iter()
+            .map(|l| (l.name.as_str(), l.request.as_deref()))
+            .collect();
+        assert_eq!(loose, [("requireActual", None), ("unmock", None)]);
+    }
+
+    #[test]
+    fn literal_runner_utilities_are_not_mock_uses() {
+        let src = "jest.mock('./a', () => ({}));\njest['fn']();\nvi['spyOn'](obj, 'method');\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        assert_eq!(s.calls.len(), 1, "{:?}", s.calls);
+        assert!(s.loose.is_empty(), "{:?}", s.loose);
+    }
+
+    #[test]
     fn the_prefilter_knows_every_api() {
-        // Calls that clear the registry are not reported.
         for a in MOCK_APIS.iter().filter(|a| a.role != MockRole::Registry) {
             assert!(may_mock(a.method.as_bytes()), "{}", a.method);
         }
         assert!(!may_mock(b"const lock = block(socket);\n"));
-        // An API name as a whole word, however it is used; not a longer word around it.
         for src in [
             "jest\n  .mock('./a')",
             "x.mock ('./a')",
@@ -955,7 +995,6 @@ mod tests {
             "import { MockAgent } from 'undici'; const mock_ = 1; const $mock = 2; remocked",
             "requireActualThing(); remock(); mock\u{e9}()",
         ] {
-            // `mockFn.mock.calls` has the word `mock`: only that one passes.
             assert_eq!(may_mock(src.as_bytes()), src.contains(".mock."), "{src}");
             assert!(scan(src.as_bytes(), Dialect::TS).is_empty(), "{src}");
         }
@@ -969,7 +1008,6 @@ mod tests {
         }
         src.push_str("jest.mock('./last', () => jest.requireActual('./last'));\n");
         let s = scan(src.as_bytes(), Dialect::JS);
-        // 48 sequential mocks, the last mock, and the `requireActual` inside it.
         assert_eq!(s.calls.len(), 50, "{:?}", s.calls.len());
         assert!(s.calls.iter().take(48).all(|c| c.within.is_none()));
         assert_eq!(s.calls[47].request.as_deref(), Some("./m47"));
@@ -1003,11 +1041,9 @@ mod tests {
                 call("jest.mock", Some("./a"), None),
                 call("jest.requireActual", Some("./a"), Some("./a")),
                 call("jest.requireActual", Some("./b"), Some("./a")),
-                // Outside any mock call; in the factory of a mock of a computed module.
                 call("jest.requireActual", Some("./a"), None),
                 call("jest.doMock", None, None),
                 call("jest.requireActual", Some("./c"), None),
-                // The innermost one.
                 call("jest.mock", Some("./d"), None),
                 call("jest.mock", Some("./e"), Some("./d")),
                 call("jest.requireActual", Some("./e"), Some("./e")),

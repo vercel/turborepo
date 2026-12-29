@@ -10,28 +10,18 @@
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
 
-/// A compressed artifact body shared between local and remote cache consumers
-/// so archives are built exactly once.
 pub(crate) mod artifact_body;
-/// A wrapper for the cache that uses a worker pool to perform cache operations
 mod async_cache;
-/// The core cache creation and restoration logic.
 mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
-/// On-disk file names for local cache entries.
 mod format;
-/// File system cache
 mod fs;
-/// Remote cache
 mod http;
-/// A wrapper that allows reads and writes from the file system and remote
-/// cache.
 mod multiplexer;
 mod outage_breaker;
-/// Cache signature authentication lets users provide a private key to sign
-/// their cache payloads.
+mod path_remap;
 mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;
@@ -46,8 +36,18 @@ pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
 pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
 pub use http::UploadMap;
+pub use path_remap::ArchivePathRemap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use turborepo_api_client::{APIClient, ApiSession};
+pub use turborepo_log::CacheSource;
+
+/// The API client and shared credential session needed to talk to a Remote
+/// Cache.
+pub struct RemoteCache {
+    pub client: APIClient,
+    pub session: ApiSession,
+}
 
 /// A cache failure, kept to the place it came from: the local store, the remote
 /// store, the archive format, the cache configuration, or the cache's own
@@ -67,12 +67,6 @@ pub enum CacheError {
     CacheShuttingDown,
     #[error("blocking cache archive task failed to complete: {0}")]
     BlockingTask(#[from] tokio::task::JoinError),
-}
-
-#[derive(Debug, Clone, PartialEq, Copy)]
-pub enum CacheSource {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,19 +160,13 @@ pub struct CacheOpts {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteCacheOpts {
-    unused_team_id: Option<String>,
     signature: bool,
     enforce_signature_key_length: bool,
 }
 
 impl RemoteCacheOpts {
-    pub fn new(
-        unused_team_id: Option<String>,
-        signature: bool,
-        enforce_signature_key_length: bool,
-    ) -> Self {
+    pub fn new(signature: bool, enforce_signature_key_length: bool) -> Self {
         Self {
-            unused_team_id,
             signature,
             enforce_signature_key_length,
         }
@@ -215,10 +203,11 @@ mod tests {
                  https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact",
             ),
             (
-                CacheError::from(fs::Error::IO(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
-                    Backtrace::capture(),
-                )),
+                CacheError::from(fs::Error::IO {
+                    operation: "display_error",
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+                    backtrace: Backtrace::capture(),
+                }),
                 "IO error: missing",
             ),
             (

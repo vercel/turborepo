@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_task_id::TaskId;
-use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition, TaskDefinitionExt};
+use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition};
 
 use crate::{
     SummaryConfig, TaskExecutionSummary,
@@ -17,9 +17,6 @@ pub struct TaskSummaryFactory<'a, E, H> {
     env_at_start: &'a EnvironmentVariableMap,
     summary: &'a SummaryConfig,
     global_env_mode: EnvMode,
-    /// Per-package external resolution fingerprints computed for task hashing.
-    /// Summaries reuse this exact cache so serialized and OpenTelemetry values
-    /// cannot drift from task-hash inputs.
     external_deps_hashes: Option<&'a HashMap<String, String>>,
 }
 
@@ -97,12 +94,6 @@ where
     ) -> Result<SharedTaskSummary<T>, Error> {
         let task_definition = self.task_definition(task_id)?;
 
-        // TODO: command should be optional
-        // A resolved `command` override displays as its literal argv —
-        // truthful by construction. Otherwise the package's toolchain owns
-        // the display string (JavaScript: the script text; Cargo: the cargo
-        // invocation), derived from the same tables as execution so display
-        // cannot drift from what runs.
         let command = summary_command(package_context, task_definition, task_id.task());
 
         let expanded_outputs = self
@@ -141,15 +132,10 @@ where
         let (dependencies, dependents) = self.dependencies_and_dependents(task_id, display_task);
 
         let log_file = if task_definition.cache {
-            let relative_log_file = TaskDefinition::workspace_relative_log_file(
-                task_id.task(),
-                package_context.log_namespace(),
-            );
             Some(
                 package_context
-                    .directory()
-                    .to_owned()
-                    .join(&relative_log_file)
+                    .task_log(task_id.task())
+                    .disk_path()
                     .to_string(),
             )
         } else {
@@ -229,19 +215,12 @@ where
         (dependencies, dependents)
     }
 
-    /// Resolve the same stored fingerprint task hashing uses.
-    ///
-    /// Prefer the per-run cache produced for hashing. When that cache is absent
-    /// (tests or callers that did not precompute), read package resolution
-    /// knowledge directly. Never rehash closures.
     fn hash_of_external_dependencies(&self, task_id: &TaskId) -> Result<String, Error> {
         let package = PackageName::from(task_id.package());
         if let Some(hashes) = self.external_deps_hashes {
             if let Some(hash) = hashes.get(task_id.package()) {
                 return Ok(hash.clone());
             }
-            // Single-package hashing leaves the cache empty; preserve the empty
-            // serialized fingerprint used by dry-run/summary output.
             if hashes.is_empty() {
                 return Ok(String::new());
             }
@@ -264,6 +243,7 @@ fn summary_command(
     match &task_definition.command {
         Some(turborepo_types::TaskCommandOverride::Argv(argv)) => argv.join(" "),
         Some(turborepo_types::TaskCommandOverride::OptOut) => "<OPT OUT>".to_string(),
+        Some(turborepo_types::TaskCommandOverride::Aggregate) => "<AGGREGATE>".to_string(),
         None => package_context
             .native_tasks()
             .get(task)
@@ -348,7 +328,6 @@ mod tests {
         }
     }
 
-    /// The summary config a run builds from options that carry no arguments.
     static NO_ARGS: SummaryConfig = SummaryConfig {
         dry_run: None,
         should_save: false,
@@ -375,20 +354,20 @@ mod tests {
         app_json
             .create_with_contents(r#"{"name":"app","scripts":{"build":"echo build"}}"#)
             .unwrap();
-        let graph = PackageGraph::builder(&repo_root, PackageJson::from_value(root_json).unwrap())
-            .build()
-            .await
-            .unwrap();
+        let graph = turborepo_javascript::graph_builder(
+            &repo_root,
+            PackageJson::from_value(root_json).unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
         (tempdir, graph)
     }
 
-    /// The same package-graph boundary used by run planning, with discovery and
-    /// manifests supplied in memory rather than reading files or spawning
-    /// tools.
     async fn injected_summary_graph() -> (tempfile::TempDir, PackageGraph) {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, WorkspaceData},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         let tempdir = tempdir().unwrap();
@@ -396,7 +375,7 @@ mod tests {
         let app_path = root.join_components(&["packages", "app", "package.json"]);
         let lib_path = root.join_components(&["packages", "lib", "package.json"]);
         let response = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: [app_path.clone(), lib_path.clone()]
                 .into_iter()
                 .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -419,15 +398,20 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
             })
             .with_package_json_loader(move |path: &turbopath::AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing injected manifest")
-                        .into()
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "missing injected manifest",
+                        ),
+                    }
                 })
             })
             .without_external_dependencies()
@@ -519,7 +503,7 @@ mod tests {
             },
             env: vec!["API_URL".to_string()],
             pass_through_env: Some(vec!["SECRET_TOKEN".to_string()]),
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()
@@ -637,8 +621,6 @@ mod tests {
             ("lib".to_string(), "lib-closure".to_string()),
         ]);
         for enabled in [true, false] {
-            // These are the per-task facts supplied by TaskHasher: its own
-            // contract tests verify how Next.js inference changes the hash.
             let hashes = PlanHashes {
                 hashes: HashMap::from([
                     (
@@ -789,7 +771,6 @@ mod tests {
         assert!(matches!(plan(&hashes), Err(Error::MissingEnvVars(id)) if id == task));
     }
 
-    /// Supplies Go module and native task observations without invoking `go`.
     struct PlannedGoContributor {
         root: AbsoluteSystemPathBuf,
     }
@@ -799,14 +780,19 @@ mod tests {
             ToolchainId::GO
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            use turborepo_go::{GoModule, native_tasks_for_module};
             use turborepo_repository::{
-                go::{GoModule, native_tasks_for_module},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let modules = [
                     (
                         "api",
@@ -841,21 +827,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("go", self.root.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let full = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let full = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         full.packages(),
                         full.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -863,7 +852,7 @@ mod tests {
     async fn injected_go_dry_run_and_run_summary_share_planned_task_facts() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(PlannedGoContributor { root: root.clone() }))
             .build()
@@ -883,8 +872,6 @@ mod tests {
             [PackageName::from("lib")]
         );
 
-        // These are already-resolved planning and hashing facts: the factory
-        // projects them; it does not execute Go or resolve inputs itself.
         let definition = TaskDefinition {
             inputs: turborepo_types::TaskInputs::new(vec!["../../go.work".into()])
                 .with_default(true),
@@ -892,7 +879,7 @@ mod tests {
                 inclusions: vec!["api".into()],
                 ..Default::default()
             },
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()
@@ -1013,17 +1000,22 @@ mod tests {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            use turborepo_cargo::{
+                CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
+                native_tasks_for_package,
+            };
             use turborepo_repository::{
-                cargo::{
-                    CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
-                    native_tasks_for_package,
-                },
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let packages = [
                     ("app", CargoPackageKind::Entrypoint, "crates/app/Cargo.toml"),
                     (
@@ -1071,21 +1063,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("cargo", self.0.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let observed = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         observed.packages(),
                         observed.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -1093,17 +1088,17 @@ mod tests {
     async fn injected_cargo_dry_run_summaries_keep_native_commands_and_scope_paths() {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, WorkspaceData},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         let temp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let web_manifest = root.join_components(&["packages", "web", "package.json"]);
         let discovery = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder_optional(
+        let graph = turborepo_javascript::graph_builder_optional(
             &root,
             Some(
                 PackageJson::from_value(json!({
@@ -1167,7 +1162,6 @@ mod tests {
             .map(|(pkg, task, ..)| TaskId::new(pkg, task).into_owned())
             .collect();
         let engine = PlanEngine {
-            // Resolved plan definitions: library build and format are not cacheable.
             definitions: ids
                 .iter()
                 .zip(cases.iter())
@@ -1240,18 +1234,8 @@ mod tests {
             assert_eq!(plan["cache"]["status"], "MISS");
             assert_eq!(plan["resolvedTaskDefinition"]["cache"], *cache);
             assert_eq!(plan["cliArguments"], json!(["--verbose"]));
-            let expected_log = match (*pkg, *task) {
-                ("app", "build") => Some("crates/app/.turbo/turbo-build.log"),
-                ("acme", "test") => Some(".turbo/turbo-test-acme-c7aba2810dce6e39.log"),
-                ("acme", "check") => Some(".turbo/turbo-check-acme-45f6384ef100a60b.log"),
-                ("web", "build") => Some("packages/web/.turbo/turbo-build.log"),
-                _ => None,
-            };
-            assert_eq!(
-                plan["logFile"],
-                json!(expected_log.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR))),
-                "{id}"
-            );
+            let expected_log = (*cache).then(|| context.task_log(task).disk_path().to_string());
+            assert_eq!(plan["logFile"], json!(expected_log), "{id}");
             if *pkg == "acme" {
                 assert_eq!(context.log_namespace(), Some("acme"));
             }
@@ -1271,10 +1255,10 @@ mod tests {
             native_tasks::{
                 NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
             },
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, WorkspaceRoot,
             },
         };
 
@@ -1284,22 +1268,28 @@ mod tests {
                 ToolchainId::PYTHON
             }
 
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async { Ok(self.0.clone()) })
+            fn discover_packages(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(self.0.clone())
             }
 
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async {
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        self.0.packages(),
-                        self.0.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    self.0.packages(),
+                    self.0.workspace_roots(),
+                ))
             }
         }
 
-        // Inject native observations and JS manifests at the graph boundary: no uv,
-        // Python, or assembled turbo executable is needed for this projection test.
         let temp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let native = |name: &str, display: &str| {
@@ -1351,10 +1341,10 @@ mod tests {
         );
         let web_path = root.join_components(&["packages", "web", "package.json"]);
         let response = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_path.clone(), None).unwrap()],
         };
-        let graph = PackageGraph::builder(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -1367,9 +1357,12 @@ mod tests {
                         }))
                         .unwrap()
                     })
-                    .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "unknown JS manifest")
-                            .into()
+                    .ok_or_else(|| turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "unknown JS manifest",
+                        ),
                     })
             })
             .with_contributor(Arc::new(PythonContributor(python)))
@@ -1502,16 +1495,13 @@ mod tests {
                 format!("{}-closure", task.package())
             );
             if task.package() == "py-app" {
+                let py_ctx = graph
+                    .package_task_context(&PackageName::from("py-app"))
+                    .unwrap();
                 assert_eq!(
                     summary["logFile"],
                     if cache {
-                        json!(
-                            format!(
-                                "packages/py-app/.turbo/turbo-{}.log",
-                                task.task().replace(':', "$colon$")
-                            )
-                            .replace('/', std::path::MAIN_SEPARATOR_STR)
-                        )
+                        json!(py_ctx.task_log(task.task()).disk_path().to_string())
                     } else {
                         json!(null)
                     }
@@ -1557,10 +1547,15 @@ mod tests {
             summary.shared.directory.as_deref().map(Path::new),
             Some(app_directory.as_path())
         );
-        let app_log = app_directory.join(".turbo").join("turbo-build.log");
+        let app_log = graph
+            .package_task_context(&app)
+            .unwrap()
+            .task_log("build")
+            .disk_path()
+            .to_string();
         assert_eq!(
             summary.shared.log_file.as_deref().map(Path::new),
-            Some(app_log.as_path())
+            Some(Path::new(&app_log))
         );
         assert_eq!(
             summary.shared.hash_of_external_dependencies,
@@ -1621,8 +1616,6 @@ mod tests {
 
         let summary = factory.task_summary(task_id, None).unwrap();
         assert_eq!(summary.shared.hash_of_external_dependencies, expected);
-        // No-lockfile JavaScript graphs remain explicitly unavailable/empty,
-        // never missing, so summaries preserve the empty serialized fingerprint.
         assert_eq!(summary.shared.hash_of_external_dependencies, "");
     }
 

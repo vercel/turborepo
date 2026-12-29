@@ -7,7 +7,7 @@ use turborepo_style::{BOLD, CYAN, ColorConfig};
 /// step for a repository that logs in to Vercel without a team already
 /// configured. Every other case is told what actually connects it.
 #[derive(Debug, Clone, Copy)]
-pub enum RemoteCacheHint {
+pub(crate) enum RemoteCacheHint {
     /// Nothing is connected yet, and `turbo link` can pick a team.
     RunLink,
     /// A team is already configured, so there is nothing left to link.
@@ -18,7 +18,11 @@ pub enum RemoteCacheHint {
 }
 
 impl RemoteCacheHint {
-    pub fn for_login(is_vercel: bool, team_id: Option<&str>, team_slug: Option<&str>) -> Self {
+    pub(crate) fn for_login(
+        is_vercel: bool,
+        team_id: Option<&str>,
+        team_slug: Option<&str>,
+    ) -> Self {
         match (is_vercel, team_id.or(team_slug).is_some()) {
             (_, true) => Self::AlreadyConnected,
             (true, false) => Self::RunLink,
@@ -45,7 +49,7 @@ impl RemoteCacheHint {
     }
 }
 
-pub fn print_cli_authorized(user: &str, color_config: &ColorConfig, hint: RemoteCacheHint) {
+pub(crate) fn print_cli_authorized(user: &str, color_config: &ColorConfig, hint: RemoteCacheHint) {
     turborepo_stdio::stdout!("{}", authorized_message(user, color_config, hint));
 }
 

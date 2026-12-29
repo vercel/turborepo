@@ -26,7 +26,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Prefix of a serialized [`EnvFact`].
+use crate::Fact;
+
+/// Prefix of a serialized [`EnvFact`] (its [`Fact::TAG`]).
 pub const ENV_FACT_TAG: &str = "env:";
 
 /// Where the text of an [`EnvTerm`] is anchored.
@@ -215,6 +217,10 @@ pub enum EnvFact {
         line: u32,
         /// The assigned value.
         value: EnvValue,
+        /// A name and value passed to an arbitrary function may be a setter,
+        /// but may also be a getter with a fallback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        candidate: bool,
         /// Byte span of the assigned expression, when the value has an
         /// alternative the extractor could not evaluate: a cross-file
         /// evaluator can be asked for it.
@@ -232,17 +238,18 @@ pub enum EnvFact {
     },
 }
 
-impl EnvFact {
-    /// The fact as a tagged string.
-    pub fn encode(&self) -> String {
+impl Fact for EnvFact {
+    const TAG: &'static str = ENV_FACT_TAG;
+
+    type Decoded<'a> = EnvFact;
+
+    fn encode(&self) -> String {
         let mut s = String::from(ENV_FACT_TAG);
         s.push_str(&serde_json::to_string(self).unwrap_or_default());
         s
     }
 
-    /// Parses a tagged string. `None` for facts of other kinds and for
-    /// malformed input.
-    pub fn decode(s: &str) -> Option<EnvFact> {
+    fn decode(s: &str) -> Option<EnvFact> {
         serde_json::from_str(s.strip_prefix(ENV_FACT_TAG)?).ok()
     }
 }
@@ -387,7 +394,6 @@ mod tests {
         };
         let s = f.encode();
         assert!(s.starts_with("env:{\"use\""), "{s}");
-        // The file's own request and a record of its own are the defaults: not written.
         assert!(!s.contains("from") && !s.contains("shared"), "{s}");
         assert_eq!(EnvFact::decode(&s), Some(f.clone()));
         for from in [EnvFrom::Dir("../other".into()), EnvFrom::Unknown] {

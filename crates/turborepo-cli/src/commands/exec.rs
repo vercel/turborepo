@@ -7,13 +7,14 @@ use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::Ex
 use miette::Diagnostic;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_process::exit_code;
 use turborepo_run::{EnvironmentVariableMap, ManagedEnvironment};
 use turborepo_shim::{INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR};
 use turborepo_style::ColorConfig;
 
 use crate::{
     cli::{self, Args, PrintEnv},
-    commands::{CommandBase, managed},
+    commands::{ConfigCtx, managed},
     env::Env,
     get_version,
 };
@@ -61,29 +62,55 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
-pub fn run(
+/// `turbo exec` before the version banner, telemetry, and runtime start.
+pub(crate) struct Exec<'a> {
+    pub print_env: Option<PrintEnv>,
+    pub command: &'a [OsString],
+    pub args: &'a Args,
+    pub color_config: ColorConfig,
+    pub env: &'a Env,
+}
+
+impl crate::cli::PreRuntimeCommand for Exec<'_> {
+    type Context = AbsoluteSystemPathBuf;
+    type Error = cli::Error;
+
+    fn run(self, repo_root: AbsoluteSystemPathBuf) -> Result<i32, cli::Error> {
+        if let Some(format) = self.print_env {
+            crate::commands::exec::print_env(
+                &repo_root,
+                self.args,
+                format,
+                self.color_config,
+                self.env,
+            )
+        } else {
+            crate::commands::exec::run(
+                &repo_root,
+                self.args,
+                self.command,
+                self.color_config,
+                self.env,
+            )
+        }
+    }
+}
+
+pub(crate) fn run(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     command: &[OsString],
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-        env,
-    )?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select(&base)? else {
+    let Some(tools) = managed::select(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
     let cwd = invocation_cwd(args, |name| env::var_os(name))?;
-    // Killing `turbo exec` must kill the program it runs. That holds in a
-    // local CLI too (`--skip-infer`): global turbo hands off the same way.
     Ok(spawn(
         tools.as_ref(),
         command,
@@ -95,27 +122,23 @@ pub fn run(
 /// `turbo exec --print-env`: the environment `turbo exec` would give a
 /// program, under the same strict authorization. Never installs anything and
 /// never runs a command.
-pub fn print_env(
+pub(crate) fn print_env(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     format: PrintEnv,
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-        env,
-    )?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select_tools(&base)? else {
+    let Some(tools) = managed::select_tools(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
-    let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
+    let (overrides, bin) = tools
+        .activation()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
@@ -129,7 +152,6 @@ pub(crate) fn render(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    // POSIX and fish single quotes, PowerShell single quotes.
     let sh = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
     let fish = |value: &str| format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"));
     let pwsh = |value: &str| format!("'{}'", value.replace('\'', "''"));
@@ -201,8 +223,9 @@ pub(crate) fn spawn(
         unreachable!("the exec grammar requires a program");
     };
     let display = || program.to_string_lossy().into_owned();
-    // Selection-time validation is not a lease: recheck at the spawn boundary.
-    let overrides = tools.revalidate().map_err(Error::Stale)?;
+    let overrides = tools
+        .revalidate()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     let path = overrides
         .get("PATH")
         .map(OsString::from)
@@ -226,17 +249,6 @@ pub(crate) fn spawn(
     Ok(exit_code(status))
 }
 
-/// A child's signal death becomes the shell's `128 + signal`, the status a
-/// shell reports for a program it ran directly. Windows exit codes, including
-/// NTSTATUS values such as `STATUS_CONTROL_C_EXIT`, pass through unchanged.
-pub(crate) fn exit_code(status: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(1)
-}
-
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -247,6 +259,7 @@ mod tests {
     };
 
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
 
     use super::*;
 
@@ -257,10 +270,10 @@ mod tests {
     }
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
             if self.stale {
-                return Err("the managed pnpm generation changed".into());
+                return Err(ManagedError::GenerationChanged);
             }
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.path.clone());
@@ -275,8 +288,14 @@ mod tests {
 
     fn tool(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = tempfile::Builder::new()
+            .prefix(name)
+            .tempfile_in(dir)
+            .unwrap()
+            .into_temp_path();
+        fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        stub.persist(&path).unwrap();
     }
 
     fn fixture(stale: bool) -> (tempfile::TempDir, Tools) {
@@ -284,7 +303,6 @@ mod tests {
         for dir in ["managed", "host", "work"] {
             fs::create_dir(temp.path().join(dir)).unwrap();
         }
-        // Managed tools shadow a host tool of the same name.
         tool(
             &temp.path().join("managed"),
             "node",
@@ -445,7 +463,6 @@ mod tests {
         };
         let dir = invocation_cwd(&args(&["--skip-infer"]), only_dir).unwrap();
         assert_eq!(dir.as_std_path(), temp.path());
-        // Without --skip-infer, inherited handoff variables are never trusted.
         assert_eq!(cwd(&[]), AbsoluteSystemPathBuf::cwd().unwrap());
     }
 }
@@ -464,6 +481,7 @@ mod windows_tests {
 
     use serde_json::{Value, json};
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::{
@@ -503,7 +521,7 @@ fs.writeFileSync('pids.json', JSON.stringify([process.pid, child.pid]));
     struct Tools(String);
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.0.clone());
             map.insert("MANAGED_RUNTIME".into(), "1".into());

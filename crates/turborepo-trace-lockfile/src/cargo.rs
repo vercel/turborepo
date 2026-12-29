@@ -60,8 +60,6 @@ fn syntax(line: usize, message: impl Into<String>) -> Error {
     }
 }
 
-/// Parses a TOML basic string starting at `s[0] == '"'`. Returns the value and
-/// the rest.
 fn toml_string(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut chars = s.char_indices();
@@ -91,7 +89,6 @@ fn toml_string(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Collects the quoted strings of an array body (possibly spanning lines).
 fn array_items(mut s: &str, out: &mut Vec<String>) -> bool {
     loop {
         s = s.trim_start_matches([' ', '\t', ',', '\r']);
@@ -112,7 +109,6 @@ fn array_items(mut s: &str, out: &mut Vec<String>) -> bool {
 }
 
 /// Parses the raw `Cargo.lock` structure.
-// Invariant: the package section is entered only after a package is pushed.
 #[allow(clippy::expect_used)]
 pub fn parse_raw(contents: &str) -> Result<CargoLock> {
     #[derive(PartialEq)]
@@ -159,7 +155,6 @@ pub fn parse_raw(contents: &str) -> Result<CargoLock> {
         if section == Section::Other {
             continue;
         }
-        // key = value
         let (key, value) = if line.starts_with('"') {
             let (k, rest) = toml_string(line).ok_or_else(|| syntax(line_no, "unterminated key"))?;
             let rest = rest.trim_start();
@@ -198,7 +193,6 @@ pub fn parse_raw(contents: &str) -> Result<CargoLock> {
                     if key == "dependencies" && !array_items(body, &mut p.dependencies) {
                         in_array = Some(line_no);
                     } else if key != "dependencies" && !body.trim_end().ends_with(']') {
-                        // An unknown multi-line array: skip it.
                         in_array = None;
                     }
                     continue;
@@ -258,7 +252,6 @@ pub fn parse(contents: &str) -> Result<Lockfile> {
     Ok(to_lockfile(&raw))
 }
 
-/// The model id of each package: `Package(id)` or `Importer(path)`.
 fn ids(lock: &CargoLock) -> Vec<Target> {
     let mut count: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut path_names: BTreeMap<&str, usize> = BTreeMap::new();
@@ -291,7 +284,7 @@ fn ids(lock: &CargoLock) -> Vec<Target> {
 }
 
 /// First-match index for `name`, `name version`, and `name version (source)`.
-struct DepIndex<'a> {
+pub struct DepIndex<'a> {
     by_name: HashMap<&'a str, usize>,
     by_name_ver: HashMap<(&'a str, &'a str), usize>,
     by_name_src: HashMap<(&'a str, &'a str), usize>,
@@ -299,7 +292,8 @@ struct DepIndex<'a> {
 }
 
 impl<'a> DepIndex<'a> {
-    fn build(lock: &'a CargoLock) -> Self {
+    /// Index the packages in this lockfile by Cargo dependency notation.
+    pub fn build(lock: &'a CargoLock) -> Self {
         let mut idx = Self {
             by_name: HashMap::new(),
             by_name_ver: HashMap::new(),
@@ -312,10 +306,20 @@ impl<'a> DepIndex<'a> {
                 .entry((p.name.as_str(), p.version.as_str()))
                 .or_insert(i);
             if let Some(src) = p.source.as_deref() {
-                idx.by_name_src.entry((p.name.as_str(), src)).or_insert(i);
-                idx.by_all
-                    .entry((p.name.as_str(), p.version.as_str(), src))
-                    .or_insert(i);
+                // Cargo writes the commit in the package source but omits it
+                // in dependency lists. Keep the query (branch, tag or rev).
+                let unpinned = src
+                    .split_once('#')
+                    .map(|(url, _)| url)
+                    .filter(|url| url.starts_with("git+"));
+                for source in std::iter::once(src).chain(unpinned) {
+                    idx.by_name_src
+                        .entry((p.name.as_str(), source))
+                        .or_insert(i);
+                    idx.by_all
+                        .entry((p.name.as_str(), p.version.as_str(), source))
+                        .or_insert(i);
+                }
             }
         }
         idx
@@ -323,7 +327,7 @@ impl<'a> DepIndex<'a> {
 
     /// The package a `dependencies` entry (`name`, `name version`,
     /// `name version (source)`) refers to. First match, as a linear scan would.
-    fn find(&self, entry: &str) -> Option<usize> {
+    pub fn find(&self, entry: &str) -> Option<usize> {
         let (head, source) = match entry.split_once(" (") {
             Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
             None => (entry, None),

@@ -1,34 +1,3 @@
-//! The selection is a function of the tree, not of the place the checkout sits
-//! at.
-//!
-//! Every fixture repository of `fixtures/` (and one written here, with the
-//! shapes that leave a repository) is copied to several places: below the
-//! temporary directory, below a directory called `tmp`, below a `node_modules`
-//! directory and other directory names that mean something inside a repository
-//! (`dist`, `vendor`, `.git`), at a deep and at a short path, and behind a
-//! symbolic link (the two repositories written here also on a RAM disk below
-//! `/dev`, where there is one). At every place the graph must be the same
-//! (its export without the root, and its shards: the same bytes under the same
-//! keys), and so must `floor` and `affected` for a null change, for
-//! single files (every file of a small repository, [`SAMPLE`] evenly spaced
-//! ones of a larger one) and for every file at once: of a graph built with one
-//! thread and asked as it is, and again of a graph that several threads built
-//! and that the query refreshes first (the defaults of both).
-//!
-//! A second kind of test: at an ordinary place, a repository whose code names
-//! its own checkout (by its absolute path, by its directory's name) is answered
-//! as the tool answered it before it stopped looking at that place.
-//!
-//! What may differ between two places is one thing: the bytes of a shard that
-//! names its checkout, a task line in which a runner's own location is expanded
-//! (`{{justfile_directory()}}`, `${{ github.workspace }}`). `graph pack` lists
-//! those and `unpack` at another root traces them again. The root is no part of
-//! a shard key, and every path of an export is relative to the root.
-//!
-//! A CI system checks out below `/home/runner/work`, `/vercel/path0`,
-//! `/builds`, `/tmp` or `/private/var/folders`; a selection that depends on
-//! which one it is cannot be shared, cached or reproduced on a laptop.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -46,7 +15,6 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../turborepo-trace-testkit/fixtures")
 }
 
-/// Copies a tree, links as links.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -63,17 +31,11 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// What `graph pack` did in the standalone tooling: the graph of the checkout
-/// at `dir` saved to `to`. `turbo trace` has no pack file: its graph travels as
-/// its directory (copied with the checkout's files, or restored from turbo's
-/// cache), so a copy of that directory stands for the pack.
 fn pack_graph(dir: &Path, to: &Path) {
     let _ = std::fs::remove_dir_all(to);
     copy_dir(&dir.join(".turbo/trace"), to);
 }
 
-/// What `--restore` did: a checkout whose graph directory holds nothing
-/// starts from the saved graph.
 fn restore_graph(dir: &Path, from: Option<&Path>) {
     let graph = dir.join(".turbo/trace");
     if let Some(from) = from
@@ -89,22 +51,16 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// One place a repository is copied to.
 struct Place {
-    /// What the place is, for messages.
     name: &'static str,
-    /// The directory the repository is copied to.
     dir: PathBuf,
-    /// The path the tool is given as the root (through a link for one place).
     root: PathBuf,
 }
 
-/// The places, and the directories to remove afterwards.
 struct Lab {
     places: Vec<Place>,
     _temp: tempfile::TempDir,
     plain: PathBuf,
-    /// Other directories made for places.
     extra: Vec<PathBuf>,
 }
 
@@ -118,18 +74,13 @@ impl Drop for Lab {
 }
 
 impl Lab {
-    /// `name` keeps the labs of the tests of this file apart.
     fn new(name: &str) -> Lab {
         Lab::with(name, false)
     }
 
-    /// [`Lab::new`], with a place on a RAM disk when `ram_disk`.
     fn with(name: &str, ram_disk: bool) -> Lab {
-        // Below the temporary directory (`/tmp`, `/var/folders/…`), as short as it
-        // gets.
         let temp = tempfile::tempdir().unwrap();
         let t = temp.path().canonicalize().unwrap();
-        // Not below it, unless this checkout is: cargo's directory for test files.
         let plain = support::outside_tmp().join(format!("location-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&plain);
         std::fs::create_dir_all(&plain).unwrap();
@@ -153,16 +104,11 @@ impl Lab {
                 n.join("deep/dist/build/vendor/src/__tests__/.git/site-packages/x/repo"),
             ),
         ];
-        // On a RAM disk, where a CI system may keep its checkouts: below `/dev`, which
-        // holds no files to trace otherwise. Only where there is one to write
-        // to, and only for the small repositories of this file (such a disk is
-        // small).
         let shm = Path::new("/dev/shm").join(format!("location-{}-{name}", std::process::id()));
         if ram_disk && std::fs::create_dir_all(&shm).is_ok() {
             places.push(place("on a RAM disk below /dev", shm.join("repo")));
             extra.push(shm);
         }
-        // Behind a link: the root the tool is given is not the real path.
         let real = n.join("real/target/repo");
         std::fs::create_dir_all(real.parent().unwrap()).unwrap();
         turborepo_trace_core::os::symlink(n.join("real/target"), n.join("link")).unwrap();
@@ -181,7 +127,6 @@ impl Lab {
 }
 
 fn harness(place: &Place, args: &[&str]) -> String {
-    // The root is given, not found: for one place it is a path through a link.
     let o = Command::new(support::harness())
         .args(args)
         .arg("--root")
@@ -198,25 +143,14 @@ fn harness(place: &Place, args: &[&str]) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
-/// What the tool says about a repository at one place.
 struct Seen {
-    /// The graph's export without the root.
     export: Value,
-    /// The shards, key and bytes, sorted (see the development repository's
-    /// `host_paths.rs`: read through the store's index, since the order of
-    /// the log is no part of a graph).
     shards: Vec<(String, Vec<u8>)>,
-    /// Command lines and what they print.
     outputs: Vec<(String, String)>,
-    /// The configs whose test patterns match through the directories above the
-    /// checkout here (`lint`, rule `test-pattern-above-root`): which files
-    /// are tests depends on the place, as it does for the runner.
     located: Vec<String>,
 }
 
-/// The configs that `lint` reports for `test-pattern-above-root` at `place`.
 fn located(place: &Place) -> Vec<String> {
-    // (Only this rule: an error of another one is the exit code.)
     let json = harness(
         place,
         &[
@@ -262,7 +196,6 @@ fn shards(graph: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// The first-party files of an export, as paths relative to the root.
 fn files_of(export: &Value) -> Vec<String> {
     export["files"]
         .as_array()
@@ -281,13 +214,7 @@ fn files_of(export: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Builds the graph of the repository at `place` and asks it the questions;
-/// `changes` are the files whose change is asked about (those of the first
-/// place, for every place).
 fn see(place: &Place, changes: &mut Option<Vec<String>>) -> Seen {
-    // One thread: which file is the first to fill a memo is no part of this test
-    // (the development repository's `host_paths.rs` has that one; the targets of a
-    // crate are recorded on whichever file asked first).
     harness(place, &["graph", "build", "--threads", "1"]);
     let json = harness(
         place,
@@ -300,7 +227,6 @@ fn see(place: &Place, changes: &mut Option<Vec<String>>) -> Seen {
         let mut all = files_of(&export);
         all.sort();
         all.retain(|f| place.dir.join(f).is_file());
-        // Single files, evenly spaced: every file of a small repository.
         let step = all.len().div_ceil(SAMPLE).max(1);
         all.into_iter().step_by(step).collect()
     });
@@ -310,7 +236,6 @@ fn see(place: &Place, changes: &mut Option<Vec<String>>) -> Seen {
     };
     ask(&["floor", "--tests", "all", "--no-refresh"]);
     let affected = ["affected", "--tests", "all", "--no-refresh", "--changed"];
-    // A change of nothing in the graph: what is selected on every change.
     let mut null = affected.to_vec();
     null.push("no/such/file.txt");
     ask(&null);
@@ -326,8 +251,6 @@ fn see(place: &Place, changes: &mut Option<Vec<String>>) -> Seen {
     if !changes.is_empty() {
         ask(&every);
     }
-    // The same of a graph that several threads built (the default) and that the
-    // query refreshes first (the default): neither is a part of the answer.
     std::fs::remove_dir_all(place.dir.join(".turbo/trace")).unwrap();
     harness(place, &["graph", "build"]);
     ask(&[
@@ -349,10 +272,8 @@ fn see(place: &Place, changes: &mut Option<Vec<String>>) -> Seen {
     }
 }
 
-/// How many single files a change is asked for, per repository.
 const SAMPLE: usize = 12;
 
-/// The rows of `table` that only one side has, for a message.
 fn table_diff(a: &Value, b: &Value, table: &str) -> String {
     let rows = |v: &Value| -> Vec<String> {
         v[table]
@@ -369,8 +290,6 @@ fn table_diff(a: &Value, b: &Value, table: &str) -> String {
             .map(|r| r.chars().take(400).collect())
             .collect()
     };
-    // The same rows in another order (or another number of times): the first row
-    // that differs, at both places.
     let order = match ra.iter().zip(&rb).position(|(x, y)| x != y) {
         Some(i) if only(&ra, &rb).is_empty() && only(&rb, &ra).is_empty() => format!(
             "; the same rows, row {i} at the first place: {}; here: {}",
@@ -388,10 +307,6 @@ fn table_diff(a: &Value, b: &Value, table: &str) -> String {
     )
 }
 
-/// What differs between the bytes of two shards, as the texts in them (runs of
-/// printable characters: paths, specifiers, record details): the ones only one
-/// side has, and where the same texts first come in another order. For a
-/// message: "the bytes differ" does not say which record does.
 fn shard_diff(a: &[u8], b: &[u8]) -> String {
     let texts = |bytes: &[u8]| -> Vec<String> {
         bytes
@@ -430,8 +345,6 @@ fn shard_diff(a: &[u8], b: &[u8]) -> String {
     )
 }
 
-/// Compares what the tool says at every place with the first; returns the
-/// differences.
 fn compare(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<String> {
     compare_kinds(fixture, places, seen)
         .into_iter()
@@ -439,9 +352,6 @@ fn compare(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<String> {
         .collect()
 }
 
-/// [`compare`], each difference with what kind of thing differs: `table <name>`
-/// (of the export), `shard keys`, `shard bytes`, `floor` or `affected` (what
-/// the command prints).
 fn compare_kinds(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<(String, String)> {
     let mut diffs = Vec::new();
     let first = seen[0];
@@ -464,13 +374,6 @@ fn compare_kinds(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<(Strin
                 format!("{at}: the shard keys differ"),
             ));
         } else {
-            // A shard that names its checkout holds the absolute root, by design: a task
-            // line in which the runner's own location is expanded
-            // (`{{justfile_directory()}}`, `${{ github.workspace }}`). `graph
-            // pack` lists such shards and `unpack` at another root traces them
-            // again (`crates/turborepo-trace-store/tests/store/artifact.rs`). They are
-            // compared by key and through the export; every other shard byte
-            // for byte.
             let names = |bytes: &[u8], p: &Place| {
                 let root = p.dir.as_os_str().as_encoded_bytes();
                 bytes.windows(root.len()).any(|w| w == root)
@@ -500,30 +403,6 @@ fn compare_kinds(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<(Strin
     diffs
 }
 
-/// What is known to differ, and open: below a directory called `node_modules`
-/// the `paths` of a tsconfig are not applied to the repository's own files. The
-/// resolver library (`oxc_resolver`, `CachedPath::inside_node_modules`) takes
-/// every file below a directory of that name for a file of an installed
-/// package, by its absolute path, and gives such a file no path aliases. So
-/// there a file governed by a tsconfig with `paths`, `baseUrl` or `rootDirs`
-/// gets an open record (what its imports resolve to is not known), and so does
-/// each of its imports that does not resolve: a test behind it runs on every
-/// change. The one place where this tool is not the same
-/// tool, until the resolver sees paths from the root on. These are the fixtures
-/// with such configs, each with the kinds of things that differ there
-/// ([`compare_kinds`]) and nothing else: the edges and records of the imports
-/// through an alias and the files' open records, the probes of their resolution
-/// (so the shards that hold them), and what is selected through them.
-/// The key of a shard with a file that such a config governs holds the place as
-/// well (the resolver records the fact, `FileRec::aliased`, `fw::place_state`):
-/// a graph moved across the boundary is traced again there. A config that gives
-/// no aliases leaves the key alone (it used to be guessed from the walked
-/// tsconfigs: one that extends another or references projects counted). The
-/// test fails when a fixture stops differing or differs in another kind of
-/// thing: correct the list then.
-///
-/// (Not seen by this test, and open as well: `TMPDIR=<dir>/node_modules/x cargo
-/// test -p turborepo-trace` still fails in `affected_tsconfig.rs`.)
 const KNOWN: &[(&str, &str, &[&str])] = &[
     (
         "impact/tsconfig-paths",
@@ -565,12 +444,9 @@ const KNOWN_KINDS_NEXT_E2E: &[&str] = KNOWN_KINDS_JS_RESOLVE;
 const KNOWN_KINDS_NEXT_APP: &[&str] =
     &["floor", "shard keys", "table edges", "table uncertainties"];
 
-/// Copies each repository to every place of a lab and compares what the tool
-/// says there.
 fn check(lab_name: &str, repos: &[(String, PathBuf)]) {
     let lab = Lab::new(lab_name);
     let mut diffs = Vec::new();
-    // (repository, place) pairs that are not compared: the place decides the tests.
     let mut differing = 0;
     for (name, source) in repos {
         let mut changes = None;
@@ -588,11 +464,6 @@ fn check(lab_name: &str, repos: &[(String, PathBuf)]) {
             seen[0].located
         );
         for (i, place) in lab.places.iter().enumerate().skip(1) {
-            // jest matches absolute paths: below a directory called `node_modules` it
-            // finds no test, and below one called `__tests__` every file is one. There the
-            // graph of a repository with jest projects is another one, as the runner's
-            // answer is (`lint` says so, and `patterns_that_name_a_place` asserts the
-            // answers); every repository without them is the same there too.
             if !seen[i].located.is_empty() {
                 if !NAMED.contains(&place.name) {
                     diffs.push(format!(
@@ -635,16 +506,12 @@ fn check(lab_name: &str, repos: &[(String, PathBuf)]) {
         diffs.len(),
         diffs.join("\n")
     );
-    // Most pairs are compared: a repository differs at two of the places at most.
     assert!(
         differing <= 2 * repos.len(),
         "{differing} pairs of repository and place were not compared"
     );
 }
 
-/// The places where the place decides nothing for the tests of the repository
-/// `fixture`, each with what was seen there. The first place is one of them,
-/// and every other place is one of [`NAMED`].
 fn ordinary<'a>(
     fixture: &str,
     places: &'a [Place],
@@ -672,14 +539,11 @@ fn ordinary<'a>(
     out
 }
 
-/// The places whose directories jest's default patterns name: `/node_modules/`
-/// leaves every file out, `**/__tests__/**` makes every file a test.
 const NAMED: &[&str] = &[
     "below a node_modules directory",
     "deep, below directories with names that mean something in a repository",
 ];
 
-/// The directories of `fixtures/<group>` (or their `sub` directory), sorted.
 fn group(group: &str, sub: Option<&str>) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(fixtures().join(group))
         .unwrap()
@@ -727,8 +591,6 @@ fn go_and_rust_fixtures_are_the_same_at_every_place() {
 
 #[test]
 fn js_fixtures_are_the_same_at_every_place() {
-    // `js/nft` is one repository: Node File Trace's cases, with every shape of a
-    // path.
     check("js", &group("js", None));
 }
 
@@ -740,14 +602,6 @@ fn next_and_host_path_fixtures_are_the_same_at_every_place() {
     check("next", &repos);
 }
 
-/// A repository whose files leave it in every way a path can: by relative steps
-/// above the root (a module load, a pattern, a read, a listing, a tsconfig, a
-/// jest config, a script, Python, Go), by an absolute path (a temporary
-/// directory, a system directory, the place a container build would copy the
-/// repository to), through the temporary directory of the run, by steps above
-/// the root that come back in through the directory's own name (in code, and in
-/// a script that a task runs). (Test patterns that name a directory above the
-/// root: [`patterns_that_name_a_place_find_what_jest_finds_there`].)
 fn leaving(root: &Path) {
     write(
         root,
@@ -756,18 +610,11 @@ fn leaving(root: &Path) {
             "scripts":{"gen":"node ../outside/gen.js > /tmp/out.txt && cat /etc/hosts",
                        "reenter":"sh scripts/reenter.sh"}}"#,
     );
-    // A script that a task runs: back in through a directory name, and the path of
-    // a container.
     write(
         root,
         "scripts/reenter.sh",
         "#!/bin/sh\ncat ../repo/data/in.json\ncat /app/docs/notes.txt\n",
     );
-    // A vitest project of its own (no test of the root's jest project): its runner
-    // is started in the package or in the root. A path relative to the working
-    // directory that comes back in through a directory name is read from the
-    // root too; one that the package's directory explains (`packages/a` exists)
-    // is not.
     write(
         root,
         "packages/e/package.json",
@@ -796,7 +643,6 @@ fn leaving(root: &Path) {
         "packages/a/package.json",
         r#"{"name":"@loc/a","version":"1.0.0"}"#,
     );
-    // Inside: the control.
     write(
         root,
         "packages/a/src/in.js",
@@ -809,7 +655,6 @@ fn leaving(root: &Path) {
     );
     const HEAD: &str = "const fs = require('node:fs');\nconst os = require('node:os');\nconst \
                         path = require('node:path');\n";
-    // Relative steps above the root.
     write(
         root,
         "packages/a/src/climb.js",
@@ -826,8 +671,6 @@ fn leaving(root: &Path) {
         "packages/a/src/climb.test.js",
         "require('./climb');\ntest('climb', () => {});\n",
     );
-    // Above the root and back in through a directory name (`repo` is what some of
-    // the places are called).
     write(
         root,
         "packages/a/src/reenter.js",
@@ -843,7 +686,6 @@ fn leaving(root: &Path) {
         "packages/a/src/reenter.test.js",
         "require('./reenter');\ntest('reenter', () => {});\n",
     );
-    // Absolute paths, and the temporary directory of the run.
     write(
         root,
         "packages/a/src/abs.js",
@@ -862,7 +704,6 @@ fn leaving(root: &Path) {
         "packages/a/src/abs.test.js",
         "require('./abs');\ntest('abs', () => {});\n",
     );
-    // A tsconfig that extends and maps above the root.
     write(
         root,
         "packages/a/tsconfig.json",
@@ -880,7 +721,6 @@ fn leaving(root: &Path) {
         "packages/a/src/mapped.test.ts",
         "import './mapped';\ntest('mapped', () => {});\n",
     );
-    // A jest project whose config names files above the root.
     write(
         root,
         "packages/b/package.json",
@@ -897,7 +737,6 @@ fn leaving(root: &Path) {
         "packages/b/src/b.test.js",
         "require('@up/thing');\ntest('b', () => {});\n",
     );
-    // A script, Python and Go.
     write(
         root,
         "scripts/run.sh",
@@ -960,8 +799,6 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
         copy_dir(&source, &place.dir);
         seen.push(see(place, &mut changes));
     }
-    // Its jest projects have jest's default patterns: compared where the place
-    // decides nothing for them.
     let (places, seen) = ordinary("leaving", &lab.places, &seen);
     let diffs = compare("leaving", &places, &seen);
     assert!(
@@ -970,8 +807,6 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
         diffs.len(),
         diffs.join("\n")
     );
-    // And the answers are the right ones, not only the same ones: what stays inside
-    // is a dependency, what leaves selects nothing.
     let first = seen[0];
     let of = |change: &str| -> Vec<String> {
         first
@@ -991,12 +826,6 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
             .filter(|t| !floor.contains(t))
             .collect()
     };
-    // A file that a climb above the root and back in names
-    // (`../../../../repo/data/…`, through whatever the checkout's directory is
-    // called) is a dependency at every place, as it is in a checkout called
-    // `repo`. The Go file's `../../repo/data/in.json` is relative to the
-    // working directory of its test (`svc`, one level down): from there it
-    // climbs one level above the root and names the same file.
     assert_eq!(
         with("data/in.json"),
         [
@@ -1005,24 +834,16 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
             "svc/main_test.go"
         ]
     );
-    // A path relative to the working directory of a test in a package, through a
-    // directory name: the root is a working directory of the test too. Not
-    // where the package's own directory explains the path.
     assert_eq!(with("data/root.json"), ["packages/e/checks/cwd.check.js"]);
     assert_eq!(with("dist/gen.json"), [""; 0]);
     assert_eq!(
         with("packages/a/dist/gen.json"),
         ["packages/e/checks/cwd.check.js"]
     );
-    // The Go test reads the file from inside.
     assert_eq!(
         with("docs/notes.txt"),
         ["packages/a/src/reenter.test.js", "svc/main_test.go"]
     );
-    // So is a file that an absolute path of another place names
-    // (`/app/docs/notes.txt`: the repository mounted at `/app`). The test that
-    // holds it is selected on every change (it loads a module from a temporary
-    // directory): the edges say it.
     let files: Vec<&str> = first.export["files"]
         .as_array()
         .unwrap()
@@ -1033,13 +854,13 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
     for (target, said) in [
         (
             "docs/notes.txt",
-            "elsewhere /app/docs/notes.txt, an absolute path: it names docs/notes.txt if the \
-             repository is mounted at /app",
+            "/app/docs/notes.txt, an absolute path: it names docs/notes.txt if the repository is \
+             mounted at /app",
         ),
         (
             "data/abs.json",
-            "elsewhere /workspace/data/abs.json, an absolute path: it names data/abs.json if the \
-             repository is mounted at /workspace",
+            "/workspace/data/abs.json, an absolute path: it names data/abs.json if the repository \
+             is mounted at /workspace",
         ),
     ] {
         let (from, to) = (node("packages/a/src/abs.js"), node(target));
@@ -1048,14 +869,12 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
                 e["from"].as_u64() == Some(from)
                     && e["to"].as_u64() == Some(to)
                     && e["specifier"].as_str() == Some(said)
+                    && e["mark"].as_str() == Some("elsewhere")
             }),
             "no edge from packages/a/src/abs.js to {target}"
         );
     }
     assert!(floor.contains(&"packages/a/src/abs.test.js".to_owned()));
-    // The task whose script reads through the checkout's name and by the path of a
-    // container depends on both files, at every place (the outputs are compared
-    // above).
     let task = |change: &str| {
         let args = ["affected", "--tasks", "task:.#reenter", "--changed", change];
         harness(&lab.places[0], &args)
@@ -1063,8 +882,6 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
     assert_eq!(task("data/in.json").trim(), "task:.#reenter");
     assert_eq!(task("docs/notes.txt").trim(), "task:.#reenter");
     assert_eq!(task("data/abs.json").trim(), "");
-    // A module below a temporary directory was generated at run time: the load is
-    // open, wherever the checkout is.
     let texts: Vec<&str> = first.export["uncertainties"]
         .as_array()
         .unwrap()
@@ -1087,12 +904,6 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
     );
 }
 
-/// An absolute path that is inside the checkout at one of the places: the code
-/// names the directory of one machine. What it names is the same dependency at
-/// every place (the repository's files that its trailing components name), and
-/// what is selected is the same everywhere. (The text of its edges and records
-/// differs at that one place: a shard stores no text with the checkout's own
-/// absolute path, so there the path is shown from the root on.)
 #[test]
 fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everywhere() {
     let lab = Lab::with("absolute", true);
@@ -1175,7 +986,6 @@ fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everyw
         copy_dir(&source, &place.dir);
         seen.push(see(place, &mut changes));
     }
-    // Rows without their text.
     let shape = |s: &Seen, table: &str| -> Vec<String> {
         s.export[table]
             .as_array()
@@ -1211,7 +1021,6 @@ fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everyw
             );
         }
     }
-    // The text is the same too, at every place but the one the path names.
     for (i, (place, s)) in places.iter().zip(&seen).enumerate().skip(2) {
         assert_eq!(s.export, first.export, "{} ({i})", place.name);
     }
@@ -1226,8 +1035,6 @@ fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everyw
             .map(str::to_owned)
             .collect()
     };
-    // The same dependency as the path from inside: the file, a file of the
-    // directory, a file the pattern can name.
     assert_eq!(
         of("data/abs.json"),
         ["src/abs.test.js", "src/dir.test.js", "src/in.test.js"]
@@ -1239,15 +1046,11 @@ fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everyw
     );
     assert_eq!(of("docs/more.txt"), ["src/dir.test.js"]);
     assert_eq!(of("no/such/file.txt"), [""; 0]);
-    // A file appearing where another reading of the path looks selects too: the
-    // path names `notes.txt` at the root if the repository is mounted at `<the
-    // place>/docs`.
     let added = harness(
         &lab.places[0],
         &["affected", "--tests", "all", "--changed", "notes.txt"],
     );
     assert!(added.lines().any(|l| l == "src/abs.test.js"), "{added}");
-    // `--explain` says what the path is.
     let why = harness(
         &lab.places[0],
         &[
@@ -1267,28 +1070,12 @@ fn an_absolute_path_into_the_checkout_of_one_place_is_the_same_dependency_everyw
     assert!(why.contains(&said), "{why}");
 }
 
-/// The second kind of test: at an ordinary place, a repository whose code names
-/// its own checkout is answered as before. The code is written at test time
-/// with the absolute path of the directory it is in and with that directory's
-/// name (a container build's `WORKDIR /app` with tests that read
-/// `/app/fixtures/x.json`; a monorepo's `../<its name>/x`), in the shapes that
-/// used to resolve at that place only: a read, a listing, a computed name and a
-/// module load by the absolute path, in JS and in Go; a read and a module load
-/// through the directory's name, from the file's own location and
-/// from the working directory of its test; jest patterns that name the
-/// directory; and a task whose script reads both ways.
-///
-/// What is asserted is what the tool selected for these changes when it looked
-/// the paths up where they land (before the selection stopped depending on
-/// the place).
 #[test]
 fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
     let lab = Lab::new("ordinary");
     let place = &lab.places[1];
     let root = &place.dir;
     let at = root.display().to_string();
-    // A checkout below a temporary directory is no ordinary place: a path below
-    // `/tmp` that the code writes out is a temporary file.
     if turborepo_trace_core::fs::is_temp_path(root) {
         eprintln!("skipped: the test directory {at} is below a temporary directory");
         return;
@@ -1347,8 +1134,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
         "src/plain.test.js",
         "require('./lib/plain');\ntest('plain', () => {});\n",
     );
-    // Relative to the working directory of the test (the root, where jest is
-    // started).
     write(
         root,
         "src/cwd.test.js",
@@ -1368,8 +1153,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
         "scripts/run.sh",
         &format!("#!/bin/sh\ncat {at}/data/abs.json\ncat ../{name}/data/reenter.json\n"),
     );
-    // jest patterns that name the checkout's directory: jest matches absolute
-    // paths.
     for (dir, config) in [
         (
             "a",
@@ -1393,9 +1176,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
             "require('../lib');\ntest('one', () => {});\n",
         );
     }
-    // The same with a wildcard after the directory, and with a directory further
-    // up: a `**` or `.*` that lies across the root, and a rest that is a part
-    // of the file name.
     let above = root
         .parent()
         .unwrap()
@@ -1420,8 +1200,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
             "f",
             format!("module.exports = {{ testRegex: '{above}/.*[.]check[.]js$' }};\n"),
         ),
-        // An expression with no `/` between a name above the root and its wildcard, and
-        // with the separator written as a class and as `.` (a review case).
         (
             "g",
             format!("module.exports = {{ testRegex: '{name}.*[.]check[.]js$' }};\n"),
@@ -1461,7 +1239,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
             .map(str::to_owned)
             .collect()
     };
-    // What an earlier build selected at such a place (`/vercel/cmp/repo`).
     assert_eq!(
         tests("data/abs.json"),
         ["src/abs.test.js", "svc/main_test.go"]
@@ -1487,7 +1264,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
             "{dir}"
         );
     }
-    // `--explain` says that the place decides it.
     let explain = harness(
         place,
         &[
@@ -1517,20 +1293,6 @@ fn at_an_ordinary_place_code_that_names_its_checkout_selects_what_it_did() {
     assert_eq!(task("data/other.json").trim(), "");
 }
 
-/// The repository root is a working directory of a test whose runner can be
-/// started there (jest with a path filter, pytest, Playwright), also when the
-/// test's own package directory is known: a path relative to the working
-/// directory that climbs above the root and comes back in through the
-/// checkout's name is read from the root, as it was when the tool looked such a
-/// path up where it lands. Not for `go test`, which runs a test in its
-/// package's directory.
-///
-/// The reading from the root is not taken where the test's own directory
-/// explains the path: `../../packages/ui/dist/gen.json`, written for a runner
-/// started in `apps/web`, names `dist/gen.json` from the root only in a
-/// checkout kept below `…/packages/ui/`. That is an assumption: `--strict` and
-/// `TURBO_TRACE_DEBUG_CWD_EXPLAINED=0` take the reading, and `--explain` states
-/// it.
 #[test]
 fn the_root_is_a_working_directory_of_a_test_in_a_package() {
     let lab = Lab::new("cwdroot");
@@ -1550,14 +1312,11 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
     }
     write(root, "dist/gen.json", "{}\n");
     write(root, "dist/dir/a.json", "{}\n");
-    // jest in a package: started in the package or, with a path filter, in the
-    // root.
     write(
         root,
         "packages/a/package.json",
         r#"{"name":"a","version":"1.0.0","scripts":{"test":"jest"}}"#,
     );
-    // A module that the config loads reads the same way.
     write(
         root,
         "packages/a/jest.config.js",
@@ -1580,7 +1339,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
             "{FS}test('rootname', () => {{ fs.readFileSync('../{name}/data/rootname.json'); }});\n"
         ),
     );
-    // A helper of another package, a listing and a computed name below the path.
     write(
         root,
         "packages/a/src/helper.test.js",
@@ -1604,8 +1362,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
              fs.readdirSync('../{name}/data/list'),\n];\n"
         ),
     );
-    // The shape of a path written for the package's directory: `packages/ui`
-    // exists.
     write(
         root,
         "packages/ui/package.json",
@@ -1625,9 +1381,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
              fs.readdirSync('../../packages/ui/dist/dir');\n}});\n"
         ),
     );
-    // A script of another package, written for that package's directory:
-    // `packages/ui` exists next to it, so the path is not read from the root
-    // either (where `../ui/…` would name a file of a checkout called `ui`).
     write(
         root,
         "packages/s/package.json",
@@ -1644,8 +1397,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
         "require('../../../packages/s/scripts/check');\ntest('script', () => {});\n",
     );
     write(root, "data.json", "{}\n");
-    // Playwright: started in the config's directory or in the root. The global
-    // setup and a spec read the same way.
     write(
         root,
         "apps/e2e/package.json",
@@ -1679,7 +1430,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
     );
     write(root, "data/pw.json", "{}\n");
     write(root, "data/spec.json", "{}\n");
-    // pytest: started in the project's directory or in the root.
     write(
         root,
         "py/pyproject.toml",
@@ -1690,7 +1440,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
         "py/tests/test_read.py",
         &format!("def test_read():\n    open(\"../{name}/data/py.json\").read()\n"),
     );
-    // go test: in the package's directory, one level down, and nowhere else.
     write(root, "svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
     write(
         root,
@@ -1737,10 +1486,8 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
         assert_eq!(tests("data/cfg.json"), all_of_a, "{strict:?}");
         assert_eq!(tests("data/setup.json"), all_of_a, "{strict:?}");
         assert_eq!(tests("data/go.json"), ["svc/main_test.go"], "{strict:?}");
-        // `go test` is never started in the root.
         assert_eq!(tests("data/goroot.json"), [""; 0], "{strict:?}");
         assert_eq!(tests("data/other.json"), [""; 0], "{strict:?}");
-        // What the path names from the package's directory, when it appears.
         assert_eq!(
             tests("packages/ui/dist/gen.json"),
             ["apps/web/src/gen.test.js"],
@@ -1752,14 +1499,11 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
             "{strict:?}"
         );
     }
-    // The path that the package's directory explains is not read from the root,
-    // unless the assumption is off.
     assert_eq!(run(&[], "dist/gen.json"), [""; 0]);
     assert_eq!(run(&[], "dist/dir/a.json"), [""; 0]);
     for change in ["dist/gen.json", "dist/dir/a.json"] {
         assert_eq!(run(&["--strict"], change), ["apps/web/src/gen.test.js"]);
     }
-    // The same for the path that the package of the script explains.
     assert_eq!(run(&[], "data.json"), [""; 0]);
     assert_eq!(
         run(&["--strict"], "data.json"),
@@ -1803,14 +1547,6 @@ fn the_root_is_a_working_directory_of_a_test_in_a_package() {
     );
 }
 
-/// A computed name directly below an absolute directory (`'/app/' + name`,
-/// `path.join('/app', name)`) and a listing of one (`readdirSync('/app')`) have
-/// the reading "the repository is mounted there": a read of the repository root
-/// with a computed name, which keeps the record such a read keeps inside the
-/// repository. Not for a directory of the system. And a read below a temporary
-/// directory that the code writes out names no file of the repository by
-/// assumption: it keeps a record that is ignored by default and open under
-/// `--strict` and with `TURBO_TRACE_DEBUG_TEMP_READS=0`; `--explain` states it.
 #[test]
 fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
     let lab = Lab::new("mount");
@@ -1860,7 +1596,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
             .map(str::to_owned)
             .collect()
     };
-    // The records, by file.
     let export: Value = serde_json::from_str(&harness(
         place,
         &["graph", "export", "--no-refresh", "--format", "json"],
@@ -1917,25 +1652,36 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         details("src/tmp.test.js"),
         [format!(
             "generated_file /tmp/fixtures/x.json {}",
-            turborepo_trace_core::output::TEMP_READ_NOTE
+            turborepo_trace_core::ReadAssumption::Temp.note()
         )]
     );
-    // A directory computed directly below the mount point: read as mounted at `/`
-    // (`app/*/x.json`), and not as `*/x.json` from the root. An assumption with a
-    // record.
     assert_eq!(
         details("src/mid.test.js"),
         [format!(
             "generated_file /app/*/x.json {}",
-            turborepo_trace_core::output::MOUNT_READ_NOTE
+            turborepo_trace_core::ReadAssumption::Mount.note()
         )]
     );
-    // By default: the directory the deeper path names, and nothing for the others
-    // (their records are bounded by names, or ignored).
+    let assumptions = |file: &str| -> Vec<String> {
+        let ix = export["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f["path"] == file)
+            .unwrap() as u64;
+        export["uncertainties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|u| u["file"].as_u64() == Some(ix))
+            .filter_map(|u| u["assumption"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(assumptions("src/tmp.test.js"), ["temp"]);
+    assert_eq!(assumptions("src/mid.test.js"), ["mount"]);
     assert_eq!(run(&[], None, "data/x.json"), ["src/deep.test.js"]);
     assert_eq!(run(&[], None, "fixtures/x.json"), [""; 0]);
     assert_eq!(run(&[], None, "no/such/file.txt"), [""; 0]);
-    // Under --strict every one of these records is open.
     let strict = run(&["--strict"], None, "no/such/file.txt");
     for test in ["tail", "join", "list", "mid", "deep", "tmp"] {
         assert!(
@@ -1947,7 +1693,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         !strict.contains(&"src/plain.test.js".to_owned()),
         "{strict:?}"
     );
-    // The switch opens the temporary read alone.
     assert_eq!(
         run(
             &[],
@@ -1956,7 +1701,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         ),
         ["src/tmp.test.js"]
     );
-    // So does the switch of the computed directory below a mount point.
     assert_eq!(
         run(
             &[],
@@ -1985,10 +1729,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         ),
         "{explain}"
     );
-    assert_eq!(
-        turborepo_trace_graph::output::MOUNT_READ_NOTE,
-        turborepo_trace_core::output::MOUNT_READ_NOTE
-    );
     let explain = harness(
         place,
         &[
@@ -2009,15 +1749,8 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         ),
         "{explain}"
     );
-    assert_eq!(
-        turborepo_trace_graph::output::TEMP_READ_NOTE,
-        turborepo_trace_core::output::TEMP_READ_NOTE
-    );
 }
 
-/// The selection document of `affected --tests jest` for a change of `changed`:
-/// the entries (selected and not), the files that look like tests and are no
-/// entry, and whether the package of each directory has to run.
 fn selection(
     place: &Place,
     changed: &str,
@@ -2066,18 +1799,11 @@ fn selection(
     (entries, unknown, runs)
 }
 
-/// A review case: `testMatch: ['**/src/**/*.test.js']`, and a
-/// file `tools/x.test.js` that another runner starts. At an ordinary place it
-/// is no jest test but looks like a test: the selection document lists it as
-/// unknown and the package has to run when an input of that runner changes, as
-/// before the tool stopped looking at the place of the checkout.
 #[test]
 fn a_test_like_file_that_no_pattern_matches_here_stays_unknown() {
     let lab = Lab::new("unknown");
     let place = &lab.places[1];
     let root = &place.dir;
-    // Not below a directory called `src`: there the pattern matches the file, for
-    // jest too.
     if root.iter().any(|c| c == "src") {
         eprintln!(
             "skipped: {} is below a directory called src",
@@ -2128,15 +1854,6 @@ fn a_test_like_file_that_no_pattern_matches_here_stays_unknown() {
     }
 }
 
-/// A review case: a checkout whose directory is called like a
-/// directory inside it (`ui`, and `packages/ui` exists). A helper in
-/// `packages/util` reads `../ui/data/h.json` relative to the working directory.
-/// A test of the root project runs in the root and nowhere else: the path is
-/// read from there (`data/h.json`), whatever the helper's package explains. A
-/// test of a package has that package's directory to run in: there the path is
-/// taken to be written for the helper's package (`packages/ui` exists)
-/// and is not read from the root, an assumption that `--explain` states, that
-/// the lint rule `cwd-path-explained` lists, and that `--strict` does not make.
 #[test]
 fn a_test_that_only_runs_in_the_root_reads_a_climbing_path_from_the_root() {
     let lab = Lab::new("cwdonly");
@@ -2198,16 +1915,12 @@ fn a_test_that_only_runs_in_the_root_reads_a_climbing_path_from_the_root() {
         args.extend_from_slice(extra);
         harness(&place, &args).lines().map(str::to_owned).collect()
     };
-    // The root project's test runs in the root only: the reading is taken.
     assert_eq!(tests(&[], "data/h.json"), ["roottests/r.test.js"]);
     assert_eq!(tests(&[], "data/other.json"), [""; 0]);
-    // Without the assumption, the package's test reads it from the root too.
     assert_eq!(
         tests(&["--strict"], "data/h.json"),
         ["apps/web/src/h.test.js", "roottests/r.test.js"]
     );
-    // The assumption is stated where it decides, and the lint rule lists the
-    // reference.
     let explain = harness(
         &place,
         &[
@@ -2272,10 +1985,6 @@ fn a_test_that_only_runs_in_the_root_reads_a_climbing_path_from_the_root() {
     );
 }
 
-/// A config that computes its patterns and directories from its own location
-/// (`__dirname`) says the same at every place: the graph of such a repository
-/// is the same wherever it is checked out (its shards under the same keys),
-/// like one whose config writes `<rootDir>`.
 #[test]
 fn a_config_that_computes_from_its_location_is_the_same_at_every_place() {
     let source =
@@ -2326,24 +2035,35 @@ fn a_config_that_computes_from_its_location_is_the_same_at_every_place() {
     let _ = std::fs::remove_dir_all(&source);
 }
 
-/// The graph store writes the reading of a path that leaves the repository into
-/// the specifier of its edges, and `--explain` finds it there: one text in both
-/// crates.
 #[test]
 fn the_store_and_the_query_agree_on_how_a_reading_is_marked() {
-    assert_eq!(
-        turborepo_trace_graph::output::ELSEWHERE_PREFIX,
-        turborepo_trace_core::output::ELSEWHERE_PREFIX
+    let lab = Lab::new("elsewhere-mark");
+    let place = &lab.places[0];
+    write(
+        &place.dir,
+        "package.json",
+        r#"{"name":"m","version":"1.0.0"}"#,
+    );
+    write(&place.dir, "data/x.json", "{}\n");
+    write(&place.dir, "app.js", "require('/app/data/x.json');\n");
+    harness(place, &["graph", "build"]);
+    let export: Value = serde_json::from_str(&harness(
+        place,
+        &["graph", "export", "--no-refresh", "--format", "json"],
+    ))
+    .unwrap();
+    let edges = export["edges"].as_array().unwrap();
+    assert!(
+        edges.iter().any(|e| {
+            e["specifier"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("/app/data/x.json, an absolute path"))
+                && e["mark"].as_str() == Some("elsewhere")
+        }),
+        "{edges:?}"
     );
 }
 
-/// Probe (a macOS CI failure): on macOS the temporary
-/// directory is deep (`/private/var/folders/zz/xxxx/T/.tmpAb12`), on Linux it
-/// is `/tmp`. The fixture's `import('../../../../../../far.mjs')` from
-/// `packages/a/src` climbs six levels: below a Linux temp directory it lands at
-/// `/far.mjs`, below a macOS one it lands below `/private/var/folders/…`. This
-/// puts the repository four directories below the Linux temporary directory,
-/// which is how deep the macOS one is, and compares it with an ordinary place.
 #[test]
 fn a_checkout_deep_below_the_temporary_directory_is_the_same() {
     let lab = Lab::with("deep-2", false);
@@ -2386,16 +2106,6 @@ fn a_checkout_deep_below_the_temporary_directory_is_the_same() {
     );
 }
 
-/// Probe: a vitest test that imports through a tsconfig `paths`
-/// alias, in a checkout below a directory called `node_modules`. An earlier
-/// version had the test "unknown" there (it must run); this one finds the
-/// vitest test, but the alias is not applied below `node_modules` (README,
-/// "Rust"). The unresolved import used to be "covered by the paths its
-/// resolution probed", which do not include the aliased file, and the test was
-/// unselected on a change of the file it imports. Now the file has an open
-/// record there and the test runs; `--explain` says why and no longer claims
-/// the probes bound the import. At an ordinary place it is selected through the
-/// alias.
 #[test]
 fn a_test_behind_a_path_alias_below_node_modules_is_not_cleared() {
     let lab = Lab::new("alias");
@@ -2483,7 +2193,6 @@ fn a_test_behind_a_path_alias_below_node_modules_is_not_cleared() {
         if probed || said != name.starts_with("below") {
             wrong.push(format!("{name}: --explain says\n{why}"));
         }
-        // The records say why.
         let records = harness(&place, &["floor", "--tests", "all", "--no-refresh"]);
         let reason = "are not applied to it";
         if records.contains(reason) != name.starts_with("below") {
@@ -2497,17 +2206,6 @@ fn a_test_behind_a_path_alias_below_node_modules_is_not_cleared() {
     );
 }
 
-/// Probe (the macOS CI failure of
-/// `a_repository_whose_paths_leave_it_is_the_same_at_every_place`): a task's
-/// inputs are sorted by their absolute paths (`TaskSpec::normalize`), and its
-/// edges follow that order. An absolute path that a command writes out
-/// (`/u/docs/notes.txt`) sorts before a file of the checkout at one place and
-/// after it at another: the same edges in another order, and a shard whose
-/// bytes differ. On macOS the fixture's `/app/…` sorts after a checkout below
-/// `/Users` and before one below `/private/var/folders`; on Linux `/tmp` and
-/// `/home` both sort after `/app`. Here `/u/…` sits between the two places of a
-/// Linux sandbox (`/tmp` and the target directory, `/vercel/…` there), so the
-/// difference shows on Linux.
 #[test]
 fn a_task_that_reads_an_absolute_path_has_the_same_shard_at_every_place() {
     let lab = Lab::new("order");
@@ -2556,11 +2254,6 @@ fn a_task_that_reads_an_absolute_path_has_the_same_shard_at_every_place() {
     );
 }
 
-// ---------------------------------------------------------------------------------------
-// Review probes of the fixes for the two probes above.
-
-/// Whether `test` runs (is selected or unknown) in a `--format selection`
-/// answer.
 fn selection_runs(doc: &Value, test: &str) -> bool {
     doc["packages"].as_array().into_iter().flatten().any(|pkg| {
         pkg["selected"]
@@ -2576,9 +2269,6 @@ fn selection_runs(doc: &Value, test: &str) -> bool {
     })
 }
 
-/// F1 harness: `make` writes a vitest repository; at an ordinary place and at
-/// the places below (or named) `node_modules`, a change of `changed` must run
-/// `test`. Returns what went wrong, with the uncertainty report of the place.
 fn alias_case(name: &str, make: &dyn Fn(&Path), changed: &str, test: &str) -> Vec<String> {
     let lab = Lab::new(&format!("moved-{name}"));
     let mut wrong = Vec::new();
@@ -2641,14 +2331,9 @@ fn vitest_alias_repo(root: &Path, tsconfig: &str) {
     );
 }
 
-/// Probe: the cases of an alias that is not applied below
-/// `node_modules`.
 #[test]
 fn aliases_below_node_modules() {
     let mut wrong = Vec::new();
-    // An installed package answers the import below node_modules (the alias wins in
-    // the runner): the import resolves, so only the file's own record can say
-    // it.
     wrong.extend(alias_case(
         "installed",
         &|r| {
@@ -2673,7 +2358,6 @@ fn aliases_below_node_modules() {
         "src/lib/x.ts",
         "test/a.test.ts",
     ));
-    // baseUrl only.
     wrong.extend(alias_case(
         "baseurl",
         &|r| {
@@ -2689,7 +2373,6 @@ fn aliases_below_node_modules() {
         "src/lib/x.ts",
         "test/a.test.ts",
     ));
-    // paths only in the base of an extends chain.
     wrong.extend(alias_case(
         "extends",
         &|r| {
@@ -2713,7 +2396,6 @@ fn aliases_below_node_modules() {
         "src/lib/x.ts",
         "test/a.test.ts",
     ));
-    // A solution config whose referenced project has the paths.
     wrong.extend(alias_case(
         "references",
         &|r| {
@@ -2736,7 +2418,6 @@ fn aliases_below_node_modules() {
         "src/lib/x.ts",
         "test/a.test.ts",
     ));
-    // The alias is in a source file the test imports relatively.
     wrong.extend(alias_case(
         "indirect",
         &|r| {
@@ -2756,8 +2437,6 @@ fn aliases_below_node_modules() {
         "src/lib/x.ts",
         "test/a.test.ts",
     ));
-    // rootDirs: a relative import that only resolves through the other root
-    // directory.
     wrong.extend(alias_case(
         "rootdirs",
         &|r| {
@@ -2777,8 +2456,6 @@ fn aliases_below_node_modules() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// Probe: at an ordinary place, nothing of the alias rule fires,
-/// also for a repository with its own `node_modules` and a tsconfig with paths.
 #[test]
 fn aliases_at_an_ordinary_place_have_no_open_record() {
     let lab = Lab::new("ordinary-2");
@@ -2829,10 +2506,6 @@ fn aliases_at_an_ordinary_place_have_no_open_record() {
     );
 }
 
-/// Probe: an absolute path that a command writes out and that lies
-/// inside the checkout at one place (and outside it at the others) is ordered
-/// by its path from the root there and by its absolute path elsewhere: the
-/// edges of the task in another order.
 #[test]
 #[ignore = "by design (kept ignored): an absolute path a command writes into this checkout counts \
             as an ordinary input of it (crates/tasks registry.rs:629, recognize_command), so other \
@@ -2869,9 +2542,6 @@ fn a_written_path_into_one_checkout_orders_the_same() {
     );
 }
 
-/// Probe: a task's entries (`node /u/bin/a.js`, `node zz/b.js`) are
-/// still in the order of their absolute paths, which puts `/u/…` between a
-/// checkout below `/tmp` and one below `/vercel` (or `/Users`).
 #[test]
 fn task_entries_order_the_same_at_every_place() {
     let lab = Lab::new("entries");
@@ -2918,8 +2588,6 @@ fn task_entries_order_the_same_at_every_place() {
     );
 }
 
-/// Probe: a link inside the root that points outside it, as a task
-/// input, next to a written absolute path and a climbing one.
 #[test]
 fn a_link_out_of_the_root_as_a_task_input_orders_the_same() {
     let lab = Lab::new("link-2");
@@ -2966,12 +2634,6 @@ fn a_link_out_of_the_root_as_a_task_input_orders_the_same() {
     );
 }
 
-/// Probe: whether the checkout lies below `node_modules` decides the
-/// open records of the alias rule, but it is no part of the shard key: a graph
-/// built at an ordinary place and moved below `node_modules` keeps the records
-/// of the ordinary place on refresh (and one moved the other way keeps the open
-/// records). The refreshed answer differs from a cold build at the same place:
-/// a cache changes the answer.
 #[test]
 fn a_graph_moved_below_node_modules_answers_as_a_cold_build_there() {
     let lab = Lab::new("move-2");
@@ -3032,10 +2694,6 @@ fn a_graph_moved_below_node_modules_answers_as_a_cold_build_there() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Probe: two inputs outside the root, one climbing out of it
-/// (`../sib/a.txt`, whose absolute path depends on the place) and one written
-/// absolutely (`/u/…`), are ordered by their absolute paths, which puts them in
-/// another order below `/tmp` than below `/vercel` (or `/Users`).
 #[test]
 fn two_kinds_of_outside_inputs_order_the_same() {
     let lab = Lab::new("outside-2");
@@ -3080,12 +2738,6 @@ fn two_kinds_of_outside_inputs_order_the_same() {
     );
 }
 
-// ---------------------------------------------------------------------------------------
-// Review probes of the fixes for moved graphs (the cache) and task entries.
-
-/// What a graph answers at `dir`: the selection on a change of `changed`, and
-/// the open records. With `restore`, a graph directory that holds nothing
-/// starts from that file.
 fn ask_at(dir: &Path, changed: &str, restore: Option<&Path>) -> String {
     let place = Place {
         name: "probe",
@@ -3107,11 +2759,6 @@ fn ask_at(dir: &Path, changed: &str, restore: Option<&Path>) -> String {
     format!("{}\n{records}", doc["packages"])
 }
 
-/// Builds at `from`, moves the checkout to `to` and compares the refreshed
-/// answer with a cold one there. `make` writes the repository; `around` writes
-/// what lies outside it (called for both places). With `pack`, the graph
-/// travels as a `graph pack` file to a fresh copy instead of with the
-/// directory.
 fn move_and_compare(
     lab: &Lab,
     name: &str,
@@ -3153,8 +2800,6 @@ fn move_and_compare(
     })
 }
 
-/// The vitest repository of the move probe above, with the config
-/// `make_config` writes.
 fn moved_vitest_repo(r: &Path, ext: &str) {
     write(
         r,
@@ -3177,15 +2822,12 @@ fn moved_vitest_repo(r: &Path, ext: &str) {
 
 const ALIAS_PATHS: &str = r#"{"compilerOptions":{"paths":{"@lib/*":["./src/lib/*"]}}}"#;
 
-/// Both directions across the boundary, and between two places below it.
 const MOVE_WAYS: &[(&str, &str)] = &[
     ("a/repo", "node_modules/pkg/repo"),
     ("node_modules/pkg2/repo", "b/repo"),
     ("node_modules/pkg3/repo", "nm/node_modules/repo"),
 ];
 
-/// A case: its name, what writes the repository, what writes around it, the
-/// changed file.
 type MoveCase<'a> = (&'a str, &'a dyn Fn(&Path), &'a dyn Fn(&Path), &'a str);
 
 fn move_cases(lab_name: &str, cases: &[MoveCase], pack: bool) {
@@ -3209,7 +2851,6 @@ fn move_cases(lab_name: &str, cases: &[MoveCase], pack: bool) {
 
 fn nothing_around(_: &Path) {}
 
-/// The author's cases and the brief's: sound ones are expected to pass.
 #[test]
 fn a_moved_graph_answers_as_a_cold_build_configs_in_the_walk() {
     let plain = |r: &Path| {
@@ -3301,8 +2942,6 @@ fn a_moved_graph_answers_as_a_cold_build_configs_in_the_walk() {
     );
 }
 
-/// A `tsconfig.json` that `.gitignore` names is not in the walk's file list,
-/// but the resolver reads it.
 #[test]
 fn a_moved_graph_with_an_ignored_tsconfig() {
     let make = |r: &Path| {
@@ -3317,7 +2956,6 @@ fn a_moved_graph_with_an_ignored_tsconfig() {
     );
 }
 
-/// A `tsconfig.json` that is a link to a file of another name.
 #[test]
 fn a_moved_graph_with_a_linked_tsconfig() {
     let make = |r: &Path| {
@@ -3337,7 +2975,6 @@ fn a_moved_graph_with_a_linked_tsconfig() {
     );
 }
 
-/// JSON may write a key with an escape: `"paths"` is `paths`.
 #[test]
 fn a_moved_graph_with_an_escaped_option_name() {
     let make = |r: &Path| {
@@ -3355,9 +2992,6 @@ fn a_moved_graph_with_an_escaped_option_name() {
     );
 }
 
-/// The config that governs the files lies above the root (discovery walks up to
-/// the file system's root), at the same relative place before and after the
-/// move.
 #[test]
 fn a_moved_graph_with_a_tsconfig_above_the_root() {
     let make = |r: &Path| moved_vitest_repo(r, "ts");
@@ -3390,8 +3024,6 @@ fn a_moved_graph_with_a_tsconfig_above_the_root() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// The option appears with a later edit: below `node_modules` first without it,
-/// then with it; and built at an ordinary place without it, moved, then edited.
 #[test]
 fn an_option_that_appears_with_an_edit() {
     let lab = Lab::new("edit");
@@ -3428,7 +3060,6 @@ fn an_option_that_appears_with_an_edit() {
                 "{from} -> {to:?}, then paths added:\nrefreshed {refreshed}\ncold {cold}"
             ));
         }
-        // And the option goes away again.
         write(&z, "tsconfig.json", "{}\n");
         let refreshed = ask_at(&z, changed, None);
         std::fs::remove_dir_all(z.join(".turbo/trace")).unwrap();
@@ -3442,9 +3073,6 @@ fn an_option_that_appears_with_an_edit() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// A directory next to the checkout with a config of its own: below
-/// `node_modules` its files are files of an installed package, elsewhere its
-/// aliases apply.
 #[test]
 fn a_moved_graph_with_a_sibling_that_has_aliases() {
     let make = |r: &Path| {
@@ -3489,9 +3117,6 @@ fn a_moved_graph_with_a_sibling_that_has_aliases() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// Two checkouts, below directories called `a` and `z`, each with a directory
-/// `sib` next to it; a directory `m` next to `a` and `z` is reached by one more
-/// step up. By absolute path, `a/sib` sorts before `m` and `z/sib` after it.
 fn two_heights(name: &str, scripts: &str, more: &dyn Fn(&Path)) -> Vec<String> {
     let lab = Lab::new(name);
     let base = lab.plain.join("h");
@@ -3602,19 +3227,6 @@ fn missing_configs_outside_at_two_heights_order_the_same() {
     ));
 }
 
-/// A part (a project of `tsc -b`) whose config extends two configs outside the
-/// root, at two heights, next to one inside: by absolute path the configs
-/// inside sort before `m` below `a` and after it below `z`. Each group's
-/// records are in the order of their stored values ([`turborepo_trace_store`]'s
-/// `Tables::intern`), and a path outside the repository is stored as it is, so
-/// the order is the same at every place.
-///
-/// Not part of it: a config next to the checkout (`../sib`). Below `a` and
-/// below `z` that is another file, named by its absolute path, so the two
-/// shards have other keys (one outside config alone does it, nothing is ordered
-/// there): a graph moved to another place traces such a shard again. Keying it
-/// by its path from the root would check an `extends` written absolutely at
-/// another path after a move.
 #[test]
 fn a_parts_configs_alone_outside_at_two_heights_order_the_same() {
     assert_same_everywhere(two_heights(
@@ -3636,8 +3248,6 @@ fn a_parts_configs_alone_outside_at_two_heights_order_the_same() {
     ));
 }
 
-/// The shape of the earlier probes (a climbing path and one written
-/// absolutely), with both missing so that both land in the same list.
 #[test]
 fn two_kinds_of_missing_outside_paths_order_the_same() {
     let lab = Lab::new("kinds");
@@ -3675,9 +3285,6 @@ fn two_kinds_of_missing_outside_paths_order_the_same() {
     ));
 }
 
-/// An output written absolutely outside the root next to one inside it: `/u/…`
-/// sorts after a checkout below `/tmp` and before one below `/vercel` (or
-/// `/Users`).
 #[test]
 fn an_absolute_output_next_to_one_inside_orders_the_same() {
     let lab = Lab::new("absout");
@@ -3715,10 +3322,6 @@ fn an_absolute_output_next_to_one_inside_orders_the_same() {
     ));
 }
 
-/// Tool, not a probe: the shard keys of every fixture at one fixed ordinary
-/// place, as built by the binary `TRACE_PROBE_BIN`, written to
-/// `TRACE_PROBE_OUT` (to compare an earlier binary with the candidate; the
-/// binary must write the candidate's shard format).
 #[test]
 #[ignore = "tool: needs TRACE_PROBE_BIN and TRACE_PROBE_OUT"]
 fn dump_the_keys_of_the_fixtures() {
@@ -3763,14 +3366,6 @@ fn dump_the_keys_of_the_fixtures() {
     std::fs::write(out, text).unwrap();
 }
 
-// ---------------------------------------------------------------------------------------
-// Probes (the
-// resolver's fact that a config with aliases governs a file,
-// `FileRec::aliased`, in place of the guess).
-
-/// What a graph answers at `dir`: the selection on a change of each of
-/// `changed`, the open records and the export. With `restore`, a graph
-/// directory that holds nothing starts from that file.
 fn ask(dir: &Path, changed: &[&str], restore: Option<&Path>) -> String {
     let place = Place {
         name: "probe",
@@ -3806,10 +3401,6 @@ fn ask(dir: &Path, changed: &[&str], restore: Option<&Path>) -> String {
     out
 }
 
-/// A step of a probe: the checkout moves (to a path below the case's
-/// directory), a file is written (`None`: removed), the graph is packed and a
-/// fresh copy at another place starts from the pack, or the graph is asked (and
-/// so refreshed).
 enum MoveStep<'a> {
     Move(&'a str),
     Write(&'a str, Option<&'a str>),
@@ -3817,8 +3408,6 @@ enum MoveStep<'a> {
     Ask,
 }
 
-/// Builds at `start`, runs `steps`, and compares the refreshed answer with a
-/// cold one at the last place. The difference, shortened.
 fn run(
     lab: &Lab,
     name: &str,
@@ -3889,14 +3478,9 @@ fn run(
     })
 }
 
-/// A case: its name, what writes the repository, the changed files asked about.
 type BothWaysCase<'a> = (&'a str, &'a dyn Fn(&Path), &'a [&'a str]);
-/// A sequence: its name, what writes the repository, where it is built, the
-/// steps.
 type MoveSequence<'a> = (&'a str, &'a dyn Fn(&Path), &'a str, Vec<MoveStep<'a>>);
 
-/// Each case in both directions across the boundary: moved, and packed and
-/// restored.
 fn both_ways(lab_name: &str, cases: &[BothWaysCase]) {
     use MoveStep::*;
     let lab = Lab::new(lab_name);
@@ -3924,13 +3508,6 @@ fn both_ways(lab_name: &str, cases: &[BothWaysCase]) {
 
 const ALIAS: &str = r#"{"compilerOptions":{"paths":{"@lib/*":["./lib/*"]}}}"#;
 
-/// A workspace whose root config (jest, a `jsconfig.json` with `paths` next to
-/// it) names a setup file through the alias, and whose only test is in a
-/// package with a config of its own that gives no alias. The request is
-/// resolved as if written in a file next to the runner's config
-/// (`Fw::resolve`), so the root's aliases decide it; the record is on the test,
-/// in the shard of the package, which has no file that a config with aliases
-/// governs.
 fn jest_setup(r: &Path) {
     write(
         r,
@@ -3953,7 +3530,6 @@ fn jest_setup(r: &Path) {
     write(r, "packages/a/a.test.js", "test('a', () => {});\n");
 }
 
-/// The same with vitest and `tsconfig.json`.
 fn vitest_setup(r: &Path) {
     write(
         r,
@@ -3992,7 +3568,6 @@ fn a_moved_graph_with_a_runner_request_through_another_packages_alias() {
     );
 }
 
-/// A vitest package whose test imports `spec`, with the config `tsconfig`.
 fn repo(r: &Path, tsconfig: &str, spec: &str) {
     write(
         r,
@@ -4018,9 +3593,6 @@ fn repo(r: &Path, tsconfig: &str, spec: &str) {
     );
 }
 
-/// Each way a config gives aliases, alone; and resolution that asks no config
-/// (an import with a `.js` extension of a `.ts` file, the manifest's
-/// `imports`).
 #[test]
 fn a_moved_graph_each_kind_of_alias_and_none() {
     let paths = |r: &Path| repo(r, ALIAS, "@lib/x");
@@ -4052,8 +3624,6 @@ fn a_moved_graph_each_kind_of_alias_and_none() {
     );
 }
 
-/// The only files that the config with aliases governs are a `.vue` and a
-/// `.svelte` file.
 #[test]
 fn a_moved_graph_where_only_single_file_components_are_governed() {
     let make = |r: &Path| {
@@ -4101,10 +3671,6 @@ fn a_moved_graph_where_only_single_file_components_are_governed() {
     both_ways("sfc-2", &[("sfc", &make, &["lib/x.ts", "lib/y.ts"])]);
 }
 
-/// Edits and moves in several orders: a file of an aliased shard that a refresh
-/// keeps, a config that gains or loses `paths` before, with and after a move,
-/// and one that takes them from a config of an installed package that gains or
-/// loses them.
 #[test]
 fn edits_and_moves() {
     use MoveStep::*;
@@ -4130,7 +3696,6 @@ fn edits_and_moves() {
     let lose = Write("tsconfig.json", Some("{}\n"));
     let base_lose = Write("node_modules/@cfg/base/tsconfig.json", Some("{}\n"));
     let cases: Vec<MoveSequence> = vec![
-        // A kept file: an unrelated edit, a refresh, then the move.
         ("kept-a", &with, a, vec![edit, Ask, Move(nm)]),
         (
             "kept-nm",
@@ -4142,7 +3707,6 @@ fn edits_and_moves() {
                 Move(b),
             ],
         ),
-        // The edit and the move in one refresh.
         ("edit+move-a", &with, a, vec![edit_x, Move(nm)]),
         (
             "edit+move-nm",
@@ -4150,7 +3714,6 @@ fn edits_and_moves() {
             nm,
             vec![Write("lib/x.ts", Some("export const x = 2;\n")), Move(b)],
         ),
-        // Gains and loses at one place.
         ("gain-a", &without, a, vec![gain]),
         ("lose-a", &with, a, vec![lose]),
         (
@@ -4165,7 +3728,6 @@ fn edits_and_moves() {
             nm,
             vec![Write("tsconfig.json", Some("{}\n"))],
         ),
-        // Gains or loses, a refresh, then a move; and back.
         (
             "gain-ask-move",
             &without,
@@ -4204,7 +3766,6 @@ fn edits_and_moves() {
                 Move(b),
             ],
         ),
-        // With the move, in one refresh.
         (
             "gain+move",
             &without,
@@ -4229,7 +3790,6 @@ fn edits_and_moves() {
             nm,
             vec![Write("tsconfig.json", Some("{}\n")), Move(b)],
         ),
-        // The config goes away, or appears.
         (
             "removed-move",
             &with,
@@ -4242,7 +3802,6 @@ fn edits_and_moves() {
             nm,
             vec![Write("tsconfig.json", None), Move(b)],
         ),
-        // `extends` from an installed package.
         ("ext-move", &ext_with, a, vec![Move(nm)]),
         ("ext-move-nm", &ext_with, nm, vec![Move(b)]),
         (
@@ -4288,7 +3847,6 @@ const BASE: &str = r#"{"compilerOptions":{"paths":{"@lib/*":["../../../lib/*"]}}
 const BASE_FILE: &str = "node_modules/@cfg/base/tsconfig.json";
 const BASE_MANIFEST: &str = "node_modules/@cfg/base/package.json";
 
-/// A package whose config extends the one of an installed package `@cfg/base`.
 fn extends(r: &Path, base: &str) {
     repo(r, r#"{"extends":"@cfg/base/tsconfig.json"}"#, "@lib/x");
     write(
@@ -4309,8 +3867,6 @@ fn sequences(lab_name: &str, cases: &[MoveSequence]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// The config of the installed package gains `paths` in place: the same name
-/// and version, other contents (a patched install).
 #[test]
 #[ignore = "note: an installed package's tsconfig edited in place (same name and version) is not \
             seen by a refresh, with or without a move"]
@@ -4331,8 +3887,6 @@ fn an_installed_config_that_gains_paths_in_place() {
     );
 }
 
-/// The same as an install of another version: the manifest's version changes
-/// with it.
 #[test]
 fn an_installed_config_of_another_version_gains_paths() {
     use MoveStep::*;
@@ -4371,9 +3925,6 @@ fn an_installed_config_of_another_version_gains_paths() {
     );
 }
 
-/// The config is extended from a package of the workspace, linked into
-/// `node_modules` (`"extends": "@cfg/base/tsconfig.json"`, the shared config
-/// package of a monorepo).
 #[test]
 fn a_workspace_config_package_that_gains_or_loses_paths() {
     use MoveStep::*;
@@ -4427,9 +3978,6 @@ fn a_workspace_config_package_that_gains_or_loses_paths() {
     );
 }
 
-/// Every fixture repository, built at one place and moved across the boundary,
-/// both ways: the refreshed graph is the cold one (its export, its open
-/// records, what a change of nothing selects).
 #[test]
 fn every_fixture_moved_across_node_modules() {
     let mut repos = group("frameworks", None);
@@ -4476,11 +4024,6 @@ fn every_fixture_moved_across_node_modules() {
     );
 }
 
-/// The request of a runner config inside one package: the package's
-/// `tsconfig.json` gives no alias and does not cover a `.js` file (no
-/// `allowJs`), the root's does both. The request is resolved as if written in a
-/// `.js` file next to the config, so the root's aliases decide it, and no file
-/// of the package is governed by the root's config.
 #[test]
 fn a_moved_graph_with_a_runner_request_that_the_config_above_governs() {
     let make = |r: &Path| {
@@ -4516,11 +4059,6 @@ fn a_moved_graph_with_a_runner_request_that_the_config_above_governs() {
     both_ways("fwin", &[("inside", &make, &["lib/setup.ts"])]);
 }
 
-/// A workspace that is not installed: the lockfile resolves `b/feature` of
-/// package `a` to the workspace package `b`, and the request is resolved inside
-/// `b` as if written in a `.js` file there (`__turbotrace_link__.js`), where
-/// `b`'s config gives an alias for the package's own name. The record is on the
-/// importing file of `a`.
 #[test]
 fn a_moved_graph_with_a_lockfile_link_into_a_package_with_aliases() {
     let make = |r: &Path| {
@@ -4566,16 +4104,8 @@ fn a_moved_graph_with_a_lockfile_link_into_a_package_with_aliases() {
     both_ways("link-3", &[("link", &make, &["packages/b/src/feature.ts"])]);
 }
 
-// ---------------------------------------------------------------------------------------
-// Probes (the fact on every resolution a config
-// with aliases decides, and on what a link resolution adds).
-
 const ROOT: &str = r#"{"compilerOptions":{"allowJs":true,"paths":{"@lib/*":["./lib/*"]}}}"#;
 
-/// A workspace whose root config gives aliases and covers `.js` files, and a
-/// package `a` whose own config gives none and covers no `.js` file: a request
-/// resolved for a virtual `.js` file in `a` is decided by the root's aliases,
-/// no file of `a` is.
 fn workspace(r: &Path, root_tsconfig: &str, a_manifest: &str) {
     write(
         r,
@@ -4591,9 +4121,6 @@ const VITEST_A: &str =
     r#"{"name":"a","version":"1.0.0","type":"module","devDependencies":{"vitest":"1.0.0"}}"#;
 const JEST_A: &str = r#"{"name":"a","version":"1.0.0","devDependencies":{"jest":"29.0.0"}}"#;
 
-/// The tool of a task is looked up from the package root as if required by a
-/// `.js` file there (`__turbotrace_task__.js`): the root's aliases decide where
-/// `tsc` and `vitest` are found.
 #[test]
 fn a_moved_graph_with_a_task_tool_that_the_config_above_aliases() {
     let tsc = |r: &Path| {
@@ -4650,9 +4177,6 @@ fn a_moved_graph_with_a_task_tool_that_the_config_above_aliases() {
     );
 }
 
-/// Requests a runner's config makes for a test file, resolved for a virtual
-/// `.js` file in the test's directory: a jest `moduleNameMapper` target, a
-/// mocked module, a preset that decides which files are tests.
 #[test]
 fn a_moved_graph_with_other_runner_requests_that_the_config_above_governs() {
     let mapper = |r: &Path| {
@@ -4739,9 +4263,6 @@ fn a_moved_graph_with_other_runner_requests_that_the_config_above_governs() {
     );
 }
 
-/// The aliases come from a base the config extends, or from a project the
-/// config references: for a runner's request, for a lockfile link, and for a
-/// file's own import.
 #[test]
 fn a_moved_graph_with_aliases_from_an_extended_or_referenced_config() {
     const PROJECT: &str = r#"{"compilerOptions":{"composite":true,"allowJs":true,"paths":{"@lib/*":["./lib/*"]}},"include":["**/*"]}"#;
@@ -4868,8 +4389,6 @@ fn a_moved_graph_with_aliases_from_an_extended_or_referenced_config() {
             ],
         )
     };
-    // The link resolved inside `b` where no config of `b` covers the `.js` file:
-    // the root's config does.
     let link_above = |r: &Path| {
         link(
             r,
@@ -4958,8 +4477,6 @@ fn a_moved_graph_with_aliases_from_an_extended_or_referenced_config() {
     );
 }
 
-/// A shard whose only tie to a config with aliases is a runner's request: the
-/// request or the aliases appear or go with an edit, before or after the move.
 #[test]
 fn edits_and_moves_of_a_runner_request() {
     use MoveStep::*;
@@ -5107,9 +4624,6 @@ fn edits_and_moves_of_a_runner_request() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// The workspace of
-/// `a_moved_graph_with_a_lockfile_link_into_a_package_with_aliases`
-/// with `b`'s config as given.
 fn link(r: &Path, b_tsconfig: &str) {
     write(
         r,
@@ -5147,8 +4661,6 @@ fn link(r: &Path, b_tsconfig: &str) {
     write(r, "packages/b/src/feature.ts", "export const f = 1;\n");
 }
 
-/// The sequences of the two tests below: built at a place, the steps, then
-/// refreshed against cold.
 fn link_sequences(lab_name: &str, cases: &[MoveSequence]) {
     let lab = Lab::new(lab_name);
     let mut wrong = Vec::new();
@@ -5169,8 +4681,6 @@ const LINK_WITH: &str = r#"{"compilerOptions":{"allowJs":true,"paths":{"b/*":[".
 const LINK_WITHOUT: &str = r#"{"compilerOptions":{"allowJs":true}}"#;
 const LINK_CONFIG: &str = "packages/b/tsconfig.json";
 
-/// The config of the package a lockfile link leads into gains or loses its
-/// aliases with an edit, and the checkout moves: the sequences that hold.
 #[test]
 fn edits_and_moves_of_a_lockfile_link() {
     use MoveStep::*;
@@ -5194,10 +4704,6 @@ fn edits_and_moves_of_a_lockfile_link() {
     );
 }
 
-/// The same with the checkout outside a `node_modules` directory: the config
-/// that governs the virtual file inside the link's target is a key observation
-/// of the importer, so an edit of it in place traces the importer again, with
-/// or without a move.
 #[test]
 fn a_lockfile_link_whose_target_config_gains_or_loses_aliases() {
     use MoveStep::*;
@@ -5217,10 +4723,6 @@ fn a_lockfile_link_whose_target_config_gains_or_loses_aliases() {
     );
 }
 
-/// A runner config that takes what decides its tests from a module it imports
-/// through an alias of the root's config, with the tests in a package whose own
-/// config gives none: the load of the config follows the import, and the tests'
-/// shard has no file that a config with aliases governs.
 #[test]
 fn a_moved_graph_with_a_runner_config_that_imports_through_an_alias() {
     let root = |r: &Path| {

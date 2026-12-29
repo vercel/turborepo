@@ -17,7 +17,7 @@ use super::dep_splitter::classify_manifests;
 use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
-    package_manager::{self, PackageManager},
+    package_manager::{self, JsPackageManager},
     repo_files::RepoFiles,
 };
 
@@ -42,15 +42,13 @@ pub enum Error {
 /// [`super::PackageGraph::javascript_external_resolution`].
 pub fn external_packages(
     repo_root: &AbsoluteSystemPath,
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     root_package_json: &PackageJson,
     lockfile: &dyn Lockfile,
     repo_files: &RepoFiles,
 ) -> Result<Vec<Package>, Error> {
     let workspace_paths = match package_manager.get_package_jsons(repo_root, repo_files) {
         Ok(paths) => paths.collect::<Vec<_>>(),
-        // No configured workspaces is not an error: only the root manifest
-        // contributes declarations.
         Err(package_manager::Error::Workspace(_)) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
@@ -62,16 +60,13 @@ pub fn external_packages(
             Ok((manifest_path, package_json))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    // The root manifest is supplied separately and is the only root package.
-    // A workspace glob that matches the repository root must not add a second
-    // entry under its own name.
     manifests.retain(|(manifest_path, _)| {
         manifest_path
             .parent()
             .is_some_and(|directory| !directory.as_str().is_empty())
     });
     manifests.push((
-        AnchoredSystemPathBuf::from_raw("package.json")?,
+        AnchoredSystemPathBuf::try_from("package.json")?,
         root_package_json.clone(),
     ));
     let relative_paths: Vec<&AnchoredSystemPath> = manifests
@@ -151,8 +146,6 @@ mod tests {
             .join_component("package.json")
             .create_with_contents(r#"{"name": "root", "workspaces": ["packages/*"]}"#)
             .unwrap();
-        // npm installs the optional override, not the workspace declaration it
-        // shadows, so `lib` here is the registry package the lockfile pins.
         let app_dir = repo_root.join_components(&["packages", "app"]);
         app_dir.create_dir_all().unwrap();
         app_dir
@@ -203,7 +196,7 @@ mod tests {
             PackageJson::load(&repo_root.join_component("package.json")).unwrap();
         let packages = external_packages(
             &repo_root,
-            &PackageManager::Npm,
+            &JsPackageManager::npm(),
             &root_package_json,
             &lockfile,
             &RepoFiles::new(),
@@ -218,8 +211,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
 
-        // Unnamed `catalog.lib` matches the local workspace `lib@1.0.0`,
-        // while `catalogs.default.lib` selects a registry version `^9.0.0`.
         repo_root
             .join_component("vlt.json")
             .create_with_contents(
@@ -275,7 +266,7 @@ mod tests {
             PackageJson::load(&repo_root.join_component("package.json")).unwrap();
         let packages = external_packages(
             &repo_root,
-            &PackageManager::Vlt,
+            &JsPackageManager::vlt(),
             &root_package_json,
             &lockfile,
             &RepoFiles::new(),

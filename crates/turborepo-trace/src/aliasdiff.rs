@@ -1,79 +1,25 @@
-//! `affected --since`: an alias entry of a vitest config.
-//!
-//! A test depends on its runner config as a whole: every test of a project has
-//! a `vitest:config` edge to the config file, so any edit of the file selects
-//! the project's tests. One kind of edit says exactly which tests can observe
-//! it: an entry of `resolve.alias` (or `test.alias`). An alias rewrites import
-//! requests. A test whose modules make no request that the old and the new
-//! alias table answer differently loads the same modules as before.
-//!
-//! [`effects`] applies a modified vitest config that way when all of this
-//! holds:
-//!
-//! 1. The edit is confined to one alias value. With the values of the `alias`
-//!    properties blanked, the base revision and the working tree have the same
-//!    runtime JavaScript ([`crate::jsblank`]: both parse, nothing else in the
-//!    module reads an `alias` property), and exactly one of those values
-//!    differs, appears or goes away. A `resolve: { alias }` block that holds
-//!    nothing else counts as its alias, and so does an added import of Node's
-//!    `url` or `path` (the new value's `fileURLToPath(new URL('./stub.ts',
-//!    import.meta.url))`).
-//! 2. The adapter read both tables. `turborepo_trace_frameworks` loads both
-//!    revisions (the base one with the file's old contents in place); what it
-//!    makes of them is equal except for the aliases, the aliases differ, and
-//!    neither revision has a value it could not read in an alias field. With
-//!    (1), the value that changed is the one the runner uses.
-//! 3. Dependencies are not run through vite. By default vitest loads the
-//!    packages of `node_modules` natively, where aliases do not apply; the
-//!    graph records the requests of the repository's own files. A config that
-//!    inlines dependencies (`inline`, `noExternal`, an `optimizer`) is not
-//!    handled here.
-//!
-//! Then the tests of the config are selected through it only if they can load a
-//! file with an *affected request*: a recorded import specifier (resolved or
-//! not, also of a mock) that an added, removed or changed alias matches, or
-//! that the two tables rewrite differently (a reordering). "Can load" is
-//! reachability over every edge of the graph, which errs on the side of
-//! selecting.
-//!
-//! The rest of what the file change does stays: other nodes that depend on the
-//! file (a task that reads it, a module that imports it), other inputs and
-//! covering uncertain reads are seeded. The config is also a definition file of
-//! the package script that runs the tests ([`crate::workflows`]); for a change
-//! applied here it does not count as one, since what the script's tests can
-//! observe of it is exactly the alias.
-//!
-//! jest's `moduleNameMapper` is not handled: jest applies it to every module it
-//! loads, including the files of dependencies, whose requests the graph does
-//! not record.
-
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
 };
 
+use turborepo_scm::GitBase;
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::inputs::{Alias, FrameworkInputs, ResolutionOverrides};
 use turborepo_trace_graph::{Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 use turborepo_trace_store::Graph;
 
-use crate::lockdiff::Git;
-
-/// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
-/// The properties that hold vite aliases (`resolve.alias`, `test.alias`).
 const ALIAS_PROPERTIES: &[&str] = &["alias"];
 
-/// Node built-ins whose import has no effect of its own.
 const PURE_BUILTINS: &[&str] = &["node:url", "url", "node:path", "path"];
 
-/// Config keys that make vitest run dependencies through vite.
 const INLINING_KEYS: &[&str] = &["inline", "noExternal", "optimizer"];
 
-/// What the alias edits of vitest configs change in an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each with its cause.
@@ -86,8 +32,6 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// `v` without the aliases and without source lines (an entry more shifts every
-/// line below it).
 fn comparable(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(o) => {
@@ -102,7 +46,6 @@ fn comparable(v: &mut serde_json::Value) {
     }
 }
 
-/// Whether `v` has a key of `keys` anywhere.
 fn has_key(v: &ConfigVal, keys: &[&str], depth: u32) -> bool {
     if depth > 16 {
         return true;
@@ -117,9 +60,6 @@ fn has_key(v: &ConfigVal, keys: &[&str], depth: u32) -> bool {
     }
 }
 
-/// The alias tables of two revisions of one config, per project whose table
-/// differs: what the runner makes of both is otherwise equal. The error says
-/// why the change is not an alias change the adapter can vouch for.
 fn alias_tables<'a>(
     old: &'a FrameworkInputs,
     new: &'a FrameworkInputs,
@@ -157,11 +97,8 @@ fn alias_tables<'a>(
     Ok(pairs)
 }
 
-/// Which requests an alias change affects.
 struct Changed<'a> {
-    /// The alias tables that differ, base and head.
     tables: Vec<(&'a ResolutionOverrides, &'a ResolutionOverrides)>,
-    /// The aliases of one side only, each as a table of its own.
     entries: Vec<ResolutionOverrides>,
 }
 
@@ -183,8 +120,6 @@ impl<'a> Changed<'a> {
         Changed { tables, entries }
     }
 
-    /// Whether the two revisions may answer `request` differently: an alias of
-    /// one side only matches it, or the tables rewrite it differently.
     fn affects(&self, request: &str) -> bool {
         self.entries.iter().any(|e| e.apply(request).is_some())
             || self.tables.iter().any(|(o, n)| {
@@ -193,16 +128,10 @@ impl<'a> Changed<'a> {
     }
 }
 
-/// The import request recovered from an edge.
 #[derive(Debug, PartialEq, Eq)]
 enum Request<'a> {
-    /// Exact original request, matched verbatim without trimming or splitting.
     Exact(&'a str),
-    /// Unstructured alias label whose original request cannot be separated
-    /// unambiguously from its rewritten target: conservatively treated as
-    /// affected.
     Ambiguous,
-    /// Edge carries no module request.
     None,
 }
 
@@ -216,10 +145,6 @@ fn is_alias_label(label: &str) -> bool {
     )
 }
 
-/// The request a recorded specifier stands for when no structured
-/// [`turborepo_trace_graph::Edge::request`] is present: raw specifiers stay
-/// verbatim, and labelled alias edges (`vitest:resolve.alias <request> ->
-/// <rewritten>`) split only when the delimiter is unambiguous.
 fn request_of(spec: &str) -> Request<'_> {
     if spec.is_empty() {
         return Request::None;
@@ -252,9 +177,6 @@ fn request_of(spec: &str) -> Request<'_> {
     }
 }
 
-/// The original request an edge represents. Structured [`Edge::request`] and
-/// source-extracted edges (`span.is_some()`) are matched verbatim without
-/// delimiter splitting or trimming.
 fn edge_request<'a>(e: &turborepo_trace_graph::Edge<'a>) -> Request<'a> {
     if let Some(req) = e.request {
         return if req.is_empty() {
@@ -272,8 +194,6 @@ fn edge_request<'a>(e: &turborepo_trace_graph::Edge<'a>) -> Request<'a> {
     e.specifier.map_or(Request::None, request_of)
 }
 
-/// Among `tests`, the ones that reach a file with a request `changed` affects
-/// (over every edge of the graph), sorted; and the number of such files.
 fn reaching(
     engine: &Engine<'_, View<'_>>,
     tests: &[NodeId],
@@ -283,7 +203,6 @@ fn reaching(
     let g = view.base();
     let n = g.node_count();
     let fwd = engine.forward();
-    // What the tests can load.
     let mut seen = NodeSet::new(n);
     let mut todo: Vec<NodeId> = Vec::new();
     for &t in tests {
@@ -318,7 +237,6 @@ fn reaching(
             }
         }
     }
-    // Who reaches such a file.
     let rev = engine.reverse();
     let mut reach = NodeSet::new(n);
     let mut todo = Vec::new();
@@ -344,9 +262,6 @@ fn reaching(
     (out, affected.len())
 }
 
-/// Whether the edit of the vitest config at `path` is an alias edit (see the
-/// module docs): the adapter's inputs for both revisions. The error says why
-/// not.
 fn alias_edit(
     root: &Path,
     path: &str,
@@ -356,10 +271,6 @@ fn alias_edit(
     let Some(fw) = turborepo_trace_frameworks::framework("vitest") else {
         return Err("no vitest adapter".to_owned());
     };
-    // An import of a Node built-in that only the head revision has loads nothing of
-    // the repository and binds a name nothing else can use (a second
-    // declaration of a name is an early error, which the comparison below
-    // rejects): the new alias value uses it.
     crate::erase::canonical(path, new).map_err(|e| format!("head: {e}"))?;
     let head = crate::jsblank::without_imports(path, new, &|module, text| {
         PURE_BUILTINS.contains(&module) && !old.contains(text)
@@ -367,12 +278,9 @@ fn alias_edit(
     let sites = crate::jsblank::Sites {
         props: ALIAS_PROPERTIES,
         what: crate::jsblank::What::Values,
-        // `resolve: { alias }` and no `resolve` at all are the same vite config once the
-        // aliases are accounted for.
         wrapper: Some("resolve"),
     };
     let (b, h) = crate::jsblank::equal_outside(path, old, &head, sites)?;
-    // Exactly one alias value changed, appeared or went away.
     let only = |x: &[String], y: &[String]| {
         let mut y: Vec<&String> = y.iter().collect();
         x.iter()
@@ -390,8 +298,8 @@ fn alias_edit(
         return Err("not exactly one alias value differs".to_owned());
     }
     let abs = root.join(path);
-    // Dependencies run through vite make requests the graph does not record.
-    let loaded = turborepo_trace_frameworks::jsconfig::load(&abs, Default::default());
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+    let loaded = turborepo_trace_frameworks::jsconfig::load(&fs, &abs, Default::default());
     let inlines = INLINING_KEYS.iter().any(|k| new.contains(k))
         || loaded
             .value
@@ -400,9 +308,7 @@ fn alias_edit(
     if inlines {
         return Err("the config may run dependencies through vite".to_owned());
     }
-    let head = fw.load(&abs);
-    // The same for every other config file the adapter read (a base config it
-    // merges).
+    let head = fw.load(&abs, &fs);
     let others = head
         .config_file
         .iter()
@@ -419,21 +325,18 @@ fn alias_edit(
             return Err("a config it loads may run dependencies through vite".to_owned());
         }
     }
-    let base = turborepo_trace_frameworks::fsx::with_contents(
+    let base = turborepo_trace_core::fsx::with_contents(
         vec![(abs.clone(), old.as_bytes().to_vec())],
-        || fw.load(&abs),
+        || fw.load(&abs, &fs),
     );
     Ok((base, head))
 }
 
-/// Applies the modified vitest configs of `changes` whose edits are alias
-/// entries (see the module docs). `skip` names changes that are handled
-/// elsewhere.
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     skip: &dyn Fn(&str) -> bool,
 ) -> Effects {
     let mut fx = Effects::default();
@@ -445,6 +348,7 @@ pub fn effects(
     };
     let view = engine.graph();
     let g = view.base();
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
     for c in changes {
         let name = file_name(&c.path);
         if c.kind != ChangeKind::Modified
@@ -457,7 +361,6 @@ pub fn effects(
         let Some(node) = g.node_by_path(&c.path) else {
             continue;
         };
-        // The tests the file configures, and what else has an edge to it.
         let mut tests: Vec<NodeId> = Vec::new();
         let mut others: Vec<NodeId> = Vec::new();
         let mut prev = None;
@@ -491,8 +394,6 @@ pub fn effects(
         ) else {
             continue;
         };
-        // The same runtime JavaScript at both revisions: the rule for such files
-        // applies (crate::erase).
         if crate::erase::erased_equal(&c.path, &old, &new).is_ok() {
             continue;
         }
@@ -518,16 +419,12 @@ pub fn effects(
             }
         };
         let changed = Changed::new(tables);
-        // The tests this file governs. A test of another config that merges this one
-        // (the file is a helper there) gets what that config makes of it, which
-        // was not looked at: it stays selected.
         let abs = root.join(&c.path);
         let (governed, merged): (Vec<NodeId>, Vec<NodeId>) = tests.iter().partition(|t| {
-            fw.config_for(&root.join(g.path(**t)))
+            fw.config_for(&root.join(g.path(**t)), &fs)
                 .is_some_and(|cf| cf == abs)
         });
         let (selected, files) = reaching(engine, &governed, &changed);
-        // Everything the file change does, except the config edge of those tests.
         let modified = || Cause::Modified {
             path: c.path.clone(),
         };
@@ -611,24 +508,23 @@ mod tests {
             turborepo_trace_graph::Phase::Runtime,
             turborepo_trace_graph::RefFlags::NONE,
         );
-        // Structured request wins verbatim over the display label.
         let aliased = turborepo_trace_graph::Edge {
             to: None,
             attr,
             line: 0,
             span: None,
             specifier: Some("vitest:resolve.alias foo -> bar -> packages/x/stub.ts"),
+            mark: turborepo_trace_graph::EdgeMark::None,
             request: Some("foo -> bar"),
         };
         assert_eq!(edge_request(&aliased), Request::Exact("foo -> bar"));
-        // Source-extracted edge with a colon-bearing specifier is not stripped as a
-        // label.
         let extracted = turborepo_trace_graph::Edge {
             to: None,
             attr,
             line: 1,
             span: Some(turborepo_trace_graph::Span { start: 0, end: 20 }),
             specifier: Some("virtual:ns -> target"),
+            mark: turborepo_trace_graph::EdgeMark::None,
             request: None,
         };
         assert_eq!(

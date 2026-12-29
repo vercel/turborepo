@@ -3,6 +3,7 @@ import execa from "execa";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import { getWorkspaceDetails } from "../src/get-workspace-details";
 import { Logger } from "../src/logger";
 import { MANAGERS } from "../src/managers";
 
@@ -39,9 +40,18 @@ describe("convertLock from bun to pnpm", () => {
     }) as any);
   }
 
-  async function convertLock({ dry }: { dry: boolean }) {
+  async function convertLock({
+    dry,
+    staleYarnLock = false
+  }: {
+    dry: boolean;
+    staleYarnLock?: boolean;
+  }) {
     const { root } = useFixture({ fixture: "./bun/monorepo" });
-    const project = await MANAGERS.bun.read({ workspaceRoot: root });
+    if (staleYarnLock) {
+      fs.writeFileSync(path.join(root, "yarn.lock"), "stale");
+    }
+    const project = await getWorkspaceDetails({ root });
     await MANAGERS.pnpm.convertLock({
       project,
       to: { name: "pnpm", version: "9.12.3" },
@@ -87,6 +97,15 @@ describe("convertLock from bun to pnpm", () => {
 
     expect(execa).toHaveBeenCalledTimes(1);
     expect(fs.existsSync(bunLock)).toEqual(false);
+  });
+
+  it("does not import a stale yarn lockfile", async () => {
+    mockExeca({ bunFails: true });
+
+    const { yarnLock } = await convertLock({ dry: false, staleYarnLock: true });
+
+    expect(execa).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(yarnLock)).toEqual(false);
   });
 
   it("runs nothing and keeps the lockfile on a dry run", async () => {

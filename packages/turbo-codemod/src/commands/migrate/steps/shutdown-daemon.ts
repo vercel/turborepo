@@ -8,19 +8,15 @@ export function shutdownDaemon({ project }: { project: Project }) {
       cwd: project.paths.root,
       stdio: "ignore"
     };
-    // see if we have a global install
     const turboBinaryPathFromGlobal = exec(`turbo bin`, execOpts);
-    // if we do, shut it down
     if (turboBinaryPathFromGlobal) {
       exec(`turbo daemon stop`, execOpts);
     } else {
-      // call turbo using the project package manager to shut down the daemon
       let command = `${project.packageManager} turbo daemon stop`;
       if (project.packageManager === "npm") {
         command = `npm exec -c 'turbo daemon stop'`;
       }
       if (project.packageManager === "vlt") {
-        // vlt reads flags as its own until a `--`
         command = `vlt exec-local -- turbo daemon stop`;
       }
 

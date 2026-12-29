@@ -4,6 +4,7 @@
 use std::{borrow::Cow, fmt};
 
 use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
 
 pub use crate::lexkit::Span;
 
@@ -30,7 +31,8 @@ impl FileId {
 }
 
 /// What a reference means to the program that contains it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RefKind {
     /// Static import (`import x from`, `import a.b`, Go `import`).
     Import,
@@ -54,10 +56,6 @@ pub enum RefKind {
     Worker,
     /// A child process script (`child_process.fork`).
     ChildProcess,
-    /// A static asset referenced by location rather than read through a tracked
-    /// API, such as `new URL('./x.png', import.meta.url)` or a data file
-    /// located by a package special case. A leaf with reason `asset`.
-    Asset,
     /// A native addon (`.node`, Python extension module).
     NativeAddon,
     /// A shared library loaded by a native addon.
@@ -65,6 +63,10 @@ pub enum RefKind {
     /// A manifest consulted during resolution (`package.json`, `go.mod`,
     /// `Cargo.toml`).
     Manifest,
+    /// A static asset referenced by location rather than read through a tracked
+    /// API, such as `new URL('./x.png', import.meta.url)` or a data file
+    /// located by a package special case. A leaf with reason `asset`.
+    Asset,
 }
 
 impl RefKind {
@@ -106,6 +108,16 @@ impl RefKind {
             RefKind::Manifest => "manifest",
             RefKind::Asset => "asset",
         }
+    }
+
+    /// Parses a stable name ([`RefKind::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|k| k.as_str())
     }
 
     /// Whether targets of this kind are source code that should itself be
@@ -163,7 +175,8 @@ impl fmt::Display for RefKind {
 }
 
 /// When a file is needed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// Needed to run the program.
     Runtime,
@@ -172,12 +185,31 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Every phase, in declaration order.
+    pub const ALL: [Phase; 2] = [Phase::Runtime, Phase::Build];
+
     /// Stable lowercase name used in outputs.
     pub const fn as_str(self) -> &'static str {
         match self {
             Phase::Runtime => "runtime",
             Phase::Build => "build",
         }
+    }
+
+    /// Parses a stable name ([`Phase::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|p| p.as_str())
+    }
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -344,8 +376,6 @@ impl<'src> Specifier<'src> {
     }
 }
 
-/// Displays literals as-is, patterns with `*` for each wildcard, alternatives
-/// joined by ` | `, and unknown as `<unknown>`.
 impl fmt::Display for Specifier<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -474,6 +504,51 @@ pub enum Target {
     Unresolved,
 }
 
+/// The typed mark of an edge whose specifier is a human-readable reading
+/// rather than a source specifier.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeMark {
+    /// An ordinary edge: `spec` is the source specifier or display label.
+    #[default]
+    None,
+    /// An edge whose specifier is a package special case's label.
+    SpecialCase,
+    /// An edge whose specifier is one reading of a path that leaves the
+    /// repository by the way it is written.
+    Elsewhere,
+}
+
+impl EdgeMark {
+    /// Every mark, in declaration order (the order stored in shards).
+    pub const ALL: [EdgeMark; 3] = [EdgeMark::None, EdgeMark::SpecialCase, EdgeMark::Elsewhere];
+
+    /// Stable snake_case name used in graph JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EdgeMark::None => "none",
+            EdgeMark::SpecialCase => "special_case",
+            EdgeMark::Elsewhere => "elsewhere",
+        }
+    }
+
+    /// Parses a stable name ([`EdgeMark::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+
+    /// The text prefix a display specifier carries for this mark.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            EdgeMark::None => "",
+            EdgeMark::SpecialCase => "special-case ",
+            EdgeMark::Elsewhere => "elsewhere ",
+        }
+    }
+}
+
 /// A resolved reference from one file to its target(s).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Edge {
@@ -489,8 +564,10 @@ pub struct Edge {
     pub flags: RefFlags,
     /// Source location in `from`.
     pub span: Span,
-    /// The specifier as written (display form), for reports.
+    /// The specifier or display label, without [`Edge::mark`]'s prefix.
     pub spec: Box<str>,
+    /// The typed kind of display label, if `spec` is not a source specifier.
+    pub mark: EdgeMark,
     /// The original module request when `spec` is a human-readable label (for
     /// example a framework alias rewrite `<runner>:<source> <spec> ->
     /// <rewritten>` or a framework module input). `None` when `spec` itself is
@@ -498,6 +575,64 @@ pub struct Edge {
     pub request: Option<Box<str>>,
     /// Why this edge is not certain, if it is not.
     pub uncertainty: Option<Uncertainty>,
+}
+
+impl Edge {
+    /// The specifier as displayed in reports, with its mark's prefix.
+    pub fn display_spec(&self) -> Cow<'_, str> {
+        match self.mark {
+            EdgeMark::None => Cow::Borrowed(&self.spec),
+            mark => Cow::Owned(format!("{}{}", mark.prefix(), self.spec)),
+        }
+    }
+}
+
+/// The assumption a `generated_file` record stands for: a read outside the
+/// repository that is taken to name no file of the repository.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadAssumption {
+    /// A read below a temporary directory (`TEMP_DIRS`).
+    Temp,
+    /// A read whose computed directory is directly below a mount point.
+    Mount,
+}
+
+impl ReadAssumption {
+    /// Every assumption, in declaration order (the order stored in shards).
+    pub const ALL: [ReadAssumption; 2] = [ReadAssumption::Temp, ReadAssumption::Mount];
+
+    /// Stable snake_case name used in graph JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReadAssumption::Temp => "temp",
+            ReadAssumption::Mount => "mount",
+        }
+    }
+
+    /// Parses a stable name ([`ReadAssumption::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+
+    /// The sentence the record's detail text appends for this assumption.
+    pub const fn note(self) -> &'static str {
+        match self {
+            ReadAssumption::Temp => {
+                "is below a temporary directory: what is there is made at run time, not a file of \
+                 the repository"
+            }
+            ReadAssumption::Mount => {
+                "is below a directory that is computed directly below a place the repository may \
+                 be mounted at: not read as a path of the repository"
+            }
+        }
+    }
+
+    /// The path part of an assumption record's detail text.
+    pub fn path(self, detail: &str) -> &str {
+        detail.strip_suffix(self.note()).unwrap_or(detail).trim()
+    }
 }
 
 /// A record of something static analysis could not fully determine.
@@ -510,6 +645,9 @@ pub struct Uncertainty {
     /// Human-readable detail: the expression, the narrowed glob, the failing
     /// specifier, ...
     pub detail: Box<str>,
+    /// For a `generated_file` record with an assumption, which assumption it
+    /// is; `None` for every other record.
+    pub assumption: Option<ReadAssumption>,
     /// The known bound of the reference's unknown target set, if there is one:
     /// a *covered* uncertainty. `None` is an *open* uncertainty (nothing
     /// bounds it: `eval`, a fully computed path, an unknown working
@@ -530,11 +668,14 @@ pub struct Uncertainty {
 /// Where the unknown part of an uncertain reference's value comes from. A
 /// change query treats the classes differently: a path built from a function
 /// parameter is the responsibility of the callers that construct it, a path
-/// from the environment is an input from outside the repository, and so on.
+/// from the environment may be resolved from assignments in other files.
 /// Values the analysis knows to lie outside the repository (temporary
 /// directories, absolute system paths) are not uncertain at all and get no
 /// record.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// Not analyzed, or the analysis could not tell.
     #[default]
@@ -584,6 +725,22 @@ impl Origin {
             Origin::Data => "data",
         }
     }
+
+    /// Parses a stable name ([`Origin::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|o| o.as_str())
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// What bounds a covered [`Uncertainty`]: every file below `dir` whose path
@@ -614,9 +771,16 @@ impl Uncertainty {
             kind,
             span,
             detail: detail.into(),
+            assumption: None,
             scope: None,
             origin: Origin::Unknown,
         }
+    }
+
+    /// Sets the typed read assumption (see [`Uncertainty::assumption`]).
+    pub fn with_assumption(mut self, assumption: ReadAssumption) -> Self {
+        self.assumption = Some(assumption);
+        self
     }
 
     /// Sets the origin of the unknown value (see [`Uncertainty::origin`]).
@@ -638,7 +802,8 @@ impl Uncertainty {
 }
 
 /// Categories of uncertainty.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UncertaintyKind {
     /// `require(x)`: nothing known.
     ComputedSpecifier,
@@ -683,6 +848,26 @@ pub enum UncertaintyKind {
 }
 
 impl UncertaintyKind {
+    /// Every kind, in declaration order (the index stored in shards).
+    pub const ALL: [UncertaintyKind; 16] = [
+        UncertaintyKind::ComputedSpecifier,
+        UncertaintyKind::PartialSpecifier,
+        UncertaintyKind::PatternTooBroad,
+        UncertaintyKind::UnresolvedSpecifier,
+        UncertaintyKind::AliasedLoader,
+        UncertaintyKind::EvalLike,
+        UncertaintyKind::EnvDependent,
+        UncertaintyKind::CwdDependent,
+        UncertaintyKind::ConditionalResolution,
+        UncertaintyKind::GeneratedFile,
+        UncertaintyKind::CaseMismatch,
+        UncertaintyKind::ParseIncomplete,
+        UncertaintyKind::UnsupportedSyntax,
+        UncertaintyKind::OutsideBase,
+        UncertaintyKind::UnknownCommand,
+        UncertaintyKind::ShellUnsupported,
+    ];
+
     /// Stable snake_case name used in outputs.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -703,6 +888,16 @@ impl UncertaintyKind {
             UncertaintyKind::UnknownCommand => "unknown_command",
             UncertaintyKind::ShellUnsupported => "shell_unsupported",
         }
+    }
+
+    /// Parses a stable name ([`UncertaintyKind::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|k| k.as_str())
     }
 }
 
@@ -808,6 +1003,31 @@ mod tests {
     }
 
     #[test]
+    fn edge_display_spec_uses_the_typed_mark() {
+        let edge = |spec: &str, mark: EdgeMark| Edge {
+            from: FileId(0),
+            to: Target::Unresolved,
+            kind: RefKind::Import,
+            phase: Phase::Runtime,
+            flags: RefFlags::empty(),
+            span: Span::DUMMY,
+            spec: spec.into(),
+            mark,
+            request: None,
+            uncertainty: None,
+        };
+        assert_eq!(edge("./a", EdgeMark::None).display_spec(), "./a");
+        assert_eq!(
+            edge("sharp: native addon", EdgeMark::SpecialCase).display_spec(),
+            "special-case sharp: native addon"
+        );
+        assert_eq!(
+            edge("/app/x.json, an absolute path", EdgeMark::Elsewhere).display_spec(),
+            "elsewhere /app/x.json, an absolute path"
+        );
+    }
+
+    #[test]
     fn raw_ref_builder() {
         let r = RawRef::new(RefKind::FsRead, Specifier::Unknown, Span::new(1, 2))
             .with_base(Base::Cwd)
@@ -816,5 +1036,68 @@ mod tests {
         assert_eq!(r.base, Base::Cwd);
         assert_eq!(r.flags, RefFlags::OPTIONAL);
         assert_eq!(r.phase, Phase::Build);
+    }
+
+    #[test]
+    fn vocabulary_names_and_serde() {
+        for (i, k) in RefKind::ALL.into_iter().enumerate() {
+            assert_eq!(k as usize, i);
+            assert_eq!(RefKind::parse(k.as_str()), Some(k));
+            let json = format!("\"{}\"", k.as_str());
+            assert_eq!(serde_json::to_string(&k).unwrap(), json);
+            assert_eq!(serde_json::from_str::<RefKind>(&json).unwrap(), k);
+        }
+        for (i, p) in Phase::ALL.into_iter().enumerate() {
+            assert_eq!(p as usize, i);
+            assert_eq!(Phase::parse(p.as_str()), Some(p));
+            let json = format!("\"{}\"", p.as_str());
+            assert_eq!(serde_json::to_string(&p).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Phase>(&json).unwrap(), p);
+        }
+        for (i, k) in UncertaintyKind::ALL.into_iter().enumerate() {
+            assert_eq!(k as usize, i);
+            assert_eq!(UncertaintyKind::parse(k.as_str()), Some(k));
+            let json = format!("\"{}\"", k.as_str());
+            assert_eq!(serde_json::to_string(&k).unwrap(), json);
+            assert_eq!(serde_json::from_str::<UncertaintyKind>(&json).unwrap(), k);
+        }
+        for (i, o) in Origin::ALL.into_iter().enumerate() {
+            assert_eq!(o as usize, i);
+            assert_eq!(Origin::parse(o.as_str()), Some(o));
+            let json = format!("\"{}\"", o.as_str());
+            assert_eq!(serde_json::to_string(&o).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Origin>(&json).unwrap(), o);
+        }
+        for (i, m) in EdgeMark::ALL.into_iter().enumerate() {
+            assert_eq!(m as usize, i);
+            assert_eq!(EdgeMark::parse(m.as_str()), Some(m));
+            let json = format!("\"{}\"", m.as_str());
+            assert_eq!(serde_json::to_string(&m).unwrap(), json);
+            assert_eq!(serde_json::from_str::<EdgeMark>(&json).unwrap(), m);
+        }
+        for (i, a) in ReadAssumption::ALL.into_iter().enumerate() {
+            assert_eq!(a as usize, i);
+            assert_eq!(ReadAssumption::parse(a.as_str()), Some(a));
+            let json = format!("\"{}\"", a.as_str());
+            assert_eq!(serde_json::to_string(&a).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ReadAssumption>(&json).unwrap(), a);
+        }
+        assert_eq!(EdgeMark::parse("nope"), None);
+        assert_eq!(ReadAssumption::parse("nope"), None);
+        assert_eq!(RefKind::parse("nope"), None);
+        let err = serde_json::from_str::<RefKind>("\"nope\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant `nope`"), "{err}");
+        assert_eq!(
+            RefKind::names().collect::<Vec<_>>(),
+            RefKind::ALL
+                .into_iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(Phase::names().collect::<Vec<_>>(), ["runtime", "build"]);
+        assert_eq!(UncertaintyKind::names().count(), 16);
+        assert_eq!(Origin::names().count(), 8);
     }
 }

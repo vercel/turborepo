@@ -30,20 +30,10 @@ use super::{
     routes::{RouteKind, RouteTable, Router, Seg},
     urlpat::{Origin, Part, Unresolved, UrlPat, always_matches, overlaps},
 };
-use crate::fsx::PathFsx;
 
 const SENTINEL: &str = "__dtp__";
 const MAX_DEPTH: u32 = 6;
 
-/// How many units of work one match may spend before it stops and reports
-/// [`Ambiguity::RuleBudget`].
-///
-/// [`MAX_DEPTH`] bounds the stack, not the branching: every undecided redirect
-/// resolves its target too, so a config with `n` rules that match one path asks
-/// for `n` resolutions at each of the seven levels. `n` comes from a checkout,
-/// so the walk needs a bound of its own. A real config resolves a handful of
-/// paths per match (one per redirect it follows, doubled when their conditions
-/// are unknown); this only bites on a config built to branch.
 const WORK_BUDGET: u32 = 1024;
 
 /// How many segments a middleware is assumed to put in front of a path at most.
@@ -163,23 +153,11 @@ pub struct UrlMatch {
     pub via: Vec<String>,
 }
 
-/// The work one match may spend, shared by every branch of its redirect walk.
 struct Work {
-    /// A conditional branch's destination → the shallowest depth a branch to it
-    /// was explored at. Candidates are collected once for the whole match, so a
-    /// target a branch already reached adds nothing. The match's own walk is
-    /// never skipped this way: it is what fills the match's routes, target and
-    /// outcome.
     seen: HashMap<String, u32>,
-    /// Sound candidate ids, collected once each however many branches reach
-    /// them. A side branch's routes belong here too: their outcome is
-    /// conditional, so they are candidates and never the match's own routes.
     candidates: Vec<String>,
-    /// The ids `candidates` holds.
     found: HashSet<String>,
-    /// Units of work left.
     left: u32,
-    /// The budget ran out somewhere in the walk, so the result is partial.
     exhausted: bool,
 }
 
@@ -196,7 +174,6 @@ impl Default for Work {
 }
 
 impl Work {
-    /// Takes one unit of work; `false` once the budget is spent.
     fn step(&mut self) -> bool {
         if self.left == 0 {
             self.exhausted = true;
@@ -206,16 +183,12 @@ impl Work {
         true
     }
 
-    /// Adds a route id to the match's candidates unless it is there already.
     fn candidate(&mut self, id: String) {
         if self.found.insert(id.clone()) {
             self.candidates.push(id);
         }
     }
 
-    /// Whether a conditional branch to `dest` was explored already at `depth`
-    /// or a shallower one, which means it has nothing to add; records it
-    /// otherwise.
     fn side_visited(&mut self, dest: &str, depth: u32) -> bool {
         match self.seen.get(dest) {
             Some(&d) if d <= depth => true,
@@ -233,12 +206,9 @@ pub struct Matcher<'a> {
     config: &'a NextConfig,
     mfe: &'a Microfrontends,
     middleware: &'a Middleware,
-    /// Rule indexes: redirects, `beforeFiles`, `afterFiles`, `fallback`.
     rules: [RuleIndex; 4],
-    /// The middleware's `config.matcher` patterns, compiled once (`None`:
-    /// unsupported, the middleware may run).
     mw_patterns: Option<Vec<Option<super::p2r::PathPattern>>>,
-    public_dir: Option<PathBuf>,
+    public: Option<(turborepo_trace_core::Fsx, PathBuf)>,
     ctx: RequestContext,
 }
 
@@ -263,7 +233,6 @@ fn cond_known(c: &Cond, ctx: &RequestContext) -> Option<bool> {
     }
 }
 
-/// `Some(true)` applies, `Some(false)` does not, `None` unknown.
 fn conditions(rule: &Rule, ctx: &RequestContext) -> Option<bool> {
     let mut unknown = rule.conditional;
     for c in &rule.has {
@@ -289,10 +258,6 @@ enum RuleHit {
     Yes(Option<String>),
 }
 
-/// The first path segment of a rule source when it is plain text
-/// (`/docs/:path*` → `docs`, lower-cased): the rule can only match paths whose
-/// first segment is this one, so most rules of a long redirect list are ruled
-/// out without running their pattern.
 fn literal_first(source: &str) -> Option<String> {
     let rest = source.strip_prefix('/')?;
     let seg = rest.split('/').next()?;
@@ -310,14 +275,9 @@ fn literal_first(source: &str) -> Option<String> {
     Some(seg.to_ascii_lowercase())
 }
 
-/// The rules of one list by their plain first segment, so that a path is tried
-/// only against the rules that can match it (a redirect list can have
-/// thousands).
 #[derive(Default)]
 struct RuleIndex {
-    /// Lower-cased first segment → rule indexes (ascending).
     by_first: HashMap<String, Vec<u32>>,
-    /// Rules without a plain first segment (ascending): tried for every path.
     any: Vec<u32>,
 }
 
@@ -333,7 +293,6 @@ impl RuleIndex {
         ix
     }
 
-    /// The rules that can match `rendered`, in list order.
     fn candidates<'r>(&self, rules: &'r [Rule], rendered: &str) -> Vec<&'r Rule> {
         let rest = rendered.strip_prefix('/').unwrap_or(rendered);
         let seg = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
@@ -400,7 +359,6 @@ impl<'a> Matcher<'a> {
         config: &'a NextConfig,
         mfe: &'a Microfrontends,
         middleware: &'a Middleware,
-        public_dir: Option<PathBuf>,
     ) -> Self {
         let rw = &config.rewrites;
         let rules = [
@@ -421,7 +379,7 @@ impl<'a> Matcher<'a> {
             middleware,
             rules,
             mw_patterns,
-            public_dir,
+            public: None,
             ctx: RequestContext::default(),
         }
     }
@@ -448,7 +406,6 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    /// [`Middleware::runs_for`] with the matcher patterns compiled once.
     fn middleware_runs_for(&self, path: &str) -> bool {
         if self.middleware.files.is_empty() {
             return false;
@@ -501,9 +458,9 @@ impl<'a> Matcher<'a> {
             .collect()
     }
 
-    /// Serves `public/` files from `dir`.
-    pub fn with_public(mut self, dir: PathBuf) -> Self {
-        self.public_dir = Some(dir);
+    /// Serves `public/` files from `dir` through `fs`.
+    pub fn with_public(mut self, fs: &turborepo_trace_core::Fsx, dir: PathBuf) -> Self {
+        self.public = Some((fs.clone(), dir));
         self
     }
 
@@ -544,10 +501,6 @@ impl<'a> Matcher<'a> {
         let mut w = Work::default();
         self.resolve(pat.clone(), soft, 0, &mut w, &mut m);
         if w.exhausted {
-            // The walk stopped before it followed every rule, so neither the
-            // routes nor the candidates it collected are complete. Every route of
-            // the app is both instead: a caller that acts on them then selects too
-            // much, never too little, whichever of the two it reads.
             m.ambiguities.push(Ambiguity::RuleBudget);
             m.routes = self.table.routes.iter().map(|r| r.id.clone()).collect();
             m.candidates = m.routes.clone();
@@ -598,7 +551,6 @@ impl<'a> Matcher<'a> {
         if !w.step() {
             return;
         }
-        // Microfrontends.
         for o in &self.mfe.others {
             if o.pattern.as_ref().is_some_and(|x| x.is_match(&rendered)) {
                 match &o.flag {
@@ -628,7 +580,6 @@ impl<'a> Matcher<'a> {
         if depth == 0 && self.middleware_runs_for(&rendered) {
             m.ambiguities.push(Ambiguity::Middleware);
         }
-        // Redirects.
         for r in self.rules[0].candidates(&self.config.redirects, &rendered) {
             match apply(r, &rendered) {
                 RuleHit::No => {}
@@ -651,7 +602,6 @@ impl<'a> Matcher<'a> {
                             phase: "redirect".into(),
                             source: r.source.clone(),
                         });
-                        // Keep the redirect target as a candidate, then go on.
                         if w.side_visited(&dest, depth + 1) {
                             continue;
                         }
@@ -666,7 +616,6 @@ impl<'a> Matcher<'a> {
             }
         }
         let mut target = p;
-        // beforeFiles.
         match self.rewrite(
             &self.config.rewrites.before_files,
             &self.rules[1],
@@ -681,13 +630,12 @@ impl<'a> Matcher<'a> {
             Rw::None => {}
         }
         m.target = target.path_string();
-        // Filesystem: public files and static routes.
         if target.is_concrete()
-            && let Some(pd) = &self.public_dir
+            && let Some((fs, pd)) = &self.public
         {
             let rel = target.path_string();
             let f = pd.join(rel.trim_start_matches('/'));
-            if rel != "/" && f.fx_is_file() {
+            if rel != "/" && fs.is_file(&f) {
                 m.outcome = Outcome::Public(rel);
                 return;
             }
@@ -823,7 +771,6 @@ impl<'a> Matcher<'a> {
         Rw::None
     }
 
-    /// Finds the best routes for `pat`; returns whether something matched.
     fn best(
         &self,
         pat: &UrlPat,
@@ -833,9 +780,6 @@ impl<'a> Matcher<'a> {
         m: &mut UrlMatch,
     ) -> bool {
         let routes = &self.table.routes;
-        // A route whose first segment is a fixed name other than the pattern's first
-        // (fully known) segment cannot match: most routes are ruled out by one
-        // comparison.
         let first = pat.lit(0);
         let eligible = |r: &&super::routes::Route| {
             (soft || r.intercept.is_none())
@@ -845,10 +789,8 @@ impl<'a> Matcher<'a> {
                     (Some(super::routes::Seg::Static(v)), Some(l)) if v != l
                 )
         };
-        // The pattern's segments as known text or unknown, once for every route.
         let parts: Vec<Option<String>> = (0..pat.segs.len()).map(|i| pat.lit(i)).collect();
         let refs: Vec<Option<&str>> = parts.iter().map(|p| p.as_deref()).collect();
-        // Heuristic.
         let mut best: Vec<(usize, Vec<u8>)> = Vec::new();
         for (i, r) in routes.iter().enumerate() {
             if !eligible(&r) || r.intercept.is_some() {
@@ -878,7 +820,6 @@ impl<'a> Matcher<'a> {
         if !primary.is_empty() {
             chosen = primary;
         }
-        // Sound candidates.
         let cands: Vec<usize> = routes
             .iter()
             .enumerate()
@@ -942,8 +883,6 @@ impl<'a> Matcher<'a> {
             m.outcome = Outcome::Routes;
             true
         } else {
-            // Only sound candidates (the heuristic says 404 here; keep looking in later
-            // layers, but remember the candidates).
             false
         }
     }
@@ -963,8 +902,6 @@ mod tests {
         routes::{Route, RouteKind},
     };
 
-    /// A redirect gated on a cookie the request context does not know, so its
-    /// outcome is unknown and both branches are explored.
     fn rule(source: &str, destination: &str, cookie: &str) -> Rule {
         Rule {
             source: source.into(),
@@ -1007,7 +944,7 @@ mod tests {
     fn matched(config: &NextConfig, table: &RouteTable, url: &str) -> UrlMatch {
         let mfe = Microfrontends::default();
         let middleware = Middleware::default();
-        let m = Matcher::new(table, config, &mfe, &middleware, None);
+        let m = Matcher::new(table, config, &mfe, &middleware);
         m.match_str(url)
             .unwrap_or_else(|e| panic!("{url} is not a URL: {e:?}"))
     }
@@ -1021,9 +958,25 @@ mod tests {
         }
     }
 
-    /// Dozens of cookie-gated redirects that point back at the path they
-    /// matched: each path is resolved once, whatever the number of rules
-    /// that reach it.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn public_files_match_through_the_supplied_cache() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let public = t.path().join("public");
+        std::fs::create_dir_all(&public).expect("created");
+        std::fs::write(public.join("logo.svg"), "<svg/>").expect("written");
+        let fs = turborepo_trace_core::Fsx::default();
+        let config = NextConfig::default();
+        let table = RouteTable::default();
+        let mfe = Microfrontends::default();
+        let middleware = Middleware::default();
+        let m = Matcher::new(&table, &config, &mfe, &middleware).with_public(&fs, public);
+        assert!(matches!(
+            m.match_str("/logo.svg").expect("url").outcome,
+            Outcome::Public(ref rel) if rel == "/logo.svg"
+        ));
+    }
+
     #[test]
     fn redirect_cycle_terminates() {
         let config = NextConfig {
@@ -1043,13 +996,9 @@ mod tests {
             "{:?}",
             m.ambiguities
         );
-        // The cycle was followed exactly, not cut short by the work budget.
         assert!(!m.ambiguities.contains(&Ambiguity::RuleBudget));
     }
 
-    /// An undecided redirect that reaches a path before an unconditional rule
-    /// does must not hide the match's own answer: the side branch only adds
-    /// candidates, so the primary walk still fills routes, target and outcome.
     #[test]
     fn a_side_branch_does_not_skip_the_primary_redirect() {
         let mut table = page_table();
@@ -1070,7 +1019,6 @@ mod tests {
         assert_eq!(m.candidates, ["page:app/b/page.tsx"]);
     }
 
-    /// An undecided redirect keeps its target's routes as candidates.
     #[test]
     fn conditional_redirect_keeps_target_candidates() {
         let mut table = page_table();
@@ -1087,10 +1035,6 @@ mod tests {
         assert_eq!(m.candidates, ["page:app/a/page.tsx", "page:app/b/page.tsx"]);
     }
 
-    /// Undecided branches can spend the work budget before the match's own walk
-    /// reaches a handler an unconditional rule points at. Both answers are then
-    /// every route, so no caller, whatever policy it reads, can miss a change
-    /// to that handler.
     #[test]
     fn an_exhausted_budget_answers_with_every_route() {
         let mut table = page_table();
@@ -1115,9 +1059,6 @@ mod tests {
             "{:?}",
             m.ambiguities
         );
-        // The undecided branches spend the budget before the handler is resolved.
-        // Both answers must then be every route, whatever policy a caller reads:
-        // the handler included, so a caller cannot miss a change to it.
         assert!(
             m.routes.contains(&"route:app/api/b/route.ts".to_string()),
             "routes: {:?}",
@@ -1129,9 +1070,6 @@ mod tests {
         );
     }
 
-    /// Rules that each add a segment branch at every level. The walk stops at
-    /// the work budget and reports it, rather than asking for a branch per
-    /// rule at each of [`MAX_DEPTH`] levels.
     #[test]
     fn branching_rules_report_a_budget() {
         let config = NextConfig {
@@ -1151,8 +1089,6 @@ mod tests {
             "{:?}",
             m.ambiguities
         );
-        // Where the walk stopped early, every route is a candidate: a caller that
-        // acts on candidates may select too much, never too little.
         assert_eq!(m.candidates, ["page:app/a/page.tsx", "page:app/b/page.tsx"]);
     }
 }

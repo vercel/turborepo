@@ -6,8 +6,7 @@ use super::{super::checks::snapshot, *};
 const CHECK: &[&str] = super::super::checks::CHECK;
 
 fn plan(f: &Fixture) -> String {
-    let discovery =
-        root::Discovery::capture(&f.args(&["--plan", "--tools-only"]), f.git.clone()).unwrap();
+    let discovery = discovery(&f.args(&["--plan", "--tools-only"]), f.git.clone()).unwrap();
     let sources = f.sources().unwrap();
     plan::inspect(&discovery, sources, false, f.owned.home(), || {
         Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?)
@@ -35,8 +34,6 @@ fn plan_and_check_are_read_only_and_check_rehashes_adjacent_resources() {
     assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
     assert_eq!(f.check(CHECK).unwrap(), 0);
 
-    // --check re-hashes the whole tree, so damage beside the executable is
-    // caught, and it never repairs anything.
     let store = Installed::open(&f.owned);
     let current = store.current().unwrap().unwrap();
     let tool = current.tools.iter().find(|t| t.id == "fixture").unwrap();
@@ -67,7 +64,6 @@ fn plan_and_check_are_read_only_and_check_rehashes_adjacent_resources() {
 #[test]
 fn frozen_setup_never_adds_platforms_and_unsupported_ones_fail_before_traffic() {
     let (f, u) = fixture();
-    // Also declared for a platform this host never installs.
     let mut tools = json!({"fixture": tool(format!("{:x}", Sha256::digest(artifact())))});
     let other = json!({"url": "https://downloads.example.test/fixture-1.2.3.zip",
         "sha256": "1".repeat(64), "format": "zip", "rootPrefix": "fixture-1.2.3",
@@ -85,8 +81,6 @@ fn frozen_setup_never_adds_platforms_and_unsupported_ones_fail_before_traffic() 
     }
     assert_eq!(u.hits(), 2);
 
-    // A clone on a platform the declaration lacks fails, naming the tool and
-    // platform, before any request or storage.
     let (g, v) = fixture();
     let host = serde_json::to_value(provision::platform().unwrap()).unwrap();
     let mut elsewhere = tools;

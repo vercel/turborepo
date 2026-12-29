@@ -96,8 +96,6 @@ impl CollectorSink {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    // Recover from poisoned mutex — logging must not propagate panics
-    // from other threads.
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<LogEvent>> {
         self.events.lock().unwrap_or_else(|e| e.into_inner())
     }

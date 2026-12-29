@@ -28,7 +28,6 @@ impl IniValue {
     }
 }
 
-/// POSIX-ish shell word splitting (quotes and backslashes).
 pub(crate) fn shell_split(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -114,9 +113,7 @@ pub fn ini_section(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TomlBudgetExceeded;
 
-/// Bytes of one TOML document static tracing will parse.
 const MAX_TOML_BYTES: usize = 1024 * 1024;
-/// Bytes of one continued value.
 const MAX_VALUE_BYTES: usize = 256 * 1024;
 
 /// The string and string-array values of TOML table `name` (dotted header).
@@ -157,8 +154,6 @@ pub fn toml_table_limited(
         if value.len() > MAX_VALUE_BYTES {
             return Err(TomlBudgetExceeded);
         }
-        // Multi-line arrays and strings. Closure is tracked on the new line
-        // only: rescanning the accumulated value is quadratic in its length.
         let mut cont = Continuation::start(&value);
         while cont.open() {
             let Some(next) = lines.next() else {
@@ -167,8 +162,6 @@ pub fn toml_table_limited(
             if value.len() + next.len() + 1 > MAX_VALUE_BYTES {
                 return Err(TomlBudgetExceeded);
             }
-            // A closer on its own line is not content. Keeping the joiner would
-            // leave a trailing newline that the string literal does not have.
             if !cont.closer_only(next) {
                 value.push('\n');
             }
@@ -186,7 +179,6 @@ pub fn toml_table(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
     toml_table_limited(text, name).ok().flatten()
 }
 
-/// How a continued TOML value is still open, updated one line at a time.
 enum Continuation {
     Done,
     Triple { quote: char, tail: u8 },
@@ -217,7 +209,6 @@ impl Continuation {
         }
     }
 
-    /// A line that is only the closing triple quote, not more string content.
     fn closer_only(&self, line: &str) -> bool {
         let Continuation::Triple { quote, tail } = *self else {
             return false;
@@ -233,7 +224,6 @@ impl Continuation {
         match self {
             Continuation::Done => {}
             Continuation::Triple { .. } => {
-                // A newline is not a quote, so it breaks a closer split across lines.
                 self.feed_triple("\n");
                 self.feed_triple(line);
             }
@@ -261,7 +251,6 @@ impl Continuation {
     }
 }
 
-/// Bracket depth, quote, and comment state carried across lines.
 #[derive(Default)]
 struct BracketScan {
     depth: i32,
@@ -306,7 +295,6 @@ fn toml_value(v: &str) -> IniValue {
     }
 }
 
-/// The first TOML string literal in `v` and the text after it.
 fn next_toml_string(v: &str) -> Option<(String, &str)> {
     let mut i = 0;
     let b = v.as_bytes();

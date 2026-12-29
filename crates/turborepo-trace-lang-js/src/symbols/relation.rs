@@ -67,31 +67,20 @@ use std::{
 use super::{Asked, Budget, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
 use crate::{
     Dialect,
-    extract::exports::{self as ex, Names, scan_shape},
+    extract::exports::{self as ex, Names, scan_tokens},
 };
 
 /// The tag of the fact string.
 pub const TAG: &str = "exports:";
 
-/// The version of the format after the tag. Bump on any change of [`encode`] or
-/// of what [`Module::rows`] computes.
 const VERSION: &str = "3";
 
-/// Files larger than this have a shape and no rows: a bundle that is checked in
-/// is not worth a full parse, and nobody narrows a change through it.
 const MAX_PARSED: usize = 512 * 1024;
 
-/// A member-level row is kept for at most this many member names of one
-/// binding; a binding with more is read as a whole.
 const MAX_MEMBERS: usize = 64;
 
-/// Aggregate statement, reference, export and condition checks spent across
-/// every seed and member row of one module's relation. Past this bound the
-/// file falls back to a conservative no-rows fact instead of incomplete rows.
 const ROW_WORK_BUDGET: usize = 200_000;
 
-/// Maximum serialized byte length of a file's relation fact when rows are
-/// included. Past this bound the fact falls back to shape-only with no rows.
 const MAX_FACT_BYTES: usize = 512 * 1024;
 
 const TOO_MUCH_WORK: &str = "a relation too large to build";
@@ -207,10 +196,6 @@ impl Atom {
     }
 }
 
-/// An [`Oracle`] that says yes to everything and keeps the questions: a
-/// condition that fails with it fails with every oracle, and one that holds
-/// with it holds exactly when the recorded questions do (a condition is a
-/// conjunction of local facts and questions).
 #[derive(Default)]
 struct Recorder(RefCell<Vec<Atom>>);
 
@@ -343,14 +328,9 @@ pub struct Rows {
     pub seeds: Vec<Seed>,
 }
 
-/// Precomputed reverse indexes over a [`Module`] for [`Module::rows`].
 struct RowIndex {
-    /// Per top-level binding: `(stmt_index, ref_index)` value references to it.
     binding_refs: Vec<Vec<(u32, u32)>>,
-    /// Per top-level binding: export indexes whose definition is that binding.
     binding_exports: Vec<Vec<u32>>,
-    /// Per top-level statement: export indexes whose definition is that
-    /// statement.
     stmt_exports: Vec<Vec<u32>>,
 }
 
@@ -373,20 +353,11 @@ impl RowIndex {
     }
 }
 
-/// Reusable generation stamps, BFS scratch and aggregate work budget across
-/// every seed and member row of [`Module::rows`].
 struct RowScratch {
-    /// Remaining work units across all seeds and member rows of this module.
     budget: usize,
-    /// Generation stamp per binding (tainted in the current row iff `==
-    /// stamp`).
     binding_gen: Vec<u32>,
-    /// Generation stamp per statement (tainted in the current row iff `==
-    /// stamp`).
     stmt_gen: Vec<u32>,
-    /// Current row's generation stamp.
     stamp: u32,
-    /// Reusable BFS queue and tainted-statement list for the current row.
     tainted_stmts: Vec<u32>,
 }
 
@@ -407,7 +378,6 @@ fn spend(budget: &mut usize, cost: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// State shared across every seed and member row of [`Module::rows`].
 struct RowBuilder<'a> {
     module: &'a Module,
     roots: Vec<Vec<u32>>,
@@ -487,8 +457,6 @@ impl<'a> RowBuilder<'a> {
             let i = self.scratch.tainted_stmts[idx] as usize;
             let s = &self.module.stmts[i];
             spend(&mut self.scratch.budget, 1 + s.extends.len())?;
-            // A class that extends a tainted value, other than a class or a plain function
-            // of this module (those stay constructors whatever they read).
             if s.extends.iter().any(|&b| {
                 self.scratch.binding_gen[b as usize] == stamp
                     && !matches!(
@@ -546,7 +514,6 @@ impl Module {
             exports: self.exports.keys().cloned().collect(),
             ..Rows::default()
         };
-        // The bindings of each imported name of each import declaration.
         let mut groups: BTreeMap<(u32, SeedKind, String), (Vec<u32>, bool)> = BTreeMap::new();
         for (b, binding) in self.bindings.iter().enumerate() {
             let Some(i) = &binding.import else { continue };
@@ -562,8 +529,6 @@ impl Module {
         if groups.is_empty() {
             return Ok(out);
         }
-        // Per statement with a conditional chain: its roots (sorted, unique), and
-        // the questions on which it only builds a value (`None`: it never does).
         let mut roots: Vec<Vec<u32>> = vec![Vec::new(); self.stmts.len()];
         let mut reduced: Vec<Option<Vec<Atom>>> = vec![None; self.stmts.len()];
         let mut budget = Budget::new();
@@ -656,7 +621,6 @@ impl Module {
     }
 }
 
-/// Whether `s` can be written as a field.
 fn plain(s: &str) -> bool {
     !s.chars().any(|c| c < ' ')
 }
@@ -693,7 +657,6 @@ fn parse_steps(s: &str) -> Option<Vec<Step>> {
     Some(out)
 }
 
-/// Whether a member name survives [`steps_text`].
 fn plain_steps(steps: &[Step]) -> bool {
     steps.iter().all(|s| match s {
         Step::Call => true,
@@ -867,7 +830,6 @@ fn row_text(r: &Row, out: &mut String, limit: usize) -> bool {
     out.len() <= limit
 }
 
-/// Reads a row; the empty string is the row of a binding nothing reads.
 fn parse_row(s: &str) -> Option<Row> {
     let mut row = Row::default();
     let Some((flag, rest)) = s.split_at_checked(1) else {
@@ -895,45 +857,14 @@ fn parse_row(s: &str) -> Option<Row> {
     Some(row)
 }
 
-/// Whether a row is the one of a binding nothing reads (written as nothing).
 fn blank(r: &Row) -> bool {
     !r.any && r.exports.is_empty() && r.loads.is_empty()
 }
 
-/// Writes the fact of a file from its shape and rows (`Err`: why it has none).
-///
-/// ```text
-/// exports:3<TAB>[m][t][u][a]    an ES module with facts; an export hands out a function
-///                                that reads `this`; understood; every edge uses everything
-/// P<TAB>name...                  the exports of a file with a side-effect-free top level
-/// U<TAB>start<TAB>a              an import or require that uses everything
-/// U<TAB>start<TAB>n<TAB>name...  ... that uses these names
-/// R<TAB>start<TAB>s              export * from
-/// R<TAB>start<TAB>n<TAB>ns       export * as ns from
-/// R<TAB>start<TAB>p<TAB>a<US>b...  export {a as b} from
-/// N<TAB>reason                   no rows: why
-/// E<TAB>name...                  the exports the rows refer to
-/// Y<TAB>reason...                the reasons load-time statements count
-/// C<TAB>question...              one line per question list
-/// B<TAB>start<TAB>seed...        the bindings of one import declaration
-/// ```
-///
-/// A seed is `[n|d|s][v|t]name` (named, default or namespace import; some
-/// binding is a value, or all are type-only), then, separated by U+001F, its
-/// row, and for a binding that is read member by member the row of its uses as
-/// a whole and `member`, `row` pairs. A row is `+` or `~` (some statement reads
-/// the binding, or none does), the exports as indexes separated by `.`, and
-/// after `;` the loads as `a<reason>` or `u<reason>-<question list>`; the row
-/// of a binding that nothing reads and no export hands on is left out.
-///
-/// The `U` line of an import declaration is left out when it says what the `B`
-/// line says: the names it uses are the names of the declaration's named and
-/// default bindings.
 fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> String {
     let mut out = String::from(TAG);
     out.push_str(VERSION);
     out.push('\t');
-    // These two say something about the file whatever its shape is.
     if flags.es_module {
         out.push('m');
     }
@@ -964,7 +895,6 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
             out.push_str(n);
         }
     }
-    // Whether the seeds can be written: every string is plain.
     let seeds: &[Seed] = match rows {
         Ok(rows)
             if rows.exports.iter().all(|n| plain(n))
@@ -979,9 +909,6 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         }
         _ => &[],
     };
-    // The names of the named and default bindings of the declaration at `start`,
-    // sorted; `None` when it has a namespace binding (what that uses is the
-    // shape's to say).
     let bound = |start: u32| -> Option<Vec<&str>> {
         let from = seeds.partition_point(|s| s.start < start);
         let mut names = Vec::new();
@@ -1052,7 +979,6 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         return out;
     }
     let mut ok = true;
-    // The exports are listed only when a row refers to one.
     if rows.seeds.iter().any(|s| {
         !s.all.exports.is_empty()
             || s.parts.as_ref().is_some_and(|(w, m)| {
@@ -1130,9 +1056,6 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         }
     }
     if !ok {
-        // A question with a control character: the shape's lines for the declarations
-        // were left out on the word of seeds that are not written after all, so the
-        // file has no shape either.
         let mut out = String::from(TAG);
         out.push_str(VERSION);
         out.push('\t');
@@ -1144,15 +1067,9 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
     out
 }
 
-/// What a fact says about a file beyond its shape and rows.
 #[derive(Clone, Copy, Debug, Default)]
 struct Flags {
-    /// The file is an ES module with facts ([`Module::read`] succeeded):
-    /// reading one of its exports runs no code of it (no getter that
-    /// someone wrote).
     es_module: bool,
-    /// An export of the file hands out a function that reads `this`, or the
-    /// file was not read and has the word.
     reads_this: bool,
 }
 
@@ -1166,7 +1083,8 @@ pub fn has_this(src: &[u8]) -> bool {
 /// module its rows. `None` for a file with nothing to say (a file that is not
 /// valid UTF-8).
 pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
-    let shape = scan_shape(src, Dialect::from_path(path));
+    let mut shape = scan_tokens(src, Dialect::from_path(path));
+    let mut parsed = false;
     let has_this = || has_this(src);
     let mut flags = Flags::default();
     let rows = if shape.understood && shape.module_syntax {
@@ -1174,12 +1092,23 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
         if src.len() > MAX_PARSED {
             flags.reads_this = has_this();
             Err("a file too large to parse at every trace")
-        } else if !shape.mocked.is_empty() {
-            // A mock call names `jest` or `vi`: the parse would end with this answer.
+        } else if !crate::flow::shallow_enough(src, Dialect::from_path(path)) {
             flags.reads_this = has_this();
-            Err("test-runner mocks")
+            Err("syntax too deep to parse")
         } else {
-            match Module::read(&path.to_string_lossy(), text, false) {
+            match Module::read_with_record(
+                &path.to_string_lossy(),
+                text,
+                false,
+                |parsed_file, semantic| {
+                    shape.add_declarations(text, parsed_file, semantic);
+                    parsed = true;
+                },
+            ) {
+                _ if !shape.mocked.is_empty() => {
+                    flags.reads_this = has_this();
+                    Err("test-runner mocks")
+                }
                 Ok(m) => {
                     flags.es_module = true;
                     flags.reads_this = m.reads_this();
@@ -1192,10 +1121,12 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
             }
         }
     } else {
-        // A script or a CommonJS module: `require('./x').f()` calls `f` on its exports.
         flags.reads_this = has_this();
         Ok(Rows::default())
     };
+    shape.finish();
+    shape.exports_open |= !parsed;
+    shape.uses_all |= shape.module_syntax && !parsed;
     Some(encode(&shape, rows.as_ref().map_err(|e| *e), flags))
 }
 
@@ -1222,18 +1153,11 @@ pub enum Used<'a> {
     Forward(Forward<'a>),
 }
 
-/// One seed of a `B` line, read in place.
 struct SeedText<'a> {
-    /// `n`, `d` or `s`.
     kind: u8,
-    /// Some binding of the name is a value.
     value: bool,
     name: &'a str,
-    /// The row of every use (empty: nothing reads the binding).
     all: &'a str,
-    /// The row of the uses as a whole and the member rows, when the binding is
-    /// read member by member: `whole US member US row US member US row
-    /// ...`.
     parts: Option<&'a str>,
 }
 
@@ -1256,15 +1180,50 @@ impl<'a> SeedText<'a> {
         })
     }
 
-    /// The member rows: `(member, row)`.
     fn members(&self) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
         let mut f = self.parts.unwrap_or("").split(LIST).skip(1);
         std::iter::from_fn(move || Some((f.next()?, f.next()?)))
     }
 
-    /// The row of the uses of the binding as a whole.
     fn whole(&self) -> Option<&'a str> {
         self.parts.map(|p| p.split(LIST).next().unwrap_or(""))
+    }
+}
+
+/// The stored fact of a file's exports relation: [`TAG`], [`VERSION`] and the
+/// lines [`Fact`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relation(Box<str>);
+
+impl Relation {
+    /// The relation of the file `path` with contents `src`. `None` for a file
+    /// with nothing to say (a file that is not valid UTF-8).
+    pub fn of(path: &Path, src: &[u8]) -> Option<Self> {
+        fact(path, src).map(|f| Relation(f.into_boxed_str()))
+    }
+
+    /// Reads the fact in place.
+    pub fn parse(&self) -> Option<Fact<'_>> {
+        Fact::parse(&self.0)
+    }
+
+    /// The stored text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl turborepo_trace_core::Fact for Relation {
+    const TAG: &'static str = TAG;
+
+    type Decoded<'a> = Fact<'a>;
+
+    fn encode(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn decode(text: &str) -> Option<Fact<'_>> {
+        Fact::parse(text)
     }
 }
 
@@ -1347,8 +1306,6 @@ impl<'a> Fact<'a> {
         Some(l.split('\t').filter(|n| !n.is_empty()).collect())
     }
 
-    /// The names of the named and default bindings of a `B` line (after its
-    /// start), sorted.
     fn bound(seeds: &'a str) -> Option<Vec<&'a str>> {
         let mut names = Vec::new();
         for s in seeds.split('\t') {
@@ -1378,8 +1335,6 @@ impl<'a> Fact<'a> {
         let mut bound = None;
         for l in self.body.split('\n') {
             let Some(rest) = l.get(2..).and_then(|r| r.strip_prefix(needle.as_str())) else {
-                // A line that ends with the start: `U<TAB>start` never does (a kind follows),
-                // a `B` line always has a seed.
                 continue;
             };
             match l.as_bytes()[0] {
@@ -1403,7 +1358,6 @@ impl<'a> Fact<'a> {
                     };
                     return Some((Used::Forward(forward), true));
                 }
-                // The names of the declaration's bindings, unless a `U` line says otherwise.
                 b'B' => bound = Self::bound(rest),
                 _ => {}
             }
@@ -1428,7 +1382,6 @@ impl<'a> Fact<'a> {
                 _ => {}
             }
         }
-        // The declarations whose `U` line was left out.
         for l in self.lines('B') {
             let Some((start, seeds)) = l.split_once('\t') else {
                 continue;
@@ -1526,7 +1479,6 @@ impl<'a> Fact<'a> {
         members: &BTreeMap<String, Vec<String>>,
         oracle: &dyn Oracle,
     ) -> Option<Taint> {
-        // The rows that carry the change.
         let mut rows: Vec<&'a str> = Vec::new();
         let mut relinked = false;
         let mut found = 0usize;
@@ -1543,7 +1495,6 @@ impl<'a> Fact<'a> {
                 found += 1;
                 for s in seeds.split('\t') {
                     let s = SeedText::parse(s)?;
-                    // A namespace import reads every name; a default import reads `default`.
                     let named = s.kind != b's';
                     let hit = match (named, a.names) {
                         (_, None) | (false, _) => true,
@@ -1553,9 +1504,6 @@ impl<'a> Fact<'a> {
                     if !hit {
                         continue;
                     }
-                    // Only some members of the name changed, and the file reads some of
-                    // it member by member: the statements that use it as a whole, and the
-                    // ones that read a changed member.
                     let only = (s.kind == b'n' && a.names.is_some())
                         .then(|| members.get(s.name))
                         .flatten();
@@ -1574,8 +1522,6 @@ impl<'a> Fact<'a> {
             }
         }
         if found != asked.len() {
-            // `import 'x'` binds nothing and reads nothing; anything else is not an import
-            // declaration this file has.
             return None;
         }
         let mut out = Taint {
@@ -1585,7 +1531,6 @@ impl<'a> Fact<'a> {
             ..Taint::default()
         };
         let mut exports: Vec<u32> = Vec::new();
-        // Question lists already asked: the index and the answer.
         let mut asked_conds: Vec<(u32, bool)> = Vec::new();
         let (mut whys, mut conds): (Option<Vec<&str>>, Option<Vec<&str>>) = (None, None);
         for r in rows {
@@ -1654,8 +1599,6 @@ mod tests {
 
     use super::{super::Alone, *};
 
-    /// An oracle that vouches for imports whose name starts with `build`, and
-    /// says an import named `PRIM` is a primitive.
     struct Named;
 
     impl Oracle for Named {
@@ -1667,26 +1610,19 @@ mod tests {
         }
     }
 
-    /// The fact of `src`, read back.
     fn fact_of(name: &str, src: &str) -> String {
         fact(Path::new(name), src.as_bytes()).expect("a fact")
     }
 
-    /// Compares [`Fact::taint`] with [`Module::taint_members`] for every
-    /// non-empty subset of the names of every import declaration of `src`
-    /// (and "every name"), alone and together with each other declaration,
-    /// with and without member-level changes.
     fn same_as_joint(name: &str, src: &str, oracle: &dyn Oracle, exact: bool) -> usize {
         let m = Module::read(name, src, false).expect("facts");
         let text = fact_of(name, src);
         let f = Fact::parse(&text).expect("parses");
         let (mut decoded, rows) = (f.rows().expect("rows"), m.rows().expect("rows"));
         if decoded.exports.is_empty() {
-            // The exports are listed only when a row refers to one.
             decoded.exports = rows.exports.clone();
         }
         assert_eq!(decoded, rows, "the rows survive the encoding");
-        // Per import declaration: its start and imported names.
         let mut decls: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
         for b in &m.bindings {
             if let Some(i) = &b.import {
@@ -1702,7 +1638,6 @@ mod tests {
                 }
             }
         }
-        // Member names read anywhere, as candidates for member-level changes.
         let mut member_names: BTreeSet<String> = BTreeSet::new();
         for s in &m.stmts {
             for r in &s.refs {
@@ -1710,8 +1645,6 @@ mod tests {
             }
         }
         let member_names: Vec<String> = member_names.into_iter().take(4).collect();
-        // The questions: each declaration with each subset of its names (at most 6
-        // names).
         let mut questions: Vec<(u32, Option<Vec<String>>)> = Vec::new();
         for (start, names) in &decls {
             questions.push((*start, None));
@@ -1736,7 +1669,6 @@ mod tests {
                     let same = j.exports == r.exports
                         && j.any == r.any
                         && j.evaluation.is_some() == r.evaluation.is_some();
-                    // The rows may say more, never less.
                     let covers = j.exports.iter().all(|e| r.exports.contains(e))
                         && (!j.any || r.any)
                         && (j.evaluation.is_none() || r.evaluation.is_some());
@@ -1757,7 +1689,6 @@ mod tests {
                 rebound: &[],
             }];
             check(&one, &none);
-            // With each name's members narrowed to each candidate member.
             for n in names.iter().flatten() {
                 for member in &member_names {
                     let narrowed: BTreeMap<String, Vec<String>> =
@@ -1765,7 +1696,6 @@ mod tests {
                     check(&one, &narrowed);
                 }
             }
-            // Rebound names.
             if let Some(n) = names.as_ref().and_then(|n| n.iter().next()) {
                 let rebound = [n.clone()];
                 check(
@@ -1777,7 +1707,6 @@ mod tests {
                     &none,
                 );
             }
-            // Together with a question about another declaration.
             for (other, other_names) in questions.iter().skip(i + 1) {
                 if other == start {
                     continue;
@@ -1856,7 +1785,6 @@ mod tests {
             "import { x, y } from './f';\nexport const a = x;\nexport const b = y;\nexport \
              function f() { return this.a; }\n",
         ),
-        // A binding that no statement reads, exported again: the export hands it on.
         (
             "again.ts",
             "import { x, y, type T } from './f';\nimport d from './g';\nexport { x };\nexport \
@@ -1873,8 +1801,6 @@ mod tests {
     fn rows_answer_as_the_joint_computation() {
         let mut compared = 0;
         for (name, src) in SAMPLES {
-            // A chain rooted in a binding reads the binding as a whole in the rows; the
-            // joint computation reads it member by member until the root is tainted.
             let exact = *name != "chain.ts";
             compared += same_as_joint(name, src, &Alone, exact);
             compared += same_as_joint(name, src, &Named, exact);
@@ -1896,7 +1822,6 @@ mod tests {
         assert_eq!(uses[0].1, Some(vec!["x", "y"]));
         assert_eq!(uses[1].1, Some(vec!["one"]));
         assert_eq!(uses[2].1, Some(vec![]));
-        // One import at a time, as the walk asks.
         for (start, used) in &uses {
             assert_eq!(
                 f.at(*start),
@@ -1910,7 +1835,6 @@ mod tests {
             assert_eq!(f.at(start), Some(Used::Forward(forward)));
         }
         assert_eq!(f.at(3), None);
-        // The names of a declaration with bindings are written once, with the bindings.
         assert!(!text.contains("\nU\t0\t"), "{text:?}");
         assert!(text.contains("\nB\t0\t"), "{text:?}");
         let forwards: Vec<Forward<'_>> = f.reexports().map(|r| r.1).collect();
@@ -1922,7 +1846,6 @@ mod tests {
                 Forward::Named(vec![("p", "q"), ("r", "r")]),
             ]
         );
-        // `export *` leaves the exports open: not a pure file.
         assert_eq!(f.pure_exports(), None);
         let pure = fact_of("b.ts", "export const a = 1;\nexport function f() {}\n");
         assert_eq!(
@@ -1952,12 +1875,10 @@ mod tests {
             assert_eq!(f.no_rows(), Some(why), "{src}");
             assert_eq!(f.taint(&[], &BTreeMap::new(), &Alone), None);
         }
-        // No import declaration: no rows, and nothing to say about that.
         let text = fact_of("a.ts", "export const a = 1;\n");
         let f = Fact::parse(&text).expect("parses");
         assert_eq!(f.no_rows(), None);
         assert!(f.es_module() && !f.reads_this());
-        // A script is not an ES module, and may hand `this` to anything.
         let text = fact_of("a.js", "module.exports = function () { return this; };\n");
         let f = Fact::parse(&text).expect("parses");
         assert!(!f.es_module() && f.reads_this());
@@ -1975,8 +1896,6 @@ mod tests {
                 "function impl() { return this; }\nconst g = impl;\nexport { g as f };\n",
                 true,
             ),
-            // A method's `this` is its object, and a function no export reaches is not
-            // handed out.
             ("export class C { m() { return this; } }\n", false),
             (
                 "function local() { return this; }\nexport const a = 1;\n",
@@ -1991,8 +1910,6 @@ mod tests {
                 "{src}"
             );
         }
-        // A namespace import that is called through hands the namespace over; one that
-        // is only read member by member does not.
         let text = fact_of(
             "a.ts",
             "import * as called from './f';\nimport * as read from './g';\nimport { x } from \
@@ -2002,7 +1919,6 @@ mod tests {
         assert!(f.namespace_as_this(0));
         assert!(!f.namespace_as_this(31));
         assert!(!f.namespace_as_this(60));
-        // Not an import declaration of the file.
         assert!(f.namespace_as_this(7));
     }
 
@@ -2172,8 +2088,6 @@ mod tests {
 
     #[test]
     fn oversized_serialized_relation_falls_back_to_no_rows() {
-        // Export aliases let rows fit inside `ROW_WORK_BUDGET` while their
-        // serialized export lists exceed `MAX_FACT_BYTES`.
         let imports = 120;
         let exports = 1500;
         let mut src = String::from("import { ");

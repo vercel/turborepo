@@ -17,7 +17,8 @@
 //! | specs `openapi-typescript`, `orval` | `openapi-typescript`, `orval` | `redocly.yaml`, `orval.config.*`, spec `$ref`s ([`crate::scanners::refs`]) |
 //! | [`openapi`] | `openapi-generator(-cli)`, `openapi-ts`, `swagger-typescript-api`, `openapi` (openapi-typescript-codegen) | `openapitools.json`, `openapi-ts.config.*`, spec `$ref`s |
 //! | spec `sqlc` | `sqlc generate\|vet\|compile\|diff\|verify` | `sqlc.{yaml,yml,json}` |
-//! | [`golang`] | `go generate`, `go run <tool>`, `go tool <tool>`, `stringer`, `enumer`, `mockgen`, `oapi-codegen`, `easyjson`, `ent`, `wire`, `gqlgen` | `//go:generate` directives, oapi-codegen config, `gqlgen.yml` |
+//! | specs `stringer`, `easyjson` | `stringer`, `enumer`, `easyjson` | Go package of the target directory or `.go` file |
+//! | [`golang`] | `go generate`, `go run <tool>`, `go tool <tool>`, `mockgen`, `oapi-codegen`, `ent`, `wire`, `gqlgen` | `//go:generate` directives, oapi-codegen config, `gqlgen.yml` |
 //! | [`python`] | `datamodel-codegen`, `strawberry export-schema` | `pyproject.toml [tool.datamodel-codegen]` |
 //! | [`headers`] | (not a recognizer) | `Code generated … DO NOT EDIT.`, `@generated`, `This file was automatically generated` |
 //!
@@ -35,6 +36,7 @@ pub mod graphql;
 pub mod headers;
 pub mod openapi;
 pub mod protobuf;
+#[cfg(feature = "python")]
 pub mod python;
 
 use crate::{
@@ -50,11 +52,11 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v.extend(protobuf::recognizers());
     v.extend(openapi::recognizers());
     v.extend(golang::recognizers());
+    #[cfg(feature = "python")]
     v.extend(python::recognizers());
     v
 }
 
-/// `Full` unless uncertainties were added since `before` (then `Partial`).
 pub(crate) fn finish(out: &TaskSpec, before: usize) -> Recognition {
     if out.uncertainties.len() > before {
         Recognition::Partial

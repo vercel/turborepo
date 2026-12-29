@@ -2,7 +2,8 @@
 
 import picocolors from "picocolors";
 import { Command } from "commander";
-import { logger, createNotifyUpdate } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
 import cliPkg from "../package.json";
 import { summary, convert } from "./commands";
 import { ConvertError } from "./errors";
@@ -16,7 +17,6 @@ workspacesCli
   .description("Tools for working with package manager workspaces")
   .version(cliPkg.version, "-v, --version", "output the current version");
 
-// convert
 workspacesCli
   .command("convert")
   .description("Convert project between workspace managers")
@@ -40,7 +40,6 @@ workspacesCli
   )
   .action(convert);
 
-// summary
 workspacesCli
   .command("summary")
   .description("Display a summary of the specified project")

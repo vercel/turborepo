@@ -1,14 +1,3 @@
-//! Generated-file linking through directory listings inside an output
-//! (precision P1b).
-//!
-//! A root task's `apps/**/*.gen.ts` output is scoped to the root package:
-//! nested workspace packages (`apps/web`) are excluded. (The pattern keeps the
-//! listers' own probes of `apps/tsconfig.json` and the like out of the output,
-//! so only the listing rule links.) A file that lists a directory inside such
-//! an excluded package must not be linked to the producer (the output never
-//! writes there); a listing in a directory the output does cover still links.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -52,7 +41,6 @@ fn listings_in_excluded_packages_do_not_link_to_the_producer() {
     );
     let lister = "const fs = require('fs');\nconst path = require('path');\nmodule.exports = \
                   fs.readdirSync(path.join(__dirname, 'fixtures'));\n";
-    // A nested package: excluded from the root task's output.
     write(
         &r,
         "apps/web/package.json",
@@ -60,12 +48,12 @@ fn listings_in_excluded_packages_do_not_link_to_the_producer() {
     );
     write(&r, "apps/web/src/a.js", lister);
     write(&r, "apps/web/src/fixtures/f.json", "{}\n");
-    // Not a package: part of the root package, covered by the output.
     write(&r, "apps/tools/b.js", lister);
     write(&r, "apps/tools/fixtures/g.json", "{}\n");
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()

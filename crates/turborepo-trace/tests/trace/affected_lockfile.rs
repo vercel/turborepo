@@ -1,13 +1,3 @@
-//! `affected --since` on lockfile changes that leave every manifest
-//! alone: a project's test runner is re-resolved to another peer variant, or a
-//! dependency of the runner is bumped. In a pnpm workspace, packages that
-//! declare `vitest` and no DOM library can be moved from one `jsdom` peer
-//! variant of vitest to another by an unrelated change, and their tests can
-//! fail because of it.
-//!
-//! The repositories have no `node_modules`, like a fresh clone: packages are
-//! linked through the lockfile.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -56,16 +46,10 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
-/// A peer suffix long enough for js-yaml to write the snapshot key in the
-/// explicit form (`? key` / `: value`), as pnpm does for keys over 1024
-/// characters.
 fn long_peers() -> String {
     (0..90).map(|i| format!("(peer-{i:02}@1.0.0)")).collect()
 }
 
-/// The lockfile. `c_dom` is the `jsdom` of the vitest variant `packages/c` is
-/// put on, `circus` the version of `jest-circus`, `pad` the version of
-/// `left-pad`.
 fn lock(c_dom: &str, circus: &str, pad: &str) -> String {
     let long = long_peers();
     format!(
@@ -173,10 +157,6 @@ snapshots:
     )
 }
 
-/// Four projects. The vitest projects use globals and a config that imports
-/// nothing, so no file of theirs names `vitest`; `packages/c` declares neither
-/// `jsdom` nor anything else besides the runner. `packages/d` is a jest
-/// project.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -235,8 +215,6 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
-/// The tests `affected --since HEAD` selects through real paths (uncertainty
-/// ignored).
 fn selected(r: &Path) -> Vec<String> {
     ok(
         r,
@@ -263,16 +241,12 @@ fn a_project_moved_to_another_peer_variant_of_its_runner() {
     let r = d.path();
     assert!(selected(r).is_empty(), "nothing changed");
 
-    // Only the importer block of packages/c changes: its vitest is now the jsdom@23
-    // variant, which packages/b already used. No package is added, removed or
-    // changed.
     write(r, "pnpm-lock.yaml", &lock("23.2.0", "30.0.0", "1.3.0"));
     assert_eq!(
         selected(r),
         ["packages/c/src/c.spec.ts"],
         "the tests of the project whose runner was re-resolved, and no others"
     );
-    // The reason names the lockfile.
     let why = ok(
         r,
         &[
@@ -297,21 +271,38 @@ fn a_project_moved_to_another_peer_variant_of_its_runner() {
 fn a_dependency_of_the_runner_is_bumped() {
     let d = repo();
     let r = d.path();
-    // jest-circus is a dependency of jest only; no file names either package.
     write(r, "pnpm-lock.yaml", &lock("27.1.0", "30.0.1", "1.3.0"));
     assert_eq!(selected(r), ["packages/d/src/d.test.js"]);
+}
+
+#[test]
+fn a_test_reading_the_lockfile_sees_changes_outside_the_dependency_graph() {
+    let d = repo();
+    let r = d.path();
+    write(
+        r,
+        "packages/d/src/bytes.test.js",
+        r#"test('reads lock', () => {
+        const bytes = require('fs').readFileSync(__dirname + '/../../../pnpm-lock.yaml');
+        expect(bytes.length).toBeGreaterThan(0);
+    });"#,
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "read lockfile"]);
+    write(
+        r,
+        "pnpm-lock.yaml",
+        &format!("{}\n# comment\n", lock("27.1.0", "30.0.0", "1.3.0")),
+    );
+    assert_eq!(selected(r), ["packages/d/src/bytes.test.js"]);
 }
 
 #[test]
 fn a_dependency_no_test_loads_selects_nothing() {
     let d = repo();
     let r = d.path();
-    // left-pad is a direct dependency of packages/b and a dependency of `wide`
-    // (whose snapshot key is written in the explicit form); no file imports
-    // either.
     write(r, "pnpm-lock.yaml", &lock("27.1.0", "30.0.0", "1.3.1"));
     assert!(selected(r).is_empty(), "{:?}", selected(r));
-    // The lockfile was diffed, not treated as an opaque change.
     let o = run(
         r,
         &[

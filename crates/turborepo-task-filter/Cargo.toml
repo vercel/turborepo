@@ -5,21 +5,26 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task-level filtering and affected detection for Turborepo"
 
+[package.metadata]
+concept = "Task selection: apply the same selectors to a built task graph."
+
 [lints]
 workspace = true
 
 [dependencies]
 tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-engine = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-scope = { workspace = true }
+turborepo-task-graph = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-types = { workspace = true }
-wax = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
-turborepo-errors = { workspace = true }
+turborepo-ecosystems = { workspace = true }
+turborepo-javascript = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-spanned = { workspace = true }

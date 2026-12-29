@@ -1,5 +1,5 @@
 import childProcess from "node:child_process";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
 import * as turboWorkspaces from "@turbo/workspaces";
 import { setupTestFixtures, spyExit } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
@@ -53,7 +53,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -67,7 +66,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -115,7 +114,6 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -123,7 +121,6 @@ describe("migrate", () => {
     expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -140,7 +137,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -154,7 +150,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -183,11 +179,9 @@ describe("migrate", () => {
       install: true
     });
 
-    // make sure nothing changed
     expect(readJson("package.json")).toStrictEqual(packageJson);
     expect(readJsonOptional("turbo.json")).toStrictEqual(turboJson);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).not.toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -195,7 +189,6 @@ describe("migrate", () => {
     expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -212,7 +205,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -226,7 +218,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -275,7 +267,6 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -283,7 +274,6 @@ describe("migrate", () => {
     expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -300,7 +290,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -311,7 +300,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -360,14 +349,12 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
     expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetLatestVersion.mockRestore();
     mockedGetTurboUpgradeCommand.mockRestore();
@@ -382,7 +369,6 @@ describe("migrate", () => {
 
     const packageManager = "pnpm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -410,13 +396,11 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(0);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetWorkspaceDetails.mockRestore();
@@ -429,7 +413,6 @@ describe("migrate", () => {
 
     const packageManager = "npm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -462,7 +445,6 @@ describe("migrate", () => {
       install: true
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -485,7 +467,6 @@ describe("migrate", () => {
       }
     );
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -502,7 +483,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -517,7 +497,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@1.7.0");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -568,7 +548,6 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -593,7 +572,6 @@ describe("migrate", () => {
       }
     );
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -663,7 +641,6 @@ describe("migrate", () => {
     const packageJson = readJson("package.json");
     const turboJson = readJsonOptional("turbo.json");
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -700,7 +677,6 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -716,7 +692,6 @@ describe("migrate", () => {
       stdio: "ignore"
     });
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -732,7 +707,6 @@ describe("migrate", () => {
 
     const packageManager = "pnpm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -757,12 +731,10 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetWorkspaceDetails.mockRestore();
@@ -775,7 +747,6 @@ describe("migrate", () => {
 
     const packageManager = "npm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -803,13 +774,11 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -822,7 +791,6 @@ describe("migrate", () => {
     });
 
     const packageManager = "yarn";
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -850,13 +818,11 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -870,7 +836,6 @@ describe("migrate", () => {
 
     const packageManager = "pnpm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -901,14 +866,12 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).not.toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -921,7 +884,6 @@ describe("migrate", () => {
       fixture: "old-turbo"
     });
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -935,10 +897,8 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
   });
 
@@ -947,7 +907,6 @@ describe("migrate", () => {
       fixture: "no-repo"
     });
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -961,10 +920,8 @@ describe("migrate", () => {
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
   });
 
@@ -976,7 +933,6 @@ describe("migrate", () => {
     const packageManager = "pnpm";
     const packageManagerVersion = "1.2.3";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -990,7 +946,7 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
@@ -1041,7 +997,6 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
@@ -1049,7 +1004,6 @@ describe("migrate", () => {
     expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();
@@ -1065,7 +1019,6 @@ describe("migrate", () => {
 
     const packageManager = "pnpm";
 
-    // setup mocks
     const mockedCheckGitStatus = jest
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
@@ -1107,14 +1060,12 @@ describe("migrate", () => {
       }
     });
 
-    // verify mocks were called
     expect(mockedCheckGitStatus).toHaveBeenCalled();
     expect(mockedGetCurrentVersion).toHaveBeenCalled();
     expect(mockedGetLatestVersion).toHaveBeenCalled();
     expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
     expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
 
-    // restore mocks
     mockedCheckGitStatus.mockRestore();
     mockedGetCurrentVersion.mockRestore();
     mockedGetLatestVersion.mockRestore();

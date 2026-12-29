@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use turborepo_platform::{Architecture, OperatingSystem, Platform as HostPlatform};
 
 use crate::{
+    AdapterId,
     host_tools::HostTools,
     lock::{Artifact, Format, Installation, Lock, Platform, additional},
 };
@@ -185,13 +186,9 @@ const CLONE_LOCAL: &str = "clone-local";
 /// Every lock adapter a snapshot can select. Additional tools (`artifact`)
 /// share the managed projection: artifact digest, format, layout and
 /// executables, never the source URL.
-pub const ADAPTERS: [&str; 11] = [
-    "node", "npm", "pnpm", "yarn", "bun", "rust", "rustup", "uv", "python", "go", "artifact",
-];
+pub const ADAPTERS: [AdapterId; 11] = AdapterId::ALL;
 
 impl ExecutionSnapshot {
-    // Lock bounds, canonical option ordering and executable collision checks are
-    // trusted here; adapter-specific semantic validation still precedes activation.
     pub fn select(
         lock: &Lock,
         context: ExecutionContext,
@@ -255,8 +252,6 @@ impl ExecutionSnapshot {
         if selected_ids.is_empty() {
             return Err(Error::EmptySelection);
         }
-        // Node exposes the bundled commands: selecting it cannot silently drop
-        // the repository's native npm declaration/identity from this snapshot.
         if lock.tools().iter().any(|(id, tool)| {
             matches!(&tool.installation, Installation::Bundled { owner }
                 if selected_ids.contains(owner) && !selected_ids.contains(id))
@@ -266,7 +261,7 @@ impl ExecutionSnapshot {
         let mut tools = BTreeMap::new();
         for id in selected_ids {
             let tool = lock.tools().get(id).ok_or(Error::MissingTool)?;
-            if !ADAPTERS.contains(&tool.adapter.as_str()) {
+            if !AdapterId::parse(&tool.adapter).is_some_and(|id| ADAPTERS.contains(&id)) {
                 return Err(Error::UnsupportedAdapter);
             }
             let (version, installation) = if let Some(host) = host_tools.get(id) {
@@ -355,7 +350,7 @@ impl ExecutionSnapshot {
 
 fn semantic_options(tool: &crate::lock::Tool) -> BTreeMap<String, Vec<String>> {
     let mut options = tool.options.clone();
-    if tool.adapter == additional::ADAPTER {
+    if tool.adapter == AdapterId::Artifact.as_str() {
         options.remove(additional::SOURCE);
     }
     options
@@ -394,9 +389,6 @@ enum InstallationIdentity<'a> {
 impl<'a> From<&'a SelectedTool> for ToolIdentity<'a> {
     fn from(tool: &'a SelectedTool) -> Self {
         let installation = match &tool.installation {
-            // Selection policy (native vs any) is not execution compatibility.
-            // Identical active bytes/layout have identical identity on the same
-            // explicit execution context, regardless of the selector key.
             SelectedInstallation::Managed { parts, .. } => InstallationIdentity::Managed { parts },
             SelectedInstallation::Bundled { owner } => InstallationIdentity::Bundled { owner },
             SelectedInstallation::Host => InstallationIdentity::Host,

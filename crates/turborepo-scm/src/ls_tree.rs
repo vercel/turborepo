@@ -12,39 +12,7 @@ use crate::{
     wait_for_success,
 };
 
-/// Sorted list of (path, hash) pairs from `git ls-tree`. Uses a `Vec` instead
-/// of `BTreeMap` because git output is already sorted by pathname, giving us
-/// free insertion order with better cache locality for the `partition_point`
-/// range lookups performed in `RepoGitIndex::get_package_hashes`.
 pub(crate) type SortedGitHashes = Vec<(RelativeUnixPathBuf, OidHash)>;
-
-pub(crate) struct GitTreeState {
-    pub hashes: SortedGitHashes,
-    pub unsupported_paths: Vec<UnsupportedGitPath>,
-}
-
-impl GitTreeState {
-    fn new() -> Self {
-        Self {
-            hashes: SortedGitHashes::new(),
-            unsupported_paths: Vec::new(),
-        }
-    }
-}
-
-pub(crate) struct GitStatusState {
-    pub entries: Vec<crate::status::RepoStatusEntry>,
-    pub unsupported_paths: Vec<UnsupportedGitPath>,
-}
-
-impl GitStatusState {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            unsupported_paths: Vec::new(),
-        }
-    }
-}
 
 pub(crate) struct GitPathList {
     pub paths: Vec<RelativeUnixPathBuf>,
@@ -70,7 +38,12 @@ impl GitRepo {
             .args(["ls-tree", "-r", "-z", "HEAD"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_tree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -85,113 +58,8 @@ impl GitRepo {
         Ok(hashes)
     }
 
-    /// Run `git ls-tree -r HEAD -z` at the repo root, returning a sorted Vec
-    /// suitable for binary-search range queries in `RepoGitIndex`.
-    #[cfg(test)]
-    #[tracing::instrument(skip(self))]
-    pub(crate) fn git_ls_tree_repo_root_sorted(&self) -> Result<SortedGitHashes, Error> {
-        let state = self.git_ls_tree_repo_root_sorted_with_unsupported()?;
-        if let Some(path) = state.unsupported_paths.into_iter().next() {
-            return Err(path.into_error());
-        }
-        Ok(state.hashes)
-    }
-
-    pub(crate) fn git_ls_tree_repo_root_sorted_with_unsupported(
-        &self,
-    ) -> Result<GitTreeState, Error> {
-        let mut git = self
-            .cli
-            .command()
-            .args(["ls-tree", "-r", "-z", "HEAD"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout = git
-            .stdout
-            .as_mut()
-            .ok_or_else(|| Error::git_error("failed to get stdout for git ls-tree"))?;
-        let mut stderr = git
-            .stderr
-            .take()
-            .ok_or_else(|| Error::git_error("failed to get stderr for git ls-tree"))?;
-        let mut state = GitTreeState::new();
-        let parse_result = read_ls_tree_sorted_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git ls-tree", self.root(), parse_result)?;
-        Ok(state)
-    }
-
-    /// Run `git diff-index HEAD -z` to find modified/deleted files relative to
-    /// HEAD. Returns sorted `RepoStatusEntry` entries.
-    #[cfg(test)]
-    #[tracing::instrument(skip(self))]
-    pub(crate) fn git_diff_index_repo_root(
-        &self,
-    ) -> Result<Vec<crate::status::RepoStatusEntry>, Error> {
-        let state = self.git_diff_index_repo_root_with_unsupported()?;
-        if let Some(path) = state.unsupported_paths.into_iter().next() {
-            return Err(path.into_error());
-        }
-        Ok(state.entries)
-    }
-
-    pub(crate) fn git_diff_index_repo_root_with_unsupported(
-        &self,
-    ) -> Result<GitStatusState, Error> {
-        let mut git = self
-            .cli
-            .command()
-            .args([
-                "diff-index",
-                "HEAD",
-                "-z",
-                "--diff-filter=ADM",
-                "--no-renames",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout = git
-            .stdout
-            .as_mut()
-            .ok_or_else(|| Error::git_error("failed to get stdout for git diff-index"))?;
-        let mut stderr = git
-            .stderr
-            .take()
-            .ok_or_else(|| Error::git_error("failed to get stderr for git diff-index"))?;
-        let mut state = GitStatusState::new();
-        let parse_result = read_diff_index_with_unsupported(stdout, &mut state);
-        wait_for_success(
-            git,
-            &mut stderr,
-            "git diff-index",
-            self.root(),
-            parse_result,
-        )?;
-        state.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(state)
-    }
-
-    /// Run `git ls-files --others --exclude-standard -z` to find untracked
-    /// files.
-    #[cfg(test)]
-    #[tracing::instrument(skip(self))]
-    pub(crate) fn git_ls_files_untracked(&self) -> Result<Vec<RelativeUnixPathBuf>, Error> {
-        let state = self.git_ls_files_untracked_with_unsupported()?;
-        if let Some(path) = state.unsupported_paths.into_iter().next() {
-            return Err(path.into_error());
-        }
-        Ok(state.paths)
-    }
-
     pub(crate) fn git_ls_files_cached_with_unsupported(&self) -> Result<GitPathList, Error> {
         self.git_ls_files(&["--cached"])
-    }
-
-    pub(crate) fn git_ls_files_untracked_with_unsupported(&self) -> Result<GitPathList, Error> {
-        self.git_ls_files(&["--others", "--exclude-standard"])
     }
 
     fn git_ls_files(&self, args: &[&str]) -> Result<GitPathList, Error> {
@@ -202,7 +70,12 @@ impl GitRepo {
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_files",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -222,7 +95,15 @@ impl GitRepo {
 fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_ls_tree",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         let entry = parse_ls_tree(&buffer)?;
         let hash = std::str::from_utf8(entry.hash)
             .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree hash: {e}")))?;
@@ -233,95 +114,21 @@ fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error>
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn read_ls_tree_sorted<R: Read>(
-    reader: R,
-    hashes: &mut SortedGitHashes,
-) -> Result<(), Error> {
-    let mut state = GitTreeState {
-        hashes: std::mem::take(hashes),
-        unsupported_paths: Vec::new(),
-    };
-    read_ls_tree_sorted_with_unsupported(reader, &mut state)?;
-    if let Some(path) = state.unsupported_paths.into_iter().next() {
-        return Err(path.into_error());
-    }
-    *hashes = state.hashes;
-    Ok(())
-}
-
-fn read_ls_tree_sorted_with_unsupported<R: Read>(
-    reader: R,
-    state: &mut GitTreeState,
-) -> Result<(), Error> {
-    let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
-        let entry = parse_ls_tree(&buffer)?;
-        let hash = std::str::from_utf8(entry.hash)
-            .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree hash: {e}")))?;
-        match parse_git_path(entry.filename, "git ls-tree filename")? {
-            Ok(path) => state.hashes.push((path, OidHash::from_hex_str(hash))),
-            Err(path) => state.unsupported_paths.push(path),
-        }
-        buffer.clear();
-    }
-    debug_assert!(
-        state.hashes.windows(2).all(|w| w[0].0 < w[1].0),
-        "git ls-tree output should be sorted by pathname"
-    );
-    Ok(())
-}
-
-fn read_diff_index_with_unsupported<R: Read>(
-    reader: R,
-    state: &mut GitStatusState,
-) -> Result<(), Error> {
-    // git diff-index -z output: ":old_mode new_mode old_sha new_sha status\0path\0"
-    // Each record is two null-terminated fields: the diff header and the path.
-    let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    let mut header_buf = Vec::new();
-    let mut path_buf = Vec::new();
-    loop {
-        header_buf.clear();
-        if reader.read_until(b'\0', &mut header_buf)? == 0 {
-            break;
-        }
-        path_buf.clear();
-        if reader.read_until(b'\0', &mut path_buf)? == 0 {
-            break;
-        }
-        // Trim trailing null
-        if path_buf.last() == Some(&b'\0') {
-            path_buf.pop();
-        }
-        let path = parse_git_path(&path_buf, "git diff-index path")?;
-
-        // Status letter is the last non-null char in the header
-        let header = header_buf.strip_suffix(b"\0").unwrap_or(&header_buf);
-        let status_byte = header.last().copied().unwrap_or(b'M');
-        let is_delete = status_byte == b'D';
-
-        match path {
-            Ok(path) => state.entries.push(crate::status::RepoStatusEntry {
-                path,
-                is_delete,
-                is_untracked: false,
-            }),
-            Err(path) => state.unsupported_paths.push(path),
-        }
-    }
-    Ok(())
-}
-
 fn read_null_terminated_paths_with_unsupported<R: Read>(
     reader: R,
     state: &mut GitPathList,
 ) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
-        // Trim trailing null
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_null_terminated_paths_with_unsupported",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         if buffer.last() == Some(&b'\0') {
             buffer.pop();
         }
@@ -362,7 +169,6 @@ fn nom_parse_ls_tree(i: &[u8]) -> nom::IResult<&[u8], LsTreeEntry<'_>> {
     let (i, hash) = nom::bytes::complete::take(40usize)(i)?;
     let (i, _) = nom::bytes::complete::take(1usize)(i)?;
     let (i, filename) = nom::bytes::complete::is_not("\0")(i)?;
-    // We explicitly support a missing terminator
     let (i, _) = nom::combinator::opt(nom::bytes::complete::tag(b"\0"))(i)?;
     Ok((i, LsTreeEntry { filename, hash }))
 }
@@ -384,59 +190,6 @@ mod tests {
         }))
     }
 
-    fn to_sorted_hashes(pairs: &[(&str, &str)]) -> super::SortedGitHashes {
-        pairs
-            .iter()
-            .map(|(path, hash)| {
-                (
-                    RelativeUnixPathBuf::new(*path).unwrap(),
-                    OidHash::from_hex_str(hash),
-                )
-            })
-            .collect()
-    }
-
-    // Verifies that read_ls_tree_sorted produces correct sorted Vec entries
-    // from git ls-tree output.
-    #[test]
-    fn test_ls_tree_sorted() {
-        let input = "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tpackage.json\x00100644 \
-                     blob 5b999efa470b056e329b4c23a73904e0794bdc2f\tsrc/index.ts\x00100644 blob \
-                     f44f57fff95196c5f7139dfa0b96875f1e9650a9\tsrc/utils.ts\0";
-
-        let expected = to_sorted_hashes(&[
-            ("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
-            ("src/index.ts", "5b999efa470b056e329b4c23a73904e0794bdc2f"),
-            ("src/utils.ts", "f44f57fff95196c5f7139dfa0b96875f1e9650a9"),
-        ]);
-
-        let mut hashes = super::SortedGitHashes::new();
-        super::read_ls_tree_sorted(input.as_bytes(), &mut hashes).unwrap();
-        assert_eq!(hashes, expected);
-
-        // Verify entries are sorted (invariant needed for binary search)
-        assert!(
-            hashes.windows(2).all(|w| w[0].0 < w[1].0),
-            "sorted Vec should maintain sorted order"
-        );
-    }
-
-    // Verifies read_ls_tree_sorted handles all the edge cases that read_ls_tree
-    // handles. Both parsers share the same `parse_ls_tree` function.
-    #[test]
-    fn test_ls_tree_sorted_edge_cases() {
-        // Single entry without trailing NUL
-        let input = "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tpackage.json";
-        let mut hashes = super::SortedGitHashes::new();
-        super::read_ls_tree_sorted(input.as_bytes(), &mut hashes).unwrap();
-        assert_eq!(hashes.len(), 1);
-
-        // Empty input
-        let mut hashes = super::SortedGitHashes::new();
-        super::read_ls_tree_sorted("".as_bytes(), &mut hashes).unwrap();
-        assert_eq!(hashes.len(), 0);
-    }
-
     #[test]
     fn test_ls_tree() {
         let tests: &[(&str, &[(&str, &str)])] = &[
@@ -445,12 +198,10 @@ mod tests {
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // missing nul byte
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tpackage.json",
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // We aren't attempting to use octal escapes here, it just looks like it
                 #[allow(clippy::octal_escapes)]
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\t\000100644 blob \
                  e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\"\000100644 blob \

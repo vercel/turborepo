@@ -5,13 +5,14 @@ use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryGenericEvent};
 use uuid::Uuid;
 
 use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
-use crate::{config::TelemetryConfig, telem};
+use crate::{Telemetry, config::TelemetryConfig};
 
-// Remote cache URL's that will be passed through to the API without obfuscation
-const RC_URL_ALLOWLIST: [&str; 1] = ["https://vercel.com/api"];
+const RC_URL_ALLOWLIST: [&str; 2] = [
+    turborepo_api_client::DEFAULT_API_URL,
+    "https://vercel.com/api",
+];
 
 pub enum DaemonInitStatus {
-    // skipped due to context (running in CI etc)
     Skipped,
     /// daemon was started
     Started,
@@ -26,6 +27,8 @@ pub struct GenericEventBuilder {
     id: String,
     parent_id: Option<String>,
     is_ci: bool,
+    #[serde(skip)]
+    telemetry: Telemetry,
 }
 
 impl Identifiable for GenericEventBuilder {
@@ -36,7 +39,7 @@ impl Identifiable for GenericEventBuilder {
 
 impl EventBuilder for GenericEventBuilder {
     fn with_parent<U: Identifiable>(mut self, parent_event: &U) -> Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.parent_id = Some(parent_event.get_id().clone());
@@ -44,7 +47,7 @@ impl EventBuilder for GenericEventBuilder {
     }
 
     fn track(&self, event: Event) {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return;
         }
 
@@ -57,26 +60,34 @@ impl EventBuilder for GenericEventBuilder {
             EventType::NonSensitive => event.value.to_string(),
         };
 
-        telem(TelemetryEvent::Generic(TelemetryGenericEvent {
-            id: self.id.clone(),
-            parent_id: self.parent_id.clone(),
-            key: event.key,
-            value: val,
-        }));
+        self.telemetry
+            .send(TelemetryEvent::Generic(TelemetryGenericEvent {
+                id: self.id.clone(),
+                parent_id: self.parent_id.clone(),
+                key: event.key,
+                value: val,
+            }));
     }
 
     fn child(&self) -> Self {
-        Self::new().with_parent(self)
+        Self::new(self.telemetry.clone()).with_parent(self)
     }
 }
 
 impl Default for GenericEventBuilder {
     fn default() -> Self {
-        if crate::is_disabled() {
+        Self::new(Telemetry::default())
+    }
+}
+
+impl GenericEventBuilder {
+    pub fn new(telemetry: Telemetry) -> Self {
+        if telemetry.is_disabled() {
             return Self {
                 id: String::new(),
                 parent_id: None,
                 is_ci: false,
+                telemetry,
             };
         }
 
@@ -84,18 +95,16 @@ impl Default for GenericEventBuilder {
             id: Uuid::new_v4().to_string(),
             parent_id: None,
             is_ci: turborepo_ci::is_ci(),
+            telemetry,
         }
     }
-}
 
-// events
-impl GenericEventBuilder {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
     }
 
     pub fn track_start(&self) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -108,7 +117,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_end(&self) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -121,7 +130,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_platform(&self, platform: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -134,7 +143,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_cpus(&self, cpus: usize) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -147,7 +156,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_version(&self, version: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -159,9 +168,8 @@ impl GenericEventBuilder {
         self
     }
 
-    // args
     pub fn track_arg_usage(&self, arg: &str, is_set: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -174,7 +182,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_arg_value(&self, arg: &str, val: impl Display, is_sensitive: EventType) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -186,9 +194,8 @@ impl GenericEventBuilder {
         self
     }
 
-    // run data
     pub fn track_is_linked(&self, is_linked: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -201,7 +208,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_remote_cache(&self, cache_url: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -218,7 +225,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_ci(&self, ci: Option<&'static str>) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         if let Some(ci) = ci {
@@ -226,7 +233,6 @@ impl GenericEventBuilder {
                 key: "ci".to_string(),
                 value: ci.to_string(),
                 is_sensitive: EventType::NonSensitive,
-                // yo dawg
                 send_in_ci: true,
             });
         }
@@ -234,7 +240,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_ai_agent(&self, agent: Option<&'static str>) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         if let Some(agent) = agent {
@@ -249,7 +255,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_run_type(&self, is_dry: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -262,7 +268,7 @@ impl GenericEventBuilder {
     }
 
     pub fn track_daemon_init(&self, status: DaemonInitStatus) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -279,9 +285,8 @@ impl GenericEventBuilder {
         self
     }
 
-    // errors
     pub fn track_error(&self, error: TrackedErrors) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {

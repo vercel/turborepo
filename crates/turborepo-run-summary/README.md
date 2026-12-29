@@ -15,14 +15,14 @@ Tracks task execution during `turbo run` and generates run summaries for reporti
 ┌─────────────────────────────────────────────────────────────────────┐
 │                          TaskTracker                                │
 │  Tracks individual task lifecycle: start → cached/succeeded/failed  │
-│  Sends events via channel to ExecutionTracker                       │
+│  Emits RunEvents to the run event stream                            │
 └──────────────────────────────┬──────────────────────────────────────┘
                                │
                                │ events aggregated
                                ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                       ExecutionTracker                              │
-│  Background thread collecting task events into SummaryState         │
+│  Run-event sink collecting task events into SummaryState            │
 └──────────────────────────────┬──────────────────────────────────────┘
                                │
                                │ at run end
@@ -45,13 +45,13 @@ Tracks task execution during `turbo run` and generates run summaries for reporti
 **Key types:**
 
 - `RunTracker` - Live tracker created before task execution begins
-- `ExecutionTracker` / `TaskTracker` - Channel-based event collection for concurrent tasks
+- `ExecutionTracker` / `TaskTracker` - Run-event sink and emitter for concurrent tasks
 - `RunSummary` - Serializable final summary (saved to `.turbo/runs/`)
 - `TaskSummaryFactory` - Constructs `TaskSummary` from engine/hash tracker data
 - `GlobalHashSummary` - Global cache inputs (root files, env vars, external deps)
 
 ## Notes
 
-- Traits like `EngineInfo` and `HashTrackerInfo` are re-exported from `turborepo-types`. This enables proper dependency direction: infrastructure crates (`turborepo-engine`, `turborepo-task-hash`) implement these traits without depending on this crate.
+- Traits like `EngineInfo` and `HashTrackerInfo` are re-exported from `turborepo-types`. This enables proper dependency direction: infrastructure crates (`turborepo-task-graph`, `turborepo-task-hash`) implement these traits without depending on this crate.
 - `SinglePackageRunSummary` is a view of `RunSummary` for single-package repos, omitting the `packages` field and simplifying task IDs.
 - The `TaskTracker` uses a typestate pattern: `TaskTracker<()>` (not started) → `TaskTracker<DateTime<Local>>` (started).

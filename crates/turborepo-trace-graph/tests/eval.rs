@@ -1,6 +1,3 @@
-//! Evaluator tests on hand-built graphs.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -82,7 +79,6 @@ fn deps_and_rdeps() {
         q(&g, "rdeps(src/util.ts, 2)"),
         ["src/a.ts", "src/b.ts", "src/shared.ts", "src/util.ts"]
     );
-    // Unresolved edges are kept but not traversed.
     assert_eq!(
         q(&g, "deps(test/c.test.ts)"),
         ["data/config.json", "src/c.ts", "test/c.test.ts"]
@@ -151,7 +147,6 @@ fn filters() {
         q(&g, "phase(runtime, d/**)"),
         ["d/2.ts", "d/3.ts", "d/4.ts"]
     );
-    // The source of the edge must be in the set too.
     assert_eq!(q(&g, "kind(import, src/a.ts)"), Vec::<String>::new());
     assert!(!q(&g, "lang(js, **)").contains(&"data/config.json".to_owned()));
     assert_eq!(q(&g, "lang(js|py, data/**)"), Vec::<String>::new());
@@ -313,17 +308,14 @@ fn affected_closure_and_witness() {
             path: "src/util.ts".into()
         })
     );
-    // A bare set counts as modified.
     assert_eq!(
         affected(&g, "affected(src/util.ts, test/**, ignore)"),
         s(&[("test/a.test.ts", A), ("test/b.test.ts", A)])
     );
-    // Deleting a file in the closure.
     assert_eq!(
         affected(&g, "affected(deleted(src/c.ts), test/**, ignore)"),
         s(&[("test/c.test.ts", A)])
     );
-    // Entries themselves can be the change.
     assert_eq!(
         affected(&g, "affected(modified(test/c.test.ts), test/**, ignore)"),
         s(&[("test/c.test.ts", A)])
@@ -343,13 +335,10 @@ fn affected_uncertainty_policies() {
         s(&[("test/c.test.ts", A), ("test/d.test.ts", U)])
     );
     assert_eq!(affected(&g, &src("ignore")), s(&[("test/c.test.ts", A)]));
-    // Default policy comes from the engine options (affected).
     assert_eq!(
         affected(&g, "affected(modified(src/c.ts), test/**)"),
         s(&[("test/c.test.ts", A), ("test/d.test.ts", A)])
     );
-    // The uncertainty reason is reported; lodash's (external) uncertainty never
-    // counts, although test/a's closure contains it.
     let e = Engine::new(&g);
     let r = e
         .query("affected(modified(README.md), test/**, unknown)")
@@ -371,7 +360,6 @@ fn affected_uncertainty_policies() {
     assert_eq!(rep.unmatched.len(), 1);
     assert_eq!(rep.unmatched[0].path, "README.md");
     assert!(r.nodes.is_empty());
-    // Excluding the kind from the counted set drops the verdict.
     let opts = AffectedOptions::default()
         .policy(Policy::Unknown)
         .count_kind(UncertaintyKind::ComputedSpecifier, false);
@@ -400,7 +388,6 @@ fn affected_probes() {
             probe: "src/a-helper.ts".into()
         })
     );
-    // A file below a probed missing directory.
     let rep = e
         .query("affected(added(node_modules/left-pad/index.js), test/**, ignore)")
         .unwrap()
@@ -413,7 +400,6 @@ fn affected_probes() {
             probe: "node_modules/left-pad".into()
         })
     );
-    // Not a probe: a sibling with a shared name prefix.
     assert_eq!(
         affected(
             &g,
@@ -423,14 +409,10 @@ fn affected_probes() {
     );
 }
 
-/// A path that changes takes every answer below it with it: a link to a
-/// directory that appears or goes above a path that was looked for, and a
-/// directory that the change made or removed (`ChangeSet::dirs`).
 #[test]
 fn affected_probes_below_a_changed_path() {
     let g = graph();
     let e = Engine::new(&g);
-    // Added above the probe `node_modules/left-pad` (a link, say).
     let rep = e
         .query("affected(added(node_modules), test/**, ignore)")
         .unwrap()
@@ -445,7 +427,6 @@ fn affected_probes_below_a_changed_path() {
             probe: "node_modules/left-pad".into()
         })
     );
-    // Not below: a name that the probe's first name starts with.
     assert_eq!(
         affected(&g, "affected(added(node_mod), test/**, ignore)"),
         s(&[])
@@ -459,8 +440,6 @@ fn affected_probes_below_a_changed_path() {
             .map(|r| g.path(r.entry).to_owned())
             .collect()
     };
-    // Deleted: only a graph of the tree after the change can hold a path that was
-    // looked for below it.
     let mut cs = ChangeSet::new();
     cs.push(ChangeKind::Deleted, "node_modules");
     assert!(selected(&cs, &ignore).is_empty());
@@ -470,10 +449,6 @@ fn affected_probes_below_a_changed_path() {
     );
 }
 
-/// A directory that a change makes or removes (`ChangeSet::dirs`) is an answer
-/// to the lookups that asked for it by name: a membership of its parent
-/// directory under its literal name. It matches nothing else: no pattern, no
-/// probe at, above or below it.
 #[test]
 fn affected_directories_of_a_change() {
     let mut b = MemGraph::builder();
@@ -484,9 +459,7 @@ fn affected_directories_of_a_change() {
     b.edge(t, asked, RefKind::Import)
         .edge(t, listed, RefKind::Import)
         .edge(t, probed, RefKind::Import);
-    // "Is `configs/base` a directory?": the name, in its parent.
     b.membership(asked, "configs", "base");
-    // Listings with patterns, and paths that were looked for.
     b.membership(listed, "configs", "*")
         .membership(listed, "", "**");
     b.probe(probed, "configs/base")
@@ -526,7 +499,6 @@ fn affected_directories_of_a_change() {
                 ("test/t.test.ts".to_owned(), Some(cause)),
             ]
         );
-        // Another directory there, a directory below it, and its parent.
         assert_eq!(seeds("configs/other"), []);
         assert_eq!(seeds("configs/base/deep"), []);
         assert_eq!(seeds("configs"), []);
@@ -544,8 +516,6 @@ fn affected_memberships() {
         affected(&g, "affected(deleted(locales/en.json), test/**, ignore)"),
         s(&[("test/c.test.ts", A)])
     );
-    // `*.json` does not cover subdirectories, and modifications don't change
-    // listings.
     assert_eq!(
         affected(&g, "affected(added(locales/sub/x.json), test/**, ignore)"),
         s(&[])
@@ -637,9 +607,6 @@ fn affected_witnesses_are_paths() {
     }
 }
 
-/// An edge that only the tests of its source's own crate have
-/// (`EdgeAttr::is_test`): a change behind it reaches the crate roots the
-/// source is a module of, and nothing that depends on those another way.
 #[test]
 fn affected_test_only_edges() {
     use turborepo_trace_graph::EdgeAttr;
@@ -658,16 +625,12 @@ fn affected_test_only_edges() {
         b.add_edge_raw(from, Some(to), attr, 0, None, None);
     };
     let plain = |kind: RefKind| EdgeAttr::new(kind, kind.default_phase(), RefFlags::NONE);
-    // The library: `mod parse;`, and behind `#[cfg(test)]` a module in a file
-    // of its own, a read in an inline module, and a dev-dependency.
     edge(lib, parse, plain(RefKind::Mod));
     edge(parse, tests, test_only(RefKind::Mod));
     edge(tests, fixture, plain(RefKind::FsRead));
     edge(parse, fixture, test_only(RefKind::FsRead));
     edge(lib, helper, test_only(RefKind::Package));
-    // What every build of the library reads.
     edge(parse, schema, plain(RefKind::Embed));
-    // An integration test and another crate link the library.
     edge(it, lib, plain(RefKind::Package));
     edge(other, lib, plain(RefKind::Package));
     let g = b.build().unwrap();
@@ -681,11 +644,9 @@ fn affected_test_only_edges() {
         .map(|x| x.0)
         .collect::<Vec<_>>()
     };
-    // Test code of the library: its unit tests alone.
     assert_eq!(sel("a/fixtures/one.json"), ["a/src/lib.rs"]);
     assert_eq!(sel("a/src/parse/tests.rs"), ["a/src/lib.rs"]);
     assert_eq!(sel("helper/src/lib.rs"), ["a/src/lib.rs"]);
-    // What every build has: everything that links it.
     assert_eq!(
         sel("a/schema.json"),
         ["a/src/lib.rs", "a/tests/it.rs", "b/src/lib.rs"]
@@ -694,7 +655,6 @@ fn affected_test_only_edges() {
         sel("a/src/parse.rs"),
         ["a/src/lib.rs", "a/tests/it.rs", "b/src/lib.rs"]
     );
-    // The witness is a path of the graph, through the module tree.
     let e = Engine::new(&g);
     let r = e
         .query(&format!(
@@ -704,6 +664,5 @@ fn affected_test_only_edges() {
     let rep = r.affected.unwrap();
     let w: Vec<_> = rep.entries[0].witness.iter().map(|&x| g.path(x)).collect();
     assert_eq!(w, ["a/fixtures/one.json", "a/src/parse.rs", "a/src/lib.rs"]);
-    // Every other traversal follows the edge like any other.
     assert_eq!(q(&g, "rdeps(a/fixtures/one.json) ^ b/**"), ["b/src/lib.rs"]);
 }

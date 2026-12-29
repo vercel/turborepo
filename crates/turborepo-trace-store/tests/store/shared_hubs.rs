@@ -1,10 +1,3 @@
-//! Membership hubs shared by several packages: two packages whose tasks have
-//! the same membership (`knip --directory ../..` lists the whole repository)
-//! each store a hub pseudo-file with the same node name. The composed graph
-//! keeps one hub node, and every task's edge to its own copy must resolve to
-//! that node (not only the first package's).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -43,11 +36,11 @@ fn every_task_reaches_a_shared_hub() {
         );
     }
     write(&r, "docs/notes.ts", "export const n = 1;\n");
-    // Not traced (no language): reached only through the hub.
     write(&r, "docs/guide.md", "# guide\n");
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()
@@ -78,8 +71,6 @@ fn every_task_reaches_a_shared_hub() {
         assert_eq!(v, Verdict::Affected, "task of {p}");
     }
 
-    // The hub's edges are expanded from the walked files when the graph is
-    // composed: one hub node with an edge to every walked file, traced or not.
     let hubs: Vec<_> = (0..g.node_count())
         .map(turborepo_trace_graph::NodeId)
         .filter(|&n| {

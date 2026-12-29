@@ -5,27 +5,30 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task hashing utilities for Turborepo cache invalidation"
 
+[package.metadata]
+concept = "The cache key of a task and of a run, computed from their inputs."
+
 [dependencies]
 dashmap = { workspace = true }
 either = { workspace = true }
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 petgraph = { workspace = true }
-rayon = "1.7.0"
+rayon = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 turbopath = { workspace = true }
 turborepo-cache = { workspace = true }
-turborepo-engine = { path = "../turborepo-engine" }
 turborepo-env = { workspace = true }
 turborepo-frameworks = { workspace = true }
 turborepo-hash = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
+turborepo-task-graph = { workspace = true }
 turborepo-task-id = { workspace = true }
-turborepo-telemetry = { path = "../turborepo-telemetry" }
+turborepo-telemetry = { workspace = true }
 turborepo-types = { workspace = true }
 
 tokio = { workspace = true, features = ["time", "rt"] }
@@ -34,6 +37,10 @@ tokio = { workspace = true, features = ["time", "rt"] }
 dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-javascript = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-uv = { workspace = true }
 
 [features]
 default = []

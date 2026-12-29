@@ -7,7 +7,7 @@
 //! live in them. Newlines are not tokens; callers that need them (comment
 //! grouping) look at the source between spans.
 
-use turborepo_trace_core::lexkit::{Cursor, LexError, Span, skip};
+use turborepo_trace_core::lexkit::{Cursor, LexError, Span, brackets::Brackets, skip};
 
 /// Token kinds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,9 @@ impl Tok {
 pub fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
+
+/// Go's bracket pairs: `()`, `[]` and `{}`.
+pub const BRACKETS: Brackets<u8> = Brackets::new(&[(b'(', b')'), (b'[', b']'), (b'{', b'}')]);
 
 /// The tokenizer. Yields `Err` for unterminated literals and comments, then
 /// continues after them, so it never stops early and never panics.
@@ -158,7 +161,6 @@ impl Iterator for Lexer<'_> {
     }
 }
 
-/// Never reached in practice (the byte was checked); keeps the lexer total.
 fn unreachable_punct(c: &mut Cursor<'_>, start: usize) -> Result<Tok, LexError> {
     if c.pos() == start {
         c.advance(1);
@@ -169,8 +171,6 @@ fn unreachable_punct(c: &mut Cursor<'_>, start: usize) -> Result<Tok, LexError> 
     })
 }
 
-/// Skips the rest of a number literal: digits, letters, `_`, `.`, and a sign
-/// right after an exponent marker (`1e+9`, `0x1p-2`).
 fn skip_number(c: &mut Cursor<'_>) {
     loop {
         let Some(b) = c.peek() else { return };

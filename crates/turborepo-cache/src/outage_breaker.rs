@@ -1,5 +1,3 @@
-//! Per-run backoff for sustained artifact service outages. This is independent
-//! of the permanent 403 disable policy in `HTTPCache`.
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -93,8 +91,6 @@ impl Permit<'_> {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        // If a half-open request is cancelled, do not leave the circuit stuck
-        // with its only probe slot occupied. Retry after another cooldown.
         if self.probe && !self.completed {
             let mut state = self.breaker.0.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == self.generation {
@@ -193,14 +189,12 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait();
                     let permit = breaker.enter();
-                    // Keep the winning probe in flight until every thread has tried.
                     barrier.wait();
                     permit.is_some()
                 })
             })
             .collect();
         barrier.wait();
-        // The second barrier has 17 participants too.
         barrier.wait();
         assert_eq!(
             workers

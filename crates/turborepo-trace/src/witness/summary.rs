@@ -1,12 +1,3 @@
-//! `turbo trace why --summary`: the constructs that select the tests of a
-//! change, ranked by the tests each selects first.
-//!
-//! Every selected test is counted once, under the construct of its first
-//! witness (the one `turbo trace affected` reports). Next to the count: how
-//! many of those tests another kind of link selects too, so that removing the
-//! construct alone does not unselect them. A construct that `turbo trace lint`
-//! reports has the cost of that finding, as `lint` computes it.
-
 use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
@@ -16,19 +7,14 @@ use anyhow::Result;
 use serde::Serialize;
 use turborepo_trace_graph::{Cause, EntryResult, GraphView, output};
 
-use super::{Code, Input, UNKNOWN_TEST, WhyOpts, reason_of, source_line};
+use super::{Code, Input, UNKNOWN_TEST, WhyOpts, source_line};
 use crate::{ExitCode, api::Reason};
 
-/// A construct and the tests it selects first.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Row {
-    /// Selected tests whose first witness is this construct.
     tests: usize,
-    /// Of those, the tests another kind of link selects too: removing this
-    /// construct does not unselect them.
     also_selected: usize,
-    /// Of those, the tests selected with no change at all.
     no_change: usize,
     reason: String,
     link: &'static str,
@@ -37,9 +23,7 @@ struct Row {
     class: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<Code>,
-    /// A test it selects, for `turbo trace why <test>`.
     example: String,
-    /// The cost of the `turbo trace lint` finding at the construct.
     #[serde(skip_serializing_if = "Option::is_none")]
     lint: Option<LintCost>,
 }
@@ -61,8 +45,6 @@ struct Summary {
     constructs: Vec<Row>,
 }
 
-/// `<file>:<line> <field>: ...`: the place of a record about a runner's
-/// configuration (`crate::lint`, `at_configs`).
 fn config_place(detail: &str) -> Option<(String, u32)> {
     let (at, rest) = detail.split_once(' ')?;
     let (file, line) = at.rsplit_once(':')?;
@@ -71,7 +53,6 @@ fn config_place(detail: &str) -> Option<(String, u32)> {
 }
 
 impl Input<'_> {
-    /// The construct of a witness as one line, and its place.
     fn construct(&self, e: &EntryResult) -> (String, Option<(String, u32)>) {
         let g = self.dg;
         let first = e.witness.first().map_or("", |&n| g.path(n));
@@ -84,8 +65,6 @@ impl Input<'_> {
                 format!("{first} reads {}", output::join_scope(dir, pattern)),
                 place,
             ),
-            // Whichever file lists it: a listing resolved for each test's working
-            // directory is on the test itself.
             (Some(Cause::Membership { dir, pattern, .. }), _) => (
                 format!("a listing of {}", output::join_scope(dir, pattern)),
                 None,
@@ -104,7 +83,6 @@ impl Input<'_> {
                 }
             }
             (None, Some(u)) => match (&u.bound, u.reasons.first()) {
-                // Whatever the load site: the package the loads reach, and why.
                 (Some(b), _) => {
                     let reached = b.split_once("can reach ").map_or(b.as_str(), |x| x.1);
                     let site = place
@@ -185,7 +163,7 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
                 let (link, class, _) = i.link(e);
                 Row {
                     class,
-                    ..blank(&reason_of(i.g, e), link, &construct)
+                    ..blank(&Reason::from_cause(i.g, e), link, &construct)
                 }
             },
         );
@@ -213,14 +191,11 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
     } else {
         opts.top.min(rows.len())
     };
-    // The change the summary explained, so the suggested `why` explains the
-    // same one.
     let changes: String = i
         .changes
         .iter()
         .map(|c| format!(" --changed {:?}", c.path))
         .collect();
-    // The lint cost and the source line of the constructs that are listed.
     let lint = (i.lint)();
     for r in rows.iter_mut().take(shown) {
         if let Some((file, line)) = places.get(&r.construct) {

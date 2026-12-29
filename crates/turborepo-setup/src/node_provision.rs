@@ -11,7 +11,7 @@ use turborepo_platform::OperatingSystem::Windows;
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
-    NodeArtifact,
+    AdapterId, NodeArtifact,
     lock::{self, Format, Installation, Lock, Platform},
     mirror::Mirror,
 };
@@ -40,7 +40,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Node staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
@@ -49,8 +53,6 @@ const STAGING_REVISION: u32 = 1;
 
 pub struct NodeTransport {
     client: DownloadClient,
-    // Mirrors and fixtures change only this `/dist` base; lock provenance
-    // remains official.
     dist: String,
 }
 impl NodeTransport {
@@ -133,9 +135,12 @@ impl NodePlan {
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (target, spelling) =
             crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
-        let node = lock.tools().get("node").ok_or(Error::InvalidLock)?;
+        let node = lock
+            .tools()
+            .get(AdapterId::Node.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = Version::parse(&node.version).map_err(|_| Error::InvalidLock)?;
-        if node.adapter != "node"
+        if node.adapter != AdapterId::Node.as_str()
             || version.to_string() != node.version
             || !crate::node_resolution::valid_bundled_npm_option(&node.options)
         {
@@ -187,7 +192,7 @@ impl NodePlan {
         }
         Ok(Self {
             tool: Tool {
-                id: "node".into(),
+                id: AdapterId::Node.as_str().into(),
                 version: node.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
@@ -247,7 +252,6 @@ impl NodePlan {
         if !desired.iter().any(|tool| tool == &self.tool) {
             return Err(Error::InventoryMismatch);
         }
-        // Validate the full cohort's IDs/ownership before any download.
         if let Some(tree) = store.reusable_tree(&self.tool, desired)?
             && preparation == crate::Preparation::IfNeeded
         {
@@ -308,8 +312,12 @@ impl NodePlan {
         if !self.windows {
             for (name, cli) in [("npm", "npm-cli.js"), ("npx", "npx-cli.js")] {
                 if self.artifact.executables.contains_key(name)
-                    && fs::read_link(tree.root_path().join("bin").join(name))?
-                        != Path::new(&format!("../lib/node_modules/npm/bin/{cli}"))
+                    && fs::read_link(tree.root_path().join("bin").join(name)).map_err(|source| {
+                        crate::node_provision::Error::Io {
+                            operation: "download",
+                            source,
+                        }
+                    })? != Path::new(&format!("../lib/node_modules/npm/bin/{cli}"))
                 {
                     return Err(Error::InvalidLock);
                 }
@@ -333,14 +341,24 @@ impl NodePlan {
             "lib/node_modules/npm"
         });
         let path = root.join("package.json");
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|source| crate::node_provision::Error::Io {
+                operation: "verify_bundled_npm",
+                source,
+            })?;
         if !metadata.is_file()
             || metadata.len() > crate::registry_metadata::MAX_METADATA_BYTES as u64
         {
             return Err(Error::InvalidBundledNpm);
         }
         let crate::node_discovery::UniqueJson(package) =
-            serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::InvalidBundledNpm)?;
+            serde_json::from_slice(&fs::read(path).map_err(|source| {
+                crate::node_provision::Error::Io {
+                    operation: "verify_bundled_npm",
+                    source,
+                }
+            })?)
+            .map_err(|_| Error::InvalidBundledNpm)?;
         if package.get("name").and_then(|v| v.as_str()) != Some("npm")
             || package.get("version").and_then(|v| v.as_str()) != Some(version)
             || package
@@ -357,10 +375,19 @@ impl NodePlan {
                 .and_then(|v| v.get(name))
                 .and_then(|v| v.as_str())
                 != Some(&cli)
-                || !fs::symlink_metadata(root.join(&cli))?.is_file()
+                || !fs::symlink_metadata(root.join(&cli))
+                    .map_err(|source| crate::node_provision::Error::Io {
+                        operation: "verify_bundled_npm",
+                        source,
+                    })?
+                    .is_file()
                 || (!self.windows
-                    && fs::read_link(tree.join(format!("bin/{name}")))?
-                        != Path::new(&format!("../lib/node_modules/npm/{cli}")))
+                    && fs::read_link(tree.join(format!("bin/{name}"))).map_err(|source| {
+                        crate::node_provision::Error::Io {
+                            operation: "verify_bundled_npm",
+                            source,
+                        }
+                    })? != Path::new(&format!("../lib/node_modules/npm/{cli}")))
             {
                 return Err(Error::InvalidBundledNpm);
             }
@@ -392,12 +419,29 @@ impl PreparedNode {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         Ok(())
     }
 }
@@ -416,8 +460,6 @@ pub(crate) fn move_tree(source: &Path, destination: &Path) -> io::Result<()> {
     if cfg!(windows) {
         return copy_tree(source, destination);
     }
-    // Renaming the whole root over the empty destination leaves nothing to
-    // stage twice, so a second stage fails instead of publishing an empty tree.
     match fs::rename(source, destination) {
         // The system temp directory and the store can be on different
         // filesystems.

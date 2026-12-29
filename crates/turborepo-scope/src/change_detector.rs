@@ -1,17 +1,12 @@
-//! Change detection for affected packages.
-//!
-//! This module contains logic for detecting which packages have changed
-//! based on git diffs.
-
 use std::collections::{HashMap, HashSet};
 
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turborepo_javascript::JavaScriptLockfileSnapshots;
 use turborepo_repository::{
     change_mapper::{
-        AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, DefaultPackageChangeMapper,
-        Error, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
-        PackageInclusionReason,
+        AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, Error,
+        GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges, PackageInclusionReason,
     },
     package_graph::{ExternalDependencyChange, PackageGraph, PackageName},
     repo_files::RepoFiles,
@@ -20,12 +15,6 @@ use turborepo_scm::{Error as ScmError, SCM, git::InvalidRange};
 
 use crate::{ResolutionError, target_selector::GitRange};
 
-/// Expands an all-packages change to the root Turbo task namespace and every
-/// authoritative non-root execution scope.
-///
-/// The root namespace exists even when a pure native repository has no root
-/// JavaScript package. Package and aggregate identities still come exclusively
-/// from repository knowledge.
 pub(crate) fn all_package_changes(
     pkg_graph: &PackageGraph,
     reason: AllPackageChangeReason,
@@ -48,22 +37,14 @@ pub trait ChangedFilesDetector {
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, ScmError>;
 
     /// Resolves task input changes without losing tracked-file provenance.
     fn task_input_changes(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<turborepo_types::TaskInputChanges, InvalidRange>, ScmError>;
 
     /// Describes how the lockfile changed over `range`, using the same
@@ -89,57 +70,40 @@ impl ChangedFilesDetector for SCM {
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, ScmError> {
         SCM::changed_files(
             self,
             turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.allow_unknown_objects,
+            range.merge_base,
         )
     }
 
     fn task_input_changes(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<turborepo_types::TaskInputChanges, InvalidRange>, ScmError> {
-        let files = match self.changed_files(
-            turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        )? {
+        let files = match ChangedFilesDetector::changed_files(self, turbo_root, range)? {
             Ok(files) => files,
             Err(range) => return Ok(Err(range)),
         };
-        if !include_uncommitted || files.is_empty() {
+        if !range.include_uncommitted || files.is_empty() {
             return Ok(Ok(turborepo_types::TaskInputChanges::from_tracked(files)));
         }
-        let mut tracked = match self.changed_files(
-            turbo_root,
-            from_ref,
-            to_ref,
-            false,
-            allow_unknown_objects,
-            merge_base,
-        )? {
-            Ok(files) => files,
-            Err(range) => return Ok(Err(range)),
+        let tracked_range = GitRange {
+            include_uncommitted: false,
+            ..range.clone()
         };
+        let mut tracked =
+            match ChangedFilesDetector::changed_files(self, turbo_root, &tracked_range)? {
+                Ok(files) => files,
+                Err(range) => return Ok(Err(range)),
+            };
         tracked.extend(self.tracked_changed_files(turbo_root, &files)?);
         Ok(Ok(turborepo_types::TaskInputChanges { files, tracked }))
     }
@@ -155,8 +119,6 @@ impl ChangedFilesDetector for SCM {
             turbo_root,
             scm: self,
             pkg_graph,
-            // Reached through `&impl ChangedFilesDetector`, which carries no
-            // invocation cache: this comparison parses what it needs once.
             repo_files: RepoFiles::new(),
         }
         .lockfile_contents(
@@ -171,30 +133,17 @@ impl ChangedFilesDetector for SCM {
 
 /// Given two git refs, determine which packages have changed between them.
 pub trait GitChangeDetector {
-    /// Determine which packages have changed between two git refs.
-    ///
-    /// # Arguments
-    /// * `from_ref` - Starting git ref (e.g., "HEAD~1", "main")
-    /// * `to_ref` - Ending git ref; if None with include_uncommitted, uses
-    ///   working tree
-    /// * `include_uncommitted` - Include uncommitted changes in the diff
-    /// * `allow_unknown_objects` - Treat unknown git objects as "all changed"
-    ///   instead of error
-    /// * `merge_base` - Calculate diff from merge-base of the two refs
+    /// Determine which packages have changed in `range`.
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError>;
 }
 
 /// Detects changed packages based on SCM state.
 pub struct ScopeChangeDetector<'a> {
     turbo_root: &'a AbsoluteSystemPath,
-    change_mapper: ChangeMapper<'a, GlobalDepsPackageChangeMapper<'a>>,
+    change_mapper: ChangeMapper<'a, GlobalDepsPackageChangeMapper>,
     scm: &'a SCM,
     pkg_graph: &'a PackageGraph,
     repo_files: RepoFiles,
@@ -252,10 +201,6 @@ impl<'a> ScopeChangeDetector<'a> {
     }
 }
 
-/// Reads lockfile snapshots from SCM and describes how the lockfile changed
-/// between two refs. Shared by package-level (`ScopeChangeDetector`) and
-/// task-level (`ChangedFilesDetector::lockfile_contents`) affected detection
-/// so both scope lockfile changes identically.
 struct LockfileChangeReader<'a> {
     turbo_root: &'a AbsoluteSystemPath,
     scm: &'a SCM,
@@ -264,13 +209,6 @@ struct LockfileChangeReader<'a> {
 }
 
 impl LockfileChangeReader<'_> {
-    /// Gets the content of every changed resolution file from SCM.
-    /// Does *not* error if cannot get content.
-    ///
-    /// Resolution definition paths come from foundational change knowledge
-    /// rather than probing the package manager at classification time. Every
-    /// changed path is read: a semantically unchanged JavaScript lockfile must
-    /// not hide a native lockfile change.
     fn lockfile_contents(
         &self,
         from_ref: Option<&str>,
@@ -280,25 +218,11 @@ impl LockfileChangeReader<'_> {
         changed_files: &HashSet<AnchoredSystemPathBuf>,
     ) -> LockfileContents {
         let mut changed = Vec::new();
-        for path in self.pkg_graph.change_knowledge().resolution_paths() {
-            let Ok(relative) = turbopath::RelativeUnixPath::new(path) else {
-                continue;
-            };
-            let lockfile_path = self.turbo_root.join_unix_path(relative);
-            if !ChangeMapper::<DefaultPackageChangeMapper>::lockfile_changed(
-                self.turbo_root,
-                changed_files,
-                &lockfile_path,
-            ) {
+        for file in self.pkg_graph.resolution_files() {
+            if !changed_files.contains(file.path()) {
                 continue;
             }
-            let Ok(path) = self.turbo_root.anchor(&lockfile_path) else {
-                debug!("lockfile changed but was outside the repository");
-                return LockfileContents::UnknownChange;
-            };
-            // Read the base lockfile at the same revision the changed files
-            // were diffed against; with a diverged base branch that is the
-            // merge base, not the branch tip.
+            let lockfile_path = self.turbo_root.resolve(file.path());
             let Ok(previous_contents) =
                 self.scm
                     .previous_content_in_range(from_ref, to_ref, merge_base, &lockfile_path)
@@ -309,7 +233,7 @@ impl LockfileChangeReader<'_> {
             changed.push((
                 lockfile_path,
                 ChangedResolutionFile {
-                    path,
+                    path: file.path().to_owned(),
                     previous_contents,
                 },
             ));
@@ -320,9 +244,6 @@ impl LockfileChangeReader<'_> {
             return LockfileContents::Unchanged;
         }
 
-        // The package graph is built from the working tree. When that tree is
-        // the head snapshot, comparing against it is exact and avoids reading
-        // every manifest from git.
         let Some(to_ref) = to_ref.filter(|to_ref| !self.checkout_matches(to_ref)) else {
             debug!("lockfile changed, have the previous content");
             return LockfileContents::Changed(changed.into_iter().map(|(_, file)| file).collect());
@@ -377,9 +298,6 @@ impl LockfileChangeReader<'_> {
             .inspect_err(|error| debug!(%error, "unable to resolve the head lockfile snapshot"))
             .ok()?;
         if include_uncommitted {
-            // File selection unions base..head with local changes relative to
-            // the checkout. Compare those lockfile changes separately, so later
-            // committed dependencies do not leak into base..head.
             let checkout = self
                 .scm
                 .previous_content(Some("HEAD"), lockfile_path)
@@ -398,22 +316,17 @@ impl LockfileChangeReader<'_> {
 }
 
 impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
-    /// get the actual changed packages between two git refs
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
         let changed_files = match self.scm.changed_files(
             self.turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.allow_unknown_objects,
+            range.merge_base,
         ) {
             Ok(Ok(changed_files)) => changed_files,
             Ok(Err(InvalidRange { from_ref, to_ref })) => {
@@ -439,10 +352,10 @@ impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
         };
 
         let lockfile_contents = self.get_lockfile_contents(
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.merge_base,
             &changed_files,
         );
 

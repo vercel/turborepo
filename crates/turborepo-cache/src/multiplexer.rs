@@ -1,13 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use futures::{StreamExt, future::join_all, stream};
-use tracing::{debug, info};
+use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-use turborepo_analytics::AnalyticsSender;
-use turborepo_api_client::{APIAuth, APIClient};
+use turborepo_log::RunEventSender;
 
 use crate::{
-    CacheActions, CacheError, CacheHitMetadata, CacheOpts,
+    ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata, CacheOpts, RemoteCache,
     artifact_body::Artifact,
     fs::FSCache,
     http::{HTTPCache, UploadMap},
@@ -29,7 +28,7 @@ impl StoreTier {
     }
 }
 
-pub struct CacheMultiplexer {
+pub(crate) struct CacheMultiplexer {
     stores: Vec<StoreTier>,
     local: Option<(Arc<FSCache>, CacheActions)>,
     remote: Option<(Arc<HTTPCache>, CacheActions)>,
@@ -37,19 +36,15 @@ pub struct CacheMultiplexer {
 
 impl CacheMultiplexer {
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         opts: &CacheOpts,
         repo_root: &AbsoluteSystemPath,
-        api_client: Option<APIClient>,
-        api_auth: Option<APIAuth>,
-        analytics_recorder: Option<AnalyticsSender>,
+        remote: Option<RemoteCache>,
+        run_events: Option<RunEventSender>,
     ) -> Result<Self, CacheError> {
         let use_fs_cache = opts.cache.local.should_use();
         let use_http_cache = opts.cache.remote.should_use();
 
-        // Since the above two flags are not mutually exclusive it is possible to
-        // configure yourself out of having a cache. We should tell you about it
-        // but we shouldn't fail your build for that reason.
         if !use_fs_cache && !use_http_cache {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
@@ -63,9 +58,7 @@ impl CacheMultiplexer {
             opts.cache_dir, repo_root
         );
         let fs_cache = use_fs_cache
-            .then(|| {
-                FSCache::new(&opts.cache_dir, repo_root, analytics_recorder.clone()).map(Arc::new)
-            })
+            .then(|| FSCache::new(&opts.cache_dir, repo_root, run_events.clone()).map(Arc::new))
             .transpose()?;
 
         if (opts.cache_max_age.is_some() || opts.cache_max_size.is_some())
@@ -74,7 +67,7 @@ impl CacheMultiplexer {
             let cache_dir = fs.cache_directory().to_owned();
             let max_age = opts.cache_max_age;
             let max_size = opts.cache_max_size;
-            info!(
+            debug!(
                 ?max_age,
                 ?max_size,
                 "cache eviction enabled, running in background"
@@ -85,15 +78,12 @@ impl CacheMultiplexer {
         }
 
         let http_cache = if use_http_cache {
-            match (api_client, api_auth) {
-                (Some(api_client), Some(api_auth)) => Some(Arc::new(HTTPCache::new(
-                    api_client,
-                    opts,
-                    api_auth,
-                    analytics_recorder.clone(),
-                )?)),
-                _ => None,
-            }
+            remote
+                .map(|remote| {
+                    HTTPCache::new(remote.client, opts, remote.session, run_events.clone())
+                        .map(Arc::new)
+                })
+                .transpose()?
         } else {
             None
         };
@@ -122,10 +112,7 @@ impl CacheMultiplexer {
         }
     }
 
-    /// Treats the remote cache as read-only for the rest of the run, as if
-    /// `remote:r` had been configured. Reads are unaffected, and a run that
-    /// already skips remote writes is left unchanged.
-    pub fn disable_remote_writes(&self) {
+    pub(crate) fn disable_remote_writes(&self) {
         if let Some((http, actions)) = &self.remote
             && actions.write
         {
@@ -133,19 +120,41 @@ impl CacheMultiplexer {
         }
     }
 
-    pub fn requests(&self) -> Option<Arc<Mutex<UploadMap>>> {
+    pub(crate) fn requests(&self) -> Option<Arc<Mutex<UploadMap>>> {
         self.remote.as_ref().map(|(http, _)| http.requests())
     }
 
-    /// Writes `key` to every store that can write. `sha` and `dirty_hash` are
-    /// recorded with the entry as the caller supplied them; the cache does not
-    /// resolve Git state itself.
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn put(
+    pub(crate) async fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
         files: &[AnchoredSystemPathBuf],
+        duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
+    ) -> Result<(), CacheError> {
+        self.put_with_remap(
+            anchor,
+            key,
+            files,
+            &ArchivePathRemap::none(),
+            duration,
+            sha,
+            dirty_hash,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn put_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        key: &str,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
         duration: u64,
         sha: Option<&str>,
         dirty_hash: Option<&str>,
@@ -176,7 +185,7 @@ impl CacheMultiplexer {
             [only] => {
                 let result = only
                     .store
-                    .put_files(anchor, key, files, duration, sha, dirty_hash)
+                    .put_files(anchor, key, files, remap, duration, sha, dirty_hash)
                     .await;
                 vec![(*only, result)]
             }
@@ -184,8 +193,9 @@ impl CacheMultiplexer {
                 let artifact = {
                     let anchor = anchor.to_owned();
                     let files = files.to_vec();
+                    let remap = remap.clone();
                     tokio::task::spawn_blocking(move || {
-                        Artifact::from_files(&anchor, &files).map(Arc::new)
+                        Artifact::from_files_with_remap(&anchor, &files, &remap).map(Arc::new)
                     })
                     .await??
                 };
@@ -207,18 +217,30 @@ impl CacheMultiplexer {
         triage_write_results(results)
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn fetch(
+    pub(crate) async fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+        self.fetch_with_remap(anchor, key, &ArchivePathRemap::none())
+            .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn fetch_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        key: &str,
+        remap: &ArchivePathRemap,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
         for (index, tier) in self.stores.iter().enumerate() {
             if !tier.availability().can_read() {
                 continue;
             }
 
-            let got = match tier.store.get(anchor, key).await {
+            let got = match tier.store.get(anchor, key, remap).await {
                 Ok(Some(got)) => got,
                 Ok(None) => continue,
                 Err(err) => {
@@ -245,9 +267,13 @@ impl CacheMultiplexer {
                     let anchor = anchor.to_owned();
                     let key_owned = key.to_owned();
                     let hook_metadata = metadata.clone();
+                    let remap = remap.clone();
                     let extracted = tokio::task::spawn_blocking(move || {
-                        let (files, artifact) =
-                            body.restore_with_manifest(&anchor, previous_manifest.as_ref())?;
+                        let (files, artifact) = body.restore_with_manifest(
+                            &anchor,
+                            previous_manifest.as_ref(),
+                            &remap,
+                        )?;
                         store.on_archive_restored(&key_owned, &artifact, &hook_metadata);
                         Ok::<_, crate::cache_archive::Error>((files, Arc::new(artifact)))
                     })
@@ -266,9 +292,6 @@ impl CacheMultiplexer {
             };
 
             if let Some(artifact) = backfill_artifact {
-                // A backfilled entry records the Git state of the hit that
-                // produced it, not the writing run's: the artifact belongs to
-                // the commit the source store reported.
                 for earlier in &self.stores[..index] {
                     if earlier.availability().can_write() {
                         let _ = earlier
@@ -291,12 +314,7 @@ impl CacheMultiplexer {
         Ok(None)
     }
 
-    /// Starts downloading the remote artifacts for `keys` (in order) ahead of
-    /// the tasks that will fetch them, so remote round trips overlap instead
-    /// of waiting for each task's dependencies. `keys` is only called when the
-    /// remote cache is readable. Keys with a local cache entry are skipped,
-    /// since `fetch` restores those locally.
-    pub fn prefetch_remote(&self, keys: impl FnOnce() -> Vec<String>, concurrency: usize) {
+    pub(crate) fn prefetch_remote(&self, keys: impl FnOnce() -> Vec<String>, concurrency: usize) {
         let Some((http, actions)) = &self.remote else {
             return;
         };
@@ -320,7 +338,7 @@ impl CacheMultiplexer {
             .any(|tier| tier.availability().can_read() && tier.store.supports_batch_exists())
     }
 
-    pub async fn batch_exists(&self, keys: &[String]) -> Vec<Option<CacheHitMetadata>> {
+    pub(crate) async fn batch_exists(&self, keys: &[String]) -> Vec<Option<CacheHitMetadata>> {
         let mut hits = vec![None; keys.len()];
         let mut remaining: Vec<(usize, String)> = keys
             .iter()
@@ -390,7 +408,7 @@ impl CacheMultiplexer {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn exists(&self, key: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
+    pub(crate) async fn exists(&self, key: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
         for tier in &self.stores {
             if !tier.availability().can_read() {
                 continue;
@@ -439,7 +457,9 @@ mod tests {
     use anyhow::Result;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-    use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_analytics::{AnalyticsSink, start_analytics};
+    use turborepo_api_client::{APIAuth, APIClient, ApiSession, StaticCredentialProvider};
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -461,7 +481,6 @@ mod tests {
             },
             workers: 0,
             remote_cache_opts: Some(RemoteCacheOpts {
-                unused_team_id: Some("my-team".to_string()),
                 signature: false,
                 enforce_signature_key_length: false,
             }),
@@ -478,8 +497,8 @@ mod tests {
         CacheMultiplexer::new(
             opts,
             repo_root,
-            Some(
-                APIClient::new(
+            Some(RemoteCache {
+                client: APIClient::new(
                     format!("http://localhost:{port}"),
                     Some(Duration::from_secs(200)),
                     None,
@@ -487,11 +506,14 @@ mod tests {
                     true,
                 )
                 .unwrap(),
-            ),
-            Some(APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("my-token".to_string()),
-                team_slug: None,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: Some("my-team".to_string()),
+                        token: Credential::from("my-token".to_string()),
+                        team_slug: None,
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )
@@ -530,22 +552,21 @@ mod tests {
             .await;
         let root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root.resolve(&file), "local content")?;
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
             &root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?;
@@ -577,17 +598,16 @@ mod tests {
         Ok(CacheMultiplexer::new(
             opts,
             root,
-            Some(APIClient::new(
-                server.base_url(),
-                None,
-                None,
-                "2.0.0",
-                false,
-            )?),
-            Some(APIAuth {
-                team_id: None,
-                team_slug: None,
-                token: Credential::from("token"),
+            Some(RemoteCache {
+                client: APIClient::new(server.base_url(), None, None, "2.0.0", false)?,
+                session: ApiSession::new(
+                    APIAuth {
+                        team_id: None,
+                        team_slug: None,
+                        token: Credential::from("token"),
+                    },
+                    Arc::new(StaticCredentialProvider),
+                ),
             }),
             None,
         )?)
@@ -616,7 +636,7 @@ mod tests {
 
         let root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root.resolve(&file), "content")?;
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
         cache.disable_remote_writes();
@@ -637,7 +657,6 @@ mod tests {
         );
         remote_hit.assert_calls_async(1).await;
 
-        // An explicit `remote:r` is already read-only and stays untouched.
         let mut read_only_opts = both_write_opts();
         read_only_opts.cache.remote.write = false;
         let cache = mock_server_multiplexer(&read_only_opts, &root, &server)?;
@@ -650,12 +669,10 @@ mod tests {
     async fn test_disabled_remote_cache_preserves_local_reads_and_writes() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "local fallback")?;
 
-        // A failed 403 recovery disables the HTTP cache, even though remote
-        // reads and writes remain enabled in the original configuration.
         let cache = test_multiplexer(&both_write_opts(), &repo_root_path, 1);
         cache.remote.as_ref().unwrap().0.disable_after_forbidden();
         assert_eq!(
@@ -703,7 +720,7 @@ mod tests {
     async fn test_outage_preserves_local_but_remote_only_write_reports_failure() -> Result<()> {
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "local fallback")?;
 
@@ -755,11 +772,6 @@ mod tests {
         Ok(())
     }
 
-    /// With local and remote writes both enabled, one canonical archive must
-    /// be built: the bytes installed locally are exactly the bytes uploaded.
-    /// A rejected upload is the remote store's failure, and the run answers it
-    /// by policy. The entry stays in the local cache, uploads stop for the rest
-    /// of the run, and a later write does not repeat the rejected request.
     #[tokio::test]
     async fn test_rejected_upload_keeps_the_local_entry_and_stops_uploads() -> Result<()> {
         let server = httpmock::MockServer::start_async().await;
@@ -774,7 +786,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "local fallback")?;
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
@@ -819,7 +831,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "shared archive contents")?;
 
@@ -853,15 +865,13 @@ mod tests {
         Ok(())
     }
 
-    /// A remote hit with local writes enabled installs the verified remote
-    /// archive bytes locally instead of re-encoding restored files.
     #[tokio::test]
     async fn test_fetch_installs_remote_archive_bytes() -> Result<()> {
         let (port, handle) = start_mock().await;
 
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "fetch install contents")?;
 
@@ -880,8 +890,6 @@ mod tests {
 
         let uploaded = remote_bytes(port, hash).await;
 
-        // Remove the local archive and the outputs so the fetch must be a
-        // remote hit that restores and re-installs.
         std::fs::remove_file(repo_root_path.join_components(&[
             ".turbo",
             "cache",
@@ -914,9 +922,6 @@ mod tests {
         Ok(())
     }
 
-    /// A remote hit is restored below the anchor the caller names, as a local
-    /// hit is, and not below the repository root when the two differ: with
-    /// and without the local cache taking the downloaded archive.
     #[tokio::test]
     async fn test_remote_fetch_restores_below_the_anchor() -> Result<()> {
         let (port, handle) = start_mock().await;
@@ -924,7 +929,7 @@ mod tests {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let anchor = repo_root_path.join_components(&["nested", "dir"]);
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::create_dir_all(anchor.as_std_path())?;
 
         let mut remote_only = both_write_opts();
@@ -939,7 +944,6 @@ mod tests {
             cache
                 .put(&anchor, hash, std::slice::from_ref(&file), 42, None, None)
                 .await?;
-            // The fetch must be a remote hit that restores the file.
             let _ = std::fs::remove_file(repo_root_path.join_components(&[
                 ".turbo",
                 "cache",
@@ -970,8 +974,6 @@ mod tests {
 
     type PutFailure = (WriteFailureDisposition, fn() -> CacheError);
 
-    /// What a fake store holds for one key: the archive bytes, the task
-    /// duration, and the provenance the writer recorded with it.
     struct Entry {
         bytes: bytes::Bytes,
         duration: u64,
@@ -1093,6 +1095,7 @@ mod tests {
             &'a self,
             _anchor: &'a AbsoluteSystemPath,
             key: &'a str,
+            _remap: &'a ArchivePathRemap,
         ) -> crate::store::StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
             self.get_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1155,10 +1158,11 @@ mod tests {
                     );
                 })
                 .map_err(|err| {
-                    CacheError::Local(crate::fs::Error::IO(
-                        err,
-                        std::backtrace::Backtrace::capture(),
-                    ))
+                    CacheError::Local(crate::fs::Error::IO {
+                        operation: "put",
+                        source: err,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })
                 });
             Box::pin(std::future::ready(result))
         }
@@ -1177,7 +1181,7 @@ mod tests {
     -> Result<()> {
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("dist/out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("dist/out.txt")?;
         std::fs::create_dir_all(root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(root_path.resolve(&file), "tiered payload")?;
 
@@ -1279,7 +1283,7 @@ mod tests {
     async fn write_triage_applies_one_shared_policy_across_stores() -> Result<()> {
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out.txt")?;
         std::fs::write(root_path.resolve(&file), "data")?;
 
         let ok_store = MemoryStore::new("ok", CacheSource::Local);
@@ -1368,7 +1372,7 @@ mod tests {
 
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root_path.resolve(&file), "local content")?;
 
         let cache = mock_server_multiplexer(&both_write_opts(), &root_path, &server)?;
@@ -1479,7 +1483,7 @@ mod tests {
 
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root_path.resolve(&file), "content")?;
 
         let both = mock_server_multiplexer(&both_write_opts(), &root_path, &server)?;
@@ -1551,7 +1555,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "good contents")?;
 
@@ -1590,7 +1594,7 @@ mod tests {
         let (port, handle) = start_mock().await;
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out.txt")?;
         std::fs::write(root.resolve(&file), "analytics payload")?;
 
         let api_client = APIClient::new(
@@ -1606,14 +1610,20 @@ mod tests {
             team_slug: None,
         };
         let (analytics_sender, analytics_handle) =
-            turborepo_analytics::start_analytics(api_auth.clone(), api_client.clone());
+            start_analytics(api_auth.clone(), api_client.clone());
+        let logger = Arc::new(Logger::new(vec![Box::new(AnalyticsSink::new(
+            analytics_sender,
+        ))]));
+        let run_events = RunEventSender::new(logger);
 
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
             &root,
-            Some(api_client),
-            Some(api_auth),
-            Some(analytics_sender),
+            Some(RemoteCache {
+                client: api_client,
+                session: ApiSession::new(api_auth, Arc::new(StaticCredentialProvider)),
+            }),
+            Some(run_events),
         )?;
 
         assert!(cache.fetch(&root, "missing-key").await?.is_none());
@@ -1718,7 +1728,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/config.json")?;
+        let file = AnchoredSystemPathBuf::try_from("out/config.json")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), r#"{"tasks":{}}"#)?;
 
@@ -1735,8 +1745,6 @@ mod tests {
             )
             .await?;
 
-        // Drop the local entry and its output, so the fetch is a remote hit
-        // that the cache backfills into the local store.
         std::fs::remove_file(root.join_components(&[
             ".turbo",
             "cache",
@@ -1754,8 +1762,6 @@ mod tests {
         assert_eq!(files, vec![file.clone()]);
         assert_eq!(std::fs::read(root.resolve(&file))?, br#"{"tasks":{}}"#);
 
-        // The backfilled entry belongs to the commit the remote reported, not
-        // to the run that copied it.
         let meta_path = root.join_components(&[".turbo", "cache", &format!("{hash}-meta.json")]);
         let meta: serde_json::Value = serde_json::from_str(&meta_path.read_to_string()?)?;
         assert_eq!(meta["sha"], "artifact-sha");

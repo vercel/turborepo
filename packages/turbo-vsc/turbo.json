@@ -3,16 +3,7 @@
   "extends": ["//"],
   "tasks": {
     "test": {
-      "command": [
-        "node",
-        "--import",
-        "tsx",
-        "--test",
-        "src/package-json.test.ts",
-        "src/turbo-daemon-command.test.ts",
-        "src/turbo-discovery.test.ts",
-        "src/turbo-run-terminal-options.test.ts"
-      ],
+      "command": ["node", "--import", "tsx", "--test", "src/**/*.test.ts"],
       "tags": ["ci"]
     },
     "esbuild": {

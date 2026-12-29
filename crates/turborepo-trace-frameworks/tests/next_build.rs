@@ -1,16 +1,15 @@
-//! The Next.js build-output reader over `fixtures/next-build/lab`: a trimmed
-//! copy of a real Turbopack build of the lab app
-//! (the development repository's `scripts/next-build-lab/mkfixture.mjs`; Next
-//! 16.4.5).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::nextjs::build::manifest::{
     BuildRouteKind, BuildRouter, Bundler, NextBuild, Runtime,
 };
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn lab() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../turborepo-trace-testkit/fixtures/next-build/lab")
@@ -18,7 +17,7 @@ fn lab() -> PathBuf {
 
 fn load() -> NextBuild {
     let p = lab();
-    NextBuild::load_dist(&p, &p.join("dot-next")).expect("fixture build")
+    NextBuild::load_dist(&new_fs(), &p, &p.join("dot-next")).expect("fixture build")
 }
 
 #[test]
@@ -50,9 +49,7 @@ fn reads_route_entries() {
             ("/dashboard/settings", App, Page),
             ("/legacy", Pages, Page),
             ("/legacy/[id]", Pages, Page),
-            // The intercepting route keeps its marker; the slot is not part of the pathname.
             ("/photos/(.)photo/[id]", App, Page),
-            // Route groups are not part of the pathname.
             ("/pricing", App, Page),
         ]
     );
@@ -69,8 +66,6 @@ fn reads_what_an_entry_loads() {
     assert_eq!(about.key, "/about/page");
     assert_eq!(about.entry, "server/app/about/page.js");
     assert!(about.trace.present);
-    // Server chunks inside the dist dir; library files outside it carry the trace's
-    // hash.
     assert!(
         about
             .trace
@@ -90,8 +85,6 @@ fn reads_what_an_entry_loads() {
         "{:?}",
         about.trace.external
     );
-    // Client files: bootstrap chunks, the layout's chunk, and both stylesheets
-    // (global + module).
     assert_eq!(
         about.client_manifest.as_deref(),
         Some("server/app/about/page_client-reference-manifest.js")
@@ -107,8 +100,6 @@ fn reads_what_an_entry_loads() {
         assert!(about.client_files.contains(f), "{f}");
     }
 
-    // A lazily loaded chunk (`next/dynamic`) comes from the entry's loadable
-    // manifest.
     let pricing = route("/pricing");
     assert_eq!(pricing.key, "/(marketing)/pricing/page");
     let lazy = pricing
@@ -118,11 +109,9 @@ fn reads_what_an_entry_loads() {
         .count();
     assert!(lazy >= 1, "{:?}", pricing.client_files);
 
-    // Handlers have no client files.
     assert!(route("/api/hello").client_files.is_empty());
     assert!(route("/api/old").client_files.is_empty());
 
-    // Pages Router: the page's chunk plus `_app` and the polyfills.
     let legacy = route("/legacy");
     assert!(!legacy.client_files.is_empty());
     for f in &b.pages_bootstrap {
@@ -146,7 +135,6 @@ fn reads_actions_prerenders_rules_and_globals() {
     assert_eq!(save.workers, vec!["app/dashboard/settings/page"]);
     assert_eq!(save.id.len(), 42);
 
-    // Prerendered paths point back at their route.
     let of = |p: &str| {
         b.prerenders
             .iter()
@@ -174,7 +162,6 @@ fn reads_actions_prerenders_rules_and_globals() {
             .contains(&"server/pages/legacy/1.html".to_string())
     );
 
-    // Rules as the build evaluated them, with their compiled regexes.
     let rule = |phase: &str, source: &str| {
         b.routing
             .rules
@@ -187,7 +174,6 @@ fn reads_actions_prerenders_rules_and_globals() {
     assert!(rule("redirect", "/:path+/").unwrap().internal);
     assert!(rule("rewrite:afterFiles", "/p/:slug").is_some());
     assert!(rule("header", "/about").is_some());
-    // The interception rewrite, with its `next-url` condition.
     let icpt = rule("rewrite:beforeFiles", "/photos/photo/:nxtPid").expect("interception");
     assert_eq!(icpt.raw["has"][0]["key"], "next-url");
     assert!(
@@ -198,7 +184,6 @@ fn reads_actions_prerenders_rules_and_globals() {
     );
     assert!(b.routing.static_routes.iter().any(|r| r.page == "/about"));
 
-    // The Node middleware (`proxy.ts`): its entry, traced chunks and matcher.
     let mw = b
         .globals
         .iter()
@@ -224,5 +209,5 @@ fn inventory_excludes_non_output() {
             .iter()
             .all(|f| !f.ends_with(".map") && !f.starts_with("cache/"))
     );
-    assert!(NextBuild::load_dist(&lab(), &lab().join("missing")).is_err());
+    assert!(NextBuild::load_dist(&new_fs(), &lab(), &lab().join("missing")).is_err());
 }

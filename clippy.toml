@@ -1,5 +1,5 @@
 disallowed-types = [
-  # Use turbo_tasks_hash::{DeterministicHash, Xxh3Hash64Hasher} instead.
+  # Use a deterministic hasher such as `rustc_hash::FxHasher` or `xxhash_rust::xxh3::Xxh3` instead.
   "std::collections::hash_map::DefaultHasher",
 ]
 disallowed-methods = [
@@ -9,7 +9,7 @@ disallowed-methods = [
   # biome's deserialization entry points run even when the source failed to
   # parse, and deserializing a broken syntax tree can panic (e.g. unterminated
   # string literals, vercel/turborepo#13197). Use
-  # turborepo_errors::json::deserialize_from_json_str, which reports parse
+  # turborepo_spanned::json::deserialize_from_json_str, which reports parse
   # errors instead of deserializing a broken tree.
   "biome_deserialize::json::deserialize_from_json_str",
   "biome_deserialize::json::deserialize_from_str",
@@ -27,6 +27,19 @@ disallowed-methods = [
   { path = "std::env::vars_os", reason = "read the environment from the captured Env value" },
   { path = "std::env::set_var", reason = "pass state to a child on its Command instead of writing the process environment" },
   { path = "std::env::remove_var", reason = "pass state to a child on its Command instead of writing the process environment" },
+]
+# User-facing messages go through `turborepo-log`; `tracing` stays for
+# developer diagnostics (`debug!`, `trace!`). Crates that still call these
+# macros directly carry `#![allow(clippy::disallowed_macros)]`; that is the
+# allow-list.
+disallowed-macros = [
+  { path = "tracing::info", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "tracing::warn", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "tracing::error", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "turborepo_style::cprint", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::cprintln", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::ceprint", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::ceprintln", reason = "use turborepo-log for user-facing messages" },
 ]
 
 # Tests can use panic-extraction helpers freely, including when the cargo lint

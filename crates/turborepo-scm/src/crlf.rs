@@ -1,20 +1,3 @@
-//! CRLF→LF normalization for file hashing.
-//!
-//! When `.gitattributes` marks a file as `text` or `text=auto`, git normalizes
-//! CRLF line endings to LF in blob objects. This module replicates that
-//! behavior so that turbo's file hashes match git's, regardless of whether
-//! we're using the git code path or the manual (no-git) code path.
-//!
-//! # Known Limitations
-//!
-//! - Only the root `.gitattributes` is loaded. Nested per-directory
-//!   `.gitattributes` files are not supported.
-//! - The `eol=` attribute is not handled; only `text`, `text=auto`, `-text`,
-//!   and `binary` are recognized.
-//! - git skips `text=auto` conversion for a path whose indexed blob already
-//!   contains CRLF (`has_crlf_in_index()` in convert.c). That rule needs the
-//!   index blob and is not replicated here.
-
 use std::io::{Read, Seek, SeekFrom};
 
 use gix_attributes::{Search, search::MetadataCollection};
@@ -24,23 +7,14 @@ use turbopath::AbsoluteSystemPath;
 
 use crate::OidHash;
 
-/// How the `text` attribute is set for a given file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextAttr {
-    /// `text` — always normalize CRLF→LF.
     Set,
-    /// `text=auto` — normalize if the file content appears to be text.
     Auto,
-    /// `-text` or `binary` — never normalize.
     Unset,
-    /// Attribute not mentioned — don't normalize.
     Unspecified,
 }
 
-/// Loaded `.gitattributes` context for resolving per-file text attributes.
-///
-/// Only the root-level `.gitattributes` is loaded. Per-directory
-/// `.gitattributes` files (e.g. `src/.gitattributes`) are not consulted.
 pub(crate) struct GitAttrs {
     search: Search,
     collection: MetadataCollection,
@@ -49,13 +23,10 @@ pub(crate) struct GitAttrs {
 const BUF_SIZE: usize = 64 * 1024;
 
 impl GitAttrs {
-    /// Load `.gitattributes` from `root`. Returns `None` if no file exists or
-    /// the file cannot be parsed.
     pub(crate) fn load(root: &AbsoluteSystemPath) -> Option<Self> {
         let mut buf = Vec::new();
         let mut collection = MetadataCollection::default();
 
-        // Initialize with built-in macros (e.g. `binary` → `-diff -merge -text`)
         let mut search = match Search::new_globals(
             std::iter::empty::<std::path::PathBuf>(),
             &mut buf,
@@ -94,19 +65,12 @@ impl GitAttrs {
         Some(Self { search, collection })
     }
 
-    /// Create a reusable `Outcome` for repeated calls to
-    /// [`resolve_text_attr_with`]. Callers in hot loops (e.g. rayon
-    /// parallel iterators) should create one per thread and pass it into
-    /// each call to avoid per-file allocation.
     pub(crate) fn new_outcome(&self) -> gix_attributes::search::Outcome {
         let mut outcome = gix_attributes::search::Outcome::default();
         outcome.initialize(&self.collection);
         outcome
     }
 
-    /// Resolve the `text` attribute using a caller-supplied `Outcome`,
-    /// avoiding per-file allocation. The outcome is reset before each
-    /// query so it can be reused across calls.
     pub(crate) fn resolve_text_attr_with(
         &self,
         relative_path: &str,
@@ -128,8 +92,6 @@ impl GitAttrs {
         Self::text_attr_from_outcome(outcome)
     }
 
-    /// Convenience method that allocates an `Outcome` per call. Prefer
-    /// [`resolve_text_attr_with`] in hot paths.
     pub(crate) fn resolve_text_attr(&self, relative_path: &str) -> TextAttr {
         let mut outcome = self.new_outcome();
         self.resolve_text_attr_with(relative_path, &mut outcome)
@@ -157,10 +119,6 @@ impl GitAttrs {
     }
 }
 
-/// Resolve cached attrs or load them from disk on demand.
-///
-/// `storage` provides owned backing when `cached` is `None` — callers
-/// declare `let mut storage = None;` and pass `&mut storage` here.
 pub(crate) fn resolve_or_load<'a>(
     cached: Option<&'a GitAttrs>,
     root: &AbsoluteSystemPath,
@@ -175,9 +133,6 @@ pub(crate) fn resolve_or_load<'a>(
     }
 }
 
-/// Whether normalization should actually be applied given the text attribute
-/// and the file's scan results. Centralizes the decision so the gix and sha1
-/// hash paths cannot diverge.
 fn should_normalize(attr: TextAttr, scan: &ScanResult) -> bool {
     match attr {
         TextAttr::Set => scan.crlf_count > 0,
@@ -187,12 +142,8 @@ fn should_normalize(attr: TextAttr, scan: &ScanResult) -> bool {
 }
 
 struct ScanResult {
-    /// Total raw byte count (including \r bytes from CRLF pairs).
     byte_count: u64,
-    /// Number of \r\n pairs found.
     crlf_count: u64,
-    /// Whether git's `text=auto` heuristic classifies the content as binary
-    /// (only meaningful when `detect_binary` was true). See [`BinaryStats`].
     is_binary: bool,
 }
 
@@ -204,9 +155,6 @@ struct ScanResult {
 /// git uses for diffs, not for checkin conversion.
 #[derive(Default)]
 struct BinaryStats {
-    /// Byte counts indexed by [`BYTE_CLASS`]. Printable bytes are not counted
-    /// directly (bumping one counter for nearly every byte serializes the
-    /// scan loop); [`BinaryStats::is_binary`] derives them from the total.
     class_counts: [u64; 5],
     last_byte: Option<u8>,
 }
@@ -243,9 +191,6 @@ impl BinaryStats {
         self.class_counts[CLASS_NUL as usize] > 0
     }
 
-    /// `crlf_count` is the number of CR bytes immediately followed by LF;
-    /// every other CR is a lone CR. Once a NUL is seen the scan stops
-    /// classifying, so the other counts are only complete without one.
     fn is_binary(&self, byte_count: u64, crlf_count: u64) -> bool {
         if self.has_nul() {
             return true;
@@ -261,16 +206,11 @@ impl BinaryStats {
     }
 }
 
-/// Scan a file to count CRLF pairs, total byte length, and optionally
-/// classify it as binary the way git's `text=auto` does.
 #[cfg(test)]
 fn scan_file(reader: &mut impl Read, detect_binary: bool) -> std::io::Result<ScanResult> {
     scan_file_and_feed(reader, detect_binary, |_| {})
 }
 
-/// Same as [`scan_file`], but also feeds each raw chunk to `on_data`. This
-/// lets callers fuse the scan pass with a hash computation so the common case
-/// (no normalization needed) completes in a single read of the file.
 fn scan_file_and_feed(
     reader: &mut impl Read,
     detect_binary: bool,
@@ -288,8 +228,6 @@ fn scan_file_and_feed(
             break;
         }
 
-        // A NUL settles the classification, so skip it for the rest of the
-        // file (binary files usually have one early).
         if detect_binary && !binary_stats.has_nul() {
             for &b in &buf[..n] {
                 if b == b'\n' && prev_was_cr {
@@ -322,10 +260,6 @@ fn scan_file_and_feed(
     })
 }
 
-/// Stream file contents through `update`, normalizing CRLF→LF.
-///
-/// The output buffer is allocated once and reused across chunks, bounding
-/// memory at ~128KB per call (64KB read buffer + 64KB output buffer).
 fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> std::io::Result<()> {
     let mut buf = [0u8; BUF_SIZE];
     let mut out = Vec::with_capacity(BUF_SIZE);
@@ -357,11 +291,6 @@ fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> s
     Ok(())
 }
 
-/// Incrementally computes a git blob oid using the `sha1` crate, which
-/// dispatches to hardware SHA extensions at runtime (SHA-NI on x86, the
-/// crypto extensions on aarch64). Both [`hash_file_as_git_blob`] and
-/// [`manual_hash_file_maybe_normalized`] delegate to
-/// [`hash_file_normalized`], which drives this hasher.
 struct BlobHasher(Sha1);
 
 impl BlobHasher {
@@ -387,8 +316,6 @@ impl BlobHasher {
     }
 }
 
-/// Hash a byte slice as a git blob. Used to verify symlink entries, whose
-/// blob content is the link target path (no filters ever apply).
 pub(crate) fn hash_bytes_as_blob(bytes: &[u8]) -> Result<OidHash, std::io::Error> {
     let mut hasher = BlobHasher::new();
     hasher.write_blob_header(bytes.len() as u64);
@@ -400,8 +327,6 @@ fn validate_file_type(
     path: &AbsoluteSystemPath,
     metadata: &std::fs::Metadata,
 ) -> Result<(), std::io::Error> {
-    // Reject exotic file types (sockets, FIFOs, device nodes). Directories
-    // pass through to fail naturally with a descriptive IsADirectory error.
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -411,47 +336,19 @@ fn validate_file_type(
     Ok(())
 }
 
-/// Hash a file as a git blob, applying CRLF→LF normalization when the
-/// `text` attribute requires it.
-///
-/// For `TextAttr::Auto`, binary classification (see [`BinaryStats`]) is
-/// performed during the fused scan+hash pass — no separate file open.
-///
-/// Single-pass for the common case (no normalization needed):
-/// 1. Get file length from metadata
-/// 2. Fused scan + speculative raw hash: write blob header, then scan for CRLFs
-///    while simultaneously feeding raw bytes into the hasher
-/// 3. If no normalization needed, return the raw hash (one read total)
-///
-/// Two-pass only when CRLF normalization is actually required:
-/// 1. Fused scan + speculative raw hash (result discarded)
-/// 2. Seek to start, write normalized blob header, stream with CRLF→LF
-///
-/// Facts about how a blob hash was produced, used by the repo-index
-/// verification pass to decide whether a stat-stale entry is provably
-/// identical to what `git diff HEAD` would see.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HashOutcome {
-    /// Whether CRLF→LF normalization was applied (the returned oid is over
-    /// normalized content, not raw bytes).
     pub(crate) normalized: bool,
-    /// Number of `\r\n` pairs in the raw content.
     pub(crate) crlf_count: u64,
 }
 
-/// Memory bounded at ~128KB per call.
 fn hash_file_normalized(
     file: &mut std::fs::File,
     file_len: u64,
     attr: TextAttr,
 ) -> Result<(OidHash, HashOutcome), std::io::Error> {
-    // Fused scan + speculative raw hash in a single pass. The blob header
-    // uses the raw file length; if normalization turns out to be needed we
-    // discard this hash and do a second pass with the normalized length.
     let mut raw_hasher = BlobHasher::new();
     raw_hasher.write_blob_header(file_len);
-    // Binary classification only matters for `text=auto` (`should_normalize`)
-    // and walks every byte, so skip it for other attributes.
     let scan = scan_file_and_feed(file, attr == TextAttr::Auto, |data| {
         raw_hasher.update(data);
     })?;
@@ -464,9 +361,6 @@ fn hash_file_normalized(
         return Ok((raw_hasher.finalize()?, outcome));
     }
 
-    // CRLF normalization required — second pass with the normalized length.
-    // Safety: the file may have changed between the scan pass and this
-    // normalization pass (TOCTOU). The length check below detects this.
     file.seek(SeekFrom::Start(0))?;
     let normalized_len = scan.byte_count.saturating_sub(scan.crlf_count);
 
@@ -497,17 +391,12 @@ pub(crate) fn is_env_local(path: &str) -> bool {
     path.rsplit('/').next() == Some(".env.local")
 }
 
-// Keep cache-specific normalization separate from Git verification:
-// verification must compare the actual working-tree content with Git's blob
-// IDs.
 fn hash_file_for_cache(
     path: &AbsoluteSystemPath,
     file: &mut std::fs::File,
     file_len: u64,
     attr: TextAttr,
 ) -> Result<OidHash, std::io::Error> {
-    // Bound allocation for unusually large files. Unsupported files retain their
-    // ordinary hash, preferring a cache miss over ambiguous normalization.
     if path.as_std_path().file_name() == Some(std::ffi::OsStr::new(".env.local"))
         && file_len <= 1024 * 1024
     {
@@ -519,8 +408,6 @@ fn hash_file_for_cache(
             let mut reader = std::io::Cursor::new(&normalized);
             let scan = scan_file_and_feed(&mut reader, attr == TextAttr::Auto, |_| {})?;
             let normalize_crlf = should_normalize(attr, &scan);
-            // Domain separation prevents transformed hashes from reusing an
-            // older cache entry that happened to contain the placeholder.
             const DOMAIN: &[u8] = b"turborepo:env-local-oidc:v1\0";
             let len = normalized.len() as u64 - if normalize_crlf { scan.crlf_count } else { 0 };
             let mut hasher = BlobHasher::new();
@@ -539,17 +426,6 @@ fn hash_file_for_cache(
     Ok(hash_file_normalized(file, file_len, attr)?.0)
 }
 
-/// Hash a working-tree file as a git blob (used when `.git/` is present).
-///
-/// Uses the `sha1` crate rather than gix's collision-detected SHA-1
-/// (`sha1_checked`, a Rust port of sha1dc). The `sha1` crate dispatches to
-/// hardware SHA extensions at runtime (SHA-NI on x86, the crypto extensions
-/// on aarch64), which is 5-8x faster than sha1dc's software compression.
-/// Collision detection buys nothing here: these oids are derived from local
-/// working-tree contents to serve as cache-key inputs, and an actor who can
-/// place a crafted collision pair in the repo can already modify the build
-/// itself. Outputs are bit-identical to git for all non-colliding inputs,
-/// enforced by differential tests against `git hash-object` below.
 pub(crate) fn hash_file_as_git_blob(
     root: &AbsoluteSystemPath,
     path: &AbsoluteSystemPath,
@@ -560,8 +436,6 @@ pub(crate) fn hash_file_as_git_blob(
         let target = std::fs::read_link(path)?;
         hash_bytes_as_blob(target.as_os_str().as_encoded_bytes()).map(Some)
     };
-    // Avoid opening sockets, FIFOs, devices, and directories. Metadata from the
-    // opened handle below remains authoritative if the path changes afterward.
     let metadata = std::fs::metadata(path)?;
     if is_link && metadata.is_dir() {
         return link_blob();
@@ -571,7 +445,7 @@ pub(crate) fn hash_file_as_git_blob(
     }
 
     let target = path.to_realpath().map_err(|error| match error {
-        turbopath::PathError::IO(error) => error,
+        turbopath::PathError::IO { source: error, .. } => error,
         error => std::io::Error::other(error),
     })?;
     let real_root = root.to_realpath().map_err(std::io::Error::other)?;
@@ -610,8 +484,6 @@ pub(crate) fn hash_file_as_git_blob(
     )?))
 }
 
-/// Hash a working-tree file and report how the hash was produced. Used by the
-/// repo-index verification pass.
 pub(crate) fn hash_file_for_verification(
     path: &AbsoluteSystemPath,
     attr: TextAttr,
@@ -622,15 +494,30 @@ pub(crate) fn hash_file_for_verification(
     hash_file_normalized(&mut file, metadata.len(), attr)
 }
 
-/// Hash via the manual code path (used after `turbo prune` removes `.git/`).
 pub(crate) fn manual_hash_file_maybe_normalized(
     path: &AbsoluteSystemPath,
     attr: TextAttr,
 ) -> Result<OidHash, crate::Error> {
-    let mut file = path.open()?;
-    let metadata = file.metadata()?;
-    validate_file_type(path, &metadata)?;
-    Ok(hash_file_for_cache(path, &mut file, metadata.len(), attr)?)
+    let mut file = path.open().map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    let metadata = file.metadata().map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    validate_file_type(path, &metadata).map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    hash_file_for_cache(path, &mut file, metadata.len(), attr).map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })
 }
 
 #[cfg(test)]
@@ -745,8 +632,6 @@ mod tests {
         );
     }
 
-    // -- scan_file tests --
-
     #[test]
     fn test_scan_empty_file() {
         let (_tmp, root) = tmp_dir();
@@ -807,8 +692,6 @@ mod tests {
     fn test_scan_binary_detect_nul_after_first_chunk() {
         let (_tmp, root) = tmp_dir();
         let path = root.join_component("late-nul.bin");
-        // git classifies the whole file for checkin conversion (the 8KB probe
-        // is only used for diffs), so a NUL in a later read chunk counts.
         let mut content = vec![b'x'; BUF_SIZE + 10];
         content.push(0x00);
         std::fs::write(path.as_std_path(), &content).unwrap();
@@ -837,8 +720,6 @@ mod tests {
     fn test_scan_crlf_split_across_chunk_boundary() {
         let (_tmp, root) = tmp_dir();
         let path = root.join_component("boundary.txt");
-        // \r is the last byte of the first 64KB chunk, \n is the first
-        // byte of the second chunk
         let mut content = vec![b'x'; BUF_SIZE - 1];
         content.push(b'\r');
         content.push(b'\n');
@@ -858,10 +739,9 @@ mod tests {
     fn test_scan_standalone_cr_at_chunk_boundary() {
         let (_tmp, root) = tmp_dir();
         let path = root.join_component("boundary-cr.txt");
-        // \r is the last byte of the first chunk, next byte is NOT \n
         let mut content = vec![b'x'; BUF_SIZE - 1];
         content.push(b'\r');
-        content.push(b'y'); // not \n
+        content.push(b'y');
         std::fs::write(path.as_std_path(), &content).unwrap();
 
         let mut f = std::fs::File::open(path.as_std_path()).unwrap();
@@ -871,8 +751,6 @@ mod tests {
             "standalone \\r at chunk boundary must not be counted as CRLF"
         );
     }
-
-    // -- stream_normalized tests --
 
     #[test]
     fn test_stream_normalized_basic() {
@@ -900,7 +778,6 @@ mod tests {
 
     #[test]
     fn test_stream_normalized_chunk_boundary_crlf() {
-        // \r at end of first chunk, \n at start of second
         let mut input = vec![b'x'; BUF_SIZE - 1];
         input.push(b'\r');
         input.push(b'\n');
@@ -920,7 +797,6 @@ mod tests {
 
     #[test]
     fn test_stream_normalized_chunk_boundary_standalone_cr() {
-        // \r at end of first chunk, NOT followed by \n
         let mut input = vec![b'x'; BUF_SIZE - 1];
         input.push(b'\r');
         input.push(b'y');
@@ -936,12 +812,6 @@ mod tests {
             "standalone \\r at chunk boundary must be preserved"
         );
     }
-
-    // -- hash function tests --
-
-    /// Verify that our normalized hashing produces OIDs identical to
-    /// `git hash-object --path` (which applies .gitattributes filters).
-    /// This is the ground-truth test for CRLF normalization correctness.
     #[test]
     fn test_normalized_hash_matches_git_hash_object_with_filters() {
         let (_tmp, root) = tmp_dir();
@@ -998,9 +868,6 @@ mod tests {
         }
     }
 
-    /// Edge-case content shapes (trailing/standalone CR, chunk-boundary
-    /// CRLF under `text`, binary auto-detection) verified against
-    /// `git hash-object --path`, the ground truth for blob oids.
     #[test]
     fn test_edge_case_hashes_match_git_hash_object() {
         let (_tmp, root) = tmp_dir();
@@ -1015,9 +882,6 @@ mod tests {
             .current_dir(root.as_std_path())
             .output()
             .unwrap();
-        // Extension-based attrs let one repo cover both `text` and
-        // `text=auto` while `git hash-object --path` derives the same
-        // attribute we pass to our hasher.
         std::fs::write(
             root.as_std_path().join(".gitattributes"),
             "*.set text\n*.auto text=auto\n",
@@ -1044,7 +908,6 @@ mod tests {
                 b"hello\r\nworld\r\n".to_vec(),
                 TextAttr::Auto,
             ),
-            // Auto with binary content (NUL byte) — hashed raw
             (
                 "auto-binary.auto",
                 vec![0x00, b'\r', b'\n', 0xFF],
@@ -1086,10 +949,6 @@ mod tests {
         }
     }
 
-    /// `text=auto` only converts content git's `convert_is_binary()` treats
-    /// as text: no lone CR, no NUL anywhere, and at most one non-printable
-    /// byte per 128 printable ones (a trailing ^Z excepted). Verified against
-    /// `git hash-object --path`, including read-chunk boundaries.
     #[test]
     fn test_text_auto_binary_classification_matches_git() {
         let (_tmp, root) = tmp_dir();
@@ -1176,8 +1035,6 @@ mod tests {
         }
     }
 
-    // -- GitAttrs tests --
-
     #[test]
     fn test_gitattrs_load_and_resolve() {
         let (_tmp, root) = tmp_dir();
@@ -1201,8 +1058,6 @@ mod tests {
         assert!(GitAttrs::load(&root).is_none());
     }
 
-    // -- hash_file_as_git_blob edge-case tests --
-
     #[test]
     fn test_hash_binary_file_with_auto_is_raw() {
         let (_tmp, root) = tmp_dir();
@@ -1210,17 +1065,14 @@ mod tests {
         let content = vec![0x00, b'\r', b'\n', 0xFF, 0xFE];
         std::fs::write(path.as_std_path(), &content).unwrap();
 
-        // With Auto, binary should be hashed raw (no normalization)
         let auto_result = hash_file_as_git_blob(&path, TextAttr::Auto)
             .unwrap()
             .unwrap();
 
-        // With Unspecified, should also be raw
         let raw_result = hash_file_as_git_blob(&path, TextAttr::Unspecified)
             .unwrap()
             .unwrap();
 
-        // Both should produce the same hash (raw bytes)
         assert_eq!(
             auto_result, raw_result,
             "binary file with Auto should hash the same as Unspecified (raw)"
@@ -1240,10 +1092,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Both Auto and Set should normalize CRLF for a text file
         assert_eq!(auto_hash, set_hash);
 
-        // Unspecified should hash raw (different from normalized)
         let raw_hash = hash_file_as_git_blob(&path, TextAttr::Unspecified)
             .unwrap()
             .unwrap();
@@ -1253,7 +1103,6 @@ mod tests {
         );
     }
 
-    /// Verify chunk-boundary CRLF normalization against `git hash-object`.
     #[test]
     fn test_chunk_boundary_crlf_matches_git() {
         let (_tmp, root) = tmp_dir();
@@ -1270,7 +1119,6 @@ mod tests {
             .unwrap();
         std::fs::write(root.as_std_path().join(".gitattributes"), "* text=auto\n").unwrap();
 
-        // \r at end of first 64KB chunk, \n at start of second
         let mut content = vec![b'A'; BUF_SIZE - 1];
         content.push(b'\r');
         content.push(b'\n');

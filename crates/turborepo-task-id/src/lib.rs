@@ -21,7 +21,6 @@ use std::{
 
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 mod package_name;
 
@@ -46,45 +45,13 @@ pub struct TaskName<'a> {
     task: Cow<'a, str>,
 }
 
-/// `TaskName` serializes as a string, so its JSON Schema is a string.
 impl JsonSchema for TaskName<'static> {
     fn schema_name() -> String {
         "TaskName".to_string()
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        // TaskName is serialized as a string via `into = "String"`
         String::json_schema(generator)
-    }
-}
-
-/// `TaskName` is represented as a `string` in TypeScript.
-impl TS for TaskName<'static> {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name() -> String {
-        "string".to_string()
-    }
-
-    fn inline() -> String {
-        "string".to_string()
-    }
-
-    fn inline_flattened() -> String {
-        "string".to_string()
-    }
-
-    fn decl() -> String {
-        String::new()
-    }
-
-    fn decl_concrete() -> String {
-        String::new()
-    }
-
-    fn dependencies() -> Vec<ts_rs::Dependency> {
-        vec![]
     }
 }
 
@@ -205,10 +172,6 @@ impl<'a> TryFrom<&'a str> for TaskId<'a> {
     type Error = TaskIdError<'a>;
 
     fn try_from(value: &'a str) -> Result<Self, Self::Error> {
-        // We use split once here as the Go code will fail to find any task
-        //  name that contains a '#' in the task graph.
-        // e.g. workspace#test#check can't run as we'll look for test and
-        // attempt to run test instead of test#check
         match value.split_once(TASK_DELIMITER) {
             None | Some(("", _)) => Err(TaskIdError { input: value }),
             Some((package, task)) => Ok(TaskId {
@@ -222,8 +185,6 @@ impl<'a> TryFrom<&'a str> for TaskId<'a> {
 impl<'a> From<&'a str> for TaskName<'a> {
     fn from(value: &'a str) -> Self {
         match value.split_once(TASK_DELIMITER) {
-            // Note we allow empty workspaces
-            // In the future we shouldn't allow this and throw when we encounter them
             Some((package, task)) => Self {
                 package: Some(package.into()),
                 task: task.into(),
@@ -236,8 +197,6 @@ impl<'a> From<&'a str> for TaskName<'a> {
     }
 }
 
-// Utility method changing the lifetime of an owned cow to reflect that it is
-// owned
 fn static_cow<'a, T: 'a + ToOwned + ?Sized>(cow: Cow<'a, T>) -> Cow<'static, T> {
     match cow {
         Cow::Borrowed(x) => Cow::Owned(x.to_owned()),
@@ -245,8 +204,6 @@ fn static_cow<'a, T: 'a + ToOwned + ?Sized>(cow: Cow<'a, T>) -> Cow<'static, T> 
     }
 }
 
-// Utility method for changing &'a Cow<'b, T> to Cow<'a, T>
-// 'b must outlive 'a
 #[allow(clippy::ptr_arg)]
 fn shorten_cow<'a, 'b: 'a, T: ToOwned + ?Sized>(cow: &'a Cow<'b, T>) -> Cow<'a, T> {
     match cow {
@@ -322,8 +279,6 @@ impl<'a> TaskName<'a> {
         }
     }
 
-    // Makes a task a root workspace task
-    // e.g. build to //#build
     pub fn into_root_task(self) -> TaskName<'static> {
         let Self { task, .. } = self;
         TaskName {

@@ -7,12 +7,9 @@ import {
   getPackageManagerMeta,
   ConvertError
 } from "@turbo/workspaces";
-import {
-  getAvailablePackageManagers,
-  createProject,
-  DownloadError,
-  logger
-} from "@turbo/utils";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
+import { createProject, DownloadError } from "@turbo/utils/create-project";
+import * as logger from "@turbo/utils/logger";
 import { tryGitInit } from "../../utils/git";
 import { transforms } from "../../transforms";
 import { TransformError } from "../../transforms/errors";
@@ -36,25 +33,19 @@ function handleErrors(
   telemetry: CreateCommandOptions["telemetry"]
 ) {
   telemetry?.trackCommandStatus({ command: "create", status: "error" });
-  // handle errors from ../../transforms
   if (err instanceof TransformError) {
     error(picocolors.bold(err.transform), picocolors.red(err.message));
     if (err.fatal) {
       process.exit(1);
     }
-    // handle errors from @turbo/workspaces
   } else if (err instanceof ConvertError && err.type !== "unknown") {
     error(picocolors.red(err.message));
     process.exit(1);
-    // handle download errors from @turbo/utils
   } else if (err instanceof DownloadError) {
     error(picocolors.red("Unable to download template from GitHub"));
     error(picocolors.red(err.message));
     process.exit(1);
-  }
-
-  // handle unknown errors (no special handling, just re-throw to catch at root)
-  else {
+  } else {
     throw err;
   }
 }
@@ -70,7 +61,6 @@ export async function create(
   directory: CreateCommandArgument,
   opts: CreateCommandOptions
 ) {
-  // track CLI command start
   opts.telemetry?.trackCommandStatus({ command: "create", status: "start" });
   opts.telemetry?.trackArgumentDirectory(Boolean(directory));
   trackOptions(opts);
@@ -85,7 +75,6 @@ export async function create(
   const relativeProjectDir = path.relative(process.cwd(), root);
   const projectDirIsCurrentDir = relativeProjectDir === "";
 
-  // selected package manager can be undefined if the user chooses to skip transforms
   const selectedPackageManagerDetails = await prompts.packageManager({
     manager: packageManager,
     skipTransforms,
@@ -115,7 +104,6 @@ export async function create(
 
   const { hasPackageJson, availableScripts, repoInfo } = projectData;
 
-  // read the project after creating it to get details about workspaces, package manager, etc.
   let project: Project = {} as Project;
   try {
     project = await getWorkspaceDetails({ root });
@@ -123,7 +111,6 @@ export async function create(
     handleErrors(err, opts.telemetry);
   }
 
-  // run any required transforms
   if (!skipTransforms) {
     for (const transform of transforms) {
       try {
@@ -151,7 +138,6 @@ export async function create(
     }
   }
 
-  // if the user opted out of transforms, the package manager will be the same as the source example
   const projectPackageManager =
     skipTransforms || !selectedPackageManagerDetails
       ? {

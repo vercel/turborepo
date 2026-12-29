@@ -3,9 +3,7 @@ mod de;
 mod dep_path;
 mod ser;
 
-pub use data::{PnpmLockfile, pnpm_global_change};
-
-use crate::Lockfile;
+pub use data::PnpmLockfile;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -24,11 +22,15 @@ pub enum Error {
         name: String,
         version: String,
     },
+    #[error(
+        "The pnpm lockfile expands shared package metadata into {spent} bytes of snapshot \
+         entries, past the {limit} a document its size can hold"
+    )]
+    SnapshotMetadataExpansion { spent: usize, limit: usize },
     #[error(transparent)]
     NextFormat(#[from] NextFormatError),
 }
 
-/// Mirrors pnpm's `NextFormatError` where the cause is the same.
 #[derive(Debug, thiserror::Error)]
 pub enum NextFormatError {
     #[error("Unable to parse pnpm v13 lockfile: {0}")]
@@ -101,15 +103,4 @@ enum SupportedLockfileVersion {
     // Lockfile version 7.0 and 9.0 are both the same version
     // See https://github.com/pnpm/pnpm/pull/7861
     V7AndV9,
-}
-
-pub fn pnpm_subgraph(
-    contents: &[u8],
-    workspace_packages: &[String],
-    packages: &[String],
-) -> Result<Vec<u8>, crate::Error> {
-    let lockfile = PnpmLockfile::from_bytes(contents)?;
-    let pruned_lockfile = lockfile.subgraph(workspace_packages, packages)?;
-    let new_contents = pruned_lockfile.encode()?;
-    Ok(new_contents)
 }

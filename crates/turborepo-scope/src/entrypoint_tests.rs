@@ -4,25 +4,44 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_errors::Spanned;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_types::{FilterMode, ScopeOpts};
 
-use crate::{GitChangeDetector, ResolutionError, resolve_packages_with_change_detector};
+use crate::{
+    GitChangeDetector, GitRange, ResolutionError, Selection, parse_target_selectors,
+    resolve_packages_with_change_detector,
+};
 
-type Call = (Option<String>, Option<String>, bool, bool, bool);
+fn resolve_scope<T: GitChangeDetector>(
+    opts: &ScopeOpts,
+    root: &AbsoluteSystemPath,
+    graph: &PackageGraph,
+    change_detector: T,
+) -> Result<
+    (
+        HashMap<PackageName, PackageInclusionReason>,
+        turborepo_types::FilterMode,
+    ),
+    ResolutionError,
+> {
+    let selectors = parse_target_selectors(opts.get_filters()).expect("valid test selector");
+    let selection = Selection::from_scope_opts(opts, selectors);
+    resolve_packages_with_change_detector(&selection, root, graph, change_detector)
+}
+
+type Call = GitRange;
 
 struct RecordingDetector {
     calls: Arc<Mutex<Vec<Call>>>,
@@ -31,23 +50,13 @@ struct RecordingDetector {
 impl GitChangeDetector for RecordingDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         Ok(HashMap::from([(
             PackageName::from("lib"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib/src/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib/src/index.ts").unwrap(),
             },
         )]))
     }
@@ -66,7 +75,7 @@ async fn injected_graph_with_names(
     let app = root.join_components(&["packages", "app", "package.json"]);
     let lib = root.join_components(&["packages", "lib", "package.json"]);
     let response = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: [app.clone(), lib.clone()]
             .into_iter()
             .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -89,15 +98,20 @@ async fn injected_graph_with_names(
             },
         ),
     ]);
-    let graph = PackageGraph::builder(&root, PackageJson::default())
+    let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(move || {
             let response = response.clone();
             async move { Ok(response) }
         })
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "missing in-memory manifest")
-                    .into()
+                turborepo_repository::package_json::Error::Io {
+                    operation: "manifest_loader",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing in-memory manifest",
+                    ),
+                }
             })
         })
         .without_external_dependencies()
@@ -122,7 +136,7 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
         affected_range: Some((Some("base".to_string()), Some("HEAD".to_string()))),
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -138,20 +152,14 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
     );
     assert_eq!(
         *calls.lock().unwrap(),
-        [(
-            Some("base".to_string()),
-            Some("HEAD".to_string()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("base"), Some("HEAD"))]
     );
 
     let opts = ScopeOpts {
         filter_patterns: vec!["!lib".to_string()],
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -192,7 +200,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
         filter_patterns: vec!["api/v2...".to_string()],
         ..Default::default()
     };
-    let (selected, mode) = resolve_packages_with_change_detector(
+    let (selected, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -212,7 +220,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
             filter_patterns: vec![alias.to_string()],
             ..Default::default()
         };
-        let result = resolve_packages_with_change_detector(
+        let result = resolve_scope(
             &opts,
             &root,
             &graph,
@@ -234,75 +242,79 @@ impl RepositoryContributor for MatrixContributor {
         self.toolchain.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let (app, lib, aggregate, app_manifest, lib_manifest, root_manifest) =
-                match self.toolchain.as_str() {
-                    "rust" => (
-                        "cargo-app",
-                        "cargo-lib",
-                        "cargo-workspace",
-                        "crates/app/Cargo.toml",
-                        "crates/lib/Cargo.toml",
-                        "Cargo.toml",
-                    ),
-                    "go" => (
-                        "go-app",
-                        "go-lib",
-                        "go-workspace",
-                        "apps/go/go.mod",
-                        "packages/go/go.mod",
-                        "go.work",
-                    ),
-                    "python" => (
-                        "py-app",
-                        "py-lib",
-                        "py-workspace",
-                        "packages/py-app/pyproject.toml",
-                        "packages/py-lib/pyproject.toml",
-                        "pyproject.toml",
-                    ),
-                    _ => unreachable!("fixture includes native toolchains only"),
-                };
-            let path = |manifest: &str| {
-                self.root
-                    .join_components(&manifest.split('/').collect::<Vec<_>>())
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let (app, lib, aggregate, app_manifest, lib_manifest, root_manifest) =
+            match self.toolchain.as_str() {
+                "rust" => (
+                    "cargo-app",
+                    "cargo-lib",
+                    "cargo-workspace",
+                    "crates/app/Cargo.toml",
+                    "crates/lib/Cargo.toml",
+                    "Cargo.toml",
+                ),
+                "go" => (
+                    "go-app",
+                    "go-lib",
+                    "go-workspace",
+                    "apps/go/go.mod",
+                    "packages/go/go.mod",
+                    "go.work",
+                ),
+                "python" => (
+                    "py-app",
+                    "py-lib",
+                    "py-workspace",
+                    "packages/py-app/pyproject.toml",
+                    "packages/py-lib/pyproject.toml",
+                    "pyproject.toml",
+                ),
+                _ => unreachable!("fixture includes native toolchains only"),
             };
-            Ok(DiscoveredPackages::new(
-                vec![
-                    DiscoveredPackage::package(Some(app.into()), path(app_manifest))
-                        .with_native_relationships(vec![Relationship::internal(
-                            lib,
-                            DependencyKind::Production,
-                        )]),
-                    DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
-                        .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
-                        .with_native_relationships(
-                            [app, lib]
-                                .into_iter()
-                                .map(|name| {
-                                    Relationship::internal(name, DependencyKind::Production)
-                                })
-                                .collect(),
-                        ),
-                ],
-                vec![WorkspaceRoot::new(
-                    self.toolchain.as_str(),
-                    self.root.clone(),
-                )],
-            ))
-        })
+        let path = |manifest: &str| {
+            self.root
+                .join_components(&manifest.split('/').collect::<Vec<_>>())
+        };
+        Ok(DiscoveredPackages::new(
+            vec![
+                DiscoveredPackage::package(Some(app.into()), path(app_manifest))
+                    .with_native_relationships(vec![Relationship::internal(
+                        lib,
+                        DependencyKind::Production,
+                    )]),
+                DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
+                    .with_native_relationships(Vec::new()),
+                DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
+                    .with_native_relationships(
+                        [app, lib]
+                            .into_iter()
+                            .map(|name| Relationship::internal(name, DependencyKind::Production))
+                            .collect(),
+                    ),
+            ],
+            vec![WorkspaceRoot::new(
+                self.toolchain.as_str(),
+                self.root.clone(),
+            )],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 
@@ -312,7 +324,7 @@ async fn injected_mixed_graph() -> (tempfile::TempDir, AbsoluteSystemPathBuf, Pa
     let web = root.join_components(&["packages", "web", "package.json"]);
     let shared = root.join_components(&["packages", "shared", "package.json"]);
     let discovery = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: [web.clone(), shared.clone()]
             .into_iter()
             .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -334,7 +346,7 @@ async fn injected_mixed_graph() -> (tempfile::TempDir, AbsoluteSystemPathBuf, Pa
             .unwrap(),
         ),
     ]);
-    let mut graph = PackageGraph::builder(
+    let mut graph = turborepo_javascript::graph_builder(
         &root,
         PackageJson::from_value(serde_json::json!({"name": "root"})).unwrap(),
     )
@@ -362,19 +374,9 @@ struct MatrixDetector {
 impl GitChangeDetector for MatrixDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         if self.fail {
             return Err(ResolutionError::Scm(turborepo_scm::Error::GitVersion(
                 "detector-failure".into(),
@@ -388,7 +390,7 @@ impl GitChangeDetector for MatrixDetector {
                 (
                     name,
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw("changed/file.txt").unwrap(),
+                        file: AnchoredSystemPathBuf::try_from("changed/file.txt").unwrap(),
                     },
                 )
             })
@@ -401,7 +403,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     let (_tmp, root, graph) = injected_mixed_graph().await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let resolve = |opts: ScopeOpts, changed: &[&str], fail: bool| {
-        let (selected, mode) = resolve_packages_with_change_detector(
+        let (selected, mode) = resolve_scope(
             &opts,
             &root,
             &graph,
@@ -458,8 +460,6 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
             "{pattern}"
         );
     }
-    // A plain package selector does not expand package dependencies. Task
-    // execution's `--only` switch is applied downstream of this scope API.
     for package in ["web", "go-app", "cargo-app", "py-app"] {
         let (selected, mode) = resolve(
             ScopeOpts {
@@ -542,13 +542,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        [(
-            Some("missing-base".into()),
-            Some("HEAD".into()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("missing-base"), Some("HEAD"))]
     );
     calls.lock().unwrap().clear();
     let affected = ScopeOpts {
@@ -573,10 +567,14 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
         );
     }
     assert_eq!(calls.lock().unwrap().len(), 4);
-    assert!(calls.lock().unwrap().iter().all(|call| call.3));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call.allow_unknown_objects)
+    );
     calls.lock().unwrap().clear();
-    // Production maps a missing Git ref to all packages changed before this
-    // boundary. Supply that detector result and check the filter still applies.
     let all_changed = all.iter().map(PackageName::as_str).collect::<Vec<_>>();
     let (selected, mode) = resolve(opts.clone(), &all_changed, false).unwrap();
     assert_eq!(mode, FilterMode::ExplicitSelection);

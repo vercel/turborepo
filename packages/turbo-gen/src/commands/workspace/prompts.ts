@@ -10,12 +10,9 @@ import {
 import { minimatch } from "minimatch";
 import validName from "validate-npm-package-name";
 import type { Project, Workspace } from "@turbo/workspaces";
-import {
-  validateDirectory,
-  logger,
-  type DependencyGroups,
-  type PackageJson
-} from "@turbo/utils";
+import { validateDirectory } from "@turbo/utils/validate-directory";
+import * as logger from "@turbo/utils/logger";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
 import { getWorkspaceStructure } from "../../utils/get-workspace-structure";
 import type { WorkspaceType } from "../../generators/types";
 import { getWorkspaceList } from "../../utils/get-workspace-list";
@@ -82,12 +79,10 @@ export async function location({
   destination?: string;
   project: Project;
 }): Promise<{ absolute: string; relative: string }> {
-  // handle names with scopes
   const nameAsPath = workspaceName.includes("/")
     ? workspaceName.split("/")[1]
     : workspaceName;
 
-  // handle destination option (NOTE: this intentionally allows adding packages to non workspace directories)
   if (destination) {
     const { valid, root } = validateDirectory(destination);
     if (valid) {
@@ -98,7 +93,6 @@ export async function location({
     }
   }
 
-  // build default name based on what is being added
   let newWorkspaceLocation: string | undefined;
   const workspaceStructure = getWorkspaceStructure({ project });
 
@@ -217,7 +211,6 @@ export async function dependencies({
     ]
   });
 
-  // supported workspace dependencies (apps can never be dependencies)
   const depChoices = getWorkspaceList({
     project,
     type: "package",

@@ -21,7 +21,6 @@ const SUCCESS = spawnResult(0);
 const FAILURE = spawnResult(1);
 
 describe("git", () => {
-  // just to make sure this doesn't get lost
   it("default .gitignore includes .turbo", async () => {
     expect(DEFAULT_IGNORE).toContain(".turbo");
   });
@@ -36,8 +35,8 @@ describe("git", () => {
       const { root } = useFixture({ fixture: `git` });
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE) // git rev-parse (not in git repo)
-        .mockReturnValueOnce(FAILURE) // hg --cwd . root (not in hg repo)
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(FAILURE)
         .mockReturnValue(SUCCESS);
 
       const result = tryGitInit(root);
@@ -123,7 +122,7 @@ describe("git", () => {
       });
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(SUCCESS) // git rev-parse succeeds
+        .mockReturnValueOnce(SUCCESS)
         .mockReturnValue(SUCCESS);
 
       const result = tryGitInit(root);
@@ -142,9 +141,9 @@ describe("git", () => {
       const { root } = useFixture({ fixture: `git` });
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE) // not in git repo
-        .mockReturnValueOnce(FAILURE) // not in hg repo
-        .mockReturnValueOnce(FAILURE); // git init fails
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(FAILURE);
 
       const result = tryGitInit(root);
       expect(result).toBe(false);
@@ -170,10 +169,10 @@ describe("git", () => {
       const mockRmSync = jest.spyOn(fs, "rmSync").mockReturnValue(undefined);
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE) // not in git repo
-        .mockReturnValueOnce(FAILURE) // not in hg repo
-        .mockReturnValueOnce(SUCCESS) // git init succeeds
-        .mockReturnValueOnce(FAILURE); // git checkout -b main fails
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(SUCCESS)
+        .mockReturnValueOnce(FAILURE);
 
       const result = tryGitInit(root);
       expect(result).toBe(false);
@@ -191,12 +190,12 @@ describe("git", () => {
       const mockRmSync = jest.spyOn(fs, "rmSync").mockReturnValue(undefined);
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE) // not in git repo
-        .mockReturnValueOnce(FAILURE) // not in hg repo
-        .mockReturnValueOnce(SUCCESS) // git init
-        .mockReturnValueOnce(SUCCESS) // git checkout -b main
-        .mockReturnValueOnce(SUCCESS) // git add -A
-        .mockReturnValueOnce(FAILURE); // git commit fails
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(SUCCESS)
+        .mockReturnValueOnce(SUCCESS)
+        .mockReturnValueOnce(SUCCESS)
+        .mockReturnValueOnce(FAILURE);
 
       const result = tryGitInit(root);
       expect(result).toBe(false);
@@ -215,8 +214,8 @@ describe("git", () => {
       });
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE) // not in git repo
-        .mockReturnValueOnce(SUCCESS) // hg repo check succeeds
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(SUCCESS)
         .mockReturnValue(SUCCESS);
 
       const result = tryGitInit(root);

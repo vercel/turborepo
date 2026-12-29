@@ -6,15 +6,16 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::{
-    env, fs,
+    env, fs, io,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     thread,
     time::Instant,
 };
 
 use serde_json::{Value, json};
+use turborepo_setup_engine::setup::installer::status;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::{
@@ -25,8 +26,6 @@ use windows_sys::Win32::{
         },
     },
 };
-
-use super::*;
 
 const HOST: &str = "TURBO_SETUP_INSTALLER_TEST_HOST";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -128,7 +127,7 @@ fn survivors(pids: &[u32]) -> usize {
         unsafe {
             let handle = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
             if handle.is_null() {
-                continue; // Already gone.
+                continue;
             }
             if WaitForSingleObject(handle, 10_000) != WAIT_OBJECT_0 {
                 survivors += 1;
@@ -159,7 +158,6 @@ fn host(spec: &str) {
     };
     let pids = wait_for(&work.join("pids.json"));
     if spec["stop"] == "exit" {
-        // Like the npm wrapper's relayed Ctrl+C: setup ends while it waits.
         crate::process_exit::exit(CTRL_C_EXIT);
     }
     assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
@@ -182,7 +180,7 @@ fn ctrl_c_reaches_the_installer_once_and_no_installer_process_outlives_setup() {
         let spec = json!({ "work": work, "pnpm": pnpm, "stop": stop });
         let mut host = Command::new(env::current_exe().unwrap())
             .args([
-                "commands::setup::installer::windows_tests::ctrl_c_reaches_the_installer_once_and_no_installer_process_outlives_setup",
+                "commands::setup::installer_tests::ctrl_c_reaches_the_installer_once_and_no_installer_process_outlives_setup",
                 "--exact",
                 "--nocapture",
             ])
@@ -206,15 +204,12 @@ fn ctrl_c_reaches_the_installer_once_and_no_installer_process_outlives_setup() {
         };
         let log = fs::read_to_string(&log).unwrap();
         if stop == "exit" {
-            // The job ends the installer, its cmd.exe and its descendant.
             assert_eq!(code, Some(CTRL_C_EXIT), "{log}");
             assert_eq!(survivors(&wait_for(&work.join("pids.json"))), 0, "{log}");
             assert!(!work.join("interrupts").exists());
             continue;
         }
         assert_eq!(code, Some(0), "{log}");
-        // The installer's own status, after it handled exactly one Ctrl+C;
-        // its Ctrl+C-ignoring descendant ended with the job.
         let result = fs::read_to_string(work.join("result.json")).unwrap();
         let result: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(result, json!({ "status": 6, "survivors": 0 }), "{log}");

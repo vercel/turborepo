@@ -2,7 +2,15 @@
 
 #![deny(clippy::all)]
 
-use std::{collections::HashMap, fs::OpenOptions, io::Write, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs::OpenOptions,
+    io::Write,
+    net::SocketAddr,
+    path::{Component, Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Result;
 use axum::{
@@ -52,6 +60,28 @@ mod tests {
     fn requests_ephemeral_port() {
         assert_ne!(super::request_open_port().unwrap(), 0);
     }
+
+    #[test]
+    fn artifact_file_path_rejects_traversal() {
+        let root = std::path::Path::new("/artifacts");
+        assert_eq!(
+            super::artifact_file_path(root, "abc123"),
+            Some(std::path::PathBuf::from("/artifacts/abc123"))
+        );
+        for hash in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            "foo/.",
+            "foo/..",
+        ] {
+            assert_eq!(super::artifact_file_path(root, hash), None, "{hash:?}");
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,6 +98,22 @@ struct VercelAppTokenRevokeRequest {
 
 /// Per-artifact SCM metadata: (sha, dirty_hash).
 type ArtifactScmMetadata = HashMap<String, (Option<String>, Option<String>)>;
+
+/// Resolve an artifact hash to a file directly inside `root`.
+///
+/// Hashes must be a single normal path component: absolute paths, parent or
+/// current directory references, and separator-containing values are rejected
+/// so encoded request paths cannot escape the artifact directory.
+fn artifact_file_path(root: &FsPath, hash: &str) -> Option<PathBuf> {
+    if hash.is_empty() || hash.contains(['/', '\\']) {
+        return None;
+    }
+    let mut components = FsPath::new(hash).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) if name == OsStr::new(hash) => Some(root.join(name)),
+        _ => None,
+    }
+}
 
 #[derive(Deserialize)]
 struct ArtifactQueryRequest {
@@ -188,7 +234,9 @@ pub async fn start_test_server(
             put(
                 |Path(hash): Path<String>, headers: HeaderMap, body: Body| async move {
                     let root_path = put_tempdir_ref.path();
-                    let file_path = root_path.join(&hash);
+                    let Some(file_path) = artifact_file_path(root_path, &hash) else {
+                        return (StatusCode::BAD_REQUEST, "invalid artifact hash").into_response();
+                    };
                     let mut file = match OpenOptions::new()
                         .append(true)
                         .create(true)
@@ -266,7 +314,9 @@ pub async fn start_test_server(
             "/v8/artifacts/{hash}",
             get(|Path(hash): Path<String>| async move {
                 let root_path = get_tempdir_ref.path();
-                let file_path = root_path.join(&hash);
+                let Some(file_path) = artifact_file_path(root_path, &hash) else {
+                    return (StatusCode::BAD_REQUEST, HeaderMap::new(), Vec::new());
+                };
                 let Ok(buffer) = std::fs::read(file_path) else {
                     return (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new());
                 };
@@ -481,12 +531,10 @@ pub async fn start_test_server(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;
 
-    // Signal that the server is ready to accept connections
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
 
-    // We print the port so integration tests can use it
     turborepo_stdio::stdoutln!("{port}");
     axum::serve(listener, app).await?;
 

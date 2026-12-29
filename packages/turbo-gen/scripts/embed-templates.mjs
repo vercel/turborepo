@@ -1,11 +1,3 @@
-/**
- * Reads template files from src/templates/ and generates src/templates/embedded.ts
- * with their contents as string constants. This keeps a single source of truth
- * for templates while allowing them to be embedded in the built CLI output.
- *
- * Run: node scripts/embed-templates.mjs
- */
-
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

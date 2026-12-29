@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 
 export function getWorkspaceDetailsMockReturnValue({
   root,

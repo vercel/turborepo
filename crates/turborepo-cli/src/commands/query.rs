@@ -1,20 +1,24 @@
 use std::{fs, io::Write as IoWrite, sync::Arc};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_query::affected_query::{
-    AffectedQueryInput, AffectedQuerySelector, affected_query_exit_code, build_affected_query,
-};
-use turborepo_query_api::{QueryRun, QueryServer};
+use turborepo_query_api::{AffectedQueryRequest, QueryRun, QueryServer};
 use turborepo_run::builder::RunBuilder;
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    cli::{self, AffectedArgs, QuerySubcommand},
-    commands::{CommandBase, ls},
+    cli::{self, AffectedArgs, CliCommand, QuerySubcommand},
+    commands::{
+        RunCtx,
+        affected_query::{
+            AffectedQueryInput, AffectedQuerySelector, affected_query_exit_code,
+            build_affected_query,
+        },
+        ls,
+    },
 };
 
 #[derive(Debug, Diagnostic, Error)]
@@ -126,12 +130,48 @@ async fn execute_query_and_write(
     let result = query_server
         .execute_query(run, query, variables_json)
         .await?;
+    write_query_result(result, query, version, stdout, stderr)
+}
 
-    writeln!(stdout, "{}", with_version_key(&result.result_json, version))?;
+/// Write an already-executed query response to the process streams.
+fn write_query_result_and_print(
+    result: turborepo_query_api::QueryResult,
+    query: &str,
+    version: &str,
+) -> Result<(i32, String), cli::Error> {
+    write_query_result(
+        result,
+        query,
+        version,
+        &mut turborepo_stdio::stdout(),
+        &mut turborepo_stdio::stderr(),
+    )
+}
+
+/// Write a query response and its diagnostics, returning the exit code and
+/// response JSON.
+fn write_query_result(
+    result: turborepo_query_api::QueryResult,
+    query: &str,
+    version: &str,
+    stdout: &mut (impl IoWrite + Send),
+    stderr: &mut (impl IoWrite + Send),
+) -> Result<(i32, String), cli::Error> {
+    writeln!(stdout, "{}", with_version_key(&result.result_json, version)).map_err(|source| {
+        crate::cli::Error::QueryOutput {
+            operation: "execute_query_and_write",
+            source,
+        }
+    })?;
     if !result.errors.is_empty() {
         for error in result.errors {
             let error = QueryError::from_query_error(error, query.to_string());
-            writeln!(stderr, "{:?}", Report::new(error))?;
+            writeln!(stderr, "{:?}", Report::new(error)).map_err(|source| {
+                crate::cli::Error::QueryOutput {
+                    operation: "execute_query_and_write",
+                    source,
+                }
+            })?;
         }
         return Ok((2, result.result_json));
     }
@@ -160,8 +200,61 @@ fn affected_query_input(
     }
 }
 
-pub async fn run(
-    base: CommandBase,
+fn affected_query_request(input: &AffectedQueryInput) -> AffectedQueryRequest {
+    let (base, head) = input.resolved_refs();
+    AffectedQueryRequest {
+        base,
+        head,
+        packages: input.package_filters.clone(),
+        tasks: input.task_filters.clone(),
+    }
+}
+
+/// Runs a GraphQL query against the repository graph.
+pub(crate) struct Query {
+    pub subcommand: Option<QuerySubcommand>,
+    pub query: Option<String>,
+    pub variables: Option<Utf8PathBuf>,
+    pub schema: bool,
+}
+
+/// The run context and query server the query command reads.
+pub(crate) struct QueryContext {
+    pub base: RunCtx,
+    pub query_server: Arc<dyn QueryServer>,
+}
+
+impl CliCommand for Query {
+    type Context = QueryContext;
+    const NAME: &'static str = "query";
+
+    async fn run(
+        self,
+        context: QueryContext,
+        event: CommandEventBuilder,
+    ) -> Result<i32, cli::Error> {
+        event.track_ui_mode(context.base.ui_mode());
+        let Query {
+            subcommand,
+            query,
+            variables,
+            schema,
+        } = self;
+        run(
+            context.base,
+            event,
+            subcommand,
+            query,
+            variables.as_deref(),
+            schema,
+            context.query_server.as_ref(),
+        )
+        .await
+    }
+}
+
+pub(crate) async fn run(
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     subcommand: Option<QuerySubcommand>,
     query: Option<String>,
@@ -169,8 +262,6 @@ pub async fn run(
     include_schema: bool,
     query_server: &dyn QueryServer,
 ) -> Result<i32, cli::Error> {
-    // `turbo query ls` builds its own Run with filter/affected opts,
-    // so handle it before constructing the general-purpose query Run.
     if let Some(QuerySubcommand::Ls(ls_args)) = subcommand {
         ls::run(
             base,
@@ -190,16 +281,25 @@ pub async fn run(
     let run_builder = RunBuilder::new(base.managed_builder_input()?, None)?
         .add_all_tasks()
         .do_not_validate_engine();
-    let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
-    let run: Arc<dyn QueryRun> = Arc::new(run);
+    let plan = run_builder.plan(telemetry).await?;
+    let query_run: Arc<dyn QueryRun> = Arc::new(plan);
 
     if let Some(subcommand) = subcommand {
         match &subcommand {
             QuerySubcommand::Affected(args) => {
                 let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
                 let query = build_affected_query(&input);
+                let request = affected_query_request(&input);
+                let result = match input.selector {
+                    AffectedQuerySelector::Packages => {
+                        query_server.affected_packages(query_run, request)?
+                    }
+                    AffectedQuerySelector::Tasks => {
+                        query_server.affected_tasks(query_run, request)?
+                    }
+                };
                 let (exit_code, result_json) =
-                    execute_query_and_print(run, query_server, &query, None, version).await?;
+                    write_query_result_and_print(result, &query, version)?;
 
                 if exit_code != 0 {
                     return Ok(exit_code);
@@ -236,10 +336,13 @@ pub async fn run(
             query
         } else {
             &fs::read_to_string(AbsoluteSystemPathBuf::from_unknown(
-                run.repo_context().repo_root(),
+                query_run.workspace().repo_root(),
                 query,
             ))
-            .map_err(turborepo_query_api::Error::Server)?
+            .map_err(|source| turborepo_query_api::Error::Server {
+                operation: "read_query",
+                source,
+            })?
         };
 
         let variables_json = variables_path
@@ -248,14 +351,22 @@ pub async fn run(
             .map_err(turborepo_query_api::Error::Path)?
             .map(|path| path.read_to_string())
             .transpose()
-            .map_err(turborepo_query_api::Error::Server)?;
+            .map_err(|source| turborepo_query_api::Error::Server {
+                operation: "read_variables",
+                source,
+            })?;
 
-        let (exit_code, _) =
-            execute_query_and_print(run, query_server, query, variables_json.as_deref(), version)
-                .await?;
+        let (exit_code, _) = execute_query_and_print(
+            query_run,
+            query_server,
+            query,
+            variables_json.as_deref(),
+            version,
+        )
+        .await?;
         Ok(exit_code)
     } else {
-        query_server.run_query_server(run, handler).await?;
+        query_server.run_query_server(query_run, handler).await?;
         Ok(0)
     }
 }
@@ -333,7 +444,7 @@ mod tests {
     struct RecordingRun(std::sync::atomic::AtomicUsize);
 
     impl turborepo_query_api::QueryRun for RecordingRun {
-        fn repo_context(&self) -> &turborepo_run_context::RepoContext {
+        fn workspace(&self) -> &turborepo_run_context::Workspace {
             unreachable!("the recording query server does not inspect repository data")
         }
 
@@ -503,6 +614,38 @@ mod tests {
             >,
         > {
             Box::pin(async { unreachable!("no network server is started by this test") })
+        }
+
+        fn affected_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn affected_tasks(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn list_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn package_details(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _packages: Vec<String>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error>
+        {
+            unreachable!("recording fake only serves GraphQL documents")
         }
     }
 

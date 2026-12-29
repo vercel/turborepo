@@ -26,7 +26,6 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
         )
         .await?;
     assert_eq!(artifact.as_bytes(), b"abc");
-    // Asking the target again would only repeat the redirect that expired.
     assert_eq!((source.hits(), target.hits()), (2, 2));
     Ok(())
 }
@@ -45,7 +44,6 @@ async fn only_a_status_that_a_new_request_can_clear_is_retried() -> TestResult {
     let final_statuses = [
         (400, Error::HttpStatus(400)),
         (403, Error::HttpStatus(403)),
-        // `download_unpinned` callers read this one as "no such artifact".
         (404, Error::HttpStatus(404)),
         (407, Error::ProxyAuthenticationRequired),
         (429, Error::HttpStatus(429)),
@@ -77,13 +75,11 @@ async fn a_status_that_does_not_clear_is_reported_after_the_last_attempt() -> Te
 #[tokio::test]
 async fn a_retry_that_cannot_start_inside_the_time_limit_is_not_made() -> TestResult {
     let fixture = Fixture::sequence(&[&status(503), OK]).await?;
-    // Shorter than the first pause, so the retry would begin after the limit.
     let limits = Limits::new(3, Duration::from_millis(100))?;
     let result = fixture
         .client()?
         .read_metadata(&fixture.url(), limits)
         .await;
-    // The status, and not a timeout: the status is why the download failed.
     assert_eq!(result, Err(Error::HttpStatus(503)));
     assert_eq!(fixture.hits(), 1);
     Ok(())

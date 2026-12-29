@@ -24,6 +24,7 @@ use turborepo_download::ExpectedSha256;
 use turborepo_tool_install::{SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{self, Installation, Lock, Platform},
     node_provision::move_tree,
     python_resolution::{PythonTransport, is_official},
@@ -77,7 +78,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Python staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct PythonPlan {
@@ -106,12 +111,15 @@ impl PythonPlan {
             Platform::WindowsX64 => true,
             _ => return Err(Error::UnsupportedTarget),
         };
-        let locked = lock.tools().get("python").ok_or(Error::InvalidLock)?;
+        let locked = lock
+            .tools()
+            .get(AdapterId::Python.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = exact_release(&locked.version).ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &locked.installation else {
             return Err(Error::InvalidLock);
         };
-        if locked.adapter != "python" || !locked.options.is_empty() {
+        if locked.adapter != AdapterId::Python.as_str() || !locked.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -130,7 +138,6 @@ impl PythonPlan {
             .ok_or(Error::InvalidLock)?;
         let minor = format!("{}.{}", version.major, version.minor);
         let (executables, interpreter, stdlib, launch_directory) = if windows {
-            // Launcher semantics are part of reuse identity, as for uv.
             let launch = format!(
                 ".launch-{}",
                 &hex::encode(Sha256::digest(WINDOWS_LAUNCHER))[..16]
@@ -161,12 +168,11 @@ impl PythonPlan {
         let staging = Staging::new("python", STAGING_REVISION, &staging)?;
         Ok(Self {
             tool: Tool {
-                id: "python".into(),
+                id: AdapterId::Python.as_str().into(),
                 version: locked.version.clone(),
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
                 executables,
-                // Activation only: Python's own exports need none of them.
                 vars: crate::uv_provision::interpreter_vars(Some(key.clone())),
                 staging,
             },
@@ -273,23 +279,56 @@ impl PreparedPython {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
         let installation = destination.join(&self.key);
-        fs::create_dir(&installation)?;
-        move_tree(&self.tree.root_path(), &installation)?;
-        self.compile_bytecode(&installation)?;
+        fs::create_dir(&installation).map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        })?;
+        move_tree(&self.tree.root_path(), &installation).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
+        self.compile_bytecode(&installation).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         if let Some(launch) = &self.launch_directory {
             let launchers = destination.join(launch);
-            fs::create_dir(&launchers)?;
+            fs::create_dir(&launchers).map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?;
             for name in self.tool.executables.keys() {
                 let script = WINDOWS_LAUNCHER
                     .replace("@KEY@", &self.key)
                     .replace("@ENTRYPOINT@", &self.entrypoints[name].replace('/', "\\"));
-                fs::write(launchers.join(format!("{name}.cmd")), script)?;
+                fs::write(launchers.join(format!("{name}.cmd")), script).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "stage",
+                        source,
+                    }
+                })?;
             }
         }
         Ok(())

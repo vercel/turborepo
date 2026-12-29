@@ -1,8 +1,3 @@
-//! Output packages (`TaskSpec::output_package`) in the composed graph: Prisma's
-//! default client is the package `@prisma/client`, so its installed opaque node
-//! links back to `prisma generate`, and so do the importers of the package.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -59,8 +54,9 @@ fn installed_client_links_its_opaque_node() {
     let langs: Vec<Arc<dyn Language>> = vec![Arc::new(turborepo_trace_lang_js::JsLanguage)];
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     };

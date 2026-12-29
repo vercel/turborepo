@@ -14,7 +14,24 @@ use anyhow::{Context, Result};
 
 use crate::repo::GitSetup;
 
-fn workspace_root() -> Result<PathBuf> {
+/// Whether `tool` is on `PATH`. Returns `false` locally so a test can skip
+/// with its usual message; in CI a missing tool panics instead of silently
+/// reducing coverage.
+#[allow(clippy::print_stderr)]
+pub fn require_tool(tool: &str) -> bool {
+    if which::which(tool).is_ok() {
+        return true;
+    }
+    assert!(
+        !turborepo_ci::is_ci(),
+        "required tool `{tool}` is not on PATH in CI"
+    );
+    eprintln!("skipping: {tool} is not on PATH");
+    false
+}
+
+/// The canonical path to the Cargo workspace this testkit is built in.
+pub fn workspace_root() -> Result<PathBuf> {
     let root = match std::env::var_os("CARGO_WORKSPACE_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
@@ -281,8 +298,6 @@ pub(crate) fn setup_corepack(
         ],
     )?;
 
-    // Pre-download the exact PM version so subsequent invocations resolve locally
-    // without triggering slow network fetches in CI.
     prepare_corepack_package_manager(target_dir, &corepack_home, package_manager)?;
 
     Ok(())
@@ -547,6 +562,81 @@ fn stable_hash(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+/// Populates `target_dir` from `fixture`, sets its package manager, and
+/// optionally installs dependencies, matching the integration test setup.
+pub fn setup_integration_test(
+    target_dir: &Path,
+    fixture: &str,
+    package_manager: &str,
+    install: bool,
+) -> Result<()> {
+    crate::TestRepo::builder()
+        .fixture(fixture)
+        .package_manager(package_manager)
+        .install_deps(install)
+        .build_in(target_dir)
+}
+
+/// The tool store turbo locates under `home` when `XDG_DATA_HOME` is
+/// `xdg_data_home`, or unset, as integration tests run the binary. Windows
+/// locates it through the shell, not `HOME`; tests there set
+/// `TURBO_TOOL_STORE` instead.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
+pub fn user_tool_store(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
+    let data = xdg_data_home.map_or_else(|| home.join(".local/share"), Path::to_owned);
+    data.join("turborepo").join("tools")
+}
+
+/// Installs `tools` for `root` into `store` exactly as setup publishes them,
+/// without downloads, and returns what the repository's record names.
+/// `selection` is a `--no-lock` clone's recorded selection.
+#[allow(clippy::expect_used)]
+pub fn install_tools(
+    root: &Path,
+    store: &Path,
+    tools: Vec<turborepo_tool_install::Tool>,
+    selection: Option<&[u8]>,
+    stage: impl FnMut(&turborepo_tool_install::Tool, &Path) -> Result<(), turborepo_tool_install::Error>,
+) -> crate::RecordedInstallation {
+    turborepo_cli::test_support::install_tools_for_tests(
+        root,
+        Some(store),
+        tools,
+        selection,
+        stage,
+    )
+    .expect("install fixture tools");
+    installed(root, store).expect("recorded installation")
+}
+
+/// What `root`'s setup record in `store` names, if anything.
+#[allow(clippy::expect_used)]
+pub fn installed(root: &Path, store: &Path) -> Option<crate::RecordedInstallation> {
+    turborepo_cli::test_support::recorded_installation_for_tests(root, store)
+        .expect("read the recorded installation")
+}
+
+/// A Windows arm64 host, read from the system environment, which x64
+/// emulation does not rewrite (unlike this process's PROCESSOR_ARCHITECTURE).
+/// Independent of turbo's own host probe.
+pub fn windows_arm64_host() -> bool {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    std::process::Command::new(Path::new(&root).join(r"System32\reg.exe"))
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "/v",
+            "PROCESSOR_ARCHITECTURE",
+        ])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("ARM64"))
 }
 
 // Resolve via PATH (including PATHEXT on Windows) because `Command::new` on

@@ -1,15 +1,8 @@
-//! The plugin-testkit conformance suite for Go. Every language must
-//! pass it.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_lang_go::GoLanguage;
 use turborepo_trace_testkit::{Config, Escape, Wrapper, conformance};
 
-// Samples are single lines so they can sit inside a `//` comment; the cgo
-// preamble (which needs a line comment directly before `import "C"`) is covered
-// by the extractor's unit tests.
 const CONFIG: Config = Config {
     samples: &[
         "import \"fmt\"",
@@ -58,7 +51,6 @@ const CONFIG: Config = Config {
     ..Config::new("/testkit/sample.go")
 };
 
-/// An interpreted string: escape `\`, `"` and newlines (which end the literal).
 fn go_interpreted(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
@@ -66,17 +58,10 @@ fn go_interpreted(s: &str) -> String {
         .replace('\t', "\\t")
 }
 
-/// A raw string cannot contain a backtick: split it out with concatenation
-/// outside the literal is not possible inside one literal, so replace it by a
-/// quote (the sample stays a reference statement for the check's purpose: it
-/// must not produce references).
 fn go_raw(s: &str) -> String {
     s.replace('`', "'")
 }
 
-/// A rune literal holds one character; longer content is invalid Go but must
-/// still lex as one (unterminated-free) literal without references, so escape
-/// quotes and newlines.
 fn go_rune(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\'', "\\'")

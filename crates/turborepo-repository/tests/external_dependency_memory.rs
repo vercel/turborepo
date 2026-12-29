@@ -1,8 +1,3 @@
-//! Listing external dependencies, and asking for one identity's dependents,
-//! stays proportional to what was asked for instead of expanding every root
-//! dependency into every workspace.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -14,22 +9,17 @@ use std::{
 use serde_json::json;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
-    discovery::{DiscoveryResponse, Error as DiscoveryError, PackageDiscovery},
-    external_resolution::ExternalPackageIdentity,
-    package_graph::PackageGraph,
-    package_json::PackageJson,
-    package_manager::PackageManager,
+    external_resolution::ExternalPackageIdentity, package_graph::PackageGraph,
+    package_json::PackageJson, package_manager::JsPackageManager,
+    test_support::StaticPackageDiscovery,
 };
 
 const WORKSPACES: usize = 500;
 
 const EXTERNALS: usize = 500;
 
-/// Ceiling for the state one external dependency question may retain, where a
-/// dependent set per identity costs about 30 MB at this size.
 const BUDGET: usize = 8 * 1024 * 1024;
 
-/// The live heap, and its high-water mark, so one call can be measured.
 struct Counted;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -85,22 +75,6 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (value, peak)
 }
 
-struct NoDiscovery;
-
-impl PackageDiscovery for NoDiscovery {
-    async fn discover_packages(&self) -> Result<DiscoveryResponse, DiscoveryError> {
-        Ok(DiscoveryResponse {
-            package_manager: PackageManager::Npm,
-            workspaces: vec![],
-        })
-    }
-
-    async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, DiscoveryError> {
-        self.discover_packages().await
-    }
-}
-
-/// Resolves every `ext-<n>` the synthetic root package declares.
 #[derive(Debug)]
 struct WideLockfile;
 
@@ -147,8 +121,6 @@ impl turborepo_lockfiles::Lockfile for WideLockfile {
     }
 }
 
-/// A repository where every workspace inherits the root package's
-/// dependencies, and the root declares [`EXTERNALS`] of them.
 async fn wide_repository() -> PackageGraph {
     let root =
         AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
@@ -164,12 +136,12 @@ async fn wide_repository() -> PackageGraph {
         );
     }
 
-    PackageGraph::builder(
+    turborepo_javascript::graph_builder(
         &root,
         PackageJson::from_value(json!({ "name": "root", "dependencies": root_dependencies }))
             .unwrap(),
     )
-    .with_package_discovery(NoDiscovery)
+    .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
     .with_package_jsons(Some(package_jsons))
     .with_lockfile(Some(Box::new(WideLockfile)))
     .build()

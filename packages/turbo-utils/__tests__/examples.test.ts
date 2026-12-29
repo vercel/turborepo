@@ -104,7 +104,6 @@ describe("examples", () => {
         const url = "https://github.com/vercel/turborepo/";
         await isUrlOk(url);
 
-        // Verify that fetch was called with a dispatcher option
         expect(global.fetch).toHaveBeenCalledWith(
           url,
           expect.objectContaining({
@@ -612,7 +611,6 @@ describe("examples", () => {
       mkdirSync(root, { recursive: true });
 
       try {
-        // Extraction fails because we returned an empty ArrayBuffer
         await expect(
           downloadAndExtractRepo(root, {
             username: "private-user",
@@ -658,13 +656,11 @@ describe("examples", () => {
     });
 
     it("allows paths that contain .. but stay within root", () => {
-      // foo/../bar resolves to just "bar" which is still within root
       expect(isPathSafe("/tmp/extract", "foo/../bar")).toBe(true);
       expect(isPathSafe("/tmp/extract", "a/b/../c")).toBe(true);
     });
 
     it("blocks absolute paths that escape root", () => {
-      // An absolute path would resolve to itself, escaping the root
       expect(isPathSafe("/tmp/extract", "/etc/passwd")).toBe(false);
     });
   });
@@ -713,14 +709,10 @@ describe("examples", () => {
     });
 
     afterEach(() => {
-      // Clean up both directories
       const baseDir = join(testDir, "..");
       rmSync(baseDir, { recursive: true, force: true });
     });
 
-    /**
-     * Helper to create a mock tarball response body from a directory structure
-     */
     async function createMockTarballBody(
       files: Array<{
         path: string;
@@ -728,7 +720,6 @@ describe("examples", () => {
         type?: "file" | "directory";
       }>
     ): Promise<ReadableStream<Uint8Array>> {
-      // Create the source structure
       const tarSourceDir = join(sourceDir, "tarroot");
       mkdirSync(tarSourceDir, { recursive: true });
 
@@ -742,7 +733,6 @@ describe("examples", () => {
         }
       }
 
-      // Create tarball stream
       const passThrough = new PassThrough();
 
       tar
@@ -883,7 +873,7 @@ describe("examples", () => {
       await streamingExtract({
         url: "https://example.com/tarball.tar.gz",
         root: testDir,
-        strip: 3, // Strip "tarroot/examples/basic"
+        strip: 3,
         filter: (p: string) => p.includes("examples/basic/")
       });
 
@@ -941,7 +931,6 @@ describe("examples", () => {
           filter: () => true
         });
 
-        // Verify that fetch was called with a dispatcher option
         expect(global.fetch).toHaveBeenCalledWith(
           "https://example.com/tarball.tar.gz",
           expect.objectContaining({
@@ -987,7 +976,6 @@ describe("examples", () => {
           filter: () => true
         });
 
-        // Verify that fetch was called with undefined dispatcher
         expect(global.fetch).toHaveBeenCalledWith(
           "https://example.com/tarball.tar.gz",
           expect.objectContaining({
@@ -1069,20 +1057,12 @@ describe("examples", () => {
       rmSync(baseDir, { recursive: true, force: true });
     });
 
-    /**
-     * Lists leftover `turbo-download-` temporary directories so tests can
-     * assert that failed downloads clean up after themselves.
-     */
     function listDownloadTempDirs(): Array<string> {
       return readdirSync(tmpdir()).filter((name) =>
         name.startsWith("turbo-download-")
       );
     }
 
-    /**
-     * Helper to create a mock tarball response body rooted at "tarroot",
-     * mirroring the codeload.github.com archive layout.
-     */
     async function createMockTarballBody(
       files: Array<{
         path: string;
@@ -1148,7 +1128,6 @@ describe("examples", () => {
       expect(readFileSync(join(testDir, "README.md"), "utf-8")).toBe(
         "# Example"
       );
-      // Files outside the selected directory are not extracted.
       expect(existsSync(join(testDir, "large.bin"))).toBe(false);
     });
 
@@ -1198,7 +1177,6 @@ describe("examples", () => {
     it("cleans up the temporary archive when the body transfer fails", async () => {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          // First bytes of a gzip stream before the connection dies.
           controller.enqueue(new Uint8Array([31, 139]));
           controller.error(new Error("Connection reset mid-download"));
         }
@@ -1221,8 +1199,6 @@ describe("examples", () => {
     });
 
     it("cleans up the temporary archive when extraction fails", async () => {
-      // A complete body whose payload is not a gzip archive, so extraction
-      // fails after the download itself has succeeded.
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new Uint8Array([1, 2, 3, 4]));
@@ -1255,7 +1231,6 @@ describe("examples", () => {
             downloadSignal = init?.signal ?? undefined;
             const body = new ReadableStream<Uint8Array>({
               start(controller) {
-                // Deliver a first chunk, then stall without ending the body.
                 controller.enqueue(new Uint8Array([31]));
                 downloadSignal?.addEventListener("abort", () => {
                   controller.error(new Error("This operation was aborted"));
@@ -1275,7 +1250,6 @@ describe("examples", () => {
 
         expect(downloadSignal?.aborted).toBe(false);
 
-        // The timeout must stay armed while the body is stalled.
         await jest.advanceTimersByTimeAsync(120_000);
 
         expect(downloadSignal?.aborted).toBe(true);

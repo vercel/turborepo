@@ -21,9 +21,6 @@ fn request<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> Option<Request
             Request::Invalid
         });
     }
-    // A value on this boolean internal flag is also rejected without entering
-    // normal startup. Other commands and flags (including forwarded task args)
-    // retain their existing routing.
     if first
         .to_str()
         .and_then(|s| s.strip_prefix(QUERY_FLAG))

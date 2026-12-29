@@ -2,14 +2,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach } from "@jest/globals";
 import fs from "fs-extra";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import type { Project } from "@turbo/workspaces";
 
-/**
- * Scratch directories outside the repository, so a test can write through a
- * symbolic link without reaching anything tracked. Each one is removed after
- * the test that asked for it.
- */
 export function useScratchRoots() {
   const created: Array<string> = [];
 

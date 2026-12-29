@@ -3,30 +3,24 @@
 //! Converts the internal PackageGraph (petgraph-based) to our
 //! serializable PackageGraphData format for sending over WebSocket.
 
-use turborepo_repository::package_graph::{
-    PackageGraph, PackageName, PackageNode as RepoPackageNode,
-};
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 
 use crate::types::{GraphEdge, PackageGraphData, PackageNode};
 
 /// Identifier used for the root package in the graph
-pub const ROOT_PACKAGE_ID: &str = "__ROOT__";
+pub(crate) const ROOT_PACKAGE_ID: &str = "__ROOT__";
 
 /// Converts a PackageGraph to our serializable PackageGraphData format.
 pub fn package_graph_to_data(pkg_graph: &PackageGraph) -> PackageGraphData {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
 
-    // Iterate over authoritative execution scopes. This preserves aggregate
-    // visualization while omitting the compatibility root in pure Cargo repos.
     for (name, path) in pkg_graph.package_scope_directories() {
         let (id, display_name, is_root) = match &name {
             PackageName::Root => (ROOT_PACKAGE_ID.to_string(), "(root)".to_string(), true),
             PackageName::Other(n) => (n.clone(), n.clone(), false),
         };
 
-        // Available native tasks from the catalog (not a live PackageJson scripts
-        // read).
         let scripts: Vec<String> = pkg_graph
             .package_task_context(&name)
             .map(|context| context.native_tasks().script_names())
@@ -40,25 +34,15 @@ pub fn package_graph_to_data(pkg_graph: &PackageGraph) -> PackageGraphData {
             is_root,
         });
 
-        // Get dependencies for this package and create edges
-        // Note: All packages (including root) are stored as Workspace nodes in the
-        // graph. PackageNode::Root is a separate synthetic node that all
-        // workspace packages depend on.
-        let pkg_node = RepoPackageNode::Workspace(name);
-
-        if let Some(deps) = pkg_graph.immediate_dependencies(&pkg_node) {
-            for dep in deps {
-                // Skip the synthetic Root node - it's not a real package, just a graph anchor
-                if matches!(dep, RepoPackageNode::Root) {
-                    continue;
-                }
-
-                let dep_id = match dep {
-                    RepoPackageNode::Root => unreachable!("filtered above"),
-                    RepoPackageNode::Workspace(dep_name) => match dep_name {
-                        PackageName::Root => ROOT_PACKAGE_ID.to_string(),
-                        PackageName::Other(n) => n.clone(),
-                    },
+        if let Ok(dependencies) = pkg_graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&name)
+        {
+            for dependency in dependencies.cloned() {
+                let dep_id = match dependency {
+                    PackageName::Root => ROOT_PACKAGE_ID.to_string(),
+                    PackageName::Other(n) => n,
                 };
                 edges.push(GraphEdge {
                     source: id.clone(),
@@ -78,7 +62,7 @@ mod tests {
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::*;
@@ -105,8 +89,8 @@ mod tests {
             "name": "web",
             "scripts": { "dev": "next dev", "empty": "" }
         }));
-        let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Npm)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, web_manifest)])))
             .with_allow_no_package_manager(true)
             .build()

@@ -1,6 +1,6 @@
 import path from "node:path";
 import fs from "fs-extra";
-import type { PackageJson } from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
 import { isDefaultExample } from "../utils/is-default-example";
 import type { TransformInput, TransformResult, MetaJson } from "./types";
 import { TransformError } from "./errors";
@@ -11,11 +11,6 @@ const meta = {
   name: "official-starter"
 };
 
-/**
- * Transform applied to "official starter" examples (those hosted within vercel/turbo/examples)
- **/
-
-// eslint-disable-next-line @typescript-eslint/require-await -- must match transform function signature
 export async function transform(args: TransformInput): TransformResult {
   const { prompts, example, opts } = args;
 
@@ -29,14 +24,12 @@ export async function transform(args: TransformInput): TransformResult {
     return { result: "not-applicable", ...meta };
   }
 
-  // paths
   const rootPackageJsonPath = path.join(prompts.root, "package.json");
   const rootMetaJsonPath = path.join(prompts.root, "meta.json");
   const hasPackageJson = fs.existsSync(rootPackageJsonPath);
 
   let metaJson: MetaJson | undefined;
 
-  // 1. remove meta file (used for generating the examples page on turborepo.dev)
   try {
     metaJson = fs.readJsonSync(rootMetaJsonPath) as MetaJson;
     fs.rmSync(rootMetaJsonPath, { force: true });
@@ -57,17 +50,14 @@ export async function transform(args: TransformInput): TransformResult {
       });
     }
 
-    // if using the basic example, set the name to the project name (legacy behavior)
     if (packageJsonContent) {
       if (defaultExample) {
         packageJsonContent.name = prompts.projectName;
       }
 
       if (packageJsonContent.devDependencies?.turbo) {
-        // if the user specified a turbo version, use that
         if (opts.turboVersion) {
           packageJsonContent.devDependencies.turbo = opts.turboVersion;
-          // use the same version as the create-turbo invocation
         } else {
           // eslint-disable-next-line @typescript-eslint/no-var-requires -- Have to go get package.json
           const version = (require("../../package.json") as { version: string })

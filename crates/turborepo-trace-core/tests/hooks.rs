@@ -1,9 +1,3 @@
-//! Resolver hooks through the whole tracer: [`Resolution::none`], [`ExtraEdge`]
-//! flags and phase, environment roots (no per-file `outside_base`), ignored
-//! pseudo-filesystems, `parsed` for leaves reached by a following kind, and the
-//! JSON/NDJSON/nft outputs.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -19,12 +13,6 @@ use turborepo_trace_core::{
     output::{self, OutputOptions},
 };
 
-/// `.h` files, one reference per line:
-/// - `path`: import relative to the file;
-/// - `!name`: an attribute, no file edge ([`Resolution::none`]);
-/// - `^/abs/path`: an absolute runtime read;
-/// - `%path`: import plus a conditional extra edge to `path.alt` and a
-///   build-phase manifest `build.cfg` next to the file.
 struct H {
     env: PathBuf,
 }
@@ -74,7 +62,6 @@ impl Resolver for HResolver {
     fn resolve(&self, r: &RawRef<'_>, _from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         let spec = r.spec.as_literal().unwrap_or_default();
         if let Some(sub) = spec.strip_prefix('!') {
-            // Probe a submodule candidate, then report "no edge, by design".
             let _ = cx.fs.is_file(&cx.from_dir.join(sub));
             return Resolution::none();
         }
@@ -108,14 +95,6 @@ struct Fixture {
     app: PathBuf,
 }
 
-/// ```text
-/// app/main.h      -> ./lib.h, !attr, ^/proc/self/status, ../env/pkg/a.h, ../other/x.h,
-///                    %cond.h, native.c
-/// app/lib.h, app/cond.h, app/cond.h.alt, app/build.cfg, app/native.c
-/// env/pkg/a.h     -> ./b.h        (an environment root outside the base)
-/// env/pkg/b.h
-/// other/x.h                        (outside the base, not a root)
-/// ```
 fn fixture() -> Fixture {
     let t = tempfile::tempdir().unwrap();
     let base = normalize(&fs::canonicalize(t.path()).unwrap());
@@ -164,7 +143,6 @@ fn hooks_through_the_tracer() {
     let env = f.app.parent().unwrap().join("env");
     let files: Vec<String> = t.files().map(|p| rel(&t, p)).collect();
 
-    // `/proc` is never traced; `!attr` has no edge at all.
     assert!(!files.iter().any(|p| p.starts_with("/proc")), "{files:?}");
     assert!(!t.edges().iter().any(|e| &*e.spec == "!attr"));
     assert!(
@@ -173,7 +151,6 @@ fn hooks_through_the_tracer() {
             .any(|(_, u, _)| u.detail.contains("attr"))
     );
 
-    // Extra edge flags and phase.
     let alt = t.edges().iter().find(|e| &*e.spec == "alt").unwrap();
     assert!(alt.flags.contains(RefFlags::CONDITIONAL));
     assert!(alt.uncertainty.is_none());
@@ -181,13 +158,10 @@ fn hooks_through_the_tracer() {
     let cfg = t.edges().iter().find(|e| &*e.spec == "cfg").unwrap();
     assert_eq!(cfg.phase, Phase::Build);
 
-    // A `.c` file reached by an import has no language: a leaf, not parsed.
     let c = t.file_id(&f.app.join("native.c")).unwrap();
     assert!(!t.is_parsed(c));
     assert!(t.is_parsed(t.file_id(&f.app.join("lib.h")).unwrap()));
 
-    // Environment root files: no per-file outside_base record, one root with 2
-    // files; the unexpected outside file is still reported.
     assert_eq!(t.environment_roots().len(), 1);
     assert_eq!(&*t.environment_roots()[0].0.name, "h:env");
     assert_eq!(t.environment_roots()[0].1, 2);
@@ -202,7 +176,6 @@ fn hooks_through_the_tracer() {
     let a = t.file_id(&env.join("pkg/a.h")).unwrap();
     assert_eq!(t.environment_root(a).map(|r| &*r.name), Some("h:env"));
 
-    // nft: omitted, reported per root.
     let mut out = Vec::new();
     let report = output::write_nft(&t, &OutputOptions::default(), &mut out).unwrap();
     assert_eq!(report.outside_base.len(), 1);
@@ -211,7 +184,6 @@ fn hooks_through_the_tracer() {
         [("h:env".to_string(), env.clone(), 2)]
     );
 
-    // json: absolute path, `root`, no `outside_base`, top-level `roots`.
     let mut out = Vec::new();
     output::write_json(&t, &mut out).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
@@ -226,7 +198,6 @@ fn hooks_through_the_tracer() {
     assert_eq!(fa["root"], "h:env");
     assert!(fa.get("outside_base").is_none());
 
-    // The build-phase manifest is dropped with --phase runtime.
     let rt = trace(&f, PhaseFilter::Runtime);
     assert!(!rt.edges().iter().any(|e| &*e.spec == "cfg"));
     assert!(rt.edges().iter().any(|e| &*e.spec == "alt"));

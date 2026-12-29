@@ -5,19 +5,22 @@ use std::{
 
 use console::{Key, Style, Term, measure_text_width, truncate_str};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
-use turborepo_run_opts::Opts;
+use turborepo_run::opts::Opts;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 
 use crate::env::Env;
 
-pub(super) fn interactive(env: &Env) -> bool {
+pub(crate) fn interactive(env: &Env) -> bool {
     io::stdin().is_terminal()
         && turborepo_stdio::stdout().is_terminal()
         && turborepo_stdio::stderr().is_terminal()
         && !env.ci()
         && env.term() != Some("dumb")
-        && !(cfg!(windows) && env.var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
+        && !(cfg!(windows)
+            && turborepo_signals::listeners::wrapper_ctrl_c_enabled(
+                env.var_os(turborepo_signals::listeners::WINDOWS_CTRL_C_FD_ENV),
+            ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,10 +40,7 @@ struct Choice {
     label: String,
     detail: String,
     parent: Option<usize>,
-    // Whether selecting this group can collapse to its bare task name (`id`)
-    // without pulling in a root `//#<task>` that was not displayed.
     collapse: bool,
-    // Package-qualified task IDs stay the same when the rows move.
     targets: Vec<String>,
 }
 
@@ -60,8 +60,8 @@ impl Choice {
 
 /// Visibly escapes terminal control, line-separator, and bidi override
 /// characters in untrusted repository text so crafted task or package names
-/// cannot inject escape sequences or spoof picker labels and command previews.
-fn escape_terminal_controls(text: &str) -> String {
+/// cannot inject escape sequences or spoof listing labels and command previews.
+pub(crate) fn escape_terminal_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_unsafe_terminal_char(c) {
@@ -208,7 +208,7 @@ impl<'a> Results<'a> {
     }
 }
 
-pub(super) async fn pick(
+pub(crate) async fn pick(
     tasks: BTreeMap<String, Vec<String>>,
     root_tasks: BTreeSet<String>,
     opts: Opts,
@@ -284,7 +284,6 @@ fn pick_blocking(
         let width = usize::from(width.saturating_sub(1));
         let spacious = height >= 16;
         let separate = height >= 12;
-        // Header, search, preview, hints and one line for the terminal cursor.
         let overhead = 5 + 3 * u16::from(spacious) + 2 * u16::from(separate);
         let rows = usize::from(height.saturating_sub(overhead)).clamp(1, 14);
         let mut lines = 0;
@@ -360,7 +359,6 @@ fn pick_blocking(
                 Some(parent) if visible_group == Some(&choices[parent].id) => {
                     ("    ", &row.label, &row.detail)
                 }
-                // Keep the group name when scrolling or filtering hides its parent.
                 Some(parent) => {
                     visible_group = Some(&choices[parent].id);
                     ("", &choices[parent].label, &row.label)
@@ -401,7 +399,6 @@ fn pick_blocking(
             "↑↓ move   Space toggle   Tab clear   Enter run   Esc cancel"
         };
         line(&format!("  {}", muted.apply_to(help)))?;
-        // Park the terminal's own caret in the search field while reading input.
         let offset = lines - if spacious { 3 } else { 1 };
         term.move_cursor_up(offset)?;
         term.move_cursor_right((5 + measure_text_width(&query)).min(width))?;
@@ -459,7 +456,6 @@ fn pick_blocking(
                     } else {
                         selected.extend(row.targets.iter().cloned());
                     }
-                    // Only a selection change can alter a checked command.
                     opts.run_opts.tasks = selected_tasks(&task_rows, &selected);
                 }
             }
@@ -641,7 +637,6 @@ mod input {
         }
         // SAFETY: `select` succeeded, so `readfds` is initialized.
         let readfds = unsafe { readfds.assume_init() };
-        // Check `wake_fd` first so a shutdown signal wins if both are ready.
         if unsafe { libc::FD_ISSET(wake_fd, &readfds) } {
             Ok(WaitReady::Wake)
         } else if unsafe { libc::FD_ISSET(stdin_fd, &readfds) } {
@@ -889,8 +884,6 @@ mod tests {
         let dev_group = task_rows.iter().find(|row| row.id == "dev").unwrap();
         let lint_group = task_rows.iter().find(|row| row.id == "lint").unwrap();
 
-        // `dev` has no hidden `//#dev`, so focusing or selecting all packages
-        // collapses cleanly to bare `dev`.
         assert_eq!(focused_tasks(Some(dev_group)), vec!["dev"]);
         assert_eq!(
             selected_tasks(
@@ -900,8 +893,6 @@ mod tests {
             vec!["dev"]
         );
 
-        // `lint` has a hidden `//#lint`, so focusing the group or selecting
-        // both displayed packages must keep explicit package#task targets.
         assert_eq!(
             focused_tasks(Some(lint_group)),
             vec!["admin#lint", "web#lint"]
@@ -961,7 +952,6 @@ mod tests {
             Some(Signal::Terminate)
         }));
 
-        // Idle pipe pretending to be stdin with no keyboard input arriving.
         let (_idle_stdin_tx, idle_stdin_rx) = super::input::wake_channel().unwrap();
         let (wake_tx, wake_rx) = super::input::wake_channel().unwrap();
         let watcher = tokio::spawn({

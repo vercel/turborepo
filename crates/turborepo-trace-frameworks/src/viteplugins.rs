@@ -42,9 +42,6 @@
 use serde::Serialize;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
-/// Plugins whose effect on resolution and on the module graph is modelled or
-/// nil, with the module suffixes a loader plugin handles (empty: the plugin
-/// loads nothing the graph does not see).
 const KNOWN: &[(&str, &[&str])] = &[
     ("@vitejs/plugin-react", &[]),
     ("@vitejs/plugin-react-swc", &[]),
@@ -63,11 +60,8 @@ pub struct Loader {
     pub suffixes: Vec<String>,
 }
 
-/// Option names that let a known plugin change what an import resolves to.
 const REDIRECTING_OPTIONS: &[&str] = &["babel", "jsxImportSource", "projects", "root", "plugins"];
 
-/// The suffix the config evaluator gives a call into a package it does not
-/// evaluate (`react() (call into '@vitejs/plugin-react')`).
 const CALL_INTO: &str = " (call into '";
 
 /// The elements of a config's `plugins` value that are not modelled, described
@@ -91,7 +85,6 @@ pub fn loaders(plugins: &ConfigVal) -> Vec<Loader> {
 
 fn collect(v: &ConfigVal, out: &mut Vec<String>, loaders: &mut Vec<Loader>) {
     match v {
-        // `cond && plugin()` when the condition is false, holes.
         ConfigVal::Null | ConfigVal::Bool(false) => {}
         // Vite flattens nested arrays (presets); alternatives may each be present.
         ConfigVal::Arr(xs) | ConfigVal::Alts(xs) => {
@@ -126,21 +119,12 @@ fn collect(v: &ConfigVal, out: &mut Vec<String>, loaders: &mut Vec<Loader>) {
     }
 }
 
-/// For the evaluator's description of a call into a package: the [`KNOWN`]
-/// plugin it calls (module and loader suffixes) with options that cannot
-/// redirect imports, or `Some(None)` for any other call. `None`: not a call
-/// into a package.
 fn known_call(reason: &str) -> Option<Option<(&'static str, &'static [&'static str])>> {
     let (call, rest) = reason.rsplit_once(CALL_INTO)?;
     let module = rest.strip_suffix("')")?;
     let Some(&known) = KNOWN.iter().find(|(m, _)| *m == module) else {
         return Some(None);
     };
-    // The call as written: `react()`, `react({ include: /\.tsx$/ })`. A truncated
-    // text (`…`) may hide options. Absence of a redirecting option name in that
-    // text is not enough: an indirect, spread, or computed argument can carry
-    // one. Until the evaluated arguments are retained, only a call with no
-    // arguments, or one object of statically known keys and values, is modelled.
     if call.contains('…') {
         return Some(None);
     }
@@ -155,9 +139,6 @@ fn known_call(reason: &str) -> Option<Option<(&'static str, &'static [&'static s
     Some(harmless.then_some(known))
 }
 
-/// Whether `args` (the text inside the call parentheses) cannot redirect an
-/// import: empty, or one object whose keys and values are literals and whose
-/// keys are not [`REDIRECTING_OPTIONS`].
 fn static_harmless_args(args: &str) -> bool {
     let args = args.trim();
     if args.is_empty() {
@@ -390,7 +371,6 @@ mod tests {
         let react = call("react()", "@vitejs/plugin-react");
         assert!(unmodelled(&ConfigVal::Arr(vec![react.clone()])).is_empty());
         assert!(unmodelled(&ConfigVal::Arr(vec![])).is_empty());
-        // Conditional plugins, nested arrays, harmless options.
         let v = ConfigVal::Arr(vec![
             ConfigVal::Bool(false),
             ConfigVal::Null,
@@ -400,8 +380,6 @@ mod tests {
         assert!(unmodelled(&v).is_empty(), "{:?}", unmodelled(&v));
     }
 
-    /// A loader plugin is modelled: it makes no test uncertain by itself and is
-    /// reported with the module suffixes it compiles.
     #[test]
     fn loader_plugins_are_scoped_to_their_modules() {
         let v = ConfigVal::Arr(vec![
@@ -428,14 +406,12 @@ mod tests {
     #[test]
     fn other_plugins_stay_uncertain() {
         let react = call("react()", "@vitejs/plugin-react");
-        // A plugin of another package, next to a known one.
         let loader = call("wgsl({ minify: true })", "@acme/wgsl/loader-vite");
         let got = unmodelled(&ConfigVal::Arr(vec![react, loader]));
         assert_eq!(
             got,
             ["plugin wgsl({ minify: true }) (call into '@acme/wgsl/loader-vite')"]
         );
-        // Options that can redirect imports.
         for text in [
             "react({ babel: { plugins: ['./rewrite-imports'] } })",
             "react({ jsxImportSource: '@emotion/react' })",
@@ -449,13 +425,10 @@ mod tests {
             "vite-tsconfig-paths",
         )]);
         assert_eq!(unmodelled(&v).len(), 1);
-        // Not a call into a package: an unknown value, a spread of one.
         let v = ConfigVal::Arr(vec![ConfigVal::Unknown("makePlugins()".into())]);
         assert_eq!(unmodelled(&v), ["not statically known: makePlugins()"]);
         let v = ConfigVal::Unknown("plugins".into());
         assert_eq!(unmodelled(&v), ["not statically known: plugins"]);
-        // Indirect, spread, or computed arguments are not safe just because a
-        // redirecting option name is absent from the call text.
         for text in [
             "react(opts)",
             "react({ ...opts })",

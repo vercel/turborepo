@@ -11,7 +11,7 @@ export const supportedPlatforms: Array<Platform> = [
 
 export const nativePackagePrefix = "@turbo";
 
-export const releasePackages = [
+export const supportingReleasePackages = [
   {
     name: "create-turbo",
     directory: "packages/create-turbo",
@@ -51,10 +51,20 @@ export const releasePackages = [
     name: "@turbo/types",
     directory: "packages/turbo-types",
     tarball: "turbo-types"
-  },
-  { name: "turbo", directory: "packages/turbo", tarball: "turbo" }
+  }
 ] as const;
 
-export const releaseBuildFilters = releasePackages
-  .filter(({ name }) => name !== "turbo")
-  .map(({ name }) => name);
+export const mainReleasePackage = {
+  name: "turbo",
+  directory: "packages/turbo",
+  tarball: "turbo"
+} as const;
+
+export const releasePackages = [
+  ...supportingReleasePackages,
+  mainReleasePackage
+] as const;
+
+export const releaseBuildFilters = supportingReleasePackages.map(
+  ({ name }) => name
+);

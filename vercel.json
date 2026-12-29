@@ -13,13 +13,38 @@
     },
     "tasks": [
       {
-        "name": "turborepo-crates#test",
+        "name": "turborepo-crates#test:unit",
         "env": {
-          "TURBO_SCM_BASE": {
+          "GHOSTTY_DIR": {
             "constant": {
-              "value": "origin/main"
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
             }
-          },
+          }
+        }
+      },
+      {
+        "name": "turborepo-crates#test:integration",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turborepo-crates#test:doc",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turborepo-crates#test:examples",
+        "env": {
           "GHOSTTY_DIR": {
             "constant": {
               "value": "/vercel/jobs/repo/target/ghostty/ci"

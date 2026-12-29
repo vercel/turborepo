@@ -13,26 +13,18 @@ pub enum Error {
     Locator(String),
 }
 
-/// A package scope and name
-/// For example: typescript, @babel/core
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ident<'a> {
     scope: Option<Cow<'a, str>>,
     name: Cow<'a, str>,
 }
 
-/// An identifier with a semver range
-/// For example: is-even@^1.0.0, next@npm:13.0.0
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Descriptor<'a> {
     pub ident: Ident<'a>,
     pub range: Cow<'a, str>,
 }
 
-/// An identifier  with a resolved version.
-/// They are similar to descriptors except that descriptors can reference
-/// multiple packages whereas a locator references exactly one.
-/// For example: is-number@npm:1.0.0, web@workspace:*
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Locator<'a> {
     pub ident: Ident<'a>,
@@ -40,12 +32,10 @@ pub struct Locator<'a> {
 }
 
 impl Ident<'_> {
-    /// The unscoped package name, e.g. `core` for `@babel/core`.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Clones underlying strings and changes lifetime to represent this
     pub fn to_owned(&self) -> Ident<'static> {
         let Ident { scope, name } = self;
         let scope = scope
@@ -57,14 +47,6 @@ impl Ident<'_> {
     }
 }
 
-/// Splits an identifier into its optional scope and name, mirroring the
-/// regex `^(?:@([^/]+?)/)?([^@/]+)$` exactly: an identifier starting with
-/// `@` must contain a `/`; the scope is everything between the `@` and the
-/// *first* `/` (non-empty, may contain `@`); the name is everything that
-/// remains and may contain neither `@` nor `/`. Hand-rolled because
-/// identifier parsing is hot: it runs for every dependency edge of every
-/// lockfile entry during parsing and again during transitive-closure
-/// resolution, where regex capture extraction dominated the profile.
 fn parse_ident(value: &str) -> Option<(Option<&str>, &str)> {
     let (scope, name) = match value.strip_prefix('@') {
         Some(rest) => {
@@ -82,12 +64,6 @@ fn parse_ident(value: &str) -> Option<(Option<&str>, &str)> {
     Some((scope, name))
 }
 
-/// Splits a descriptor/locator into scope, name, and range, mirroring the
-/// regex `^(?:@([^/]+?)/)?([^@/]+?)(?:@(.+))$` exactly: after the optional
-/// scope (as in [`parse_ident`]), the name runs to the first `@` and may
-/// not contain `/`; the range is everything after that `@`, must be
-/// non-empty, and — matching `.+`'s default semantics — may not contain a
-/// newline.
 fn parse_descriptor(value: &str) -> Option<(Option<&str>, &str, &str)> {
     let (scope, rest) = match value.strip_prefix('@') {
         Some(rest) => {
@@ -106,8 +82,6 @@ fn parse_descriptor(value: &str) -> Option<(Option<&str>, &str, &str)> {
     Some((scope, name, range))
 }
 
-// These TryFrom impls should be FromStr, but to avoid unnecessary copying we
-// use TryFrom so we can use a lifetime.
 impl<'a> TryFrom<&'a str> for Ident<'a> {
     type Error = Error;
 
@@ -159,12 +133,10 @@ impl<'a> Descriptor<'a> {
         Ok(Self { ident, range })
     }
 
-    /// Extracts all descriptors that are present in a lockfile entry key
     pub fn from_lockfile_key(key: &'a str) -> impl Iterator<Item = Result<Descriptor<'a>, Error>> {
         key.split(',').map(str::trim).map(Descriptor::try_from)
     }
 
-    /// Removes the protocol from a version range
     pub fn strip_protocol(range: &str) -> &str {
         range.split_once(':').map_or(range, |(_, rest)| rest)
     }
@@ -178,13 +150,10 @@ impl<'a> Descriptor<'a> {
         }
     }
 
-    /// Returns the protocol of the version range if one is present
     pub fn protocol(&self) -> Option<&str> {
         self.range.split_once(':').map(|(protocol, _)| protocol)
     }
 
-    /// Access the range based on the lifetime of the underlying string slice
-    /// this will return None if the underlying range is owned.
     pub(crate) fn range(&self) -> Option<&'a str> {
         match self.range {
             Cow::Borrowed(s) => Some(s),
@@ -210,7 +179,6 @@ impl<'a> Descriptor<'a> {
         })
     }
 
-    /// If the descriptor is a patch returns the version that the patch targets
     pub fn primary_version(&self) -> Option<String> {
         let Locator { reference, .. } = Locator::from_patch_reference(&self.range)?;
         Some(reference.into_owned())
@@ -221,8 +189,6 @@ impl<'a> TryFrom<&'a str> for Locator<'a> {
     type Error = Error;
 
     fn try_from(value: &'a str) -> Result<Self, Self::Error> {
-        // Descriptors and locators have the same structure so we use the descriptor
-        // parsing logic
         let Descriptor { ident, range } = Descriptor::try_from(value).map_err(|err| match err {
             Error::Descriptor(val) => Error::Locator(val),
             _ => err,
@@ -253,7 +219,6 @@ impl<'a> Locator<'a> {
     }
 
     pub fn from_patch_reference(patch_reference: &'a str) -> Option<Self> {
-        // The pattern requires a literal `patch:`; skip the regex otherwise.
         if !patch_reference.contains(PATCH_PROTOCOL) {
             return None;
         }
@@ -279,12 +244,10 @@ impl<'a> Locator<'a> {
     }
 
     pub fn is_workspace_path(&self, workspace_path: &str) -> bool {
-        // This is slightly awkward, but it allows us to avoid an allocation
         self.reference.starts_with(WORKSPACE_PROTOCOL)
             && &self.reference[WORKSPACE_PROTOCOL.len()..] == workspace_path
     }
 
-    /// Converts a possibly borrowed Locator to one that must be owned
     pub fn as_owned(&self) -> Locator<'static> {
         let Locator { ident, reference } = self;
         let ident = ident.to_owned();
@@ -293,8 +256,6 @@ impl<'a> Locator<'a> {
     }
 
     pub fn patch_file(&self) -> Option<&str> {
-        // The pattern requires a literal `patch:`; skip the regex otherwise.
-        // Called for every locator while loading a lockfile.
         if !self.reference.contains(PATCH_PROTOCOL) {
             return None;
         }
@@ -311,7 +272,6 @@ impl<'a> Locator<'a> {
     }
 
     pub fn patched_locator(&self) -> Option<Locator<'_>> {
-        // THis has an issue of cutting off the last char
         Locator::from_patch_reference(&self.reference)
     }
 }
@@ -484,7 +444,6 @@ mod test {
         assert_eq!(original, Locator::try_from("lodash@npm:4.17.21").unwrap())
     }
 
-    /// The regexes these parsers replaced, kept as test oracles.
     fn ident_oracle(value: &str) -> Option<(Option<&str>, &str)> {
         let captures = regex!(r"^(?:@([^/]+?)/)?([^@/]+)$").captures(value)?;
         let scope = captures.get(1).map(|m| m.as_str());
@@ -500,10 +459,6 @@ mod test {
         Some((scope, name, range))
     }
 
-    /// Exhaustively compare the hand-rolled parsers against the original
-    /// regexes over every string up to length 6 drawn from an alphabet of
-    /// the structural characters plus fillers (including `\n`, which only
-    /// `.+` excludes).
     #[test]
     fn test_parsers_match_regex_exhaustively() {
         const ALPHABET: [char; 6] = ['@', '/', 'a', 'b', ':', '\n'];
@@ -600,14 +555,11 @@ mod test {
                 original: Some("resolve@npm:1.22.1"),
             },
             TestCase {
-                // A source with its own protocol keeps it instead of gaining `npm:`.
                 locator: "is-odd@patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.\
                           tgz#~/.yarn/patches/is-odd-https-9fc078a7d2.patch",
                 original: Some("is-odd@https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz"),
             },
             TestCase {
-                // Only the escapes Yarn writes are undone, and in one pass, so an
-                // escaped `%` stays literal.
                 locator: "a@patch:a@file%3A//tmp/a%253A1.tgz#./p.patch",
                 original: Some("a@file://tmp/a%3A1.tgz"),
             },

@@ -18,15 +18,15 @@
 
 use std::{collections::HashSet, path::Path};
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
+use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget};
 
 use crate::{
     recognizers::{
         run::{go_module_configs, go_package_arg, package_name},
         util::{
-            Args, add_code_config, add_glob, find_config, find_up, flag, opt, opts, positionals,
-            resolve_js_file,
+            Args, WordArg, add_code_config, add_glob, find_config, find_up, flag, opt, opts,
+            positionals, resolve_js_file,
         },
     },
     registry::{MAX_DEPTH, Recognition, RecognizeCx, Recognizer, registry},
@@ -49,12 +49,10 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 
 /// Adds a framework adapter's inputs to `out`; returns false if it had
 /// uncertainties.
-pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
+pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
     let mut complete = true;
     if let Some(c) = &fi.config_file {
         add_code_config(c, out);
-        // The runner's config defines how the task runs its tests ([`crate::runs`]): a
-        // config named with `-c` is not the one the tests' own discovery finds.
         out.defines(c.clone());
     }
     for u in &fi.uncertainties {
@@ -64,12 +62,8 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
     if fi.projects.is_empty()
         && let Some(dir) = fi.config_file.as_deref().and_then(Path::parent)
     {
-        // An unreadable config: its directory at least.
         out.test_run(fi.framework, dir);
     }
-    // Inputs stop at this many projects. The rest still run: a change to the
-    // job that invokes the runner has to select those tests, and an uncertainty
-    // is only an input.
     const MAX_PROJECTS: usize = 256;
     if fi.projects.len() > MAX_PROJECTS {
         out.uncertain(
@@ -106,7 +100,7 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
                 FwTarget::Path(p) => out.entry(p.clone(), EntryLang::of(p)),
                 FwTarget::Module { request, from_dir } => {
                     if turborepo_trace_frameworks::common::is_path_request(request) {
-                        out.entry(resolve_js_file(from_dir, request), EntryLang::Js);
+                        out.entry(resolve_js_file(fs, from_dir, request), EntryLang::Js);
                     } else {
                         out.tool("npm", package_name(request));
                     }
@@ -120,8 +114,6 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
             out.membership(m.dir.clone(), m.pattern.clone(), m.reason.clone());
         }
         let exts = &p.discovery.extensions;
-        // Globs relative to a base (vitest): one membership per include, when our glob
-        // syntax covers them (no extglobs).
         if let Some(base) = &p.discovery.glob_base
             && !p.discovery.include.is_empty()
             && p.discovery.include.iter().all(
@@ -130,7 +122,7 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
         {
             for t in &p.discovery.include {
                 if let turborepo_trace_frameworks::TestPattern::Glob(g) = t {
-                    add_glob(base, g, &format!("{} test files", fi.framework), out);
+                    add_glob(fs, base, g, &format!("{} test files", fi.framework), out);
                 }
             }
             for u in &p.uncertainties {
@@ -164,7 +156,6 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
     complete
 }
 
-/// Whether a glob uses extglob syntax (`?(x)`, `+(x)`, `@(x)`, `!(x)`, `*(x)`).
 fn is_extglob(g: &str) -> bool {
     g.contains("?(") || g.contains("+(") || g.contains("@(") || g.contains("!(") || g.contains("*(")
 }
@@ -235,21 +226,19 @@ impl Recognizer for Jest {
                 return Recognition::Partial;
             }
             Some(c) => Some(cmd.path(c)),
-            None => {
-                up_to_package(cmd, cx).find_map(turborepo_trace_frameworks::jest::config_in_dir)
-            }
+            None => up_to_package(cmd, cx)
+                .find_map(|d| turborepo_trace_frameworks::jest::config_in_dir(cx.fs, d)),
         };
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::jest::Jest.load(&c);
-                if add_framework_inputs(&fi, out) {
+                let fi = turborepo_trace_frameworks::jest::Jest.load(&c, cx.fs);
+                if add_framework_inputs(cx.fs, &fi, out) {
                     Recognition::Full
                 } else {
                     Recognition::Partial
                 }
             }
             None => {
-                // Defaults: rootDir is the cwd.
                 let root = opt(&args, &["--rootDir"])
                     .map(|r| cmd.path(r))
                     .unwrap_or_else(|| cmd.cwd.clone());
@@ -263,7 +252,7 @@ impl Recognizer for Jest {
                 for n in turborepo_trace_frameworks::jest::Jest.config_file_names() {
                     out.input(root.join(n));
                 }
-                if let Some(b) = find_up(&root, "babel.config.js", Some(cx.repo_root)) {
+                if let Some(b) = find_up(cx.fs, &root, "babel.config.js", Some(cx.repo_root)) {
                     add_code_config(&b, out);
                 }
                 Recognition::Full
@@ -300,7 +289,7 @@ impl Recognizer for Vitest {
     fn programs(&self) -> &'static [&'static str] {
         &["vitest"]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("npm", "vitest");
         let args = Args::new(
             cmd,
@@ -333,15 +322,15 @@ impl Recognizer for Vitest {
             .unwrap_or_else(|| cmd.cwd.clone());
         let config = match opt(&args, &["-c", "--config"]) {
             Some(c) => Some(cmd.path(c)),
-            None => find_config(&root, VITEST_CONFIGS),
+            None => find_config(cx.fs, &root, VITEST_CONFIGS),
         };
         for n in VITEST_CONFIGS {
             out.input(root.join(n));
         }
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c);
-                let complete = add_framework_inputs(&fi, out);
+                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c, cx.fs);
+                let complete = add_framework_inputs(cx.fs, &fi, out);
                 if let Some(d) = opt(&args, &["--dir"]) {
                     out.test_run("vitest", cmd.path(d));
                     out.membership(cmd.path(d), "**", "vitest --dir");
@@ -431,15 +420,15 @@ impl Recognizer for Pytest {
         let config = match opt(&args, &["-c", "--config-file"]) {
             Some(c) => Some(cmd.path(c)),
             None => turborepo_trace_frameworks::pytest_config_for(
+                cx.fs,
                 &cmd.cwd.join("__turbotrace_probe__.py"),
             ),
         };
-        // Without the pytest adapter (feature `python`), what the run reads is unknown.
         let mut complete = turborepo_trace_frameworks::PYTHON;
         if let Some(c) = &config
-            && let Some(fi) = turborepo_trace_frameworks::pytest_inputs(c)
+            && let Some(fi) = turborepo_trace_frameworks::pytest_inputs(cx.fs, c)
         {
-            complete = add_framework_inputs(&fi, out);
+            complete = add_framework_inputs(cx.fs, &fi, out);
         }
         for p in [
             "pytest.ini",
@@ -460,11 +449,11 @@ impl Recognizer for Pytest {
             let (stat, _) = crate::glob::split_static_prefix(path_part);
             out.test_run("pytest", cmd.path(stat.trim_end_matches('/')));
             if crate::glob::is_glob(path_part) {
-                add_glob(&cmd.cwd, path_part, "pytest paths", out);
+                add_glob(cx.fs, &cmd.cwd, path_part, "pytest paths", out);
                 continue;
             }
             let abs = cmd.path(path_part);
-            if fsx::is_dir(&abs) {
+            if cx.fs.is_dir(&abs) {
                 out.membership(abs, "**/*.py", "pytest paths");
             } else {
                 out.entry(abs, EntryLang::Python);
@@ -526,18 +515,17 @@ impl Recognizer for Playwright {
         .collect_all();
         let pos = positionals(&args);
         if pos.first() != Some(&"test") {
-            // `playwright install`, `show-report`, `codegen`.
             return Recognition::Ignored;
         }
         let config = match opt(&args, &["-c", "--config"]) {
             Some(c) => Some(cmd.path(c)),
-            None => find_config(&cmd.cwd, PLAYWRIGHT_CONFIGS),
+            None => find_config(cx.fs, &cmd.cwd, PLAYWRIGHT_CONFIGS),
         };
         let mut complete = true;
         match &config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c);
-                complete = add_framework_inputs(&fi, out);
+                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c, cx.fs);
+                complete = add_framework_inputs(cx.fs, &fi, out);
             }
             None => {
                 out.test_run("playwright", cmd.cwd.clone());
@@ -548,7 +536,6 @@ impl Recognizer for Playwright {
                 );
             }
         }
-        // End-to-end tests exercise the app through URLs, not imports.
         out.uncertain(
             UncertaintyKind::UnknownCommand,
             "playwright tests reach the app over HTTP",
@@ -562,56 +549,31 @@ impl Recognizer for Playwright {
 /// `go test`, also through `gotestsum`.
 pub struct GoTest;
 
-/// A command that starts `go test`.
 enum GoLaunch {
-    /// Written as `go test [-C <dir>] <arguments>`.
-    Test(Command),
-    /// `gotestsum --raw-command -- <program>`: the tests are started by a
-    /// program of the repository's own.
+    Test(Vec<crate::spec::Word>),
     Raw,
 }
 
-/// `-args`, `--args`: the rest of a `go test` command line goes to the test
-/// binary, and names no packages.
 fn is_test_binary_args(word: &str) -> bool {
     matches!(word, "-args" | "--args")
 }
 
-/// What `cmd` starts when it is a form of `go test`:
-///
-/// | Command | As |
-/// |---|---|
-/// | `go test <args>`, `go -C <dir> test <args>` | itself |
-/// | `gotestsum [options]` | `go test ./...` (gotestsum's default), or the packages of `--packages` |
-/// | `gotestsum [options] -- <args>` | `go test <args>`, with the packages of `--packages` |
-/// | `go tool gotestsum …`, `go run gotest.tools/gotestsum[@version] …` | `gotestsum …` |
-/// | `gotestsum --raw-command -- go test <args>` | `go test <args>` |
-/// | `gotestsum --raw-command -- <another program>` | [`GoLaunch::Raw`] |
-///
-/// gotestsum puts the packages of `--packages` before `-args`: what follows
-/// `-args` belongs to the test binary.
 fn go_launch(cmd: &Command) -> Option<GoLaunch> {
     go_launch_of(cmd, false)
 }
 
-/// [`go_launch`]; `raw` for the command of `--raw-command`, which is read as
-/// `go test` only when it is written as `go test`: a gotestsum that starts
-/// another gotestsum is a program of its own, so the reading ends after one
-/// step however long the command line is.
 fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
     use crate::spec::Word;
     let lit = |words: &[&str]| words.iter().map(|w| Word::lit(*w)).collect::<Vec<_>>();
     let rebuilt = |chdir: &[Word], rest: Vec<Word>| {
-        let mut c = cmd.clone();
-        c.argv = lit(&["go", "test"]);
-        c.argv.extend(chdir.iter().cloned());
-        c.argv.extend(rest);
-        c
+        let mut argv = lit(&["go", "test"]);
+        argv.extend(chdir.iter().cloned());
+        argv.extend(rest);
+        argv
     };
     let argv = &cmd.argv;
     let (chdir, words): (&[Word], &[Word]) = match cmd.program_name()? {
         "go" => {
-            // `go -C <dir> <command>`: the directory the command runs in.
             let at = match argv.get(1).map(|w| w.text.as_str()) {
                 Some("-C") if argv.len() > 3 => 3,
                 Some(w) if w.starts_with("-C=") => 2,
@@ -633,14 +595,12 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
         "gotestsum" if !raw => (&[], &argv[1..]),
         _ => return None,
     };
-    // `gotestsum [options] [-- <go test arguments>]`.
     let split = words.iter().position(|w| w.text == "--");
     let (options, args) = match split {
         Some(i) => (&words[..i], Some(&words[i + 1..])),
         None => (words, None),
     };
     if options.iter().any(|w| w.text == "--raw-command") {
-        // Only a command that starts with `go` can be `go test`: no copy of another.
         let is_go = args
             .and_then(<[Word]>::first)
             .is_some_and(|w| !w.dynamic && w.text.rsplit('/').next() == Some("go"));
@@ -649,14 +609,10 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
         }
         let sub = cmd.shifted(argv.len() - args.map_or(0, <[Word]>::len));
         return match (sub.program_name(), go_launch_of(&sub, true)) {
-            (Some("go"), Some(GoLaunch::Test(mut c))) => {
-                c.text.clone_from(&cmd.text);
-                Some(GoLaunch::Test(c))
-            }
+            (Some("go"), Some(launch @ GoLaunch::Test(_))) => Some(launch),
             _ => Some(GoLaunch::Raw),
         };
     }
-    // `--packages <list>`, `--packages=<list>`: space-separated.
     let mut packages: Vec<Word> = Vec::new();
     for (i, w) in options.iter().enumerate() {
         let list = match w.text.strip_prefix("--packages=") {
@@ -692,30 +648,31 @@ impl Recognizer for GoTest {
     fn programs(&self) -> &'static [&'static str] {
         &["go", "gotestsum"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         go_launch(cmd).is_some()
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "go");
         let cmd = match go_launch(cmd) {
-            Some(GoLaunch::Test(c)) => c,
+            Some(GoLaunch::Test(argv)) => Command {
+                argv,
+                ..cmd.clone()
+            },
             Some(GoLaunch::Raw) | None => {
-                // Which tests start is up to the program: the task runs whole.
                 let why = "`gotestsum --raw-command` starts tests with a program of its own";
                 out.runs_unknown(why);
                 cx.whole_package(out, why);
                 return Recognition::Partial;
             }
         };
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let words: Vec<&str> = cmd.args().skip(1).collect();
         let stop = words
             .iter()
             .position(|w| is_test_binary_args(w))
             .unwrap_or(words.len());
-        let sub = cmd.shifted(0);
         let args = Args::new(
-            &sub,
+            &cmd,
             1,
             &[
                 "-run",
@@ -744,9 +701,6 @@ impl Recognizer for GoTest {
             ],
         )
         .collect_all();
-        // What follows `-args` belongs to the test binary, so only a package the words
-        // before it name counts. Indexed once: a lookup per positional, not a scan of
-        // the words for each one of them.
         let package_words: HashSet<&str> = words[..stop].iter().copied().collect();
         let mut pos: Vec<&str> = positionals(&args)
             .into_iter()
@@ -766,8 +720,6 @@ impl Recognizer for GoTest {
         let base = opt(&args, &["-C"])
             .map(|d| cmd.path(d))
             .unwrap_or_else(|| cmd.cwd.clone());
-        // A computed package argument (`go test "$1" "$@"`) names packages the command
-        // line does not say: the one of the working directory or any below it.
         let computed_values: HashSet<&str> = cmd
             .argv
             .iter()
@@ -785,13 +737,10 @@ impl Recognizer for GoTest {
         if pos.is_empty() {
             pos.push(".");
         }
-        // A `..` path is only known to stay inside when no word computes anything.
         let computes_a_word = words.iter().any(|w| w.contains('$'));
         let mut partial = false;
         for p in pos {
             partial |= go_package_arg(&base, p, out);
-            // The tests this run executes ([`crate::runs`]): the package directories; an
-            // import path could be any package of the repository.
             let run_dir = p.strip_suffix("...").unwrap_or(p).trim_end_matches('/');
             let relative = run_dir.is_empty()
                 || run_dir == "."
@@ -830,7 +779,7 @@ impl Recognizer for Cargo {
     fn programs(&self) -> &'static [&'static str] {
         &["cargo"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("cargo")
             && matches!(
                 cmd.args()
@@ -894,7 +843,7 @@ impl Recognizer for Cargo {
         .collect_all();
         let manifest = match opt(&args, &["--manifest-path"]) {
             Some(m) => Some(cmd.path(m)),
-            None => find_up(&cmd.cwd, "Cargo.toml", Some(cx.repo_root)),
+            None => find_up(cx.fs, &cmd.cwd, "Cargo.toml", Some(cx.repo_root)),
         };
         let Some(manifest) = manifest else {
             out.uncertain(
@@ -905,7 +854,7 @@ impl Recognizer for Cargo {
             return Recognition::Partial;
         };
         let crate_dir = manifest.parent().unwrap_or(&cmd.cwd).to_path_buf();
-        let root = crate::sources::cargo_alias::workspace_root(&crate_dir, cx.repo_root)
+        let root = crate::sources::cargo_alias::workspace_root(cx.fs, &crate_dir, cx.repo_root)
             .unwrap_or_else(|| crate_dir.clone());
         let sub = positionals(&args).first().copied().unwrap_or("");
         if matches!(
@@ -952,7 +901,6 @@ impl Recognizer for Cargo {
         out.membership(root.clone(), "**/*.rs", "cargo workspace sources");
         out.membership(root.clone(), "**/Cargo.toml", "cargo workspace manifests");
         if sub != "fmt" {
-            // Build scripts and tests read arbitrary files (include_str!, fixtures).
             out.membership(
                 root.clone(),
                 "**/{build.rs,*.proto,*.c,*.h}",
@@ -962,13 +910,12 @@ impl Recognizer for Cargo {
                 sub,
                 "test" | "t" | "nextest" | "bench" | "insta" | "llvm-cov"
             ) {
-                // `-p <crate>` naming the crate of the manifest the command finds (a
-                // task of the crate: turbo's `cargo test --package=<crate>`) starts
-                // that crate's tests only.
                 let packages = opts(&args, &["-p", "--package"]);
                 let own = packages.len() == 1
                     && !flag(&args, &["--workspace", "--all"])
-                    && fsx::read_to_string(&manifest)
+                    && cx
+                        .fs
+                        .read_to_string(&manifest)
                         .ok()
                         .and_then(|s| s.parse::<toml::Table>().ok())
                         .and_then(|t| Some(t.get("package")?.get("name")?.as_str()? == packages[0]))
@@ -1085,13 +1032,13 @@ impl Recognizer for GenericTest {
         };
         for c in configs {
             let p = cmd.cwd.join(c);
-            if fsx::is_file(&p) {
+            if cx.fs.is_file(&p) {
                 add_code_config(&p, out);
             }
         }
         if let Some(c) = opt(&args, &["--config", "-c", "--config-dir"]) {
             let p = cmd.path(c);
-            if fsx::is_dir(&p) {
+            if cx.fs.is_dir(&p) {
                 out.membership(p, "**", format!("{prog} config dir"));
             } else {
                 add_code_config(&p, out);
@@ -1099,7 +1046,7 @@ impl Recognizer for GenericTest {
         }
         for r in crate::recognizers::util::opts(&args, &["-r", "--require", "--file"]) {
             if r.starts_with('.') || r.starts_with('/') {
-                out.entry(resolve_js_file(&cmd.cwd, r), EntryLang::Js);
+                out.entry(resolve_js_file(cx.fs, &cmd.cwd, r), EntryLang::Js);
             } else {
                 out.tool("npm", package_name(r));
             }
@@ -1141,10 +1088,10 @@ impl Recognizer for GenericTest {
         }
         for p in pos {
             if crate::glob::is_glob(p) {
-                add_glob(&cmd.cwd, p, &format!("{prog} test files"), out);
+                add_glob(cx.fs, &cmd.cwd, p, &format!("{prog} test files"), out);
             } else {
                 let abs = cmd.path(p);
-                if fsx::is_dir(&abs) {
+                if cx.fs.is_dir(&abs) {
                     out.membership(abs, "**", format!("{prog} test files"));
                 } else {
                     out.entry(abs.clone(), EntryLang::of(&abs));
@@ -1159,19 +1106,13 @@ impl Recognizer for GenericTest {
 /// command.
 pub struct Coverage;
 
-/// The base name of the program at `index` in `cmd`'s arguments (`c8` for
-/// `./node_modules/.bin/c8`), empty when there is no word there.
 fn program_at(cmd: &Command, index: usize) -> &str {
     cmd.argv
         .get(index)
         .map_or("", |w| w.text.rsplit('/').next().unwrap_or_default())
 }
 
-/// Where the command a coverage wrapper wraps starts, relative to the wrapper
-/// at `start`, or `None` when it runs none (`c8 report`, `nyc
-/// check-coverage`).
 fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
-    // Skip options (values attached with `=` or known value options).
     const VALUE: &[&str] = &[
         "-r",
         "--reporter",
@@ -1193,24 +1134,29 @@ fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
         "--functions",
         "--statements",
     ];
-    let mut i = start + 1;
-    if program_at(cmd, start) == "istanbul" && cmd.argv.get(i).is_some_and(|w| w.text == "cover") {
-        i += 1;
-    }
-    while let Some(w) = cmd.argv.get(i).map(|w| w.text.as_str()) {
-        if w == "--" {
-            i += 1;
-            break;
+    let skip = if program_at(cmd, start) == "istanbul"
+        && cmd.argv.get(start + 1).is_some_and(|w| w.text == "cover")
+    {
+        start + 1
+    } else {
+        start
+    };
+    let mut args = Args::new(cmd, skip, VALUE);
+    while let Some(arg) = args.next_word_arg() {
+        let (at, word) = match arg {
+            WordArg::Opt { .. } => continue,
+            WordArg::Pos { at, word } => (at, word),
+        };
+        let w = word.text.as_str();
+        if w == "-" && !args.after_double_dash() {
+            continue;
         }
-        if !w.starts_with('-') {
-            break;
-        }
-        i += if VALUE.contains(&w) { 2 } else { 1 };
+        return match w {
+            "report" | "check-coverage" | "merge" | "instrument" => None,
+            _ => Some(at - start),
+        };
     }
-    match cmd.argv.get(i).map(|w| w.text.as_str()) {
-        Some("report" | "check-coverage" | "merge" | "instrument") | None => None,
-        Some(_) => Some(i - start),
-    }
+    None
 }
 
 impl Recognizer for Coverage {
@@ -1221,12 +1167,6 @@ impl Recognizer for Coverage {
         &["c8", "nyc", "istanbul"]
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
-        // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
-        // by moving along `cmd`'s own words, so one wrapper costs nothing and no
-        // level keeps a copy of the remaining arguments. [`MAX_DEPTH`] already
-        // holds this recognizer's own level, which is the first wrapper's, so each
-        // further wrapper consumed is one more level; past the bound the chain is
-        // an uncertainty.
         let mut start = 0;
         let mut wrappers = 0;
         loop {
@@ -1273,10 +1213,6 @@ mod tests {
     use super::add_framework_inputs;
     use crate::spec::{TaskSpec, TestRun};
 
-    /// A Jest config the adapter accepts (its project budget is 1,024) still
-    /// runs the project past this slice. That project must stay a run: a
-    /// change to the invoking job selects the tests the job runs, and an
-    /// uncertainty alone does not.
     #[test]
     fn a_project_past_the_expansion_cap_stays_a_run() {
         let mut projects = Vec::new();
@@ -1298,7 +1234,7 @@ mod tests {
             ..FrameworkInputs::default()
         };
         let mut spec = TaskSpec::default();
-        add_framework_inputs(&fi, &mut spec);
+        add_framework_inputs(crate::test_fs(), &fi, &mut spec);
         let omitted = PathBuf::from("/repo/proj-256");
         assert!(
             spec.runs.iter().any(|r| matches!(

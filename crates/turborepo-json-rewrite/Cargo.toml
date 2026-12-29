@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Setting, removing, or renaming one value in a JSON file without touching comments or formatting."
+
 [dependencies]
-jsonc-parser = "0.23.0"
+jsonc-parser = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

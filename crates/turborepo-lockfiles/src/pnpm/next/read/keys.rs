@@ -1,6 +1,3 @@
-//! Port of pnpm `next_format/read/keys.rs`: each snapshot's peer-suffixed
-//! key, rebuilt from its providers.
-
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -9,14 +6,14 @@ use super::{
 };
 
 impl Graph<'_, '_> {
-    pub fn base_keys(&self) -> Vec<String> {
+    pub(crate) fn base_keys(&self) -> Vec<String> {
         let patches = Patches::of(self);
         (0..self.keys.len())
             .map(|sid| format!("{}{}", self.keys[sid], patches.group(self, sid)))
             .collect()
     }
 
-    pub fn keys(&self, base_keys: &[String]) -> Vec<String> {
+    pub(crate) fn keys(&self, base_keys: &[String]) -> Vec<String> {
         let settings = &self.doc.settings;
         let max_length = settings.peers_suffix_max_length;
         if settings.dedupe_peers {
@@ -111,7 +108,7 @@ impl Graph<'_, '_> {
         levels
     }
 
-    pub fn providers_first(&self) -> tarjan::Components {
+    pub(crate) fn providers_first(&self) -> tarjan::Components {
         tarjan::components(
             self.keys.len(),
             |sid| {
@@ -127,7 +124,7 @@ impl Graph<'_, '_> {
         )
     }
 
-    pub fn cyclic_peer_names(&self) -> HashSet<String> {
+    pub(crate) fn cyclic_peer_names(&self) -> HashSet<String> {
         let mut names: Vec<String> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut edges: Vec<HashSet<usize>> = Vec::new();
@@ -179,7 +176,6 @@ impl Nesting {
     }
 }
 
-/// Port of pnpm `patch_groups_from_hashes` and `get_patch_info`.
 struct Patches<'a> {
     groups: Option<HashMap<&'a str, PatchGroup<'a>>>,
 }
@@ -216,7 +212,6 @@ impl<'a> Patches<'a> {
     }
 }
 
-/// Port of pnpm `name_version_from_package_key`.
 fn recorded_version(graph: &Graph<'_, '_>, sid: Sid) -> String {
     let (package, _) = graph.slots[sid];
     let slot = key::split(graph.keys[sid]).map_or("", |(_, suffix)| suffix);
@@ -228,8 +223,6 @@ fn recorded_version(graph: &Graph<'_, '_>, sid: Sid) -> String {
         .to_string()
 }
 
-/// `None` when a key's version is neither a version nor a valid range, so
-/// no package is treated as patched (pnpm leaves the error to the resolver).
 fn group_patched_dependencies<'a>(
     patches: &std::collections::BTreeMap<&'a str, &'a str>,
 ) -> Option<HashMap<&'a str, PatchGroup<'a>>> {
@@ -262,8 +255,6 @@ fn group_patched_dependencies<'a>(
     Some(groups)
 }
 
-/// The hash of the patch that applies to `name@version`; none when two
-/// ranges match (pnpm's ERR_PNPM_PATCH_KEY_CONFLICT, left to the resolver).
 fn get_patch_info<'a>(
     groups: &HashMap<&str, PatchGroup<'a>>,
     name: &str,

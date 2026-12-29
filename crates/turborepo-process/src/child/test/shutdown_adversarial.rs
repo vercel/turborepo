@@ -48,7 +48,7 @@ use crate::{
     Child, Command, PtySize,
     child::{
         ChildExit, ShutdownStyle,
-        handle::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
+        process_scope::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
     },
 };
 
@@ -315,7 +315,7 @@ async fn wait_for_worker_ack(state_dir: &Path, limit: Duration) -> bool {
 
 /// True once no live process remains in the group.
 fn process_group_gone(pgid: libc::pid_t) -> bool {
-    !crate::child::handle::has_live_member_in_process_group(pgid)
+    !crate::child::process_scope::has_live_member_in_process_group(pgid)
 }
 
 fn fixture_args(spec: FixtureSpec, state_dir: &Path) -> Vec<OsString> {
@@ -394,8 +394,6 @@ async fn run_fixture(use_pty: bool, label: &str, spec: FixtureSpec, driver: Driv
                 wait_for_worker_ack(&state_dir, READY_LIMIT).await,
                 "worker never acknowledged the first graceful interrupt"
             );
-            // Duplicate requests only exercise in-flight idempotency if the
-            // first request is still pending and cleanup has not yet finished.
             assert!(
                 !stop_tasks[0].is_finished(),
                 "first graceful request completed before duplicates were issued"
@@ -415,9 +413,6 @@ async fn run_fixture(use_pty: bool, label: &str, spec: FixtureSpec, driver: Driv
         }
     }
 
-    // Watch that shutdown does not report completion while the worker is still
-    // alive and cleaning up. The worker writes its completion marker
-    // immediately before exiting, so the marker must appear first.
     let deadline = Instant::now() + FINISH_LIMIT;
     let mut stop_finished_before_cleanup = false;
     while !cleanup_path.exists() {
@@ -425,8 +420,6 @@ async fn run_fixture(use_pty: bool, label: &str, spec: FixtureSpec, driver: Driv
             break;
         }
         if stop_tasks.iter().all(|task| task.is_finished()) {
-            // The marker can land between the `exists()` probe and the finished
-            // check; recheck before concluding shutdown outraced cleanup.
             if !cleanup_path.exists() {
                 stop_finished_before_cleanup = true;
             }

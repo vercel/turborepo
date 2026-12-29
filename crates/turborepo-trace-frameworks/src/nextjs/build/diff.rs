@@ -166,7 +166,6 @@ pub fn diff(
         }
     }
 
-    // Routes that invoke something that changed.
     let moved: BTreeSet<&String> = d.changed.keys().chain(&d.added).chain(&d.removed).collect();
     if !moved.is_empty() {
         for path in base.routes.keys().filter(|p| head.routes.contains_key(*p)) {

@@ -9,8 +9,8 @@
 //! files of that shape (`turborepo_trace_graph::names`). This module is
 //! the language-neutral half of collecting them: what a name is ([`shape_of`],
 //! defined once for every language), what a file's names are ([`Names`]), and
-//! how they travel with the file's extraction as a fact ([`Names::encode`],
-//! [`RefSink::fact`](crate::RefSink::fact), [`decode`]).
+//! how they travel with the file's extraction as a fact ([`Fact`],
+//! [`RefSink::fact`](crate::RefSink::fact), [`decode_as`]).
 //!
 //! # What a plugin does
 //!
@@ -20,7 +20,7 @@
 //! of the language (`path.join`, `filepath.Join`, `os.Open`), and its line. Set
 //! [`Names::anchor`], [`Names::cwd`] and [`Names::test_path`] for the
 //! language's ways to name the file's own location, the working directory and
-//! the running test, and emit `sink.fact(names.encode())` when
+//! the running test, and emit `sink.fact(&names)` when
 //! [`Names::is_empty`] is false. The names of code that only the tests of the
 //! file's own package load go into a second fact ([`TEST_TAG`]). A language
 //! whose records should then be bounded by names is listed by the caller of
@@ -103,13 +103,15 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-/// The tag of a names fact.
+use crate::Fact;
+
+/// The tag of a names fact (its [`Fact::TAG`]).
 pub const TAG: &str = "names:";
 /// The tag of the names fact of the code of a file that only the tests of its
 /// own package load (a Rust `#[cfg(test)]` item, a `#[test]` function, a file
 /// below `tests/`): a package that depends on the file's package is built
-/// without it. Same format ([`Names::encode_as`], [`decode_as`]). A consumer
-/// counts these names for the entries of the file's package only.
+/// without it. Same format ([`TestNames`], [`decode_as`]). A consumer counts
+/// these names for the entries of the file's package only.
 pub const TEST_TAG: &str = "names-test:";
 /// Maximum length of a word considered.
 pub const MAX_LEN: usize = 300;
@@ -254,11 +256,6 @@ impl Names {
             && !self.chdir
     }
 
-    /// The fact for [`RefSink::fact`](crate::RefSink::fact).
-    pub fn encode(&self) -> String {
-        self.encode_as(TAG)
-    }
-
     /// The fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
     pub fn encode_as(&self, tag: &str) -> String {
         let mut out = String::with_capacity(tag.len() + 16 + self.names.len() * 24);
@@ -271,7 +268,6 @@ impl Names {
             self.ups,
             u8::from(self.overflow)
         ));
-        // Bit 0: the base can move; bit 1: the working directory changes.
         let moves = u8::from(self.moves_base || self.chdir) | (u8::from(self.chdir) << 1);
         if moves != 0 {
             out.push_str(&format!(",{moves}"));
@@ -457,9 +453,38 @@ pub fn line_and_span(field: &str) -> (u32, Option<(u32, u32)>) {
     (line.parse().unwrap_or(0), span)
 }
 
-/// Reads a fact; `None` when it is not a names fact.
-pub fn decode(fact: &str) -> Option<Encoded<'_>> {
-    decode_as(fact, TAG)
+impl Fact for Names {
+    const TAG: &'static str = TAG;
+
+    type Decoded<'a> = Encoded<'a>;
+
+    fn encode(&self) -> String {
+        self.encode_as(TAG)
+    }
+
+    fn decode(fact: &str) -> Option<Encoded<'_>> {
+        decode_as(fact, TAG)
+    }
+}
+
+/// The names of the code of a file that only the tests of its own package load
+/// (a Rust `#[cfg(test)]` item, a `#[test]` function, a file below `tests/`):
+/// a [`Names`] fact stored under [`TEST_TAG`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestNames(pub Names);
+
+impl Fact for TestNames {
+    const TAG: &'static str = TEST_TAG;
+
+    type Decoded<'a> = Encoded<'a>;
+
+    fn encode(&self) -> String {
+        self.0.encode_as(TEST_TAG)
+    }
+
+    fn decode(fact: &str) -> Option<Encoded<'_>> {
+        decode_as(fact, TEST_TAG)
+    }
 }
 
 /// Reads a names fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
@@ -525,8 +550,6 @@ fn literal_segment(s: &str) -> bool {
         && s.bytes().any(|c| c.is_ascii_alphanumeric())
 }
 
-/// Whether `s` is `stem.ext`: a name with an extension of letters and digits
-/// that is not a number (`1.5`, `v1.2`).
 fn has_extension(s: &str) -> bool {
     let Some((stem, ext)) = s.rsplit_once('.') else {
         return false;
@@ -545,12 +568,7 @@ pub fn shape_of(value: &str, path_arg: bool) -> Option<(String, NameKind)> {
     pattern_of(value, path_arg).map(|(shape, _, kind)| (shape, kind))
 }
 
-/// One element of a rest for the segment `seg` of a word, and whether the rest
-/// goes on after it. `None`: the segment says nothing that can be checked (the
-/// rest ends before it).
 fn rest_element(seg: &str) -> Option<(String, bool)> {
-    // A hole of any kind is `*`; a brace group and everything after it in the
-    // segment too.
     let mut text = String::with_capacity(seg.len());
     for c in seg.chars() {
         match c {
@@ -570,9 +588,7 @@ fn rest_element(seg: &str) -> Option<(String, bool)> {
     match text.find('*') {
         None => literal_segment(&text).then_some((text, true)),
         Some(_) if text == "*" => Some((text, true)),
-        // `*text`: the hole may hold separators, so any segments may come first.
         Some(0) if !text[1..].contains('*') => literal(&text[1..]).then_some((text, true)),
-        // `text*`, or more holes: only the start of the segment is checked.
         Some(i) if i > 0 && literal(&text[..i]) => {
             let whole = i + 1 == text.len();
             Some((format!("{}*", &text[..i]), whole))
@@ -590,19 +606,15 @@ pub fn pattern_of(value: &str, path_arg: bool) -> Option<(String, Option<String>
     if value.chars().any(separates) || value.contains(['?', '#']) {
         return None;
     }
-    // Path syntax: a separator anywhere.
     let syntax = value.contains('/');
     let mut segs: Vec<&str> = value.split('/').collect();
-    // `@scope/name/rest`: the package's directory is not known here.
     if segs.len() >= 2 && segs[0].starts_with('@') && segs[0].len() > 1 {
         segs.drain(..2);
     }
-    // The run of literal segments after the last `.`/`..` and after leading holes.
     let is_hole =
         |s: &str| s.contains(HOLE) || s.contains('*') || s.contains('{') || s.contains('}');
     let mut run: Vec<&str> = Vec::new();
     let mut closed = false;
-    // The elements after the run, while they can be checked.
     let mut rest: Vec<String> = Vec::new();
     let mut rest_open = true;
     for s in segs {
@@ -615,7 +627,6 @@ pub fn pattern_of(value: &str, path_arg: bool) -> Option<(String, Option<String>
                 rest_open = true;
             }
             s if is_hole(s) => {
-                // Leading holes are dropped; a later hole ends the run.
                 if !run.is_empty() {
                     closed = true;
                     if rest_open {
@@ -657,7 +668,6 @@ pub fn pattern_of(value: &str, path_arg: bool) -> Option<(String, Option<String>
         1 => return None,
         _ => NameKind::Path,
     };
-    // A rest that ends with "anything" says no more than one without it.
     while rest.last().is_some_and(|e| e == "*") {
         rest.pop();
     }
@@ -702,7 +712,6 @@ impl Collector {
         let next = self.names.names.len();
         match self.seen.entry((shape.clone(), rest.clone(), kind)) {
             Entry::Occupied(e) => {
-                // Seen before: this is its last occurrence so far.
                 if let (Some(n), Some(at)) = (self.names.names.get_mut(*e.get()), self.at) {
                     n.span = Some((n.span.map_or(at, |s| s.0), at));
                 }
@@ -827,22 +836,12 @@ pub fn scan_json(src: &[u8]) -> Names {
     c.finish()
 }
 
-/// Pushes the escape at `src[i]` (a `\`) to `text` as the text a JSON reader
-/// sees, and returns the index after it. `\/` and `\\` are themselves, the
-/// character a `\u` escape denotes otherwise (a pair of surrogates as one
-/// character), so that a path written with escapes is the path the file names.
-/// Any other escape, or a surrogate that is not part of a pair, pushes a space,
-/// which separates words: none of them is a character of a path. An escape a
-/// JSON reader rejects is read only as far as its `\u`, so that its digits stay
-/// text and the closing quote of the string still ends it.
 fn push_escape(src: &[u8], i: usize, text: &mut Vec<u8>) -> usize {
     match src.get(i + 1) {
         Some(&c @ (b'/' | b'\\')) => {
             text.push(c);
             i + 2
         }
-        // Four hex digits hold no quote, so a `\u` escape with them is read
-        // whole; without them the digits are read as text.
         Some(b'u') => match hex4(src, i + 2) {
             Some(high) => {
                 let (c, after) = escaped_char(src, high, i + 2);
@@ -864,9 +863,6 @@ fn push_escape(src: &[u8], i: usize, text: &mut Vec<u8>) -> usize {
     }
 }
 
-/// The character the escape whose four hex digits are `high` at `at` denotes,
-/// and the index after it: a pair of surrogates is one character. `None`: a
-/// surrogate that is not part of a pair, which is no character of a path.
 fn escaped_char(src: &[u8], high: u16, at: usize) -> (Option<char>, usize) {
     let (open, low_at) = (at + 4, at + 6);
     if (0xd800..0xdc00).contains(&high) {
@@ -885,7 +881,6 @@ fn escaped_char(src: &[u8], high: u16, at: usize) -> (Option<char>, usize) {
     (char::from_u32(high as u32), at + 4)
 }
 
-/// The four hex digits at `at`, as a number.
 fn hex4(src: &[u8], at: usize) -> Option<u16> {
     let digits = src.get(at..at + 4)?;
     if !digits.iter().all(u8::is_ascii_hexdigit) {
@@ -911,7 +906,7 @@ mod tests {
             fact,
             "names:2,0,9,1,0\n3\tfixtures/a.json\n7\tscripts/build.js\n7\tdist/app\n7^\tx"
         );
-        let d = decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         assert_eq!(
             (d.anchor, d.cwd, d.test_path, d.ups, d.overflow),
             (Some(2), None, Some(9), 1, false)
@@ -931,10 +926,9 @@ mod tests {
         let fact = c.finish().encode();
         assert_eq!(fact, "names:0,0,0,0,0\n1\tdocs\tconfiguration*\n2\tdocs");
         assert_eq!(
-            decode(&fact).unwrap().names().collect::<Vec<_>>(),
+            Names::decode(&fact).unwrap().names().collect::<Vec<_>>(),
             [(1, "docs", Some("configuration*")), (2, "docs", None)]
         );
-        // With offsets: the first and the last string of each name.
         let mut c = Collector::new();
         for (at, line, text) in [(10, 1, "a/b.json"), (40, 2, "c/d"), (90, 5, "a/b.json")] {
             c.at = Some(at);
@@ -942,7 +936,7 @@ mod tests {
         }
         let fact = c.finish().encode();
         assert_eq!(fact, "names:0,0,0,0,0\n1@10-90\ta/b.json\n2@40\tc/d");
-        let d = decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         assert_eq!(
             d.shapes()
                 .map(|(l, s, _)| (line_and_span(l), s))
@@ -953,8 +947,6 @@ mod tests {
             ]
         );
         assert_eq!(d.names().map(|n| n.0).collect::<Vec<_>>(), [1, 2]);
-        // A name whose string climbs out of where it starts is marked, with or without
-        // offsets, and the mark is not part of the line.
         let mut c = Collector::new();
         c.string("../shared/a.json", false, 4);
         c.at = Some(70);
@@ -965,7 +957,7 @@ mod tests {
             fact,
             "names:0,0,0,4,0\n4^\tshared/a.json\n6@70^\ty/b.json\n8@70\ty/c.json"
         );
-        let d = decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         assert_eq!(
             d.shapes()
                 .map(|(l, s, _)| (line_and_span(l), climbs(l), s))
@@ -978,9 +970,9 @@ mod tests {
         );
         assert!(climbs_out("../a") && climbs_out("a/../../b") && climbs_out(".."));
         assert!(!climbs_out("a/../b") && !climbs_out("./a/b") && !climbs_out("/a"));
-        assert!(decode("env:{}").is_none());
+        assert!(Names::decode("env:{}").is_none());
         let none = Names::default().encode();
-        let empty = decode(&none).unwrap();
+        let empty = Names::decode(&none).unwrap();
         assert!(empty.is_empty() && empty.names().next().is_none());
     }
 
@@ -990,19 +982,17 @@ mod tests {
         c.at = Some(30);
         let a = c.word_at("../../a/b.json", false, 2).unwrap();
         c.mark_climbs_from_cwd(a, 2);
-        // The largest climb of the strings with this name is kept.
         c.at = Some(60);
         let again = c.word_at("../../../../a/b.json", false, 5).unwrap();
         assert_eq!(again, a);
         c.mark_climbs_from_cwd(a, 4);
         c.mark_climbs_from_cwd(a, 1);
-        // A name that also climbs from somewhere else is marked that way only.
         let b = c.word_at("../c/d", false, 7).unwrap();
         c.mark_climbs_from_cwd(b, 1);
         c.mark_climbs(b);
         let fact = c.finish().encode();
         assert_eq!(fact, "names:0,0,0,0,0\n2@30-60>4\ta/b.json\n7@60^\tc/d");
-        let d = decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         assert_eq!(
             d.shapes()
                 .map(|(l, s, _)| (line_and_span(l), climbs(l), climbs_from_cwd(l), s))
@@ -1018,17 +1008,17 @@ mod tests {
         };
         assert!(!moved.is_empty());
         assert_eq!(moved.encode(), "names:0,0,0,0,0,1");
-        assert!(decode("names:0,0,0,0,0,1").unwrap().moves_base);
-        assert!(!decode("names:0,0,0,0,0").unwrap().moves_base);
+        assert!(Names::decode("names:0,0,0,0,0,1").unwrap().moves_base);
+        assert!(!Names::decode("names:0,0,0,0,0").unwrap().moves_base);
         let changed = Names {
             chdir: true,
             ..Names::default()
         };
         assert!(!changed.is_empty());
         assert_eq!(changed.encode(), "names:0,0,0,0,0,3");
-        let d = decode("names:0,0,0,0,0,3").unwrap();
+        let d = Names::decode("names:0,0,0,0,0,3").unwrap();
         assert!(d.moves_base && d.chdir);
-        assert!(!decode("names:0,0,0,0,0,1").unwrap().chdir);
+        assert!(!Names::decode("names:0,0,0,0,0,1").unwrap().chdir);
         assert_eq!(climbs_from_cwd("12"), 0);
         assert_eq!(climbs_from_cwd("12>3"), 3);
         assert_eq!(line_and_span("12>3"), (12, None));
@@ -1066,7 +1056,6 @@ mod tests {
         let rest = |v: &str| pattern_of(v, false).map(|(s, r, _)| (s, r));
         let some = |s: &str, r: &str| Some((s.to_owned(), Some(r.to_owned())));
         let none = |s: &str| Some((s.to_owned(), None));
-        // What follows the first hole is kept as long as it can be checked.
         assert_eq!(rest("fixtures/\u{1}.json"), some("fixtures", "*.json"));
         assert_eq!(
             rest("/docs/configuration\u{1}"),
@@ -1078,15 +1067,11 @@ mod tests {
             some("v2/providers", "*/services/*/apply")
         );
         assert_eq!(rest("src/**/*.test.ts"), some("src", "*/*.test.ts"));
-        // A brace group is not checked.
         assert_eq!(rest("data/*.{json"), none("data"));
         assert_eq!(rest("a/pre-\u{1}-post/b"), some("a", "pre-*"));
-        // A hole at the end, or only holes, is no rest.
         assert_eq!(rest("fixtures/\u{1}"), none("fixtures"));
         assert_eq!(rest("fixtures/\u{1}/\u{1}"), none("fixtures"));
-        // `..` after a hole: the path leaves what was spelled; a new shape starts.
         assert_eq!(rest("a/\u{1}/../b/c"), none("b/c"));
-        // No hole, no rest.
         assert_eq!(rest("fixtures/a.json"), none("fixtures/a.json"));
     }
 
@@ -1121,9 +1106,6 @@ mod tests {
         assert_eq!(n.ups, 1);
     }
 
-    /// A string of a JSON file names the path a JSON reader sees: an escaped
-    /// letter is the letter, `\u002f` a separator, `\/` stays one, and a pair
-    /// of surrogates is one character, not text that resembles a path.
     #[test]
     fn data_files_decode_json_escapes() {
         let names = |n: &Names| -> Vec<(String, u32)> {
@@ -1137,13 +1119,8 @@ mod tests {
             br#"{"module": "\u0066ixtures\u002Fhandlers\u002Fget", "main": "dist\/index.js"}"#,
         );
         assert_eq!(names(&escaped), names(&plain));
-        // A surrogate pair is one character no segment of a path holds, and a
-        // lone surrogate is no character: the words after it are still names.
         let n = scan_json(br#"{"pair": "\ud83d\ude00x/a.json", "lone": "\ud800x/b.json"}"#);
         assert_eq!(names(&n), [("x/b.json".to_owned(), 1)]);
-        // An escape a JSON reader rejects holds no character of a path, so it
-        // separates words; it is read no further than its `\u`, so its digits
-        // are text and the strings after it are still names.
         let n = scan_json(
             br#"{"bad": "configs\u00zz/x.json", "b": "handlers/get.sql", "c": "fixtures/c.json"}"#,
         );
@@ -1194,15 +1171,14 @@ mod tests {
             "names:0,0,0,0,0\n3\tfixtures/a.json\n@L\t4\t../..\t.env*\n@C?\t5\t\t**\n@L!\t6\t../\
              fixtures\t**"
         );
-        let d = decode(&fact).unwrap();
+        let d = Names::decode(&fact).unwrap();
         assert_eq!(
             d.names().collect::<Vec<_>>(),
             [(3, "fixtures/a.json", None)]
         );
         assert_eq!(d.anchored().collect::<Vec<_>>(), n.anchored);
-        // The same names under the other tag.
         let tests = n.encode_as(TEST_TAG);
-        assert!(decode(&tests).is_none());
+        assert!(Names::decode(&tests).is_none());
         assert_eq!(
             decode_as(&tests, TEST_TAG)
                 .unwrap()
@@ -1210,12 +1186,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             n.anchored
         );
-        // Entries alone are not nothing.
         let only = Names {
             anchored: n.anchored.clone(),
             ..Names::default()
         };
         assert!(!only.is_empty());
-        assert!(!decode(&only.encode()).unwrap().is_empty());
+        assert!(!Names::decode(&only.encode()).unwrap().is_empty());
     }
 }

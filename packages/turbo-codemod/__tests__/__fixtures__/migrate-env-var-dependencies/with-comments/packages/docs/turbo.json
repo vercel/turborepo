@@ -1,0 +1,9 @@
+{
+  // Workspace without legacy env dependencies
+  "extends": ["//"],
+  "pipeline": {
+    "build": {
+      "env": ["ENV_3"]
+    }
+  }
+}

@@ -176,7 +176,6 @@ impl Toolchain {
             if values.len() > MAX_ENTRIES || !values.iter().all(|value| name(value)) {
                 return Err(invalid());
             }
-            // Authored order and spelling stay provenance; the set is semantic.
             let request = serde_json::to_string(&values).map_err(|_| invalid())?;
             declarations.push(declaration(field, request));
             Ok(values.into_iter().collect())
@@ -197,7 +196,6 @@ impl Toolchain {
     }
 }
 
-// Component and target-triple spellings, e.g. `thumbv8m.main-none-eabi`.
 fn name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64

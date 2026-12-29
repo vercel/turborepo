@@ -46,13 +46,18 @@ fn tool() -> Tool {
 }
 
 fn populate(root: &Path) -> Result<(), Error> {
-    fs::create_dir(root.join("bin"))?;
+    let io = |source| crate::Error::Io {
+        operation: "populate",
+        source,
+    };
+    fs::create_dir(root.join("bin")).map_err(io)?;
     let system = std::env::var_os("SystemRoot").expect("SystemRoot");
     fs::copy(
         Path::new(&system).join("System32").join("whoami.exe"),
         root.join("bin").join("tool.exe"),
-    )?;
-    fs::write(root.join("resource"), "resource")?;
+    )
+    .map_err(io)?;
+    fs::write(root.join("resource"), "resource").map_err(io)?;
     Ok(())
 }
 
@@ -110,10 +115,14 @@ fn archive_tool() -> Tool {
 fn install(f: &Fixture, tool: Tool) -> PathBuf {
     let selection = Selection::new(vec![tool]).unwrap();
     let stage = |_: &Tool, root: &Path| {
+        let io = |source| crate::Error::Io {
+            operation: "install",
+            source,
+        };
         populate(root)?;
-        fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE)?;
-        fs::write(root.join("bin").join("data.txt"), "data")?;
-        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 0\r\n")?;
+        fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE).map_err(io)?;
+        fs::write(root.join("bin").join("data.txt"), "data").map_err(io)?;
+        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 0\r\n").map_err(io)?;
         Ok(())
     };
     let session = f.store.begin_setup(f.repo.path(), Reuse::Sealed).unwrap();
@@ -127,7 +136,6 @@ fn an_archive_executable_runs_from_its_own_tree() {
     let f = fixture();
     let bin = install(&f, archive_tool());
     let arguments = ["two words", "a \"quoted\" one", r"C:\ends in a backslash\"];
-    // By bare name through `CreateProcess`, as a Rust build script starts it.
     let output = Command::new("probe")
         .env("PATH", &bin)
         .args(arguments)
@@ -193,7 +201,6 @@ fn output_arrives_without_inherited_handles_and_a_job_ends_what_the_target_start
         streams.2.as_raw_handle(),
     ];
     if let Some(launcher) = std::env::var_os(HELPER) {
-        // Wait to be in the job.
         std::io::stdin().read_line(&mut String::new()).unwrap();
         let quoted = "\"".encode_utf16().chain(launcher.encode_wide());
         let mut line: Vec<u16> = quoted.chain("\" spawn\0".encode_utf16()).collect();
@@ -230,11 +237,9 @@ fn output_arrives_without_inherited_handles_and_a_job_ends_what_the_target_start
         assert_ne!(AssignProcessToJobObject(job, helper.as_raw_handle()), 0);
         job
     };
-    // Input stays open, so no process below ends by itself.
     let mut stdin = helper.stdin.take().unwrap();
     stdin.write_all(b"go\n").unwrap();
     let stdout = lines(helper.stdout.take().unwrap());
-    // The target starts a child of its own, which prints `wait`.
     let mut arrived = std::iter::from_fn(|| stdout.recv_timeout(SOON).ok());
     assert!(arrived.any(|line| line == "wait"), "no output arrived");
     unsafe { CloseHandle(job) };
@@ -267,7 +272,6 @@ fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_priva
     let (entry, seal) = (bin.join("probe.exe"), bin.with_file_name("seal.json"));
     let ours = fs::read(&entry).unwrap();
     let trailer = &ours[launcher::PROGRAM.len()..];
-    // The environment as a turbo that embeds another program would build it.
     let program = [launcher::PROGRAM, b"another build"].concat();
     let sealed = fs::read_to_string(&seal).unwrap();
     let sealed = sealed.replace(&sha256_hex(launcher::PROGRAM), &sha256_hex(&program));
@@ -275,7 +279,6 @@ fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_priva
     fs::write(&entry, [&program, trailer].concat()).unwrap();
     f.store.check(&selection).unwrap();
     assert_eq!(Command::new(&entry).status().unwrap().code(), Some(7));
-    // Another program, then the sealed program with another target.
     let other = launcher::trailer::encode(r"C:\Windows\System32\whoami.exe");
     for damaged in [ours, [program, other].concat()] {
         fs::write(&entry, damaged).unwrap();
@@ -285,7 +288,6 @@ fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_priva
     }
     install(&f, archive_tool());
     f.store.check(&selection).unwrap();
-    // The file the launcher starts, which is not the `bin` entry.
     let tree = f.store.sealed_tree(&archive_tool()).unwrap().unwrap();
     icacls(&tree.join("bin").join("probe.exe"), USERS_MODIFY_FILE);
     let activated = f.store.activate(&canonical_repo(&f), selection.key());
@@ -312,12 +314,10 @@ fn restored_trees_inherit_the_private_store_and_rebuild_local_shims() {
     icacls(shared.path(), USERS_MODIFY);
     let repo = tempfile::tempdir().unwrap();
     let path = shared.path().join("store");
-    // The locked plan creates the store before the cache extracts any files.
     UserStore::at(&path, repo.path()).unwrap();
     let old = source.store.sealed_tree(&tool()).unwrap().unwrap();
     let root = path.join(old.strip_prefix(source.store.root()).unwrap());
     fs::create_dir_all(root.join("bin")).unwrap();
-    // Extract bytes, not the source runner's ownership or links.
     for name in ["resource", "bin/tool.exe"] {
         fs::write(root.join(name), fs::read(old.join(name)).unwrap()).unwrap();
     }
@@ -356,7 +356,6 @@ fn an_existing_store_others_can_write_is_refused() {
     let shared = tempfile::tempdir().unwrap();
     icacls(shared.path(), USERS_MODIFY);
     let path = shared.path().join("store");
-    // Inherits the shared directory's grant, as a pre-created cache would.
     fs::create_dir(&path).unwrap();
     let outside = tempfile::tempdir().unwrap();
     assert!(matches!(
@@ -392,7 +391,6 @@ fn activation_refuses_a_tree_another_user_can_write() {
     let f = fixture();
     let ensured = ensure(&f, Reuse::Sealed, &Cell::new(0));
     let root = f.store.sealed_tree(&tool()).unwrap().unwrap();
-    // On the directory alone, so the export's own descriptor is unchanged.
     icacls(&root, USERS_MODIFY_FILE);
     assert!(matches!(
         f.store.activate(&canonical_repo(&f), &ensured.env),

@@ -17,8 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::codegen::golang::{
@@ -47,14 +46,9 @@ impl TaskSource for GoGenerateSource {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let root = &cx.package.dir;
-        if !fsx::is_file(&root.join("go.mod")) {
+        if !cx.fs.is_file(&root.join("go.mod")) {
             return Vec::new();
         }
-        // The scan is not recorded: discovery observations are shared by every task of
-        // the package, and a directive task depends only on its own file (a
-        // config input) and on what its command reads. Adding or editing a
-        // `.go` file re-discovers the package anyway, since the file belongs to
-        // it.
         let (scanned, walk_truncated): (Vec<(PathBuf, Vec<u8>)>, bool) =
             turborepo_trace_core::record::pause(|| {
                 let mut files = Vec::new();
@@ -63,7 +57,7 @@ impl TaskSource for GoGenerateSource {
                 let scanned = files
                     .into_iter()
                     .filter_map(|f| {
-                        let src = fsx::read(&f).ok()?;
+                        let src = cx.fs.read(&f).ok()?;
                         (memchr::memmem::find(&src, b"//go:generate").is_some()).then_some((f, src))
                     })
                     .collect();
@@ -127,8 +121,6 @@ impl TaskSource for GoGenerateSource {
     }
 }
 
-/// `.go` files below `dir` that belong to this package and module. Directory
-/// symlinks are not entered. `true` when the walk stopped early.
 fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
     const MAX_DIRS: usize = 4096;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -136,7 +128,7 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
     let mut listed = 0usize;
     let mut truncated = false;
     while let Some((dir, depth)) = stack.pop() {
-        let id = fsx::realpath(&dir).unwrap_or_else(|| fsx::normalize(&dir));
+        let id = cx.fs.realpath(&dir).unwrap_or_else(|| fsx::normalize(&dir));
         if !seen.insert(id) {
             continue;
         }
@@ -145,13 +137,16 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
             truncated = true;
             break;
         }
-        let Some(entries) = fsx::read_dir(&dir) else {
+        let Some(entries) = cx.fs.read_dir(&dir) else {
             continue;
         };
         for (p, is_dir) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
-                if !descend_go_dir(&p, name) || !cx.owns(&p) || fsx::is_file(&p.join("go.mod")) {
+                if !descend_go_dir(cx.fs, &p, name)
+                    || !cx.owns(&p)
+                    || cx.fs.is_file(&p.join("go.mod"))
+                {
                     continue;
                 }
                 if depth >= 32 {
@@ -169,6 +164,7 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::{
         recognizers::codegen::golang::MAX_GENERATE_BYTES,
@@ -200,6 +196,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: crate::test_fs(),
         };
         let tasks = GoGenerateSource.discover(&cx);
         let lines: usize = tasks

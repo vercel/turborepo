@@ -1,41 +1,4 @@
 #!/usr/bin/env node
-// Runtime oracle for mock-aware loading (crates/query/src/mocks.rs,
-// crates/frameworks/src/mocks.rs).
-//
-// The claim under test: a jest or vitest test that replaces a module with a mock does not
-// run the module's code, so a change that reaches the test only through the replaced
-// module does not select it. Whatever the rule cuts, the opposite must hold: for every
-// first-party file whose code runs in the test, `affected --changed <file>`
-// selects the test.
-//
-// Every case is a small project of its own (one jest or vitest project: a config, a module
-// graph, one test file) built from a grammar:
-//
-//   runner   jest with babel-jest, @swc/jest, ts-jest, native ES modules, next/jest behind a
-//            transformer file of the repository, such a file around @swc/jest and one
-//            that compiles by itself; vitest
-//   graph    how the test reaches the module `m`: directly, through a barrel, through an
-//            alias, with a second path to m's dependency, with a dynamic import, not at
-//            all (a mock of a module nothing requests loads nothing), ...
-//   form     how m is replaced: a factory, a factory that loads the real module, a manual
-//            mock, an automock, a spy, a late `doMock`, ...
-//   where    where the call stands: the top of the test, a setup file, an imported helper,
-//            a helper that a setup file imports, a hook, a block, a function
-//   neg      what undoes it: requireActual / importActual, unmock, resetModules,
-//            isolateModules, a setup file that loads m first, a helper that requests m
-//            itself, runner configuration, ...
-//   style    how the test loads its subject: `import`, a top-level `require`, a load inside
-//            the test body
-//
-// Observation: every first-party module pushes `<file>@<version>` on a global list when its
-// top level runs, and the test writes the list (and the values it saw) to a file. The base
-// run has version 1 everywhere. The head run bumps the version in every file at once: a
-// file's bump shows in a test's observation exactly when the file ran in it, so one head
-// run stands for one single-file mutation per file (`--single N` re-runs N of them alone
-// and compares). A file whose mutation changes the observation of a test that
-// `affected --changed <file>` does not select is a FINDING ("rule" when the test is selected
-// with `TURBO_TRACE_DEBUG_MOCKS=0`, "graph" when it is not selected either way).
-//
 //   node oracle.mjs --turbotrace <bin> [--gen N] [--seed S] [--only TEXT] [--runners jb,js,jt,je,jw,jx,jn,vt]
 //                   [--single N] [--work DIR] [--keep] [-v] [--json FILE]
 //
@@ -61,8 +24,6 @@ const VERBOSE = flag('-v');
 const WORK = path.resolve(opt('--work', 'target/mock-oracle/work'));
 const RUNNERS = opt('--runners', 'jb,js,jt,je,jw,jx,jn,vt').split(',');
 
-// ---- runners ----
-
 const BABEL = `['babel-jest', { presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-typescript'] }]`;
 const SWC = `['@swc/jest', { jsc: { parser: { syntax: 'typescript' }, target: 'es2022' } }]`;
 const TSJEST = `['ts-jest', { isolatedModules: true, diagnostics: false, tsconfig: { module: 'commonjs', target: 'es2022', esModuleInterop: true, allowJs: true } }]`;
@@ -83,8 +44,6 @@ module.exports = {
   },
 };
 `;
-// `next/jest`, with its SWC transformer replaced by a file of the repository that runs a
-// Babel pass first and then hands the code on to SWC.
 const NEXT_CONFIG = `module.exports = async () => {
   const base = await nextJest({ dir: __dirname })(custom)();
   const swcEntry = require.resolve('next/dist/build/swc/jest-transformer');
@@ -128,8 +87,6 @@ const RUNNER = {
   jn: { kind: 'jest', next: true, wrapper: NEXTWRAP },
   vt: { kind: 'vitest' },
 };
-
-// ---- the grammar ----
 
 const GRAPHS = ['direct', 'barrel', 'barrel-whole', 'barrel-other', 'second', 'testimports', 'dynamic', 'typeonly', 'alias', 'mapper-stub', 'deep-target', 'native-require', 'pkg', 'pkg-missing', 'unrequested', 'bound'];
 const FORMS = {
@@ -180,7 +137,6 @@ const STYLES = { esm: {}, cjs: { only: 'jest' }, dynamic: {} };
 const q = (s) => `'${s}'`;
 const mark = (rel) => `(globalThis.__loaded ||= []).push('${rel}@1');\n`;
 
-// The runner's spelling of each call.
 function api(kind, esm) {
   if (kind === 'jest') {
     return {
@@ -216,13 +172,9 @@ function valid(spec) {
     if (table[key].only && table[key].only !== kind) return false;
   }
   if (kind === 'vitest' && spec.where.startsWith('setupAfterEnv')) return false;
-  // The setup file imports the subject before the helper that holds the mock.
   if (spec.neg === 'setup-helper-late' && !spec.where.endsWith('-helper')) return false;
-  // A manual mock next to the target that a helper registers: a first-party module file.
   if (spec.neg === 'helper-bare-manual' && ['native-require', 'pkg', 'pkg-missing'].includes(spec.graph)) return false;
-  // The helper requests m: only where a helper holds the mock, and as an ES import.
   if (spec.neg === 'helper-loads-m' && (!spec.where.includes('helper') || ['native-require', 'pkg-missing'].includes(spec.graph))) return false;
-  // Native ES modules in jest: the forms that do not need `require`.
   if (RUNNER[spec.runner].esm) {
     return (
       ['factory', 'manual', 'none'].includes(spec.form) &&
@@ -232,23 +184,18 @@ function valid(spec) {
       !['native-require', 'typeonly', 'pkg-missing'].includes(spec.graph)
     );
   }
-  // A mock inside the test body only matters when the subject is loaded after it.
   if (spec.where === 'inTest' && spec.style !== 'dynamic') return false;
   if (spec.form === 'none' && spec.where !== 'top') return false;
-  // A package that is declared but not installed only loads as a mock.
   if (spec.graph === 'pkg-missing') {
     return spec.form === (kind === 'jest' ? 'virtual' : 'factory') && ['top', 'setup'].includes(spec.where) && spec.neg === 'none' && !RUNNER[spec.runner].esm && spec.runner !== 'jx';
   }
   // A `mock`-prefixed variable is not initialized yet when the subject's import reads the
   // mocked module's value at load.
   if (kind === 'jest' && spec.form === 'factory-var' && spec.graph === 'deep-target' && spec.style !== 'dynamic') return false;
-  // The stub's mapper names the request exactly: no request with an extension.
   if (spec.form === 'factory-ext' && spec.graph === 'mapper-stub') return false;
   return true;
 }
 
-// The files of one case (relative to its directory), its config, and the file the mock
-// targets.
 function build(spec) {
   const R = RUNNER[spec.runner];
   const A = api(R.kind, R.esm);
@@ -265,14 +212,11 @@ function build(spec) {
   const pkg = spec.graph === 'pkg' || missing;
   const ext = missing ? 'missing-pkg' : 'extpkg';
   const alias = spec.graph === 'alias' || spec.graph === 'mapper-stub';
-  // The specifier of `src/<name>` as written in a file of directory `from` ('' or 'src').
   const sp = (name, from) => {
     if (pkg && name === 'm') return ext;
     const file = native && name === 'm' ? 'm.cjs' : name;
     return alias && name === 'm' ? '@/m' : from === 'src' ? `./${file}` : `./src/${file}`;
   };
-  // The value of a mock of the target: only the names the target exports (an `export *`
-  // of two sources with one name fails).
   const names = target === 'm' ? ['v'] : target === 'barrel' ? ['v', 'n'] : ['d'];
   const obj = (val) => `{ ${names.map((n) => `${n}: '${val}'`).join(', ')} }`;
 
@@ -289,16 +233,10 @@ function build(spec) {
   } else if (spec.graph === 'dynamic') {
     files['src/user.ts'] = `${mark('src/user.ts')}export const use = async () => (await import(${q(userFrom)})).v;\n`;
   } else if (spec.graph === 'unrequested') {
-    // Nothing requests m: whatever is registered for it, neither it nor a mock of it loads.
     files['src/user.ts'] = `${mark('src/user.ts')}export const use = () => 'none';\n`;
   } else if (spec.graph === 'typeonly') {
     files['src/user.ts'] = `import type { V } from ${q(userFrom)};\n${mark('src/user.ts')}export const use = (): V => 'none';\n`;
   } else if (spec.graph === 'bound') {
-    // The subject names m to a loader in another file, which loads what it is given: no
-    // file has an import of m. Cross-file binding makes the load a dependency of the
-    // subject (an edge of the derived layer, as the manual-mock edges are), and the mock
-    // rule has to cut or keep that edge like a stored one. Without binding the loader's
-    // open record keeps the test selected on every change.
     files['src/loader.ts'] = `${mark('src/loader.ts')}export const load = (p: string) => import(p);\n`;
     files['src/user.ts'] =
       `import { load } from './loader';\n${mark('src/user.ts')}export const use = async () => (await load(${q(userFrom)})).v;\n`;
@@ -323,7 +261,6 @@ function build(spec) {
     files['src/stub.ts'] = `${mark('src/stub.ts')}export const v = 'stub';\n`;
   }
 
-  // The mock statements, as written in a file of directory `from`.
   const stmts = (from) => {
     const s = sp(target, from);
     const fake = from === 'src' ? './fake' : './src/fake';
@@ -335,7 +272,6 @@ function build(spec) {
       case 'factory-import':
         return [`vi.mock(import(${q(s)}), () => (${obj('mock')}));`];
       case 'factory-var':
-        // A `mock`-prefixed variable (jest) or a hoisted value (vitest), read lazily.
         return jest
           ? ["const mockV = 'mockvar';", A.mock(s, `() => ({ ${names.map((n) => `get ${n}() { return mockV; }`).join(', ')} })`)]
           : ["const hoisted = vi.hoisted(() => ({ v: 'mockvar' }));", A.mock(s, `() => ({ ${names.map((n) => `${n}: hoisted.v`).join(', ')} })`)];
@@ -349,7 +285,6 @@ function build(spec) {
       case 'manual':
         files['src/mockdep.ts'] = `${mark('src/mockdep.ts')}export const md = 'mockdep';\n`;
         {
-          // Next to a user module; in the root for a package.
           const [file, dep] = pkg ? ['__mocks__/extpkg.ts', '../src/mockdep'] : [`src/__mocks__/${native ? 'm.cjs' : `${target}.ts`}`, '../mockdep'];
           files[file] = native
             ? `${mark(file)}module.exports = { v: 'manual:' + require('../mockdep').md };\n`
@@ -372,7 +307,6 @@ function build(spec) {
   };
 
   const top = [];
-  // Statements of the test body before the subject is loaded (style `dynamic`) and after.
   const pre = [];
   const body = [];
   const helperLines = [];
@@ -394,7 +328,6 @@ function build(spec) {
       break;
     case 'setup-helper':
     case 'setupAfterEnv-helper':
-      // A helper that a setup file imports: the setup closure.
       helperLines.push(...stmts('src'));
       helperBySetup = true;
       files['setup.ts'] = `${spec.neg === 'setup-helper-late' ? "import './src/user';\n" : ''}import './src/helper';\n${mark('setup.ts')}`;
@@ -460,7 +393,6 @@ function build(spec) {
       cfg.vextra.push('globals: true');
       break;
     case 'config-noisolate':
-      // A second test file loads the real module in the same worker.
       cfg.vextra.push('isolate: false', 'fileParallelism: false');
       cfg.include = '*.test.ts';
       files['a.test.ts'] = `${A.head}import { use } from './src/user';\ntest('a', () => {\n  use();\n});\n`;
@@ -494,7 +426,6 @@ function build(spec) {
       helperLines.push(A.mock(sp(target, 'src')));
       break;
     case 'helper-loads-m':
-      // The helper requests m itself (after its own mock calls, which are hoisted).
       helperLines.push(`import * as hm from ${q(sp('m', 'src'))};\nexport const hv = Object.keys(hm).length;`);
       break;
   }
@@ -554,8 +485,6 @@ function build(spec) {
   return { files, deps: missing ? { 'missing-pkg': '1.0.0' } : {} };
 }
 
-// ---- the cases: every value of every dimension once, then `--gen` random combinations ----
-
 function fixed() {
   const out = [];
   const base = { graph: 'direct', form: 'factory', where: 'top', neg: 'none', style: 'esm' };
@@ -566,7 +495,6 @@ function fixed() {
     for (const where of WHERES.slice(1)) add({ where, style: where === 'inTest' ? 'dynamic' : 'esm' });
     for (const neg of Object.keys(NEGS).slice(1)) add({ neg });
     for (const style of Object.keys(STYLES).slice(1)) add({ style });
-    // Pairs that matter on their own.
     add({ form: 'manual', where: 'setup' });
     add({ form: 'manual', neg: 'actual-in-test' });
     add({ form: 'manual', graph: 'barrel-whole' });
@@ -588,10 +516,6 @@ function fixed() {
     add({ form: 'factory', where: 'setup', neg: 'domock-bare' });
     add({ form: 'manual', where: 'setup', neg: 'unmock-reset' });
     add({ form: 'factory', where: 'setup', style: 'dynamic' });
-    // The module is loaded through a site that cross-file binding binds to the subject:
-    // the request is an edge of the derived layer. Not replaced at all (the bound edge
-    // alone must select), replaced, replaced and loaded for real, and with the manual
-    // mock that a helper registers (two derived layers on one path: subject → m → mock).
     add({ graph: 'bound', form: 'none' });
     add({ graph: 'bound', form: 'manual' });
     add({ graph: 'bound', form: 'auto' });
@@ -603,7 +527,6 @@ function fixed() {
     add({ graph: 'bound', form: 'manual', where: 'setup-helper' });
     add({ graph: 'bound', form: 'manual', neg: 'helper-bare-manual' });
     add({ graph: 'bound', style: 'dynamic', neg: 'reset-reload' });
-    // A mock without a factory loads nothing until the module is requested.
     for (const form of ['manual', 'auto']) {
       for (const where of ['top', 'setup', 'helper-before', 'setup-helper']) {
         add({ graph: 'unrequested', form, where });
@@ -614,7 +537,6 @@ function fixed() {
       add({ graph: 'dynamic', form, where: 'helper-before' });
       add({ graph: 'alias', form, where: 'setup-helper' });
     }
-    // The setup closure: a helper a setup file imports, before and after the subject.
     for (const form of ['factory', 'manual', 'auto', 'partial']) {
       add({ form, where: 'setup-helper' });
       add({ form, where: 'setup-helper', neg: 'setup-helper-late' });
@@ -624,7 +546,6 @@ function fixed() {
     add({ form: 'factory', where: 'setup-helper', graph: 'second' });
     add({ form: 'factory', where: 'setup-helper', neg: 'actual-in-test' });
     add({ form: 'factory', where: 'setup-helper', neg: 'reset-reload' });
-    // A helper registers the manual mock of a module the test replaces or just imports.
     for (const form of ['factory', 'none', 'manual', 'auto']) {
       add({ form, neg: 'helper-bare-manual' });
       add({ form, neg: 'helper-bare-manual', style: 'dynamic' });
@@ -681,8 +602,6 @@ if (!cases.length) {
   process.exit(2);
 }
 
-// ---- the work directory ----
-
 const write = (rel, text) => {
   const p = path.join(WORK, rel);
   fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -718,13 +637,11 @@ if (!fs.existsSync(path.join(WORK, 'node_modules/.bin/vitest')) || fs.readFileSy
   execFileSync('npm', ['install', '--no-audit', '--no-fund', '--silent'], { cwd: WORK, stdio: ['ignore', 'ignore', 'inherit'] });
 }
 write('.gitignore', 'node_modules\nobs\n.cache\n');
-// A third-party package for the mocks of packages.
 write('node_modules/extpkg/package.json', '{"name":"extpkg","version":"1.0.0","main":"index.js"}');
 write('node_modules/extpkg/index.js', "exports.v = 'ext';\n");
 for (const c of cases) {
   write(`${c.dir}/package.json`, JSON.stringify({ name: `${c.spec.runner}-${c.spec.name}`, version: '1.0.0', private: true, dependencies: c.deps }));
   for (const [rel, text] of Object.entries(c.files)) write(`${c.dir}/${rel}`, text);
-  // The second test file of a shared registry is another entry, not a file of this one.
   c.sources = Object.keys(c.files)
     .filter((f) => (f.endsWith('.ts') || f.endsWith('.cjs')) && f !== 'a.test.ts')
     .sort();
@@ -736,10 +653,6 @@ for (const r of RUNNERS) {
   else write(`${r}/vitest.config.mjs`, "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { projects: ['cases/*/vitest.config.mjs'] } });\n");
 }
 
-// ---- run the tests ----
-
-// Runs every case of the selected runners (or one case) and returns the observations by
-// case name.
 function runAll(only) {
   fs.rmSync(OBS, { recursive: true, force: true });
   fs.mkdirSync(OBS, { recursive: true });
@@ -787,15 +700,12 @@ for (const c of cases) {
     continue;
   }
   c.ran = ran(c.base, 1);
-  // The head run bumped every file: the files that ran are the files whose bump shows.
   const again = ran(c.head, 2);
   c.unstable = c.ran.size !== again.size || [...c.ran].some((f) => !again.has(f)) || JSON.stringify(c.base.seen) !== JSON.stringify(c.head.seen);
   if (c.unstable) total.unstable++;
 }
 console.error(`mock-oracle: ${cases.length} cases ran twice in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
 
-// `--single N`: N single-file mutations run alone; the observation must change exactly
-// when the joint head run says the file ran.
 let singles = 0;
 let singleMismatch = 0;
 if (SINGLE > 0) {
@@ -816,11 +726,7 @@ if (SINGLE > 0) {
   }
 }
 
-// ---- what the trace selects ----
-
 execFileSync(BIN, ['graph', 'build', '--root', WORK], { cwd: WORK, stdio: ['ignore', 'ignore', 'inherit'] });
-// One call per slot: slot k changes the k-th file of every case (cases share nothing, so
-// a test can only be selected by the file of its own case).
 function selections(rule) {
   const env = { ...process.env, TURBO_TRACE_DEBUG_MOCKS: rule ? '1' : '0' };
   const sel = new Map();
@@ -836,8 +742,6 @@ function selections(rule) {
     });
     for (const r of JSON.parse(out).results) sel.set(`${k} ${r.entry}`, r.cause ? 'change' : 'open');
   }
-  // The manifests: a mock of a package does not make a test independent of the manifest
-  // that declares it.
   const manifests = cases.filter((c) => !c.crashed).map((c) => `${c.dir}/package.json`);
   const out = execFileSync(BIN, ['affected', '--tests', 'jest', '--tests', 'vitest', '--changed', ...manifests, '--root', WORK, '--no-refresh', '--format', 'json'], {
     cwd: WORK,
@@ -911,4 +815,4 @@ if (jsonOut) {
   fs.writeFileSync(jsonOut, JSON.stringify({ total, findings, cases: byShape }, null, 1));
 }
 if (!flag('--keep')) for (const r of Object.keys(RUNNER)) fs.rmSync(path.join(WORK, r), { recursive: true, force: true });
-process.exit(total.findings > 0 || total.graphFindings > 0 || singleMismatch > 0 ? 1 : 0);
+process.exit(total.findings > 0 || total.graphFindings > 0 || total.crashed > 0 || singleMismatch > 0 ? 1 : 0);

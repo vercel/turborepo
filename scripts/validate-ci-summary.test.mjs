@@ -3,7 +3,11 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { JOBS, validateSummary } from "./validate-ci-summary.mjs";
+import {
+  JOBS,
+  NON_GATING_JOBS,
+  validateSummary
+} from "./validate-ci-summary.mjs";
 
 function results({
   release = false,
@@ -22,14 +26,22 @@ function results({
     "run-js-native": String(runJsNative)
   };
   if (release) {
-    for (const job of ["js_tests", "rust_test", "js_native_packages"]) {
+    for (const job of [
+      "js_tests",
+      "rust_test",
+      "ignored_rust_test",
+      "js_native_packages"
+    ]) {
       needs[job].result = "skipped";
     }
   }
   if (eventName === "push") {
     needs.js_tests.result = "skipped";
   } else {
-    if (!runRust) needs.rust_test.result = "skipped";
+    if (!runRust) {
+      needs.rust_test.result = "skipped";
+      needs.ignored_rust_test.result = "skipped";
+    }
     if (!runJsTests) {
       needs.js_tests.result = "skipped";
     }
@@ -44,7 +56,7 @@ for (const eventName of ["pull_request", "push"]) {
   test(`accepts successful CI on ${eventName}`, () => {
     validateSummary(results({ eventName }), eventName);
   });
-  for (const job of JOBS) {
+  for (const job of JOBS.filter((job) => !NON_GATING_JOBS.has(job))) {
     test(`rejects failed, cancelled, or missing ${job} on ${eventName}`, () => {
       for (const result of ["failure", "cancelled", undefined]) {
         const needs = results({ eventName });
@@ -53,6 +65,15 @@ for (const eventName of ["pull_request", "push"]) {
       }
     });
   }
+  test(`ignores non-gating job results on ${eventName}`, () => {
+    for (const job of NON_GATING_JOBS) {
+      for (const result of ["failure", "cancelled", undefined]) {
+        const needs = results({ eventName });
+        needs[job].result = result;
+        validateSummary(needs, eventName);
+      }
+    }
+  });
 }
 
 test("accepts validated release and unaffected JS skips on pull_request", () => {
@@ -89,7 +110,7 @@ test("only accepts explicit Rust skips on PRs, never failures or push skips", ()
 });
 
 test("rejects unexpected skips on pull_request", () => {
-  for (const job of JOBS) {
+  for (const job of JOBS.filter((job) => !NON_GATING_JOBS.has(job))) {
     const needs = results();
     needs[job].result = "skipped";
     assert.throws(

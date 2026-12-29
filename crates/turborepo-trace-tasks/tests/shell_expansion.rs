@@ -1,10 +1,3 @@
-//! A script that duplicates a variable in sequential assignments (`A=$A$A`)
-//! asks the shell parser for exponentially more memory than its source, since
-//! each assignment stores the whole expanded value and the next one copies it
-//! twice. Parsing stays within a fixed budget: past it the variable is
-//! dropped and the word is a dynamic shell uncertainty.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -16,17 +9,10 @@ use std::{
 
 use turborepo_trace_tasks::shell;
 
-/// Doublings in the reported script. Each line is eight bytes of source, so
-/// twenty of them fit in a couple hundred bytes of `package.json`, while the
-/// unbounded parser holds 10 × 2²⁰ bytes of the value at the last one.
 const DOUBLINGS: usize = 22;
 
-/// Ceiling for parsing that script, which costs a few hundred kB. The
-/// unbounded parser peaks tens of megabytes here and doubles for every
-/// assignment added.
 const BUDGET: usize = 16 * 1024 * 1024;
 
-/// The live heap, and its high-water mark, so one parse can be measured.
 struct Counted;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -74,7 +60,6 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static GLOBAL: Counted = Counted;
 
-/// A seed assignment followed by one that doubles the value per line.
 fn doubling_script(doublings: usize) -> String {
     let mut script = String::from("A=0123456789\n");
     for _ in 0..doublings {

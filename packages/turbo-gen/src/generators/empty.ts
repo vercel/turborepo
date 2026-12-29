@@ -1,7 +1,8 @@
 import path from "node:path";
 import fs from "fs-extra";
 import picocolors from "picocolors";
-import { logger, type PackageJson, type DependencyGroups } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import type { PackageJson, DependencyGroups } from "@turbo/utils/types";
 import { gatherAddRequirements } from "../utils/gather-add-requirements";
 import type { TurboGeneratorArguments } from "./types";
 
@@ -23,7 +24,6 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
     }
   };
 
-  // update dependencies
   for (const group of Object.keys(dependencies)) {
     const deps = dependencies[group as keyof DependencyGroups];
     if (deps && Object.keys(deps).length > 0) {
@@ -34,16 +34,13 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
     }
   }
 
-  // write the directory
   fs.mkdirSync(location.absolute, { recursive: true });
 
-  // create package.json
   fs.writeFileSync(
     path.join(location.absolute, "package.json"),
     JSON.stringify(packageJson, null, 2)
   );
 
-  // create README
   fs.writeFileSync(path.join(location.absolute, "README.md"), `# \`${name}\``);
 
   logger.log();

@@ -35,6 +35,8 @@
 
 use std::path::Path;
 
+use turborepo_trace_core::Fsx;
+
 use crate::{
     registry::{RecognizeCx, strip_wrappers},
     shell,
@@ -42,7 +44,6 @@ use crate::{
     spec::{Command, TaskSpec},
 };
 
-/// How deep `pnpm <script>` chains are followed.
 const MAX_DEPTH: usize = 3;
 
 /// Whether `arg` switches a formatter from writing to checking.
@@ -88,18 +89,14 @@ pub fn script_formats_in_place(dir: &Path, name: &str, cx: &RecognizeCx<'_>) -> 
     script_formats_in_place_at(dir, name, cx, 0)
 }
 
-/// A `package.json` script body.
 enum ScriptBody {
-    /// No such script.
     Absent,
-    /// A string command line.
     Text(String),
-    /// Present, but not a string. Not proven formatting-only.
     Opaque,
 }
 
-fn script_body(dir: &Path, name: &str) -> ScriptBody {
-    let Some(manifest) = read_json(&dir.join("package.json")) else {
+fn script_body(fs: &Fsx, dir: &Path, name: &str) -> ScriptBody {
+    let Some(manifest) = read_json(fs, &dir.join("package.json")) else {
         return ScriptBody::Absent;
     };
     let Some(scripts) = manifest.get("scripts").and_then(|s| s.as_object()) else {
@@ -121,19 +118,16 @@ fn script_formats_in_place_at(dir: &Path, name: &str, cx: &RecognizeCx<'_>, dept
     if !hooks_format_only(dir, name, cx, depth) {
         return false;
     }
-    match script_body(dir, name) {
+    match script_body(cx.fs, dir, name) {
         ScriptBody::Text(text) => format_only_at(&text, dir, cx, depth),
         _ => false,
     }
 }
 
-/// `pre<name>` and `post<name>` run as script bodies, not as `npm run`. Their
-/// own hooks do not run. A hook that invokes another script is followed by
-/// [`format_only_at`], which checks that script's hooks.
 fn hooks_format_only(dir: &Path, name: &str, cx: &RecognizeCx<'_>, depth: usize) -> bool {
     for prefix in ["pre", "post"] {
         let hook = format!("{prefix}{name}");
-        match script_body(dir, &hook) {
+        match script_body(cx.fs, dir, &hook) {
             ScriptBody::Absent => {}
             ScriptBody::Opaque => return false,
             ScriptBody::Text(text) if !format_only_at(&text, dir, cx, depth) => return false,
@@ -147,7 +141,10 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
     if depth > MAX_DEPTH {
         return false;
     }
-    let parsed = shell::parse(line, dir, cx.env);
+    let mut parsed = shell::parse(line, dir, cx.env);
+    for c in &mut parsed.commands {
+        c.repo_root = Some(cx.repo_root.to_path_buf());
+    }
     if !parsed.uncertainties.is_empty() || parsed.commands.is_empty() {
         return false;
     }
@@ -155,10 +152,8 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
         if !c.redirects.is_empty() {
             return false;
         }
-        // The script of the same package that a package-manager command runs, before
-        // wrappers are stripped (`pnpm fmt:all` is not a wrapper around a program).
         if let Some(name) = local_script(c)
-            && !matches!(script_body(dir, name), ScriptBody::Absent)
+            && !matches!(script_body(cx.fs, dir, name), ScriptBody::Absent)
         {
             return !c.args().any(is_check_flag)
                 && script_formats_in_place_at(dir, name, cx, depth + 1);
@@ -170,8 +165,6 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
     })
 }
 
-/// The script name of `pnpm <script> …`, `yarn <script> …`, `npm run <script>
-/// …` with no option that sends it to another package.
 fn local_script(cmd: &Command) -> Option<&str> {
     let pm = cmd.program_name()?;
     if !matches!(pm, "pnpm" | "yarn" | "npm" | "bun") {
@@ -190,8 +183,8 @@ fn local_script(cmd: &Command) -> Option<&str> {
 }
 
 /// The command line of script `name` in the package at `dir`.
-pub fn script_text(dir: &Path, name: &str) -> Option<String> {
-    match script_body(dir, name) {
+pub fn script_text(fs: &Fsx, dir: &Path, name: &str) -> Option<String> {
+    match script_body(fs, dir, name) {
         ScriptBody::Text(s) => Some(s),
         _ => None,
     }
@@ -208,6 +201,7 @@ pub fn drop_in_place_deps(spec: &mut TaskSpec) {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::{registry::Budget, shell::Env};
 
@@ -215,7 +209,9 @@ mod tests {
         let env = Env::new();
         let scripts: Vec<String> = Vec::new();
         let root = Path::new("/r");
+        let __ws_217 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_217,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -223,6 +219,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         format_only(line, root, &cx)
     }
@@ -291,7 +288,9 @@ mod tests {
         .unwrap();
         let env = Env::new();
         let scripts = Vec::new();
+        let __ws_293 = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_293,
             repo_root: &root,
             package_root: &root,
             env: &env,
@@ -299,6 +298,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         assert!(script_formats_in_place(&root, "fmt", &cx));
         assert!(script_formats_in_place(&root, "wrap", &cx));
@@ -335,7 +335,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let ws = crate::sources::Workspace::discover(&root);
+        let ws = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let set = crate::discover(&ws, &crate::Options::default());
         let generate_id = "task:.#generate".parse().unwrap();
         let generate = set.get(&generate_id).unwrap();

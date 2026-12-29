@@ -109,11 +109,9 @@ describe("findPackages", () => {
       ["apps/app/src/a-directory", "app-a"],
       ["apps/app/package.json", "app-a"],
       ["apps/app/tsconfig.json", "app-a"],
-      ["apps/app", "app-a"], // The root of a package is still "within" a package!
-      ["apps/app/", "app-a"], // Trailing-slash should be ignored
+      ["apps/app", "app-a"],
+      ["apps/app/", "app-a"],
       ["packages/ui/pretty-stuff.css", "ui"],
-      // This may be unintentional - I expected `findPackages` to return a nameless-package for `packages/blank` (whose
-      // `package.json` is missing a `name` field), but instead there is no such package returned.
       ["packages/blank/nothing.null", undefined],
       ["packages/not-in-a-package", undefined],
       ["packages/not-in-a-package/but/very/deep/within/nothingness", undefined],

@@ -126,9 +126,21 @@ jobs:
 
           node scripts/classify-pr-jobs.mjs | tee -a "$GITHUB_OUTPUT"
 
+      # The package matrix only covers packages/*, not the docs app.
+      - name: Set up Node for docs tests
+        if: steps.classify-pr.outputs.run-docs-tests == 'true'
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Run docs tests
+        if: steps.classify-pr.outputs.run-docs-tests == 'true'
+        run: npm --prefix apps/docs test
+
   js_tests:
     needs: release-pr
-    if: github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-tests == 'true'
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-tests == 'true' }}
     permissions:
       contents: read
       id-token: write
@@ -147,30 +159,28 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          # Reduce queueing and duplicate builds on the shared macOS pool.
-          - &macos
-            name: macos
+          # Vercel CI runs the Linux Rust suite.
+          - name: macos
             runner: macos-15-xlarge
             target: aarch64-apple-darwin
             shards: 2
-          - name: ubuntu
-            runner: ubuntu-latest-8-core-oss
-            target: x86_64-unknown-linux-gnu
-            shards: 3
-          - name: windows
+          - &windows
+            name: windows
             runner: windows-latest-8-core-oss
             target: x86_64-pc-windows-msvc
-            shards: 3
-        shard: [1, 2, 3]
-        exclude:
-          - os: *macos
+            shards: 4
+        shard: [1, 2]
+        include:
+          - os: *windows
             shard: 3
+          - os: *windows
+            shard: 4
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
       id-token: write
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true'
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true' }}
     env:
       TURBO_CACHE: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'remote:rw' || 'local:rw' }}
     steps:
@@ -235,6 +245,11 @@ jobs:
           package-install: "false"
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22.x"
 
       - name: Add cargo problem matchers
         shell: bash
@@ -338,8 +353,8 @@ jobs:
           args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/${{ matrix.os.shards }})
           # Each line is a separate invocation. Never mix --test with full crates.
           printf 'args<<END_ARGS\n%s\nEND_ARGS\n' "$args" >> "$GITHUB_OUTPUT"
-          # Only the shard building the CLI can seed its dependency graph.
-          if [[ $args =~ (^|[[:space:]])-p[[:space:]]turbo([[:space:]]|$) ]]; then
+          # Windows splits the CLI across runners. Only shard 1 seeds the shared cache.
+          if [[ ${{ matrix.shard }} == 1 && $args =~ (^|[[:space:]])-p[[:space:]]turbo([[:space:]]|$) ]]; then
             echo "builds-cli=true" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
@@ -361,13 +376,22 @@ jobs:
             target/debug/deps/*.dll
             target/debug/deps/*.lib
             target/debug/deps/*.d
-          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'scripts/setup-ghostty.mjs', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'scripts/setup-ghostty.mjs', 'crates/*/Cargo.toml') }}
+          # PRs cannot seed a new key after a manifest edit. Let Cargo check
+          # fingerprints against the last build, but keep new main caches clean.
+          restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-libs-v2-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Setup Ghostty
         if: steps.partition.outputs.args != 'skip'
         uses: ./.github/actions/setup-ghostty
         with:
           target: ${{ matrix.os.target }}
+
+      - name: Check native-tls build
+        if: matrix.shard == 1 && steps.partition.outputs.args != 'skip'
+        timeout-minutes: 20
+        run: turbo run check:native-tls --filter=turborepo-crates --env-mode=loose --log-order=stream
+        shell: bash
 
       - name: Run tests
         if: steps.partition.outputs.args != 'skip'
@@ -391,10 +415,53 @@ jobs:
           path: *cargo-libraries
           key: ${{ steps.cargo-target-restore.outputs.cache-primary-key }}
 
+  ignored_rust_test:
+    name: Ignored Rust tests (non-gating)
+    runs-on: macos-15-xlarge
+    timeout-minutes: 30
+    continue-on-error: true
+    needs: release-pr
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-node
+        with:
+          node-version: "24.24.0"
+          package-install: "false"
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          shared-cache-key: turborepo-debug-build
+          save-cache: true
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Setup Ghostty
+        uses: ./.github/actions/setup-ghostty
+        with:
+          target: aarch64-apple-darwin
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22.x"
+
+      - name: Run ignored integration tests
+        run: |
+          cargo test --locked -p turbo --test cli -- --ignored --test-threads=1
+          cargo test --locked -p turborepo-cli --test cli -- --ignored --test-threads=1
+
   js_native_packages:
     name: "@turbo/repository (${{ matrix.os.name }}, Node 22/24/26)"
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true'
+    if: ${{ !cancelled() && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true' }}
     timeout-minutes: 25
     runs-on: ${{ matrix.os.runner }}
     strategy:
@@ -506,6 +573,7 @@ jobs:
       - release-pr
       - js_tests
       - rust_test
+      - ignored_rust_test
       - js_native_packages
     steps:
       - name: Checkout

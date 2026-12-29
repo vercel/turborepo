@@ -1,7 +1,7 @@
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { type Schema } from "@turbo/types";
-import { parse, stringify } from "json5";
+import { parse } from "json5";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
 
@@ -142,7 +142,6 @@ describe("flat eslint cache is busted", () => {
   it("catches a lint error after changing config", () => {
     expect.assertions(2);
 
-    // ensure that we populate the cache with a failure.
     const { root, readJson, write } = useFixture({ fixture: "workspace" });
     execSync(`npm install`, { cwd: root });
 
@@ -168,14 +167,12 @@ describe("flat eslint cache is busted", () => {
       ]);
     }
 
-    // change the configuration
     const turboJson = readJson<Schema>("turbo.json");
     if (turboJson && "globalEnv" in turboJson) {
       turboJson.globalEnv = ["CI", "NONEXISTENT"];
-      write("turbo.json", stringify(turboJson, null, 2));
+      write("turbo.json", JSON.stringify(turboJson, null, 2));
     }
 
-    // test that we invalidated the eslint cache
     const output = execSync(`npm exec eslint -- --format=json child.js`, {
       cwd,
       encoding: "utf8",

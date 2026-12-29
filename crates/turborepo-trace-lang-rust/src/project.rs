@@ -21,6 +21,7 @@
 //! the target ([`crate::cfg`]); unknown predicates keep them. Simplifications:
 //! features of build and dev dependencies are unified with normal ones (as
 //! cargo's resolver 1), and dev-dependencies of members are always active.
+
 #![allow(clippy::disallowed_methods)]
 
 use std::{
@@ -30,7 +31,7 @@ use std::{
 };
 
 use turborepo_trace_core::{DirCache, Memo, Platform, fs::normalize, record};
-use turborepo_trace_lockfile::cargo::{CargoLock, CargoPackage, parse_raw};
+use turborepo_trace_lockfile::cargo::{CargoLock, CargoPackage, DepIndex, parse_raw};
 
 use crate::{
     BOUNDARY,
@@ -130,7 +131,6 @@ pub struct Workspace {
     graph: OnceLock<Graph>,
 }
 
-/// Feature-resolved crate graph of one workspace.
 #[derive(Debug, Default)]
 struct Graph {
     nodes: Vec<Node>,
@@ -142,11 +142,7 @@ struct Node {
     pkg: Arc<Package>,
     lock_idx: Option<usize>,
     member: bool,
-    /// Per manifest dependency: the resolved node, an error, or `None` if
-    /// filtered out by the target platform.
     deps: Vec<Option<Result<usize, String>>>,
-    /// Per manifest dependency that could not be located: its `Cargo.lock`
-    /// entry (a crate that is locked but not downloaded).
     missing: Vec<Option<usize>>,
     active: Vec<bool>,
     features: BTreeSet<String>,
@@ -167,9 +163,7 @@ pub struct FeatureSelection {
     pub no_default_features: bool,
 }
 
-/// Candidate directories kept while expanding one `members` glob.
 const MAX_MEMBER_CANDIDATES: usize = 4096;
-/// Directory listings and entries visited while expanding one `members` glob.
 const MAX_MEMBER_WORK: usize = 8192;
 
 /// The cargo project model. Cheap to share; all lookups are memoized.
@@ -257,10 +251,6 @@ impl CargoProject {
     /// The raw manifest in `dir` (no inheritance), if `dir/Cargo.toml` exists
     /// and parses.
     pub fn raw_manifest(&self, dir: &Path) -> Option<Arc<Manifest>> {
-        // A manifest above the repository is the machine's: the searches for a package
-        // and for a workspace root go up from a crate, and what the checkout happens to
-        // live in (another checkout's workspace, a home directory) is no part of the
-        // tree.
         if self.fs.is_above_base(dir) {
             return None;
         }
@@ -304,8 +294,6 @@ impl CargoProject {
     }
 
     fn is_vendored(&self, dir: &Path) -> bool {
-        // A `vendor` directory of the repository: one the checkout itself lives in is
-        // not.
         dir.parent().is_some_and(|p| {
             p.file_name().is_some_and(|n| n == "vendor") && !self.fs.is_above_base(p)
         })
@@ -328,7 +316,6 @@ impl CargoProject {
                 if stop.as_deref() == Some(cur) {
                     return None;
                 }
-                // A virtual workspace manifest ends the search.
                 if self
                     .raw_manifest(cur)
                     .is_some_and(|m| m.workspace.is_some())
@@ -459,10 +446,6 @@ impl CargoProject {
         }
     }
 
-    /// Directories matching a `members` glob (segment-wise `*`/`?`).
-    ///
-    /// `..` is not expanded. After each segment, candidates are normalized and
-    /// deduplicated, and expansion stops at a fixed candidate and work budget.
     fn glob_dirs(&self, root: &Path, pat: &str) -> Result<Vec<PathBuf>, &'static str> {
         if pat.split('/').any(|s| s == "..") {
             return Err("member glob parent traversal is not expanded");
@@ -515,8 +498,6 @@ impl CargoProject {
         let mut files = Vec::new();
         let mut d = Some(root);
         while let Some(cur) = d {
-            // Up to the repository root: a `.cargo/config.toml` above it is the machine's
-            // (cargo's own home directory is asked below).
             if self.fs.is_above_base(cur) {
                 break;
             }
@@ -576,15 +557,12 @@ impl CargoProject {
                 && t.get("replace-with").is_some()
                 && let Some(d) = dir_of(name)
             {
-                cfg.git_dirs
-                    .push((url.trim_end_matches(".git").to_owned(), d));
+                cfg.git_dirs.push((git_base(url).to_owned(), d));
             }
         }
         cfg.files = files;
         cfg
     }
-
-    // ---- locating crates ----
 
     fn locate(&self, ws: &Workspace, p: &CargoPackage) -> Result<PathBuf, String> {
         let src = p.source.as_deref().unwrap_or("");
@@ -596,11 +574,7 @@ impl CargoProject {
         };
         if let Some(git) = src.strip_prefix("git+") {
             let (url, rev) = git.split_once('#').unwrap_or((git, ""));
-            let url_base = url
-                .split('?')
-                .next()
-                .unwrap_or(url)
-                .trim_end_matches(".git");
+            let url_base = git_base(url);
             if let Some((_, dir)) = ws.config.git_dirs.iter().find(|(u, _)| u == url_base)
                 && let Some(d) = self.vendored(dir, p)
             {
@@ -665,8 +639,6 @@ impl CargoProject {
         None
     }
 
-    /// A package named `name` at or below `root` (workspace members first, then
-    /// a shallow walk).
     fn find_package_in(&self, root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         let m = self.raw_manifest(root);
         if m.as_ref().and_then(|m| m.name.as_deref()) == Some(name) {
@@ -707,8 +679,6 @@ impl CargoProject {
         })
     }
 
-    // ---- graph ----
-
     fn graph<'w>(&self, ws: &'w Workspace) -> &'w Graph {
         ws.graph
             .get_or_init(|| record::pause(|| self.build_graph(ws)))
@@ -717,8 +687,8 @@ impl CargoProject {
     fn build_graph(&self, ws: &Workspace) -> Graph {
         let mut g = Graph::default();
         let lock = ws.lock.as_ref();
+        let index = lock.map(DepIndex::build);
         let env = CfgEnv::new(self.platform).with_all_targets(self.all_targets);
-        // Nodes, discovered breadth-first.
         let mut queue: Vec<usize> = Vec::new();
         for m in &ws.members {
             if let Some(pkg) = self.package_at(m) {
@@ -745,27 +715,23 @@ impl CargoProject {
                     missing.push(None);
                     continue;
                 }
-                let r = self
-                    .resolve_dep(ws, lock, lock_idx, d)
-                    .and_then(|(dir, li)| {
-                        if let Some(&i) = g.by_dir.get(&dir) {
-                            return Ok(i);
-                        }
-                        let pkg = self
-                            .package_at(&dir)
-                            .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
-                        let i = add_node(&mut g, pkg, lock, false);
-                        if g.nodes[i].lock_idx.is_none() {
-                            g.nodes[i].lock_idx = li;
-                        }
-                        queue.push(i);
-                        Ok(i)
-                    });
-                // Locked but not downloaded: the lock entry still says which crate it is.
+                let locked = lock_idx.and_then(|i| find_dep_entry(lock?, index.as_ref()?, i, d));
+                let r = self.resolve_dep(ws, locked, d).and_then(|dir| {
+                    if let Some(&i) = g.by_dir.get(&dir) {
+                        return Ok(i);
+                    }
+                    let pkg = self
+                        .package_at(&dir)
+                        .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
+                    let i = add_node(&mut g, pkg, lock, false);
+                    g.nodes[i].lock_idx = locked.or(g.nodes[i].lock_idx);
+                    queue.push(i);
+                    Ok(i)
+                });
                 missing.push(match (&r, lock) {
-                    (Err(_), Some(l)) if d.path.is_none() => lock_idx
-                        .and_then(|i| find_dep_entry(l, i, &d.package))
-                        .filter(|&j| l.packages[j].source.is_some()),
+                    (Err(_), Some(l)) if d.path.is_none() => {
+                        locked.filter(|&j| l.packages[j].source.is_some())
+                    }
                     _ => None,
                 });
                 deps.push(Some(r));
@@ -778,41 +744,34 @@ impl CargoProject {
         g
     }
 
-    /// Locates dependency `d` of the package with lock entry `lock_idx`.
     fn resolve_dep(
         &self,
         ws: &Workspace,
-        lock: Option<&CargoLock>,
-        lock_idx: Option<usize>,
+        locked: Option<usize>,
         d: &Dep,
-    ) -> Result<(PathBuf, Option<usize>), String> {
+    ) -> Result<PathBuf, String> {
         if let Some(p) = &d.path {
-            let dir = normalize(&d.path_base.join(p));
-            let li = lock.and_then(|l| {
-                lock_idx
-                    .and_then(|i| find_dep_entry(l, i, &d.package))
-                    .filter(|&j| l.packages[j].source.is_none())
-            });
-            return Ok((dir, li));
+            return Ok(normalize(&d.path_base.join(p)));
         }
-        let lock = lock.ok_or_else(|| {
+        let lock = ws.lock.as_ref().ok_or_else(|| {
             format!(
                 "dependency {} cannot be located without a Cargo.lock",
                 d.package
             )
         })?;
-        let li = lock_idx
-            .and_then(|i| find_dep_entry(lock, i, &d.package))
-            .ok_or_else(|| format!("dependency {} is not in Cargo.lock", d.package))?;
+        let li = locked.ok_or_else(|| {
+            format!(
+                "dependency {} is not uniquely identified in Cargo.lock",
+                d.package
+            )
+        })?;
         let p = &lock.packages[li];
         if p.source.is_none() {
             return Err(format!("path dependency {} has no path", d.package));
         }
-        self.locate(ws, p).map(|dir| (dir, Some(li)))
+        self.locate(ws, p)
     }
 
-    /// The node of the package in `dir`, searching every loaded workspace graph
-    /// (and the workspace of `dir` itself).
     fn node_of(&self, dir: &Path) -> Option<(Arc<Workspace>, usize)> {
         if let Some(pkg) = self.package_at(dir)
             && !pkg.third_party
@@ -871,8 +830,6 @@ impl CargoProject {
                         None
                     }
                 }
-                // Not downloaded: the lock entry says which crate it is; without a lock
-                // entry a registry or git dependency is whatever its requirement admits.
                 Err(_) => ws
                     .lock
                     .as_ref()
@@ -939,7 +896,6 @@ impl CargoProject {
             };
             found.push((id, path.clone(), root));
         }
-        // Deterministic when several workspaces lock the crate.
         found.sort_by(|a, b| a.1.cmp(&b.1));
         found.into_iter().next()
     }
@@ -1053,26 +1009,45 @@ fn add_node(g: &mut Graph, pkg: Arc<Package>, lock: Option<&CargoLock>, member: 
     i
 }
 
-/// The lock package a `dependencies` entry of package `i` names for package
-/// `name`.
-fn find_dep_entry(lock: &CargoLock, i: usize, name: &str) -> Option<usize> {
-    let p = lock.packages.get(i)?;
-    p.dependencies.iter().find_map(|e| {
-        let (head, source) = match e.split_once(" (") {
-            Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
-            None => (e.as_str(), None),
-        };
-        let mut it = head.split_whitespace();
-        if it.next()? != name {
-            return None;
+fn find_dep_entry(lock: &CargoLock, index: &DepIndex<'_>, i: usize, dep: &Dep) -> Option<usize> {
+    let mut matches = lock
+        .packages
+        .get(i)?
+        .dependencies
+        .iter()
+        .filter(|e| e.split_whitespace().next() == Some(dep.package.as_str()))
+        .filter_map(|e| index.find(e))
+        .filter(|&j| {
+            let pkg = &lock.packages[j];
+            (dep.path.is_none() || pkg.source.is_none())
+                && dep.requirement.as_ref().is_none_or(|req| {
+                    semver::Version::parse(&pkg.version).is_ok_and(|v| req.matches(&v))
+                })
+        });
+    let mut by_source = matches.clone().filter(|&j| {
+        let source = lock.packages[j].source.as_deref();
+        match dep.git.as_deref() {
+            Some(url) => source
+                .and_then(|s| s.strip_prefix("git+"))
+                .is_some_and(|s| git_base(url) == git_base(s)),
+            None if dep.path.is_some() => source.is_none(),
+            None => source.is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+")),
         }
-        let version = it.next();
-        lock.packages.iter().position(|q| {
-            q.name == name
-                && version.is_none_or(|v| q.version == v)
-                && source.is_none_or(|s| q.source.as_deref() == Some(s))
-        })
-    })
+    });
+    if let Some(first) = by_source.next() {
+        return by_source.next().is_none().then_some(first);
+    }
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn git_base(url: &str) -> &str {
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    base.strip_suffix(".git").unwrap_or(base)
 }
 
 enum Work {
@@ -1081,11 +1056,8 @@ enum Work {
     Dep(usize, usize),
 }
 
-/// Propagates features and optional dependencies to a fixpoint (see the module
-/// docs).
 fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
     let mut work: Vec<Work> = Vec::new();
-    // `x/y` and `x?/y` requests: (node, dep key, feature, weak).
     let mut dep_feats: Vec<(usize, String, String, bool)> = Vec::new();
     let members: Vec<usize> = (0..g.nodes.len()).filter(|&i| g.nodes[i].member).collect();
     let member_named = |g: &Graph, name: &str| {
@@ -1153,8 +1125,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                     let node = &mut g.nodes[n];
                     let t = match node.deps.get(di).cloned() {
                         Some(Some(Ok(t))) => t,
-                        // A dependency that cannot be located (locked but not downloaded)
-                        // is still a dependency: it stays in the list with its reason.
                         Some(Some(Err(_))) => {
                             node.active[di] = true;
                             continue;
@@ -1170,7 +1140,7 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                     for f in &d.features {
                         work.push(Work::Feature(t, f.clone()));
                     }
-                    if d.default_features {
+                    if d.default_features.unwrap_or(true) {
                         work.push(Work::Feature(t, "default".into()));
                     }
                 }
@@ -1218,7 +1188,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                             }
                         }
                         None => {
-                            // Implicit feature of an optional dependency.
                             for di in dep_idx(&f) {
                                 if m.deps[di].optional {
                                     work.push(Work::Dep(n, di));
@@ -1229,7 +1198,6 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                 }
             }
         }
-        // Dependency features whose dependency is (now) active.
         for (n, key, feat, _) in &dep_feats {
             let node = &g.nodes[*n];
             for (di, d) in node.pkg.manifest.deps.iter().enumerate() {
@@ -1260,6 +1228,143 @@ mod tests {
             Platform::host(),
             dir.join("cargo-home"),
         )
+    }
+
+    #[test]
+    fn aliases_select_the_locked_version_that_matches_the_requirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[workspace]
+[workspace.dependencies]
+new = { package = "util", version = "1.2" }
+[dependencies]
+old = { package = "util", version = "0.8" }
+new.workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["util 0.8.4", "util 1.3.0"]
+[[package]]
+name = "util"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "util"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let dir = root.join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/util-1.3.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='util'\nversion='1.3.0'\n",
+        )
+        .unwrap();
+        let deps = project_at(root).crate_deps(root, TargetKind::Lib);
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].key, "new");
+        assert_eq!(deps[0].identity.as_ref().unwrap().version, "1.3.0");
+        assert_eq!(deps[0].target.as_ref().unwrap().dir, dir);
+        assert_eq!(deps[1].key, "old");
+        assert_eq!(deps[1].identity.as_ref().unwrap().version, "0.8.4");
+        assert!(deps[1].target.is_err());
+    }
+
+    #[test]
+    fn aliases_use_declared_sources_to_select_locked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[workspace]
+[dependencies]
+foo = "1"
+foo_git = { package = "foo", git = "https://example.com/foo" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+ "foo 1.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "foo 1.3.0 (git+https://example.com/foo?branch=main)",
+]
+[[package]]
+name = "foo"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "foo"
+version = "1.3.0"
+source = "git+https://example.com/foo?branch=main#abcdef1234567890"
+dependencies = ["helper"]
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let registry =
+            root.join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/foo-1.3.0");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(
+            registry.join("Cargo.toml"),
+            "[package]\nname='foo'\nversion='1.3.0'\n",
+        )
+        .unwrap();
+        let git = root.join("cargo-home/git/checkouts/foo-abcdef1/abcdef1");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(
+            git.join("Cargo.toml"),
+            "[package]\nname='foo'\nversion='1.3.0'\n[dependencies]\nhelper.workspace=true\n",
+        )
+        .unwrap();
+        let helper = registry.with_file_name("helper-1.0.0");
+        fs::create_dir_all(&helper).unwrap();
+        fs::write(
+            helper.join("Cargo.toml"),
+            r#"[package]
+name = "helper"
+version = "1.0.0"
+[features]
+default = ["enabled"]
+enabled = []
+"#,
+        )
+        .unwrap();
+        let model = project_at(root);
+        let deps = model.crate_deps(root, TargetKind::Lib);
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].target.as_ref().unwrap().dir, registry);
+        assert_eq!(deps[1].target.as_ref().unwrap().dir, git);
+        let id = deps[1].identity.as_ref().unwrap();
+        assert!(id.source.as_deref().unwrap().starts_with("git+"));
+        assert!(model.features(&helper).unwrap().contains("enabled"));
     }
 
     #[test]

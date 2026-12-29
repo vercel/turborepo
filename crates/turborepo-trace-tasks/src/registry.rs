@@ -5,9 +5,8 @@
 //!
 //! - A recognizer **never executes** anything. It reads files only through the
 //!   context ([`RecognizeCx::read`], [`RecognizeCx::is_file`], ... which route
-//!   through [`turborepo_trace_frameworks::fsx`], i.e. the tracer's shared
-//!   `DirCache` when the driver runs inside [`fsx::with_fs`]), so config
-//!   discovery probes are recorded.
+//!   through the [`turborepo_trace_core::Fsx`] handle carrying the shared
+//!   `DirCache`), so config discovery probes are recorded.
 //! - It only *adds* to the spec. Paths are absolute ([`Command::path`] resolves
 //!   against the command's cwd).
 //! - Any uncertainty a recognizer adds automatically gets the package directory
@@ -68,45 +67,17 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+pub use turborepo_trace_core::Fsx;
+use turborepo_trace_core::{DirCache, UncertaintyKind, fsx};
 
 use crate::spec::{Command, EntryLang, OutputKind, TaskSpec};
 
-/// Recognizers whose commands only read the files of their memberships
-/// ([`crate::spec::Membership::data`]): linters and formatters parse the files
-/// they are pointed at; what they run is their config and plugins (entries).
-/// Everything else is decided where the membership is made (`tsc` by its emit
-/// options, turbo's declared inputs) or stays the default: the command may run
-/// or compile the files.
 const READ_ONLY: &[&str] = &["lint"];
 
-/// How deep a command may nest before recognition stops following it.
-///
-/// A recognizer dispatches on a command line it read from the repository (a
-/// Prisma seed configured as `prisma db seed`, an `npm run` of a script that
-/// runs itself), and that line can name the command that dispatches it. Past
-/// the limit the command is an uncertainty, which the registry covers with its
-/// package directory. A chain of one wrapper around itself (`c8 c8 jest`) is
-/// unwrapped inside the wrapper's own recognition, and its length counts
-/// against this bound rather than against the command budget.
 pub(crate) const MAX_DEPTH: usize = 16;
 
-/// How many commands one recognition tree may interpret, the top one
-/// included.
-///
-/// The depth limit alone leaves the work unbounded: a line of `n` commands that
-/// recurses costs `n ^ MAX_DEPTH` (`prisma db seed && prisma db seed` recurses
-/// into two at every level). The budget is shared by everything one recognized
-/// command dispatches, so fan-out cannot buy more.
 const MAX_COMMANDS: usize = 1024;
 
-/// Most distinct absolute paths one task may record as written
-/// ([`TaskSpec::written`]).
-///
-/// A script of thousands of distinct absolute path arguments grows this list
-/// with the manifest; a real command names a few. Past the bound the task is
-/// uncertain and its whole repository covers what the rest may name.
 const MAX_WRITTEN: usize = 1024;
 
 /// What one recognition tree may spend on dispatch: how deep one command
@@ -125,7 +96,6 @@ impl Budget {
         }
     }
 
-    /// Takes one dispatch out of the budget, and says whether there was one.
     fn take(&self) -> bool {
         match self.remaining.get() {
             0 => false,
@@ -159,6 +129,9 @@ pub enum Recognition {
 
 /// What a recognizer sees besides the command.
 pub struct RecognizeCx<'a> {
+    /// The workspace the task belongs to (every package of the build's
+    /// repository, with the names and dependencies of their manifests).
+    pub workspace: &'a crate::sources::Workspace,
     /// Repository root (absolute).
     pub repo_root: &'a Path,
     /// Root of the package the task belongs to (absolute; the `package.json`,
@@ -175,32 +148,34 @@ pub struct RecognizeCx<'a> {
     pub depth: usize,
     /// What the recognition tree this command belongs to may still dispatch.
     pub budget: &'a Budget,
+    /// The file-access handle ([`Fsx`]).
+    pub fs: &'a Fsx,
 }
 
 impl RecognizeCx<'_> {
     /// Reads a file (through the shared cache when active).
     pub fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-        fsx::read(p)
+        self.fs.read(p)
     }
 
     /// Reads a UTF-8 file.
     pub fn read_to_string(&self, p: &Path) -> io::Result<String> {
-        fsx::read_to_string(p)
+        self.fs.read_to_string(p)
     }
 
     /// Whether `p` is a file.
     pub fn is_file(&self, p: &Path) -> bool {
-        fsx::is_file(p)
+        self.fs.is_file(p)
     }
 
     /// Whether `p` is a directory.
     pub fn is_dir(&self, p: &Path) -> bool {
-        fsx::is_dir(p)
+        self.fs.is_dir(p)
     }
 
     /// The first existing `dir/name` among `names`.
     pub fn first_existing(&self, dir: &Path, names: &[&str]) -> Option<PathBuf> {
-        fsx::first_existing(dir, names)
+        self.fs.first_existing(dir, names)
     }
 
     /// Adds the conservative fallback: every file in the package directory is
@@ -229,7 +204,7 @@ pub trait Recognizer: Send + Sync {
     /// default matches [`Command::program_name`] against
     /// [`Recognizer::programs`]. Override to match on argv shape (`go
     /// generate`, `docker build`, `python -m grpc_tools.protoc`).
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name()
             .is_some_and(|p| self.programs().contains(&p))
     }
@@ -255,18 +230,10 @@ pub struct CommandReport {
 /// The ordered recognizer list with dispatch.
 pub struct Registry {
     recognizers: Vec<&'static dyn Recognizer>,
-    /// The first `generators` recognizers are the code generators
-    /// ([`crate::recognizers::codegen::recognizers`], specs included): their
-    /// outputs are [`OutputKind::Generated`].
     generators: usize,
-    /// The recognizers from `fallbacks` on are the catch-alls
-    /// ([`crate::recognizers::fallback_recognizers`]): file utilities and
-    /// builtins without file effects, known by their name alone.
     fallbacks: usize,
 }
 
-/// Whether the program of `cmd` is a file of the repository run by its path
-/// (`./scripts/test`), not an installed binary (`./node_modules/.bin/tsc`).
 fn own_script(cmd: &Command, cx: &RecognizeCx<'_>) -> bool {
     let Some(w) = cmd.argv.first() else {
         return false;
@@ -285,7 +252,6 @@ pub fn registry() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
     R.get_or_init(|| {
         let mut recognizers = crate::recognizers::recognizers();
-        // `recognizers()` starts with the code generators.
         let generators = crate::recognizers::codegen::recognizers().len();
         debug_assert!(
             crate::recognizers::codegen::recognizers()
@@ -294,7 +260,6 @@ pub fn registry() -> &'static Registry {
                 .all(|(a, b)| a.id() == b.id())
         );
         recognizers.extend(crate::sources::recognizers());
-        // Catch-alls last.
         let fallbacks = recognizers.len();
         recognizers.extend(crate::recognizers::fallback_recognizers());
         Registry {
@@ -336,10 +301,6 @@ pub const WRAPPERS: &[&str] = &[
     "pipx",
 ];
 
-/// Whether `name` is a script the command can mean: one of the task's own
-/// package, or one of the package at the command's directory (after `cd
-/// other/pkg`, and for tasks that are not package scripts themselves, such as
-/// the steps of a CI job, which have no script list).
 fn is_script(cx: &RecognizeCx<'_>, cmd: &Command, name: &str) -> bool {
     if cx.scripts.iter().any(|s| s == name) {
         return true;
@@ -366,7 +327,6 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
         let args: Vec<String> = c.args().map(str::to_string).collect();
         let next = match name.as_str() {
             "npx" | "bunx" | "pnpx" => {
-                // Options before the package: `-y`, `--yes`, `-p pkg`, `--package=pkg`.
                 let mut i = 1;
                 while let Some(a) = c.argv.get(i).map(|w| w.text.as_str()) {
                     if a == "-p" || a == "--package" {
@@ -387,7 +347,6 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                     }
                     i
                 }
-                // `yarn tsc`, `pnpm tsc`: a binary when it is not a script or builtin.
                 Some(a)
                     if !a.starts_with('-')
                         && !(name == "bun" && crate::recognizers::util::is_pathish(a))
@@ -419,7 +378,6 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                 i
             }
             "dotenv" | "dotenvx" | "env-cmd" => {
-                // Up to `--`, or the first non-option word.
                 let mut i = 1;
                 let mut files = Vec::new();
                 while let Some(w) = c.argv.get(i) {
@@ -469,7 +427,6 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                 i
             }
             "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye" | "uvx" | "pipx" => {
-                // `uv run [opts] cmd`, `poetry run cmd`, `uvx tool`, `pipx run tool`.
                 let start = match (name.as_str(), args.first().map(String::as_str)) {
                     ("uvx", _) => 1,
                     (_, Some("run")) => 2,
@@ -485,7 +442,6 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                     if !w.starts_with('-') {
                         break;
                     }
-                    // Options with a value.
                     if matches!(
                         w,
                         "--with"
@@ -519,26 +475,23 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                     "pdm.lock",
                 ] {
                     if let Some(p) =
-                        crate::recognizers::util::find_up(&c.cwd, n, Some(cx.repo_root))
+                        crate::recognizers::util::find_up(cx.fs, &c.cwd, n, Some(cx.repo_root))
                     {
                         out.config(p);
                     }
                 }
                 i
             }
-            "doppler" | "op" | "infisical" => {
-                // `doppler run -- cmd`, `op run -- cmd`, `infisical run -- cmd`.
-                match c.argv.iter().position(|w| w.text == "--") {
-                    Some(p) if args.first().is_some_and(|a| a == "run") => {
-                        out.uncertain(
-                            UncertaintyKind::EnvDependent,
-                            format!("secrets injected by `{name}`"),
-                        );
-                        p + 1
-                    }
-                    _ => return c,
+            "doppler" | "op" | "infisical" => match c.argv.iter().position(|w| w.text == "--") {
+                Some(p) if args.first().is_some_and(|a| a == "run") => {
+                    out.uncertain(
+                        UncertaintyKind::EnvDependent,
+                        format!("secrets injected by `{name}`"),
+                    );
+                    p + 1
                 }
-            }
+                _ => return c,
+            },
             _ => return c,
         };
         if matches!(
@@ -639,18 +592,9 @@ pub fn is_pm_builtin(pm: &str, sub: &str) -> bool {
         "-s",
         "--silent",
     ];
-    // `bun build` is the bundler; `pnpm build`/`yarn build` run the `build` script.
     (pm == "bun" && sub == "build") || COMMON.contains(&sub)
 }
 
-// ---- Unknown-program hook
-// -------------------------
-
-/// Runs before the script-file and unknown-command fallbacks: resolves the
-/// program as an npm package binary or a Python console script
-/// ([`crate::recognizers::bins`]). Applies the same contract as
-/// [`Registry::recognize`] does for recognizers (every uncertainty gets the
-/// package membership; computed arguments fall back to the package directory).
 fn unknown_program_hook(
     cmd: &Command,
     real: &Command,
@@ -678,9 +622,6 @@ fn unknown_program_hook(
     })
 }
 
-// ---- End of unknown-program hook
-// ----------------------------------------------------------
-
 impl Registry {
     /// The registered recognizers, in priority order.
     pub fn recognizers(&self) -> &[&'static dyn Recognizer] {
@@ -689,11 +630,17 @@ impl Registry {
 
     /// The recognizer for `cmd` (already stripped of wrappers), if any.
     pub fn find(&self, cmd: &Command) -> Option<&'static dyn Recognizer> {
-        self.find_index(cmd).map(|i| self.recognizers[i])
+        let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+        self.find_with(&fs, cmd)
     }
 
-    fn find_index(&self, cmd: &Command) -> Option<usize> {
-        self.recognizers.iter().position(|r| r.matches(cmd))
+    /// [`Registry::find`] with a caller-provided file-access handle.
+    pub fn find_with(&self, fs: &Fsx, cmd: &Command) -> Option<&'static dyn Recognizer> {
+        self.find_index(fs, cmd).map(|i| self.recognizers[i])
+    }
+
+    fn find_index(&self, fs: &Fsx, cmd: &Command) -> Option<usize> {
+        self.recognizers.iter().position(|r| r.matches(cmd, fs))
     }
 
     /// Recognizes one command: strips wrappers, dispatches, and for an unknown
@@ -705,7 +652,6 @@ impl Registry {
         cx: &RecognizeCx<'_>,
         out: &mut TaskSpec,
     ) -> CommandReport {
-        // The tests the command runs ([`crate::runs`]) are derived from what it adds.
         let mark = crate::runs::mark(out);
         let rep = self.recognize_command(cmd, cx, out);
         crate::runs::observe(cmd, &rep, cx, mark, out);
@@ -738,8 +684,6 @@ impl Registry {
             };
         }
         let real = strip_wrappers(cmd, cx, out);
-        // Absolute paths the command writes out: what they name does not depend on
-        // where the checkout is ([`TaskSpec::written`]).
         let mut written_truncated = false;
         let words = real
             .argv
@@ -750,10 +694,6 @@ impl Registry {
                 continue;
             };
             let p = fsx::normalize(Path::new(text));
-            // Not a path below the root of this checkout: a runner's own location is
-            // expanded into the text of its commands (`{toxinidir}/x`,
-            // `{{justfile_directory()}}/x`, `${{ github.workspace }}/x`), and that path
-            // is the tool's, to be looked up where it is.
             if p.starts_with(cx.repo_root) || out.written.contains(&p) {
                 continue;
             }
@@ -785,21 +725,10 @@ impl Registry {
             depth: cx.depth + 1,
             ..*cx
         };
-        // A script of the repository run by its path is that script, whatever the
-        // builtin or file utility of the same name does (`./scripts/test` is not
-        // `test`, `./scripts/install` not `install`).
         let found = self
-            .find_index(&real)
+            .find_index(cx.fs, &real)
             .filter(|&i| i < self.fallbacks || !own_script(&real, &cx2));
         let generator = found.is_some_and(|i| i < self.generators);
-        // Redirections: inputs and outputs, whatever the program. A generator's stdout
-        // is a generated file (committed or not). Any other program's
-        // truncating redirection (`>`) can't be a read-modify-write of its
-        // target (the shell truncates it before the command runs), so an
-        // existing target is a committed generated file (`node gen.js >
-        // src/generated/client.js`) and a missing one an artifact. An append
-        // (`>>`) keeps the old contents: a generic write (in-place for an existing
-        // file).
         for r in &real.redirects {
             if r.is_null() || r.target.dynamic {
                 continue;
@@ -811,9 +740,9 @@ impl Registry {
                 if generator {
                     out.output_of_kind(p, OutputKind::Generated);
                 } else if r.op.contains(">>") {
-                    out.write(p, cx.repo_root);
+                    out.write(cx.fs, p, cx.repo_root);
                 } else {
-                    let kind = match crate::spec::write_kind(&p, cx.repo_root) {
+                    let kind = match crate::spec::write_kind(cx.fs, &p, cx.repo_root) {
                         OutputKind::InPlace => OutputKind::Generated,
                         k => k,
                     };
@@ -845,16 +774,11 @@ impl Registry {
                 }
             }
             if generator {
-                // Code generator outputs link back, including committed generated files.
                 out.classify_outputs_since(outputs_before, OutputKind::Generated);
             }
-            // Contract: every uncertainty comes with the conservative fallback, so the
-            // graph never has to treat a task's uncertainty as "anything may be
-            // affected".
             if out.uncertainties.len() > uncertain_before {
                 cx.whole_package(out, &format!("`{prog}` not fully recognized"));
             }
-            // Computed arguments may name any file: fall back to the package directory.
             if recognition != Recognition::Ignored && real.argv.iter().any(|w| w.dynamic) {
                 cx.whole_package(out, &format!("computed arguments to `{prog}`"));
                 if recognition == Recognition::Full {
@@ -877,8 +801,6 @@ impl Registry {
             }
             return rep;
         }
-        // A program whose path is computed (`"$ROOT/scripts/build.sh"`, `./bin/*`):
-        // some file runs, and the word does not say which.
         if real.argv[0].text.contains('/') && (real.argv[0].dynamic || real.argv[0].glob) {
             out.uncertain(
                 UncertaintyKind::ComputedSpecifier,
@@ -892,14 +814,11 @@ impl Registry {
                 recognition: Recognition::Unknown,
             };
         }
-        // A program that is itself a script file: `./scripts/build.sh`,
-        // `scripts/gen.mjs`.
         if real.argv[0].text.contains('/') {
             let p = real.path(&real.argv[0].text);
             let lang = EntryLang::of(&p);
             out.entry(p.clone(), lang);
             if lang == EntryLang::Auto {
-                // A shell script or binary: its contents are an input, its effects unknown.
                 out.uncertain(
                     UncertaintyKind::UnknownCommand,
                     format!("script `{}`", real.argv[0].text),
@@ -938,12 +857,9 @@ impl Registry {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{Budget, Recognition, RecognizeCx, TaskSpec, registry};
+    use super::{Budget, Fsx, Recognition, RecognizeCx, TaskSpec, registry};
     use crate::shell;
 
-    /// A Prisma seed that names `prisma db seed` is interpreted to a bounded
-    /// depth, and a seed naming it twice to a bounded number of commands,
-    /// instead of exhausting the stack.
     #[test]
     fn recursive_seeds_are_bounded() {
         let dir = std::env::temp_dir().join(format!("tt-budget-{}", std::process::id()));
@@ -959,7 +875,9 @@ mod tests {
                 .commands
                 .remove(0);
             let budget = Budget::new();
+            let __ws_963 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
             let cx = RecognizeCx {
+                workspace: &__ws_963,
                 repo_root: &dir,
                 package_root: &dir,
                 env: &env,
@@ -967,6 +885,7 @@ mod tests {
                 scripts: &[],
                 depth: 0,
                 budget: &budget,
+                fs: crate::test_fs(),
             };
             let mut out = TaskSpec::default();
             let rep = registry().recognize(&cmd, &cx, &mut out);
@@ -996,5 +915,46 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recognize_cx_reads_through_its_fs_handle() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let (repo, host) = (t.join("repo"), t.join("host"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        std::fs::write(host.join("h.txt"), "x").unwrap();
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::with_recording());
+        cache.confine(&repo, []);
+        let env = BTreeMap::new();
+        let budget = Budget::new();
+        let fs = Fsx::new(cache);
+        let workspace =
+            crate::sources::Workspace::from_roots_with_fs(&fs, &repo, Vec::<String>::new());
+        let cx = RecognizeCx {
+            workspace: &workspace,
+            repo_root: &repo,
+            package_root: &repo,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+            fs: &fs,
+        };
+        let frame = turborepo_trace_core::record::start();
+        let (content, found, hidden) = (
+            cx.read_to_string(&repo.join("a.txt")).unwrap(),
+            cx.is_file(&repo.join("a.txt")),
+            cx.is_file(&host.join("h.txt")),
+        );
+        let obs = frame.finish();
+        assert_eq!(content, "x");
+        assert!(found);
+        assert!(!hidden);
+        assert!(obs.reads.contains(&repo.join("a.txt")), "{obs:?}");
+        assert!(!obs.missing.iter().any(|p| p.starts_with(&host)), "{obs:?}");
     }
 }

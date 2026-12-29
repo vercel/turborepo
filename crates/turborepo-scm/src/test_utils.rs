@@ -1,13 +1,8 @@
-//! Shared test helpers for creating temporary git repos with known state.
-//!
-//! These helpers are used across multiple test modules to avoid duplicating
-//! the boilerplate of setting up git repos for testing.
-
 use std::process::Command;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
-pub fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
+pub(crate) fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
     let tmp_dir = tempfile::tempdir().unwrap();
     let dir = AbsoluteSystemPathBuf::try_from(tmp_dir.path())
         .unwrap()
@@ -16,7 +11,7 @@ pub fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
     (tmp_dir, dir)
 }
 
-pub fn require_git_cmd(repo_root: &AbsoluteSystemPath, args: &[&str]) {
+pub(crate) fn require_git_cmd(repo_root: &AbsoluteSystemPath, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo_root)
@@ -31,7 +26,7 @@ pub fn require_git_cmd(repo_root: &AbsoluteSystemPath, args: &[&str]) {
     );
 }
 
-pub fn init_repo(repo_root: &AbsoluteSystemPath) {
+pub(crate) fn init_repo(repo_root: &AbsoluteSystemPath) {
     let cmds: &[&[&str]] = &[
         &["init", "."],
         &["config", "--local", "user.name", "test"],
@@ -42,7 +37,7 @@ pub fn init_repo(repo_root: &AbsoluteSystemPath) {
     }
 }
 
-pub fn commit_all(repo_root: &AbsoluteSystemPath) {
+pub(crate) fn commit_all(repo_root: &AbsoluteSystemPath) {
     let cmds: &[&[&str]] = &[&["add", "."], &["commit", "-m", "test commit"]];
     for cmd in cmds {
         require_git_cmd(repo_root, cmd);
