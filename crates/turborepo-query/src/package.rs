@@ -4,7 +4,6 @@ use std::{
     sync::Arc,
 };
 
-use async_graphql::Object;
 use itertools::Itertools;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_spanned::Spanned;
@@ -15,7 +14,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub struct Package {
+pub(crate) struct Package {
     run: Arc<dyn QueryRun>,
     name: PackageName,
 }
@@ -27,7 +26,7 @@ impl fmt::Debug for Package {
 }
 
 impl Package {
-    pub fn new(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
+    pub(crate) fn new(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
         run.workspace()
             .pkg_dep_graph()
             .package_view(&name)
@@ -36,7 +35,7 @@ impl Package {
         Ok(Self { run, name })
     }
 
-    pub fn for_task(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
+    pub(crate) fn for_task(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
         run.workspace()
             .pkg_dep_graph()
             .package_task_context(&name)
@@ -45,15 +44,15 @@ impl Package {
         Ok(Self { run, name })
     }
 
-    pub fn run(&self) -> &Arc<dyn QueryRun> {
+    pub(crate) fn run(&self) -> &Arc<dyn QueryRun> {
         &self.run
     }
 
-    pub fn get_name(&self) -> &PackageName {
+    pub(crate) fn get_name(&self) -> &PackageName {
         &self.name
     }
 
-    pub fn get_tags(&self) -> Vec<String> {
+    pub(crate) fn get_tags(&self) -> Vec<String> {
         self.run.package_tags(&self.name)
     }
 
@@ -82,7 +81,7 @@ impl Package {
 
     /// The script of a single task. Clones that one script rather than the
     /// workspace's whole script table, so representing many tasks stays cheap.
-    pub fn get_script(&self, task: &str) -> Option<Spanned<String>> {
+    pub(crate) fn get_script(&self, task: &str) -> Option<Spanned<String>> {
         self.run
             .workspace()
             .pkg_dep_graph()
@@ -93,7 +92,7 @@ impl Package {
             .cloned()
     }
 
-    pub fn get_task_names(&self) -> BTreeSet<String> {
+    pub(crate) fn get_task_names(&self) -> BTreeSet<String> {
         self.run
             .workspace()
             .pkg_dep_graph()
@@ -110,7 +109,7 @@ impl Package {
             .collect()
     }
 
-    pub fn direct_dependents_count(&self) -> usize {
+    pub(crate) fn direct_dependents_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         let Ok(dependents) = graph
             .relationships()
@@ -122,7 +121,7 @@ impl Package {
         self.count_nodes(dependents.cloned())
     }
 
-    pub fn direct_dependencies_count(&self) -> usize {
+    pub(crate) fn direct_dependencies_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         let Ok(dependencies) = graph
             .relationships()
@@ -134,7 +133,7 @@ impl Package {
         self.count_nodes(dependencies.cloned())
     }
 
-    pub fn indirect_dependents_count(&self) -> usize {
+    pub(crate) fn indirect_dependents_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         let Ok(all) = graph
             .relationships()
@@ -152,7 +151,7 @@ impl Package {
         self.count_nodes(all.into_iter().filter(|name| !direct.contains(name)))
     }
 
-    pub fn indirect_dependencies_count(&self) -> usize {
+    pub(crate) fn indirect_dependencies_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         let Ok(all) = graph
             .relationships()
@@ -170,7 +169,7 @@ impl Package {
         self.count_nodes(all.into_iter().filter(|name| !direct.contains(name)))
     }
 
-    pub fn all_dependents_count(&self) -> usize {
+    pub(crate) fn all_dependents_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         self.count_nodes(
             graph
@@ -181,7 +180,7 @@ impl Package {
         )
     }
 
-    pub fn all_dependencies_count(&self) -> usize {
+    pub(crate) fn all_dependencies_count(&self) -> usize {
         let graph = self.run.workspace().pkg_dep_graph();
         self.count_nodes(
             graph
@@ -243,25 +242,9 @@ impl Package {
     }
 }
 
-#[Object]
 impl Package {
-    /// The name of the package
-    async fn name(&self) -> String {
-        self.name.to_string()
-    }
-
-    /// Package labels from the loaded turbo.json, excluding task labels.
-    async fn tags(&self) -> Vec<String> {
-        self.get_tags()
-    }
-
-    /// The path to the package, relative to the repository root
-    async fn path(&self) -> Result<String, Error> {
-        self.path_string()
-    }
-
     /// The upstream packages that have this package as a direct dependency
-    async fn direct_dependents(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn direct_dependents(&self) -> Result<Array<Package>, Error> {
         let graph = self.run.workspace().pkg_dep_graph();
         let dependents = match graph
             .relationships()
@@ -275,7 +258,7 @@ impl Package {
     }
 
     /// The downstream packages that directly depend on this package
-    async fn direct_dependencies(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn direct_dependencies(&self) -> Result<Array<Package>, Error> {
         let graph = self.run.workspace().pkg_dep_graph();
         let dependencies = match graph
             .relationships()
@@ -288,16 +271,16 @@ impl Package {
         Ok(dependencies)
     }
 
-    async fn all_dependents(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn all_dependents(&self) -> Result<Array<Package>, Error> {
         Ok(self.all_dependent_nodes())
     }
 
-    async fn all_dependencies(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn all_dependencies(&self) -> Result<Array<Package>, Error> {
         Ok(self.all_dependency_nodes())
     }
 
     /// The downstream packages that depend on this package, indirectly
-    async fn indirect_dependents(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn indirect_dependents(&self) -> Result<Array<Package>, Error> {
         let graph = self.run.workspace().pkg_dep_graph();
         let immediate_dependents: HashSet<_> = graph
             .relationships()
@@ -320,7 +303,7 @@ impl Package {
     }
 
     /// The upstream packages that this package depends on, indirectly
-    async fn indirect_dependencies(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn indirect_dependencies(&self) -> Result<Array<Package>, Error> {
         let graph = self.run.workspace().pkg_dep_graph();
         let immediate_dependencies: HashSet<_> = graph
             .relationships()
@@ -342,7 +325,7 @@ impl Package {
         ))
     }
 
-    async fn tasks(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
+    pub(crate) async fn tasks(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
         self.task_nodes(filter)
     }
 }
