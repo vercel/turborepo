@@ -6831,17 +6831,11 @@ dependencies = [
  "indexmap",
  "serde_core",
  "serde_spanned",
- "toml_datetime 0.7.5+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
  "toml_writer",
  "winnow 0.7.14",
 ]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4badfd56924ae69bcc9039335b2e017639ce3f9b001c393c1b2d1ef846ce2cbf"
 
 [[package]]
 name = "toml_datetime"
@@ -6850,17 +6844,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92e1cfed4a3038bc5a127e35a2d360f145e1f4b971b551a2ba5fd7aedf7e1347"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d59a3a72298453f564e2b111fa896f8d07fabb36f51f06d7e875fc5e0b5a3ef1"
-dependencies = [
- "indexmap",
- "toml_datetime 0.6.6",
- "winnow 0.6.26",
 ]
 
 [[package]]
@@ -7477,11 +7460,11 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit",
  "tracing",
  "turbopath",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-toml",
  "turborepo-trace-core",
  "turborepo-trace-lang-rust",
  "which",
@@ -7739,7 +7722,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "tokio",
- "toml_edit",
+ "toml",
  "tracing",
  "turbopath",
  "turborepo-cargo",
@@ -7942,10 +7925,10 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "toml",
- "toml_edit",
  "tracing",
  "turbopath",
  "turborepo-spanned",
+ "turborepo-toml",
 ]
 
 [[package]]
@@ -8266,7 +8249,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit",
  "tracing",
  "ts-rs",
  "turbopath",
@@ -8952,6 +8934,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-toml"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "turborepo-tool-install"
 version = "0.1.0"
 dependencies = [
@@ -9353,12 +9342,12 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
- "toml_edit",
  "tracing",
  "turbopath",
  "turborepo-javascript",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-toml",
  "which",
 ]
 
@@ -10381,15 +10370,6 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
-
-[[package]]
-name = "winnow"
-version = "0.6.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e90edd2ac1aa278a5c4599b1d89cf03074b610800f866d4026dc199d7929a28"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "winnow"
