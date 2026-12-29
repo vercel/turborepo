@@ -42,6 +42,7 @@ pub struct Index {
     unresolved: HashSet<String>,
     changed: HashSet<String>,
     isolated_test: bool,
+    fixture_reads: BTreeSet<u32>,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -337,9 +338,11 @@ pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
 impl Index {
     /// Only for a standalone test binary with no importers. External crates
     /// cannot refer to its test functions by a qualified or generic call.
-    pub fn isolated_test() -> Self {
+    /// `fixture_reads` holds byte offsets of resolved reads in the root file.
+    pub fn isolated_test(fixture_reads: BTreeSet<u32>) -> Self {
         Self {
             isolated_test: true,
+            fixture_reads,
             ..Self::default()
         }
     }
@@ -391,6 +394,15 @@ impl Index {
                 + file.tokens[start..].partition_point(|t| (t.start as usize) < function.body.end);
             let body = &file.tokens[start..end];
             start = end;
+            // Offsets belong to this harness root, never its submodules.
+            let fixture = self.isolated_test
+                && module.is_empty()
+                && !body.iter().any(|t| t.is_ident(bytes, "mut"))
+                && self
+                    .fixture_reads
+                    .range(function.body.start as u32..function.body.end as u32)
+                    .next()
+                    .is_some();
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
                 if !matches!(token.kind, TokKind::Ident) {
@@ -402,12 +414,35 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
-                // A block-local import can shadow an assertion macro. A
-                // subprocess can invoke another test by name, not by path.
-                if matches!(
-                    word,
-                    "use" | "env" | "current_exe" | "Command" | "fs" | "read_to_string"
-                ) {
+                // Check each read separately. A resolved fixture alongside
+                // a dynamic read or a read of the changed test isn't enough.
+                let opaque = match word {
+                    "current_exe" | "Command" => true,
+                    "use" => !fixture,
+                    "env" => {
+                        !fixture
+                            || !body.get(i + 1..i + 5).is_some_and(|args| {
+                                args[0].is_punct(b'!')
+                                    && args[1].is_punct(b'(')
+                                    && matches!(args[2].kind, TokKind::Str(_))
+                                    && args[2].bytes(bytes) == b"CARGO_MANIFEST_DIR"
+                                    && args[3].is_punct(b')')
+                            })
+                    }
+                    "fs" => {
+                        !fixture
+                            || !body.get(i + 1..i + 4).is_some_and(|path| {
+                                path[0].is_punct(b':')
+                                    && path[1].is_punct(b':')
+                                    && self.fixture_reads.contains(&path[2].start)
+                            })
+                    }
+                    "read_to_string" | "read" => {
+                        !fixture || !self.fixture_reads.contains(&token.start)
+                    }
+                    _ => false,
+                };
+                if opaque {
                     self.opaque.insert(name.clone());
                 }
                 // Follow references, not just calls: paths, method receivers,

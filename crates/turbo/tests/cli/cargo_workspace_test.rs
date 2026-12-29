@@ -3830,6 +3830,63 @@ mod tests {
 }
 
 #[test]
+fn rust_function_selection_matches_full_cargo_for_fixture_and_source_reads() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(app.join("fixture.txt"), "data").unwrap();
+    let file = app.join("tests/reads.rs");
+    let original = r#"
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn reads_fixture() {
+    use std::string::String;
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, String::from("data"));
+}
+#[test] fn reads_source() {
+    // Resolving one fixture must not clear the second read in this test.
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    assert_eq!(std::fs::read_to_string(&fixture).unwrap(), "data");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn dynamic() {
+    let name = ["tests", "reads.rs"].join("/");
+    let text = std::fs::read_to_string(name).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn unrelated() {}
+"#;
+    fs::write(&file, original).unwrap();
+    commit_changes(dir);
+    fs::write(&file, original.replace("1, 1", "2, 1")).unwrap();
+    let selected = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+    let full = std::process::Command::new("cargo")
+        .current_dir(dir)
+        .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+        .args(["test", "--locked", "--test", "reads"])
+        .output()
+        .unwrap();
+    for run in [&selected, &full] {
+        assert!(!run.status.success());
+        let log = String::from_utf8_lossy(&run.stdout);
+        for name in ["edited", "reads_source", "dynamic"] {
+            assert!(log.contains(&format!("test {name} ... FAILED")), "{run:?}");
+        }
+    }
+    let log = String::from_utf8_lossy(&selected.stdout);
+    assert!(log.contains("2 filtered out"), "{selected:?}");
+    assert!(
+        String::from_utf8_lossy(&full.stdout).contains("2 passed"),
+        "{full:?}"
+    );
+}
+
+#[test]
 fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
