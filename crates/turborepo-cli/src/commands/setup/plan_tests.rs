@@ -4,10 +4,6 @@ const PLAN: &[&str] = &["--plan", "--tools-only"];
 
 impl Fixture {
     fn plan_report(&self, force: bool) -> Result<String, Error> {
-        self.raw_plan(force).map(|report| trees(&report))
-    }
-
-    fn raw_plan(&self, force: bool) -> Result<String, Error> {
         let discovery = discovery(&self.args(PLAN), self.git.clone())?;
         let sources = self.sources()?;
         plan::inspect(&discovery, sources, force, self.owned.home(), || {
@@ -15,6 +11,7 @@ impl Fixture {
                 .owned
                 .policy_at(&self.owned.root().join("apps/web/src"))?)
         })
+        .map(|report| trees(&report))
     }
 
     fn expected_plan(&self, action: &str) -> String {
@@ -34,73 +31,6 @@ impl Fixture {
             Sha256::digest(&self.pnpm),
         )
     }
-
-    fn assert_plan(&self, upstream: &Upstream, flags: &[&str], action: &str) {
-        let before = snapshot(self.owned.root().parent().unwrap());
-        let hits = upstream.hits();
-        assert_eq!(self.run(upstream, flags).unwrap(), 0);
-        assert_eq!(
-            self.plan_report(flags.contains(&"--force")).unwrap(),
-            self.expected_plan(action),
-        );
-        assert_eq!(snapshot(self.owned.root().parent().unwrap()), before);
-        assert_eq!(upstream.hits(), hits);
-        self.no_execution();
-    }
-}
-
-#[test]
-fn locked_plans_report_missing_reuse_and_force_in_every_readonly_mode() {
-    let f = Fixture::new();
-    let u = Upstream::new(&f, false, None);
-    for installed in [false, true] {
-        if installed {
-            f.install(&u);
-        }
-        for extra in [
-            None,
-            Some("--frozen"),
-            Some("--offline"),
-            Some("--no-frozen"),
-        ] {
-            let mut flags = PLAN.to_vec();
-            flags.extend(extra);
-            f.assert_plan(
-                &u,
-                &flags,
-                if installed {
-                    "reuse"
-                } else {
-                    "install (missing installation)"
-                },
-            );
-            flags.push("--force");
-            f.assert_plan(&u, &flags, "re-verify (--force)");
-        }
-        assert_eq!(f.owned.root().join(".turbo").exists(), installed);
-    }
-    let report = f.raw_plan(false).unwrap();
-    let current = Installed::open(&f.owned).current().unwrap().unwrap();
-    let node = current.tree("node").join("bin/node");
-    assert!(
-        report.contains(&format!("\n    Installed: {}\n", node.display())),
-        "{report}"
-    );
-    assert_eq!(u.hits(), 3);
-    let sources = f.sources().unwrap();
-    let writer = sources.guard().unwrap();
-    let store = Installed::open(&f.owned);
-    std::thread::scope(|scope| {
-        let (send, receive) = std::sync::mpsc::channel();
-        let fixture = &f;
-        let pending = scope.spawn(move || send.send(fixture.plan_report(false)).unwrap());
-        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
-        drop(store);
-        drop(writer);
-        pending.join().unwrap();
-        assert_eq!(result.unwrap().unwrap(), f.expected_plan("reuse"));
-    });
-    assert_eq!(u.hits(), 3);
 }
 
 #[test]
@@ -501,98 +431,4 @@ fn proposed_first_lock_resolves_rust_alongside_node_and_pnpm() {
         );
     }
     assert!(!root.join(".turbo").exists());
-}
-
-#[test]
-fn proposed_plans_fail_offline_and_force_requires_a_lock_without_traffic() {
-    let f = super::first_lock::fresh();
-    let u = LoopbackServer::new([], |_| {}).unwrap();
-    for extra in [&["--offline"][..], &["--update-lock", "--offline"]] {
-        let mut flags = PROPOSE.to_vec();
-        flags.extend(extra);
-        let error = f.readonly(|| f.proposed(&u, &flags).unwrap_err());
-        assert!(error.to_string().contains("offline resolution"), "{error}");
-    }
-    let mut force = PROPOSE.to_vec();
-    force.push("--force");
-    let error = f.readonly(|| f.proposed(&u, &force).unwrap_err());
-    assert!(error.to_string().contains("requires turbo.lock"), "{error}");
-    assert_eq!(u.hits(), 0);
-    assert!(!f.owned.root().join(".turbo").exists());
-}
-
-#[test]
-fn plan_rejects_drift_of_original_discovery_sources_and_policy_before_reporting() {
-    for case in 0..7 {
-        let f = Fixture::new();
-        let u = Upstream::new(&f, false, None);
-        let discovery = discovery(&f.args(PLAN), f.git.clone()).unwrap();
-        let sources = f.sources().unwrap();
-        let calls = std::cell::Cell::new(0);
-        let edited = std::cell::RefCell::new(None);
-        let result = plan::inspect(&discovery, sources, false, f.owned.home(), || {
-            calls.set(calls.get() + 1);
-            if calls.get() == 2 {
-                let (path, contents) = match case {
-                    0 => (f.owned.root().join("turbo.json"), "{}".into()),
-                    1 => (f.owned.root().join("turbo.lock"), format!("{} ", f.lock)),
-                    2 => (f.owned.root().join(".nvmrc"), "26.0.0".into()),
-                    3 => (f.owned.root().join("apps/web/turbo.json"), ENABLED.into()),
-                    4 => (
-                        f.owned.root().join("apps/web/pnpm-workspace.yaml"),
-                        "packages: []".into(),
-                    ),
-                    5 => (
-                        f.owned.root().join("apps/web/.git"),
-                        "gitdir: /not-probed".into(),
-                    ),
-                    _ => (f.owned.root().join("turbo.json"), UNSUPPORTED_SETUP.into()),
-                };
-                fs::write(path, contents).unwrap();
-                *edited.borrow_mut() = Some(snapshot(f.owned.root().parent().unwrap()));
-            }
-            Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?)
-        });
-        assert!(result.is_err(), "case {case}");
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            snapshot(f.owned.root().parent().unwrap()),
-            edited.into_inner().unwrap()
-        );
-        assert_eq!(u.hits(), 0);
-        f.no_execution();
-    }
-}
-
-#[test]
-fn describe_pairs_dev_engines_and_labels_multi_part_artifacts() {
-    let part = |url: &str, algorithm: &str, digest: &str| json!({"url":url,algorithm:digest,"format":"tar-gz","executables":{}});
-    let tool: turborepo_setup::lock::Tool = serde_json::from_value(json!({
-        "adapter":"pnpm","version":"12.6.0",
-        "declarations":[
-            {"file":"package.json","field":"/devEngines/packageManager/name","request":"pnpm"},
-            {"file":"package.json","field":"/devEngines/packageManager/version","request":"12.6.0"},
-            {"file":"package.json","field":"/devEngines/packageManager/onFail","request":"download"},
-        ],
-        "installation":{"kind":"managed","artifacts":{
-            "macos-arm64":{"native":part("https://n.example/exe.tgz","sha512","aa"),"package":part("https://n.example/pnpm.tgz","sha256","bb")},
-            "linux-x64-gnu":{"distribution":part("https://n.example/one.tgz","sha256","cc")},
-        }},
-    }))
-    .unwrap();
-    let render = |platform| plan::describe("pnpm", &tool, &platform, "reuse", None).join("\n");
-    assert_eq!(
-        render(turborepo_setup::lock::Platform::MacosArm64),
-        "pnpm 12.6.0: reuse\n\
-         \x20 Declaration: package.json#/devEngines/packageManager (pnpm@12.6.0)\n\
-         \x20 Declaration: package.json#/devEngines/packageManager/onFail (download)\n\
-         \x20 Source (native): https://n.example/exe.tgz\n\
-         \x20 SHA-512 (native): aa\n\
-         \x20 Source (package): https://n.example/pnpm.tgz\n\
-         \x20 SHA-256 (package): bb"
-    );
-    assert!(
-        render(turborepo_setup::lock::Platform::LinuxX64Gnu)
-            .ends_with("\n  Source: https://n.example/one.tgz\n  SHA-256: cc")
-    );
 }

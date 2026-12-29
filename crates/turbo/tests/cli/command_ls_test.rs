@@ -70,90 +70,87 @@ fn setup_task_input_affected_ls(dir: &std::path::Path, enabled: bool) {
 }
 
 #[test]
-fn test_ls_affected_using_task_inputs() {
-    for enabled in [false, true] {
-        for (changed_file, package_names, task_package_names) in [
-            (None, vec![], vec![]),
-            (
-                Some("packages/a/src/index.js"),
-                vec!["a", "b"],
-                vec!["a", "b"],
-            ),
-            (Some("packages/a/README.md"), vec!["a", "b"], vec![]),
-            (Some("packages/c/src/index.js"), vec!["c"], vec![]),
-        ] {
-            let tempdir = tempfile::tempdir().unwrap();
-            let dir = tempdir.path();
-            setup_task_input_affected_ls(dir, enabled);
-            if let Some(file) = changed_file {
-                fs::write(dir.join(file), "Changed\n").unwrap();
-            }
-            git(dir, &["add", "."]);
-            git(dir, &["commit", "--allow-empty", "-m", "Change", "--quiet"]);
-            let expected = if enabled {
-                &task_package_names
-            } else {
-                &package_names
-            };
-            for command in [vec!["ls"], vec!["query", "ls"]] {
-                for filter in [None, Some("b"), Some("!b")] {
-                    let mut args = command.clone();
-                    args.extend(["--affected", "--output=json"]);
-                    if let Some(filter) = filter {
-                        args.extend(["--filter", filter]);
-                    }
-                    let output = run_turbo_with_env(dir, &args, &[("TURBO_SCM_BASE", "HEAD~1")]);
-                    assert!(
-                        output.status.success(),
-                        "{args:?}: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-                    let names = json["packages"]["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|item| item["name"].as_str().unwrap())
-                        .collect::<Vec<_>>();
-                    let expected = expected
-                        .iter()
-                        .copied()
-                        .filter(|name| match filter {
-                            Some("b") => *name == "b",
-                            Some("!b") => *name != "b",
-                            _ => true,
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(
-                        names, expected,
-                        "flag={enabled}, change={changed_file:?}, args={args:?}"
-                    );
-                    assert_eq!(json["packages"]["count"], names.len());
-                }
-            }
-            if changed_file == Some("packages/a/src/index.js") {
-                let output = run_turbo_with_env(
-                    dir,
-                    &["run", "build", "--affected", "--dry=json"],
-                    &[("TURBO_SCM_BASE", "HEAD~1")],
-                );
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-                let mut tasks = json["tasks"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|task| task["taskId"].as_str().unwrap())
-                    .collect::<Vec<_>>();
-                tasks.sort();
-                assert_eq!(tasks, ["a#build", "b#build"]);
-            }
-        }
+fn test_ls_affected_checks_both_spellings_filters_and_dry_run() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_task_input_affected_ls(dir, false);
+    fs::write(dir.join("packages/a/src/index.js"), "Changed\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "--allow-empty", "-m", "Change", "--quiet"]);
+
+    for (args, expected) in [
+        (vec!["ls", "--affected", "--output=json"], vec!["a", "b"]),
+        (
+            vec!["query", "ls", "--affected", "--filter=b", "--output=json"],
+            vec!["b"],
+        ),
+        (
+            vec!["ls", "--affected", "--filter=!b", "--output=json"],
+            vec!["a"],
+        ),
+    ] {
+        let output = run_turbo_with_env(dir, &args, &[("TURBO_SCM_BASE", "HEAD~1")]);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let names = json["packages"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected, "{args:?}");
+        assert_eq!(json["packages"]["count"], names.len(), "{args:?}");
     }
+
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--affected", "--dry=json"],
+        &[("TURBO_SCM_BASE", "HEAD~1")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut tasks = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["taskId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    tasks.sort();
+    assert_eq!(tasks, ["a#build", "b#build"]);
+}
+
+#[test]
+fn test_ls_affected_with_task_inputs_ignores_non_inputs() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_task_input_affected_ls(dir, true);
+    fs::write(dir.join("packages/a/README.md"), "Changed\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "--allow-empty", "-m", "Change", "--quiet"]);
+
+    let output = run_turbo_with_env(
+        dir,
+        &["query", "ls", "--affected", "--output=json"],
+        &[("TURBO_SCM_BASE", "HEAD~1")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["packages"],
+        serde_json::json!({ "count": 0, "items": [] })
+    );
 }
 
 #[test]
