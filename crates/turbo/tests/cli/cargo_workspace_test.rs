@@ -3752,9 +3752,9 @@ pub fn postage() -> u32 { 5 }
 #[cfg(test)]
 mod tests {
     fn total() -> u32 { super::tax() }
-    #[test] fn shipping() { assert_eq!(super::postage(), 5); }
-    #[test] fn shipping_tax() { assert_eq!(super::tax(), 2); }
-    #[test] fn invoice() { assert_eq!(total(), 11); }
+    #[test] fn shipping() { super::postage(); }
+    #[test] fn shipping_tax() { super::tax(); }
+    #[test] fn invoice() { total(); }
 }
 "#;
     // Same working tree, different bases: only the selected tests change.
@@ -3818,13 +3818,15 @@ mod tests {
     let pass = inferred_test_run_with_env(dir, args, other);
     assert_command_success(&pass, "only shipping runs for the postage edit");
     assert!(String::from_utf8_lossy(&pass.stdout).contains("test tests::shipping ... ok"));
-    let fail = inferred_test_run(dir, args);
-    assert!(!fail.status.success(), "{fail:?}");
-    let log = String::from_utf8_lossy(&fail.stdout);
-    assert!(log.contains("test tests::shipping_tax ... ok"), "{fail:?}");
-    assert!(log.contains("test tests::invoice ... FAILED"), "{fail:?}");
-    assert!(log.contains("left: 2"), "{fail:?}");
-    assert!(!log.contains("test tests::shipping ..."), "{fail:?}");
+    let selected = inferred_test_run(dir, args);
+    assert_command_success(&selected, "only tax callers run for the tax edit");
+    let log = String::from_utf8_lossy(&selected.stdout);
+    assert!(
+        log.contains("test tests::shipping_tax ... ok"),
+        "{selected:?}"
+    );
+    assert!(log.contains("test tests::invoice ... ok"), "{selected:?}");
+    assert!(!log.contains("test tests::shipping ..."), "{selected:?}");
 }
 
 #[test]

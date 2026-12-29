@@ -53,6 +53,7 @@ struct File {
     functions: Vec<Function>,
     modules: Vec<Module>,
     aliases: Vec<(String, String)>,
+    imports: Vec<String>,
     tokens: Vec<Tok>,
 }
 
@@ -327,7 +328,12 @@ impl File {
             UseTree::Glob(_) => return None,
             UseTree::Name(n) => &n.ident,
         };
-        (name != "test" && !builtin_macro(&name.to_string())).then_some(())
+        let name = name.to_string();
+        if name == "test" || builtin_macro(&name) {
+            return None;
+        }
+        self.imports.push(name);
+        Some(())
     }
 
     fn function(
@@ -395,16 +401,23 @@ impl Index {
         if let Some(old) = before {
             file.changed(text, old, module, &mut self.changed)?;
         }
+        for import in file.imports {
+            self.unresolved.insert(import);
+        }
         for (from, alias) in file.aliases {
             self.calls.insert(from.clone());
-            self.definitions.insert(alias.clone());
+            if !self.definitions.insert(alias.clone()) {
+                self.unresolved.insert(alias.clone());
+            }
             self.callers.entry(from).or_default().push(alias);
         }
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
             let name = function.name;
-            self.definitions.insert(name.clone());
+            if !self.definitions.insert(name.clone()) {
+                self.unresolved.insert(name.clone());
+            }
             if let Some(test) = function.test {
                 if !test.is_ascii() || test.contains('#') {
                     return None;
@@ -428,9 +441,11 @@ impl Index {
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
                 if token.is_punct(b'!') {
-                    if !next.is_some_and(|t| t.is_punct(b'=')) && !is_macro_bang(body, i, bytes) {
-                        // Unary `!` invokes `Not::not` implicitly on
-                        // non-primitive operands.
+                    // Unary `!` invokes `Not::not` implicitly. Accepted macro
+                    // calls (assertions, formatting, collection macros) can
+                    // also invoke traits in their expansion that the lexical
+                    // call graph cannot follow.
+                    if is_macro_bang(body, i, bytes) || !next.is_some_and(|t| t.is_punct(b'=')) {
                         self.opaque.insert(name.clone());
                     }
                     continue;
@@ -617,10 +632,10 @@ mod tests {
             fn total(n: u32) -> u32 { if n == 0 { subtotal() } else { total(n - 1) } }
             #[cfg(test)] mod tests {
                 use super::*;
-                #[test] fn recursive() { assert_eq!(total(2), 1); }
-                #[test] fn callback() { let f = Price::tax; assert_eq!(f(&Price), 1); }
+                #[test] fn recursive() { total(2); }
+                #[test] fn callback() { let f = Price::tax; f(&Price); }
                 #[test] fn opaque() { subtotal()(); }
-                #[test] fn independent() { assert_eq!("tax()", "tax()"); }
+                #[test] fn independent() { "tax()"; }
             }
         "#;
         let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
@@ -700,9 +715,9 @@ mod tests {
                 match !(flag) { true => false, false => true }
             }
             fn price() -> u32 { 1 }
-            #[test] fn direct() { assert_eq!(price(), 1); }
-            #[test] fn unrelated() { assert_eq!(ready(true), decide(false)); }
-            #[test] fn independent() { assert_eq!(4, 4); }
+            #[test] fn direct() { price(); }
+            #[test] fn unrelated() { ready(true); decide(false); }
+            #[test] fn independent() { 4; }
         "#;
         let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
             panic!("expected exact selection")
@@ -716,7 +731,7 @@ mod tests {
     #[test]
     fn unary_negation_keeps_tests_that_may_call_not_impls() {
         let mut index = Index::default();
-        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { assert!(tax() > 0); }";
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
         assert!(
             index
                 .add(
@@ -728,8 +743,8 @@ mod tests {
                 .is_some()
         );
         let application = r#"
-            #[test] fn flag() { if !lib_b::Flag { panic!("changed"); } }
-            #[test] fn unrelated() { assert_eq!(4, 4); }
+            #[test] fn flag() { if !lib_b::Flag { return; } }
+            #[test] fn unrelated() { 4; }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
@@ -742,7 +757,7 @@ mod tests {
     #[test]
     fn implicit_trait_operator_syntax_keeps_tests_selected() {
         let mut index = Index::default();
-        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { assert!(tax() > 0); }";
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
         assert!(
             index
                 .add(
@@ -754,13 +769,13 @@ mod tests {
                 .is_some()
         );
         let application = r#"
-            #[test] fn equality() { assert!(lib_b::Flag == lib_b::Flag); }
+            #[test] fn equality() { lib_b::Flag == lib_b::Flag; }
             #[test] fn arithmetic() { lib_b::Amount + lib_b::Amount; }
             #[test] fn indexed() { lib_b::Items[0]; }
             #[test] fn fallible() { lib_b::Fallible?; }
             #[test] fn dot() { lib_b::Value.get(); }
             #[test] fn looped() { for _ in lib_b::Items {} }
-            #[test] fn unrelated() { assert_eq!(4, 4); }
+            #[test] fn unrelated() { 4; }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
@@ -777,6 +792,67 @@ mod tests {
                 "indexed",
                 "looped"
             ]
+        );
+    }
+
+    #[test]
+    fn assertion_macros_keep_tests_that_may_call_trait_impls() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn compares() { assert_eq!(lib_b::Unit, lib_b::Unit); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(plan.selected["app.rs"], ["compares"]);
+    }
+
+    #[test]
+    fn imported_and_ambiguous_calls_stay_unresolved() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } pub fn duplicate() \
+                       -> u32 { 0 } #[test] fn direct() { tax(); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            use lib_b::value;
+            use lib_b::forwarded as renamed;
+            fn duplicate() {}
+            #[test] fn imported_call() { value(); }
+            #[test] fn renamed_call() { renamed(); }
+            #[test] fn ambiguous() { duplicate(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(
+            plan.selected["app.rs"],
+            ["ambiguous", "imported_call", "renamed_call"]
         );
     }
 
@@ -802,8 +878,8 @@ mod tests {
     #[test]
     fn qualified_and_generic_calls_stay_unresolved_when_names_collide() {
         let mut index = Index::default();
-        let library = "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } #[test] fn direct() \
-                       { assert_eq!(tax(), 1); }";
+        let library =
+            "pub fn tax() -> u32 { 1 } pub fn value() -> u32 { 0 } #[test] fn direct() { tax(); }";
         assert!(
             index
                 .add(
@@ -816,10 +892,10 @@ mod tests {
         );
         let application = r#"
             fn helper() {}
-            #[test] fn qualified() { assert_eq!(lib_b::value(), 1); }
-            #[test] fn generic() { assert_eq!(lib_b::value::<u32>(), 1); }
-            #[test] fn local() { assert_eq!(super::helper(), 0); }
-            #[test] fn unrelated() { assert_eq!(4, 4); }
+            #[test] fn qualified() { lib_b::value(); }
+            #[test] fn generic() { lib_b::value::<u32>(); }
+            #[test] fn local() { super::helper(); }
+            #[test] fn unrelated() { 4; }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {

@@ -1246,8 +1246,8 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
         "crates/app/tests/check.rs",
         r#"
         use lib_a::hello as message;
-        #[test] fn changed() { assert_eq!(message(), 1); }
-        #[test] fn unrelated() { assert_eq!(4, 4); }
+        #[test] fn changed() { message(); }
+        #[test] fn unrelated() { 4; }
     "#,
     );
     commit(&root, "base");
