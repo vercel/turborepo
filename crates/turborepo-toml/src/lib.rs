@@ -458,11 +458,7 @@ fn remove_inline_table_entries_at_path(
     let mut last_removed = false;
     for (index, segment) in segments[..actual_count].iter().enumerate() {
         let raw_segment = &inner[segment.clone()];
-        let Some(eq) = unquoted_eq(raw_segment) else {
-            retained.push(raw_segment.to_owned());
-            continue;
-        };
-        let Some(key_path) = parse_key_path(raw_segment[..eq].trim()) else {
+        let Some((eq, key_path)) = inline_segment_key(raw_segment) else {
             retained.push(raw_segment.to_owned());
             continue;
         };
@@ -550,11 +546,7 @@ fn set_inline_value_at_path(raw: &str, path: &[&str], value: &str) -> Option<Str
     let mut found = false;
     for segment in &segments[..actual_count] {
         let raw_segment = &inner[segment.clone()];
-        let Some(eq) = unquoted_eq(raw_segment) else {
-            parts.push(raw_segment.to_owned());
-            continue;
-        };
-        let Some(key_path) = parse_key_path(raw_segment[..eq].trim()) else {
+        let Some((eq, key_path)) = inline_segment_key(raw_segment) else {
             parts.push(raw_segment.to_owned());
             continue;
         };
@@ -605,6 +597,24 @@ fn set_inline_value_at_path(raw: &str, path: &[&str], value: &str) -> Option<Str
     }
     rebuilt.push('}');
     Some(rebuilt)
+}
+
+fn inline_segment_key(raw: &str) -> Option<(usize, Vec<String>)> {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    loop {
+        while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+            start += 1;
+        }
+        if start < bytes.len() && bytes[start] == b'#' {
+            start = next_line(raw, start);
+            continue;
+        }
+        break;
+    }
+    let eq = start + unquoted_eq(&raw[start..])?;
+    let key_path = parse_key_path(raw[start..eq].trim())?;
+    Some((eq, key_path))
 }
 
 fn inline_segment_value_range(raw: &str, eq: usize) -> Range<usize> {
@@ -1433,6 +1443,67 @@ sources = { gone = { workspace = true }, other = { workspace = true }, kept = { 
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn edits_multiline_inline_tables_with_leading_trivia() {
+        let source = r#"[tool]
+uv = {
+  workspace = {
+    members = ["packages/app", "packages/gone"],
+    exclude = ["packages/skipped"],
+  },
+  sources = {
+    gone = { workspace = true },
+    py-app = { workspace = true },
+  },
+}
+"#;
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.set_string_array(
+            &["tool", "uv", "workspace"],
+            "members",
+            &["packages/app".to_string()]
+        ));
+        assert!(editor.remove_key(&["tool", "uv", "workspace"], "exclude"));
+        assert!(editor.remove_table_entries(&["tool", "uv", "sources"], &["gone".to_string()]));
+        assert_eq!(
+            editor.into_string(),
+            r#"[tool]
+uv = {
+  workspace = {
+    members = ["packages/app"],
+  },
+  sources = {
+    py-app = { workspace = true },
+  },
+}
+"#
+        );
+    }
+
+    #[test]
+    fn removes_dependencies_from_multiline_inline_table() {
+        let source = r#"workspace = {
+  members = ["crates/app", "crates/gone"],
+  dependencies = {
+    kept = { path = "crates/app" },
+    gone = { path = "crates/gone" },
+  },
+}
+"#;
+        let mut editor = TomlEditor::new(source).unwrap();
+        assert!(editor.remove_table_entries(&["workspace", "dependencies"], &["gone".to_string()]));
+        assert_eq!(
+            editor.into_string(),
+            r#"workspace = {
+  members = ["crates/app", "crates/gone"],
+  dependencies = {
+    kept = { path = "crates/app" },
+  },
+}
+"#
         );
     }
 
