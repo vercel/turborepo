@@ -1,0 +1,428 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
+
+use super::{
+    ExecError,
+    parser::{AstValue, Field, Operation, Pos, Selection, SelectionSet},
+};
+
+static SCHEMA_JSON: &str = include_str!("../schema.graphql.json");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Object,
+    Scalar,
+    InputObject,
+    Enum,
+    Union,
+    Interface,
+}
+
+impl Kind {
+    fn parse(kind: &str) -> Self {
+        match kind {
+            "OBJECT" => Kind::Object,
+            "SCALAR" => Kind::Scalar,
+            "INPUT_OBJECT" => Kind::InputObject,
+            "ENUM" => Kind::Enum,
+            "UNION" => Kind::Union,
+            "INTERFACE" => Kind::Interface,
+            _ => Kind::Scalar,
+        }
+    }
+
+    pub(crate) fn is_output_object(self) -> bool {
+        matches!(self, Kind::Object | Kind::Union | Kind::Interface)
+    }
+}
+
+pub(crate) struct FieldMeta {
+    pub args: HashMap<String, ArgMeta>,
+    pub named_type: String,
+    pub non_null: bool,
+}
+
+pub(crate) struct ArgMeta {
+    pub named_type: String,
+}
+
+pub(crate) struct TypeMeta {
+    pub kind: Kind,
+    pub fields: HashMap<String, FieldMeta>,
+    pub input_fields: HashMap<String, ArgMeta>,
+    pub enum_values: HashSet<String>,
+    pub possible_types: Vec<String>,
+}
+
+pub(crate) struct SchemaData {
+    pub json: serde_json::Value,
+    pub types: HashMap<String, TypeMeta>,
+    pub root_type: String,
+}
+
+static SCHEMA: OnceLock<SchemaData> = OnceLock::new();
+
+pub(crate) fn schema_data() -> &'static SchemaData {
+    SCHEMA.get_or_init(|| {
+        let json: serde_json::Value = match serde_json::from_str(SCHEMA_JSON) {
+            Ok(json) => json,
+            Err(error) => panic!("bundled GraphQL schema is valid JSON: {error}"),
+        };
+        let mut types = HashMap::new();
+        if let Some(list) = json.get("types").and_then(|v| v.as_array()) {
+            for ty in list {
+                let Some(name) = ty.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let kind = Kind::parse(ty.get("kind").and_then(|v| v.as_str()).unwrap_or(""));
+                let mut fields = HashMap::new();
+                if let Some(field_list) = ty.get("fields").and_then(|v| v.as_array()) {
+                    for field in field_list {
+                        let Some(field_name) = field.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let (named_type, non_null) = resolve_type_ref(&field["type"]);
+                        let mut args = HashMap::new();
+                        if let Some(arg_list) = field.get("args").and_then(|v| v.as_array()) {
+                            for arg in arg_list {
+                                if let Some(arg_name) = arg.get("name").and_then(|v| v.as_str()) {
+                                    let (named_type, _) = resolve_type_ref(&arg["type"]);
+                                    args.insert(arg_name.to_string(), ArgMeta { named_type });
+                                }
+                            }
+                        }
+                        fields.insert(
+                            field_name.to_string(),
+                            FieldMeta {
+                                args,
+                                named_type,
+                                non_null,
+                            },
+                        );
+                    }
+                }
+                let mut input_fields = HashMap::new();
+                if let Some(input_list) = ty.get("inputFields").and_then(|v| v.as_array()) {
+                    for field in input_list {
+                        if let Some(field_name) = field.get("name").and_then(|v| v.as_str()) {
+                            let (named_type, _) = resolve_type_ref(&field["type"]);
+                            input_fields.insert(field_name.to_string(), ArgMeta { named_type });
+                        }
+                    }
+                }
+                let mut enum_values = HashSet::new();
+                if let Some(values) = ty.get("enumValues").and_then(|v| v.as_array()) {
+                    for value in values {
+                        if let Some(value_name) = value.get("name").and_then(|v| v.as_str()) {
+                            enum_values.insert(value_name.to_string());
+                        }
+                    }
+                }
+                let possible_types = ty
+                    .get("possibleTypes")
+                    .and_then(|v| v.as_array())
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.get("name").and_then(|v| v.as_str()))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                types.insert(
+                    name.to_string(),
+                    TypeMeta {
+                        kind,
+                        fields,
+                        input_fields,
+                        enum_values,
+                        possible_types,
+                    },
+                );
+            }
+        }
+        let root_type = json["queryType"]["name"]
+            .as_str()
+            .unwrap_or("RepositoryQuery")
+            .to_string();
+        SchemaData {
+            json,
+            types,
+            root_type,
+        }
+    })
+}
+
+fn resolve_type_ref(ty: &serde_json::Value) -> (String, bool) {
+    let non_null = ty.get("kind").and_then(|v| v.as_str()) == Some("NON_NULL");
+    let mut current = ty;
+    loop {
+        if let Some(name) = current.get("name").and_then(|v| v.as_str()) {
+            return (name.to_string(), non_null);
+        }
+        match current.get("ofType") {
+            Some(next) if !next.is_null() => current = next,
+            _ => return (String::new(), non_null),
+        }
+    }
+}
+
+pub(crate) fn field_non_null(data: &SchemaData, typename: &str, field: &str) -> bool {
+    data.types
+        .get(typename)
+        .and_then(|ty| ty.fields.get(field))
+        .is_some_and(|field| field.non_null)
+}
+
+pub(crate) fn type_condition_applies(data: &SchemaData, condition: &str, typename: &str) -> bool {
+    if condition == typename {
+        return true;
+    }
+    match data.types.get(condition) {
+        Some(ty) => ty.kind == Kind::Union && ty.possible_types.iter().any(|name| name == typename),
+        None => false,
+    }
+}
+
+pub(crate) fn find_type_json(data: &SchemaData, name: &str) -> Option<serde_json::Value> {
+    data.json
+        .get("types")
+        .and_then(|v| v.as_array())
+        .and_then(|types| {
+            types
+                .iter()
+                .find(|ty| ty.get("name").and_then(|v| v.as_str()) == Some(name))
+        })
+        .cloned()
+}
+
+pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<ExecError> {
+    let fragments: HashMap<&str, &super::parser::Fragment> = doc
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.name.as_str(), fragment))
+        .collect();
+    let mut validator = Validator {
+        data,
+        fragments,
+        errors: Vec::new(),
+        validated_fragments: HashSet::new(),
+    };
+    for operation in &doc.operations {
+        if operation.operation_type != super::parser::OperationType::Query {
+            validator.error(
+                operation.pos,
+                "Schema is not configured for mutations or subscriptions.".to_string(),
+            );
+            continue;
+        }
+        validator.validate_selection_set(&data.root_type, &operation.selection_set);
+    }
+    validator.errors
+}
+
+struct Validator<'a> {
+    data: &'a SchemaData,
+    fragments: HashMap<&'a str, &'a super::parser::Fragment>,
+    errors: Vec<ExecError>,
+    validated_fragments: HashSet<String>,
+}
+
+impl Validator<'_> {
+    fn error(&mut self, pos: Pos, message: String) {
+        self.errors.push(ExecError {
+            message,
+            locations: vec![pos],
+            path: Vec::new(),
+        });
+    }
+
+    fn validate_selection_set(&mut self, typename: &str, selection_set: &SelectionSet) {
+        let Some(type_meta) = self.data.types.get(typename) else {
+            let pos = Pos { line: 1, column: 1 };
+            self.error(pos, format!("Unknown type \"{typename}\"."));
+            return;
+        };
+        let kind = type_meta.kind;
+        for selection in selection_set {
+            match selection {
+                Selection::Field(field) => self.validate_field(typename, kind, field),
+                Selection::InlineFragment(fragment) => {
+                    let condition = fragment.type_condition.as_deref().unwrap_or(typename);
+                    if !self.data.types.contains_key(condition) {
+                        self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
+                        continue;
+                    }
+                    self.validate_selection_set(condition, &fragment.selection_set);
+                }
+                Selection::FragmentSpread { name, pos, .. } => {
+                    let Some(fragment) = self.fragments.get(name.as_str()).copied() else {
+                        self.error(*pos, format!("Unknown fragment \"{name}\"."));
+                        continue;
+                    };
+                    if self.validated_fragments.insert(name.clone()) {
+                        let condition = fragment.type_condition.clone();
+                        if !self.data.types.contains_key(&condition) {
+                            self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
+                            continue;
+                        }
+                        let selection_set = fragment.selection_set.clone();
+                        self.validate_selection_set(&condition, &selection_set);
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_field(&mut self, typename: &str, kind: Kind, field: &Field) {
+        if field.name == "__typename" {
+            return;
+        }
+        if typename == self.data.root_type {
+            if field.name == "__schema" {
+                if field.selection_set.is_empty() {
+                    self.error(
+                        field.pos,
+                        "Field \"__schema\" of type \"__Schema!\" must have a selection of \
+                         subfields."
+                            .to_string(),
+                    );
+                } else {
+                    self.validate_selection_set("__Schema", &field.selection_set);
+                }
+                return;
+            }
+            if field.name == "__type" {
+                self.validate_field_args(typename, field, &[("name", "String")]);
+                if field.selection_set.is_empty() {
+                    self.error(
+                        field.pos,
+                        "Field \"__type\" of type \"__Type\" must have a selection of subfields."
+                            .to_string(),
+                    );
+                } else {
+                    self.validate_selection_set("__Type", &field.selection_set);
+                }
+                return;
+            }
+        }
+        if kind == Kind::Union {
+            self.error(
+                field.pos,
+                format!("Unknown field \"{}\" on type \"{typename}\".", field.name),
+            );
+            return;
+        }
+        let Some(field_meta) = self
+            .data
+            .types
+            .get(typename)
+            .and_then(|ty| ty.fields.get(&field.name))
+        else {
+            self.error(
+                field.pos,
+                format!("Unknown field \"{}\" on type \"{typename}\".", field.name),
+            );
+            return;
+        };
+        for (arg_name, arg_value) in &field.args {
+            let Some(arg_meta) = field_meta.args.get(arg_name) else {
+                self.error(
+                    field.pos,
+                    format!(
+                        "Unknown argument \"{arg_name}\" on field \"{typename}.{}\".",
+                        field.name
+                    ),
+                );
+                continue;
+            };
+            self.validate_value(arg_value, &arg_meta.named_type, field.pos);
+        }
+        let target_kind = self
+            .data
+            .types
+            .get(&field_meta.named_type)
+            .map(|ty| ty.kind);
+        match target_kind {
+            Some(target) if target.is_output_object() => {
+                if field.selection_set.is_empty() {
+                    self.error(
+                        field.pos,
+                        format!(
+                            "Field \"{}\" of type \"{}\" must have a selection of subfields.",
+                            field.name, field_meta.named_type
+                        ),
+                    );
+                } else {
+                    self.validate_selection_set(&field_meta.named_type, &field.selection_set);
+                }
+            }
+            _ => {
+                if !field.selection_set.is_empty() {
+                    self.error(
+                        field.pos,
+                        format!(
+                            "Field \"{}\" must not have a selection since type \"{}\" has no \
+                             subfields.",
+                            field.name, field_meta.named_type
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_field_args(&mut self, typename: &str, field: &Field, allowed: &[(&str, &str)]) {
+        for (arg_name, arg_value) in &field.args {
+            match allowed.iter().find(|(name, _)| name == arg_name) {
+                Some((_, arg_type)) => self.validate_value(arg_value, arg_type, field.pos),
+                None => self.error(
+                    field.pos,
+                    format!(
+                        "Unknown argument \"{arg_name}\" on field \"{typename}.{}\".",
+                        field.name
+                    ),
+                ),
+            }
+        }
+    }
+
+    fn validate_value(&mut self, value: &AstValue, type_name: &str, pos: Pos) {
+        if matches!(value, AstValue::Variable(_)) {
+            return;
+        }
+        let Some(meta) = self.data.types.get(type_name) else {
+            return;
+        };
+        match (meta.kind, value) {
+            (Kind::InputObject, AstValue::Object(fields)) => {
+                for (name, field_value) in fields {
+                    match meta.input_fields.get(name) {
+                        Some(field_meta) => {
+                            self.validate_value(field_value, &field_meta.named_type, pos);
+                        }
+                        None => self.error(
+                            pos,
+                            format!("Unknown field \"{name}\" on type \"{type_name}\"."),
+                        ),
+                    }
+                }
+            }
+            (Kind::Enum, AstValue::Enum(name)) => {
+                if !meta.enum_values.contains(name) {
+                    self.error(
+                        pos,
+                        format!("Unknown value \"{name}\" for enum \"{type_name}\"."),
+                    );
+                }
+            }
+            (Kind::Scalar, _) => {}
+            _ => {}
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_operation_used(_: &Operation) {}
