@@ -114,7 +114,11 @@ fn process_table() -> Option<Vec<ProcessInfo>> {
 
 #[cfg(not(target_os = "linux"))]
 fn process_table() -> Option<Vec<ProcessInfo>> {
-    let output = std::process::Command::new("ps")
+    let ps = ["/bin/ps", "/usr/bin/ps"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or("ps");
+    let output = std::process::Command::new(ps)
         .args(["-axo", "pid=,ppid=,pgid=,stat="])
         .output()
         .ok()?;
