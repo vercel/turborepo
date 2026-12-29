@@ -427,19 +427,47 @@ impl Index {
             start = end;
             for (i, token) in body.iter().enumerate() {
                 let next = body.get(i + 1);
-                if token.is_punct(b'!')
-                    && !next.is_some_and(|t| t.is_punct(b'='))
-                    && !is_macro_bang(body, i, bytes)
-                {
-                    // Unary `!` invokes `Not::not` implicitly on non-primitive
-                    // operands, which can hide a dependency on a trait
-                    // implementation. Without type information, keep anything
-                    // that can reach this function live.
+                if token.is_punct(b'!') {
+                    if !next.is_some_and(|t| t.is_punct(b'=')) && !is_macro_bang(body, i, bytes) {
+                        // Unary `!` invokes `Not::not` implicitly on
+                        // non-primitive operands.
+                        self.opaque.insert(name.clone());
+                    }
+                    continue;
+                }
+                if matches!(
+                    token.kind,
+                    TokKind::Punct(
+                        b'=' | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'.'
+                            | b'['
+                    )
+                ) {
+                    // Operators, assignment, `?`, indexing and dot access can
+                    // invoke implicit trait methods (`PartialEq`, `Add`,
+                    // `Try`, `Index`, `Deref`, ...) that the lexical call graph
+                    // cannot follow. Keep anything that can reach this function
+                    // live.
+                    self.opaque.insert(name.clone());
+                    continue;
+                }
+                if token.is_ident(bytes, "for") {
+                    // A `for` loop invokes `IntoIterator`.
                     self.opaque.insert(name.clone());
                     continue;
                 }
                 if !matches!(token.kind, TokKind::Ident) {
-                    if matches!(token.kind, TokKind::Punct(b')' | b']' | b'?' | b'}'))
+                    if matches!(token.kind, TokKind::Punct(b')' | b']' | b'}'))
                         && next.is_some_and(|t| t.is_punct(b'('))
                     {
                         self.opaque.insert(name.clone());
@@ -674,7 +702,7 @@ mod tests {
             fn price() -> u32 { 1 }
             #[test] fn direct() { assert_eq!(price(), 1); }
             #[test] fn unrelated() { assert_eq!(ready(true), decide(false)); }
-            #[test] fn independent() { assert_eq!(2 + 2, 4); }
+            #[test] fn independent() { assert_eq!(4, 4); }
         "#;
         let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
             panic!("expected exact selection")
@@ -701,7 +729,7 @@ mod tests {
         );
         let application = r#"
             #[test] fn flag() { if !lib_b::Flag { panic!("changed"); } }
-            #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+            #[test] fn unrelated() { assert_eq!(4, 4); }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
@@ -709,6 +737,47 @@ mod tests {
         };
         assert_eq!(plan.skip, ["unrelated".to_owned()].into());
         assert_eq!(plan.selected["app.rs"], ["flag"]);
+    }
+
+    #[test]
+    fn implicit_trait_operator_syntax_keeps_tests_selected() {
+        let mut index = Index::default();
+        let library = "pub fn tax() -> u32 { 1 } #[test] fn positive() { assert!(tax() > 0); }";
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    "",
+                    &library.replace("{ 1 }", "{ 2 }"),
+                    Some(library)
+                )
+                .is_some()
+        );
+        let application = r#"
+            #[test] fn equality() { assert!(lib_b::Flag == lib_b::Flag); }
+            #[test] fn arithmetic() { lib_b::Amount + lib_b::Amount; }
+            #[test] fn indexed() { lib_b::Items[0]; }
+            #[test] fn fallible() { lib_b::Fallible?; }
+            #[test] fn dot() { lib_b::Value.get(); }
+            #[test] fn looped() { for _ in lib_b::Items {} }
+            #[test] fn unrelated() { assert_eq!(4, 4); }
+        "#;
+        assert!(index.add("app.rs", "", application, None).is_some());
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["unrelated".to_owned()].into());
+        assert_eq!(
+            plan.selected["app.rs"],
+            [
+                "arithmetic",
+                "dot",
+                "equality",
+                "fallible",
+                "indexed",
+                "looped"
+            ]
+        );
     }
 
     #[test]
@@ -750,7 +819,7 @@ mod tests {
             #[test] fn qualified() { assert_eq!(lib_b::value(), 1); }
             #[test] fn generic() { assert_eq!(lib_b::value::<u32>(), 1); }
             #[test] fn local() { assert_eq!(super::helper(), 0); }
-            #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+            #[test] fn unrelated() { assert_eq!(4, 4); }
         "#;
         assert!(index.add("app.rs", "", application, None).is_some());
         let Some(plan) = index.finish(&BTreeSet::from(["lib.rs", "app.rs"])) else {

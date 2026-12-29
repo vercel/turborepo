@@ -3751,9 +3751,9 @@ pub fn postage() -> u32 { 5 }
 
 #[cfg(test)]
 mod tests {
-    fn total() -> u32 { 10 + super::tax() }
+    fn total() -> u32 { super::tax() }
     #[test] fn shipping() { assert_eq!(super::postage(), 5); }
-    #[test] fn shipping_tax() { assert!(super::tax() > 0); }
+    #[test] fn shipping_tax() { assert_eq!(super::tax(), 2); }
     #[test] fn invoice() { assert_eq!(total(), 11); }
 }
 "#;
@@ -3823,7 +3823,7 @@ mod tests {
     let log = String::from_utf8_lossy(&fail.stdout);
     assert!(log.contains("test tests::shipping_tax ... ok"), "{fail:?}");
     assert!(log.contains("test tests::invoice ... FAILED"), "{fail:?}");
-    assert!(log.contains("left: 12"), "{fail:?}");
+    assert!(log.contains("left: 2"), "{fail:?}");
     assert!(!log.contains("test tests::shipping ..."), "{fail:?}");
 }
 
