@@ -4,14 +4,14 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use super::{
     Args, ExecError, InputValue, Lookahead, LookaheadMemo, MAX_TRAVERSAL_DEPTH, PathSeg,
-    eval_ast_value,
+    eval_ast_value_with_budget,
     parser::{AstValue, Fragment, Pos, Selection},
     schema::{self, SchemaData},
 };
@@ -241,16 +241,20 @@ fn unknown_field(typename: &str, field: &str) -> ResolveError {
 
 const MAX_EXECUTION_WORK: usize = 250_000;
 const MAX_RESPONSE_KEY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMPLETION_DEPTH: usize = 32;
 
 pub(crate) struct ExecCtx {
     pub fragments: HashMap<String, Fragment>,
     pub variables: HashMap<String, InputValue>,
+    pub variable_sizes: HashMap<String, usize>,
     pub data: &'static SchemaData,
     errors: Mutex<Vec<ExecError>>,
     lookahead_memo: LookaheadMemo,
     work_budget: AtomicUsize,
     response_key_budget: AtomicUsize,
-    budget_exhausted: AtomicBool,
+    argument_budget: AtomicUsize,
+    abort: AtomicBool,
 }
 
 impl ExecCtx {
@@ -265,6 +269,7 @@ impl ExecCtx {
             data,
             MAX_EXECUTION_WORK,
             MAX_RESPONSE_KEY_BYTES,
+            MAX_ARGUMENT_BYTES,
         )
     }
 
@@ -274,16 +279,23 @@ impl ExecCtx {
         data: &'static SchemaData,
         work_budget: usize,
         response_key_budget: usize,
+        argument_budget: usize,
     ) -> Self {
+        let variable_sizes = variables
+            .iter()
+            .map(|(name, value)| (name.clone(), value.estimated_size()))
+            .collect();
         Self {
             fragments,
             variables,
+            variable_sizes,
             data,
             errors: Mutex::new(Vec::new()),
             lookahead_memo: Mutex::new(HashMap::new()),
             work_budget: AtomicUsize::new(work_budget),
             response_key_budget: AtomicUsize::new(response_key_budget),
-            budget_exhausted: AtomicBool::new(false),
+            argument_budget: AtomicUsize::new(argument_budget),
+            abort: AtomicBool::new(false),
         }
     }
 
@@ -311,7 +323,7 @@ impl ExecCtx {
             })
             .is_err()
         {
-            self.budget_exhausted.store(true, Ordering::Relaxed);
+            self.abort.store(true, Ordering::Relaxed);
             return Err(ExecError {
                 message: "Query exceeded the maximum execution budget.".to_string(),
                 locations: Vec::new(),
@@ -329,7 +341,7 @@ impl ExecCtx {
             })
             .is_err()
         {
-            self.budget_exhausted.store(true, Ordering::Relaxed);
+            self.abort.store(true, Ordering::Relaxed);
             return Err(ExecError {
                 message: "Query exceeded the maximum execution budget.".to_string(),
                 locations: Vec::new(),
@@ -339,13 +351,35 @@ impl ExecCtx {
         Ok(())
     }
 
-    pub(crate) fn budget_exhausted(&self) -> bool {
-        self.budget_exhausted.load(Ordering::Relaxed)
+    pub(crate) fn charge_argument_bytes(&self, bytes: usize) -> Result<(), ExecError> {
+        if self
+            .argument_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .is_err()
+        {
+            self.abort.store(true, Ordering::Relaxed);
+            return Err(ExecError {
+                message: "Query exceeded the maximum execution budget.".to_string(),
+                locations: Vec::new(),
+                path: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort_on_error(&self) -> bool {
+        self.abort.load(Ordering::Relaxed)
+    }
+
+    fn mark_abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
     }
 }
 
 struct CollectedField {
-    response_key: String,
+    response_key: Arc<str>,
     name: String,
     pos: Pos,
     args: Vec<(String, AstValue)>,
@@ -355,7 +389,11 @@ struct CollectedField {
 fn eval_args(args: &[(String, AstValue)], ctx: &ExecCtx, pos: Pos) -> Result<Args, ExecError> {
     let mut entries = Vec::with_capacity(args.len());
     for (name, value) in args {
-        entries.push((name.clone(), eval_ast_value(value, &ctx.variables, pos)?));
+        let value =
+            eval_ast_value_with_budget(value, &ctx.variables, &ctx.variable_sizes, pos, |bytes| {
+                ctx.charge_argument_bytes(bytes)
+            })?;
+        entries.push((name.clone(), value));
     }
     Ok(Args::new(entries))
 }
@@ -377,7 +415,13 @@ fn directives_pass(
                             directive.pos,
                         )
                     })?;
-                let value = eval_ast_value(&condition.1, &ctx.variables, directive.pos)?;
+                let value = eval_ast_value_with_budget(
+                    &condition.1,
+                    &ctx.variables,
+                    &ctx.variable_sizes,
+                    directive.pos,
+                    |bytes| ctx.charge_argument_bytes(bytes),
+                )?;
                 match value.as_bool() {
                     Some(true) => {}
                     Some(false) => return Ok(false),
@@ -400,7 +444,13 @@ fn directives_pass(
                             directive.pos,
                         )
                     })?;
-                let value = eval_ast_value(&condition.1, &ctx.variables, directive.pos)?;
+                let value = eval_ast_value_with_budget(
+                    &condition.1,
+                    &ctx.variables,
+                    &ctx.variable_sizes,
+                    directive.pos,
+                    |bytes| ctx.charge_argument_bytes(bytes),
+                )?;
                 match value.as_bool() {
                     Some(true) => return Ok(false),
                     Some(false) => {}
@@ -478,7 +528,29 @@ fn collect_fields(
     visited_fragments: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), ExecError> {
+    let mut field_index = HashMap::new();
+    collect_fields_inner(
+        typename,
+        selections,
+        ctx,
+        out,
+        &mut field_index,
+        visited_fragments,
+        depth,
+    )
+}
+
+fn collect_fields_inner(
+    typename: &str,
+    selections: &[Selection],
+    ctx: &ExecCtx,
+    out: &mut Vec<CollectedField>,
+    field_index: &mut HashMap<Arc<str>, usize>,
+    visited_fragments: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), ExecError> {
     if depth > MAX_TRAVERSAL_DEPTH {
+        ctx.mark_abort();
         return Err(ExecError::new(
             "Query is too deeply nested.",
             Pos { line: 1, column: 1 },
@@ -490,24 +562,26 @@ fn collect_fields(
                 if !directives_pass(&field.directives, ctx)? {
                     continue;
                 }
+                ctx.charge_work(1)?;
                 let response_key_len = field.alias.as_deref().map_or(field.name.len(), str::len);
                 ctx.charge_response_key(response_key_len)?;
-                let response_key = field.alias.clone().unwrap_or_else(|| field.name.clone());
-                if let Some(existing) = out
-                    .iter_mut()
-                    .find(|collected| collected.response_key == response_key)
-                {
+                let response_key: Arc<str> =
+                    Arc::from(field.alias.as_deref().unwrap_or(field.name.as_str()));
+                if let Some(&existing_index) = field_index.get(&response_key) {
+                    let existing = &mut out[existing_index];
                     if existing.name != field.name || !same_args(&existing.args, &field.args) {
                         let reason = if existing.name != field.name {
                             format!(
-                                "Fields \"{response_key}\" conflict because \"{}\" and \"{}\" are \
-                                 different fields.",
-                                existing.name, field.name
+                                "Fields \"{}\" conflict because \"{}\" and \"{}\" are different \
+                                 fields.",
+                                response_key.as_ref(),
+                                existing.name,
+                                field.name
                             )
                         } else {
                             format!(
-                                "Fields \"{response_key}\" conflict because they have differing \
-                                 arguments."
+                                "Fields \"{}\" conflict because they have differing arguments.",
+                                response_key.as_ref()
                             )
                         };
                         return Err(ExecError::new(
@@ -522,6 +596,8 @@ fn collect_fields(
                         .selections
                         .extend(field.selection_set.iter().cloned());
                 } else {
+                    let index = out.len();
+                    field_index.insert(response_key.clone(), index);
                     out.push(CollectedField {
                         response_key,
                         name: field.name.clone(),
@@ -552,11 +628,12 @@ fn collect_fields(
                 if !schema::type_condition_applies(ctx.data, &fragment.type_condition, typename) {
                     continue;
                 }
-                collect_fields(
+                collect_fields_inner(
                     typename,
                     &fragment.selection_set,
                     ctx,
                     out,
+                    field_index,
                     visited_fragments,
                     depth + 1,
                 )?;
@@ -570,11 +647,12 @@ fn collect_fields(
                 {
                     continue;
                 }
-                collect_fields(
+                collect_fields_inner(
                     typename,
                     &fragment.selection_set,
                     ctx,
                     out,
+                    field_index,
                     visited_fragments,
                     depth + 1,
                 )?;
@@ -589,8 +667,16 @@ pub(crate) fn execute_selection_set<'a>(
     selections: Vec<Selection>,
     ctx: &'a ExecCtx,
     path: Vec<PathSeg>,
+    depth: usize,
 ) -> BoxFut<'a, Result<serde_json::Value, ExecError>> {
     Box::pin(async move {
+        if depth > MAX_COMPLETION_DEPTH {
+            ctx.mark_abort();
+            return Err(ExecError::new(
+                "Query is too deeply nested.",
+                Pos { line: 1, column: 1 },
+            ));
+        }
         ctx.charge_work(1)?;
         let typename = obj.typename();
         let mut collected = Vec::new();
@@ -607,10 +693,10 @@ pub(crate) fn execute_selection_set<'a>(
         for field in collected {
             ctx.charge_work(1)?;
             let mut field_path = path.clone();
-            field_path.push(PathSeg::Field(field.response_key.clone().into()));
+            field_path.push(PathSeg::Field(field.response_key.clone()));
             if field.name == "__typename" {
                 map.insert(
-                    field.response_key,
+                    field.response_key.to_string(),
                     serde_json::Value::String(typename.to_string()),
                 );
                 continue;
@@ -618,13 +704,13 @@ pub(crate) fn execute_selection_set<'a>(
             let args = match eval_args(&field.args, ctx, field.pos) {
                 Ok(args) => args,
                 Err(error) => {
-                    if ctx.budget_exhausted()
+                    if ctx.abort_on_error()
                         || schema::field_non_null(ctx.data, typename, &field.name)
                     {
                         return Err(error);
                     }
                     ctx.push_error(error);
-                    map.insert(field.response_key, serde_json::Value::Null);
+                    map.insert(field.response_key.to_string(), serde_json::Value::Null);
                     continue;
                 }
             };
@@ -656,18 +742,26 @@ pub(crate) fn execute_selection_set<'a>(
                 };
             match result {
                 Ok(value) => {
-                    match complete_value(value, field.selections, ctx, field_path.clone()).await {
+                    match complete_value(
+                        value,
+                        field.selections,
+                        ctx,
+                        field_path.clone(),
+                        depth + 1,
+                    )
+                    .await
+                    {
                         Ok(completed) => {
-                            map.insert(field.response_key, completed);
+                            map.insert(field.response_key.to_string(), completed);
                         }
                         Err(error) => {
-                            if ctx.budget_exhausted()
+                            if ctx.abort_on_error()
                                 || schema::field_non_null(ctx.data, typename, &field.name)
                             {
                                 return Err(error);
                             }
                             ctx.push_error(error);
-                            map.insert(field.response_key, serde_json::Value::Null);
+                            map.insert(field.response_key.to_string(), serde_json::Value::Null);
                         }
                     }
                 }
@@ -677,13 +771,13 @@ pub(crate) fn execute_selection_set<'a>(
                         locations: vec![field.pos],
                         path: field_path,
                     };
-                    if ctx.budget_exhausted()
+                    if ctx.abort_on_error()
                         || schema::field_non_null(ctx.data, typename, &field.name)
                     {
                         return Err(exec_error);
                     }
                     ctx.push_error(exec_error);
-                    map.insert(field.response_key, serde_json::Value::Null);
+                    map.insert(field.response_key.to_string(), serde_json::Value::Null);
                 }
             }
         }
@@ -696,8 +790,16 @@ fn complete_value<'a>(
     selections: Vec<Selection>,
     ctx: &'a ExecCtx,
     path: Vec<PathSeg>,
+    depth: usize,
 ) -> BoxFut<'a, Result<serde_json::Value, ExecError>> {
     Box::pin(async move {
+        if depth > MAX_COMPLETION_DEPTH {
+            ctx.mark_abort();
+            return Err(ExecError::new(
+                "Query is too deeply nested.",
+                Pos { line: 1, column: 1 },
+            ));
+        }
         ctx.charge_work(1)?;
         match value {
             Value::Null => Ok(serde_json::Value::Null),
@@ -719,14 +821,16 @@ fn complete_value<'a>(
                         path,
                     });
                 }
-                execute_selection_set(obj, selections, ctx, path).await
+                execute_selection_set(obj, selections, ctx, path, depth).await
             }
             Value::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for (index, item) in items.into_iter().enumerate() {
                     let mut child_path = path.clone();
                     child_path.push(PathSeg::Index(index));
-                    out.push(complete_value(item, selections.clone(), ctx, child_path).await?);
+                    out.push(
+                        complete_value(item, selections.clone(), ctx, child_path, depth).await?,
+                    );
                 }
                 Ok(serde_json::Value::Array(out))
             }
@@ -1431,8 +1535,9 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::{
-        Args, ExecCtx, Lookahead, MAX_EXECUTION_WORK, MAX_RESPONSE_KEY_BYTES, Obj, Value,
-        collect_fields, execute_selection_set, parse_package_predicate, parse_task_predicate,
+        Args, ExecCtx, Lookahead, MAX_ARGUMENT_BYTES, MAX_EXECUTION_WORK, MAX_RESPONSE_KEY_BYTES,
+        MAX_TRAVERSAL_DEPTH, Obj, Value, collect_fields, eval_args, execute_selection_set,
+        parse_package_predicate, parse_task_predicate,
     };
     use crate::graphql::{
         InputValue, LookaheadMemo,
@@ -1640,6 +1745,7 @@ mod tests {
             schema_data(),
             200,
             MAX_RESPONSE_KEY_BYTES,
+            MAX_ARGUMENT_BYTES,
         );
         let obj = Obj::Intro {
             typename: "__Type",
@@ -1651,6 +1757,7 @@ mod tests {
             doc.operations[0].selection_set.clone(),
             &ctx,
             Vec::new(),
+            0,
         )
         .await
         .unwrap_err();
@@ -1692,6 +1799,7 @@ mod tests {
             schema_data(),
             MAX_EXECUTION_WORK,
             100,
+            MAX_ARGUMENT_BYTES,
         );
         let obj = Obj::Intro {
             typename: "__Type",
@@ -1703,6 +1811,7 @@ mod tests {
             doc.operations[0].selection_set.clone(),
             &ctx,
             Vec::new(),
+            0,
         )
         .await
         .unwrap_err();
@@ -1711,7 +1820,96 @@ mod tests {
             "{}",
             error.message
         );
-        assert!(ctx.budget_exhausted());
+        assert!(ctx.abort_on_error());
+    }
+
+    #[test]
+    fn collect_fields_indexes_wide_alias_set() {
+        let mut query = String::from("query {");
+        for index in 0..2000 {
+            query.push_str(&format!(" a{index}: version"));
+        }
+        query.push_str(" }");
+        let doc = parse(&query).unwrap();
+        let fragments = HashMap::new();
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let mut collected = Vec::new();
+        let mut visited = HashSet::new();
+        collect_fields(
+            "RepositoryQuery",
+            &doc.operations[0].selection_set,
+            &ctx,
+            &mut collected,
+            &mut visited,
+            0,
+        )
+        .unwrap();
+        assert_eq!(collected.len(), 2000);
+    }
+
+    #[tokio::test]
+    async fn execution_depth_bounds_deep_object_completion() {
+        let levels = MAX_TRAVERSAL_DEPTH + 10;
+        let mut query = String::from("query { ...F0 }\n");
+        for level in 0..levels {
+            query.push_str(&format!(
+                "fragment F{level} on __Type {{ inputFields {{ ...G{level} }} }}\n"
+            ));
+            if level + 1 < levels {
+                query.push_str(&format!(
+                    "fragment G{level} on __InputValue {{ type {{ ...F{} }} }}\n",
+                    level + 1
+                ));
+            } else {
+                query.push_str(&format!(
+                    "fragment G{level} on __InputValue {{ __typename }}\n"
+                ));
+            }
+        }
+        let doc = parse(&query).unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let obj = Obj::Intro {
+            typename: "__Type",
+            json: crate::graphql::schema::find_type_json(schema_data(), "PackagePredicate")
+                .expect("PackagePredicate exists in schema"),
+        };
+        let error = execute_selection_set(
+            obj,
+            doc.operations[0].selection_set.clone(),
+            &ctx,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("too deeply nested"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn eval_args_charges_variable_expansion_bytes() {
+        let doc = parse("{ field(arg: [$big, $big]) }").unwrap();
+        let Selection::Field(field) = &doc.operations[0].selection_set[0] else {
+            panic!("expected field");
+        };
+        let mut variables = HashMap::new();
+        variables.insert("big".to_string(), InputValue::String("a".repeat(64)));
+        let ctx = ExecCtx::with_budgets(HashMap::new(), variables, schema_data(), 1000, 1000, 50);
+        let error = eval_args(&field.args, &ctx, field.pos).unwrap_err();
+        assert!(
+            error.message.contains("maximum execution budget"),
+            "{}",
+            error.message
+        );
+        assert!(ctx.abort_on_error());
     }
 
     #[tokio::test]

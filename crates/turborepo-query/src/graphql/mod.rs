@@ -91,6 +91,20 @@ impl InputValue {
             .map(|(_, value)| value)
     }
 
+    pub(crate) fn estimated_size(&self) -> usize {
+        match self {
+            InputValue::Null | InputValue::Bool(_) | InputValue::Int(_) | InputValue::Float(_) => 8,
+            InputValue::String(value) | InputValue::Enum(value) => value.len().saturating_add(16),
+            InputValue::List(items) => items
+                .iter()
+                .fold(16, |size, item| size.saturating_add(item.estimated_size())),
+            InputValue::Object(fields) => fields.iter().fold(16, |size, (key, value)| {
+                size.saturating_add(key.len())
+                    .saturating_add(value.estimated_size())
+            }),
+        }
+    }
+
     pub(crate) fn into_json(self) -> serde_json::Value {
         match self {
             InputValue::Null => serde_json::Value::Null,
@@ -246,29 +260,72 @@ pub(crate) fn eval_ast_value(
     variables: &HashMap<String, InputValue>,
     pos: Pos,
 ) -> Result<InputValue, ExecError> {
+    let variable_sizes = HashMap::new();
+    let mut charge = |_bytes: usize| Ok(());
+    eval_ast_value_inner(value, variables, &variable_sizes, pos, &mut charge)
+}
+
+pub(crate) fn eval_ast_value_with_budget(
+    value: &AstValue,
+    variables: &HashMap<String, InputValue>,
+    variable_sizes: &HashMap<String, usize>,
+    pos: Pos,
+    mut charge: impl FnMut(usize) -> Result<(), ExecError>,
+) -> Result<InputValue, ExecError> {
+    eval_ast_value_inner(value, variables, variable_sizes, pos, &mut charge)
+}
+
+fn eval_ast_value_inner(
+    value: &AstValue,
+    variables: &HashMap<String, InputValue>,
+    variable_sizes: &HashMap<String, usize>,
+    pos: Pos,
+    charge: &mut impl FnMut(usize) -> Result<(), ExecError>,
+) -> Result<InputValue, ExecError> {
     Ok(match value {
         AstValue::Null => InputValue::Null,
         AstValue::Bool(value) => InputValue::Bool(*value),
         AstValue::Int(value) => InputValue::Int(*value),
         AstValue::Float(value) => InputValue::Float(*value),
-        AstValue::String(value) => InputValue::String(value.clone()),
-        AstValue::Enum(value) => InputValue::Enum(value.clone()),
-        AstValue::List(items) => InputValue::List(
-            items
-                .iter()
-                .map(|item| eval_ast_value(item, variables, pos))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        AstValue::Object(fields) => InputValue::Object(
-            fields
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), eval_ast_value(value, variables, pos)?)))
-                .collect::<Result<Vec<_>, ExecError>>()?,
-        ),
-        AstValue::Variable(name) => variables
-            .get(name)
-            .cloned()
-            .ok_or_else(|| ExecError::new(format!("Variable \"${name}\" is not defined."), pos))?,
+        AstValue::String(value) => {
+            charge(value.len())?;
+            InputValue::String(value.clone())
+        }
+        AstValue::Enum(value) => {
+            charge(value.len())?;
+            InputValue::Enum(value.clone())
+        }
+        AstValue::List(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(eval_ast_value_inner(
+                    item,
+                    variables,
+                    variable_sizes,
+                    pos,
+                    charge,
+                )?);
+            }
+            InputValue::List(values)
+        }
+        AstValue::Object(fields) => {
+            let mut values = Vec::with_capacity(fields.len());
+            for (key, value) in fields {
+                charge(key.len())?;
+                values.push((
+                    key.clone(),
+                    eval_ast_value_inner(value, variables, variable_sizes, pos, charge)?,
+                ));
+            }
+            InputValue::Object(values)
+        }
+        AstValue::Variable(name) => {
+            let value = variables.get(name).ok_or_else(|| {
+                ExecError::new(format!("Variable \"${name}\" is not defined."), pos)
+            })?;
+            charge(variable_sizes.get(name).copied().unwrap_or(0))?;
+            value.clone()
+        }
     })
 }
 
@@ -496,6 +553,7 @@ pub(crate) async fn execute(
         operation.selection_set.clone(),
         &ctx,
         Vec::new(),
+        0,
     )
     .await
     {

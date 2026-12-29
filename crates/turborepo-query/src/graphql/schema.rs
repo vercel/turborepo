@@ -211,6 +211,7 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
         validated_fragments: HashSet::new(),
         active_fragments: Vec::new(),
     };
+    let mut fragment_heights = HashMap::new();
     for operation in &doc.operations {
         if operation.operation_type != super::parser::OperationType::Query {
             validator.error(
@@ -227,9 +228,88 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
                 );
             }
         }
+        let mut active_fragments = HashSet::new();
+        let height = selection_set_height(
+            &operation.selection_set,
+            &validator.fragments,
+            &mut fragment_heights,
+            &mut active_fragments,
+            0,
+        );
+        if height > super::MAX_TRAVERSAL_DEPTH {
+            validator.error(operation.pos, "Query is too deeply nested.".to_string());
+            continue;
+        }
         validator.validate_selection_set(&data.root_type, &operation.selection_set, 0);
     }
     validator.errors
+}
+
+fn selection_set_height(
+    selection_set: &SelectionSet,
+    fragments: &HashMap<&str, &super::parser::Fragment>,
+    fragment_heights: &mut HashMap<String, usize>,
+    active_fragments: &mut HashSet<String>,
+    depth: usize,
+) -> usize {
+    if depth > super::MAX_TRAVERSAL_DEPTH {
+        return super::MAX_TRAVERSAL_DEPTH + 1;
+    }
+    let mut height = 0;
+    for selection in selection_set {
+        let selection_height = match selection {
+            Selection::Field(field) => {
+                if field.selection_set.is_empty() {
+                    0
+                } else {
+                    1 + selection_set_height(
+                        &field.selection_set,
+                        fragments,
+                        fragment_heights,
+                        active_fragments,
+                        depth + 1,
+                    )
+                }
+            }
+            Selection::InlineFragment(fragment) => {
+                1 + selection_set_height(
+                    &fragment.selection_set,
+                    fragments,
+                    fragment_heights,
+                    active_fragments,
+                    depth + 1,
+                )
+            }
+            Selection::FragmentSpread { name, .. } => {
+                if active_fragments.contains(name.as_str()) {
+                    0
+                } else if let Some(&fragment_height) = fragment_heights.get(name.as_str()) {
+                    1 + fragment_height
+                } else if let Some(fragment) = fragments.get(name.as_str()) {
+                    active_fragments.insert(name.clone());
+                    let fragment_height = selection_set_height(
+                        &fragment.selection_set,
+                        fragments,
+                        fragment_heights,
+                        active_fragments,
+                        depth + 1,
+                    );
+                    active_fragments.remove(name.as_str());
+                    if fragment_height <= super::MAX_TRAVERSAL_DEPTH {
+                        fragment_heights.insert(name.clone(), fragment_height);
+                    }
+                    1 + fragment_height
+                } else {
+                    0
+                }
+            }
+        };
+        height = height.max(selection_height);
+        if height > super::MAX_TRAVERSAL_DEPTH {
+            return height;
+        }
+    }
+    height
 }
 
 struct Validator<'a> {
@@ -526,6 +606,35 @@ mod tests {
             errors.iter().any(|error| error
                 .message
                 .contains("Unknown field \"eqaul\" on type \"TaskPredicate\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_deep_fragment_expansion_without_relying_on_fragment_cache() {
+        let depth = super::super::MAX_TRAVERSAL_DEPTH + 10;
+        let mut query = String::new();
+        for index in (0..depth).rev() {
+            query.push_str(&format!("query Op{index} {{ ...F{index} }}\n"));
+        }
+        for index in 0..depth {
+            if index + 1 < depth {
+                query.push_str(&format!(
+                    "fragment F{index} on RepositoryQuery {{ ...F{} }}\n",
+                    index + 1
+                ));
+            } else {
+                query.push_str(&format!(
+                    "fragment F{index} on RepositoryQuery {{ version }}\n"
+                ));
+            }
+        }
+        let doc = parse(&query).unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("too deeply nested")),
             "{errors:?}"
         );
     }

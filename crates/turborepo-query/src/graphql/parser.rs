@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pos {
@@ -780,11 +780,18 @@ impl Parser<'_> {
     fn parse_arguments(&mut self) -> Result<Vec<(String, AstValue)>, ParseError> {
         self.expect_punct('(')?;
         let mut args = Vec::new();
+        let mut seen_names = HashSet::new();
         while !self.is_punct(')') {
             if matches!(self.current.tok, Tok::Eof) {
                 return self.error("unterminated arguments");
             }
-            let (name, _) = self.name()?;
+            let (name, pos) = self.name()?;
+            if !seen_names.insert(name.clone()) {
+                return Err(ParseError {
+                    message: format!("duplicate argument \"{name}\""),
+                    pos,
+                });
+            }
             self.expect_punct(':')?;
             let value = self.parse_value()?;
             args.push((name, value));
@@ -853,11 +860,18 @@ impl Parser<'_> {
                 Tok::Punct('{') => {
                     parser.advance()?;
                     let mut fields = Vec::new();
+                    let mut seen_names = HashSet::new();
                     while !parser.is_punct('}') {
                         if matches!(parser.current.tok, Tok::Eof) {
                             return parser.error("unterminated input object");
                         }
-                        let (name, _) = parser.name()?;
+                        let (name, pos) = parser.name()?;
+                        if !seen_names.insert(name.clone()) {
+                            return Err(ParseError {
+                                message: format!("duplicate input field \"{name}\""),
+                                pos,
+                            });
+                        }
                         parser.expect_punct(':')?;
                         let value = parser.parse_value()?;
                         fields.push((name, value));
@@ -964,5 +978,33 @@ mod tests {
         let query = format!("{{ packages(filter: {nested}) {{ length }} }}");
         let error = parse(&query).unwrap_err();
         assert!(error.message.contains("deeply nested"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_argument_names() {
+        let error = parse(r#"{ package(name: "a", name: "b") { name } }"#).unwrap_err();
+        assert!(
+            error.message.contains("duplicate argument \"name\""),
+            "{error}"
+        );
+
+        let error =
+            parse(r#"{ package(name: "a") @include(if: true, if: false) { name } }"#).unwrap_err();
+        assert!(
+            error.message.contains("duplicate argument \"if\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_input_object_fields() {
+        let error = parse(
+            r#"{ packages(filter: {equal: {field: NAME, value: 1}, equal: {field: NAME, value: 2}}) { length } }"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("duplicate input field \"equal\""),
+            "{error}"
+        );
     }
 }
