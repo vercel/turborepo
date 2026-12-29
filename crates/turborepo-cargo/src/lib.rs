@@ -105,7 +105,7 @@ pub enum Error {
     #[error(transparent)]
     Lockfile(#[from] turborepo_lockfiles::CargoLockError),
     #[error("failed to parse Cargo.toml: {0}")]
-    ManifestParse(#[from] Box<toml_edit::TomlError>),
+    ManifestParse(#[from] Box<toml::de::Error>),
     #[error("failed to discover Cargo workspace members: {0}")]
     WorkspaceDiscovery(#[from] turborepo_repository::workspaces::Error),
     #[error("root Cargo.toml has no [workspace] table")]
