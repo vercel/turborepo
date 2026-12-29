@@ -6,11 +6,12 @@ use jsonc_parser::{
     CollectOptions, ParseOptions, Scanner, ast::Value, common::Ranged as _, parse_to_ast,
     parse_to_value, tokens::Token,
 };
+use proptest::prelude::*;
 
 use crate::{Edit, PathSegment, apply_edits};
 
-const DEFAULT_CASES: usize = 32;
-const MAX_CASES: usize = 4096;
+const DEFAULT_CASES: u32 = 32;
+const EXTENDED_CASES: u32 = 512;
 const KEYS: [&str; 6] = ["tasks", "build", "cache", "globalEnv", "ui", "pipeline"];
 const STRINGS: [&str; 5] = ["build", "dist/**", "hello \"world\"", "line\nbreak", "日本"];
 
@@ -134,6 +135,33 @@ impl EditSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PlanKind {
+    SetExisting,
+    SetNew,
+    SetAppend,
+    Delete,
+    Rename,
+}
+
+#[derive(Clone, Debug)]
+struct EditPlan {
+    kind: PlanKind,
+    path_selector: usize,
+    key_selector: usize,
+    extra_depth: bool,
+    append_back: bool,
+    rename_same: bool,
+    value: Node,
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    root: Node,
+    style: Style,
+    plans: Vec<EditPlan>,
+}
+
 fn step_to_segment(step: &Step) -> PathSegment {
     match step {
         Step::Key(key) => PathSegment::Key(key.clone()),
@@ -141,151 +169,192 @@ fn step_to_segment(step: &Step) -> PathSegment {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Case {
-    root: Node,
-    style: Style,
-    edits: Vec<EditSpec>,
+fn scalar_strategy() -> impl Strategy<Value = NodeKind> {
+    prop_oneof![
+        Just(NodeKind::Null),
+        any::<bool>().prop_map(NodeKind::Bool),
+        (-20i64..=80).prop_map(NodeKind::Number),
+        prop::sample::select(STRINGS.to_vec()).prop_map(|value| NodeKind::String(value.to_owned())),
+    ]
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.0 = z;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, upper: usize) -> usize {
-        (self.next_u64() % upper as u64) as usize
-    }
-
-    fn coin(&mut self) -> bool {
-        self.next_u64() & 1 == 1
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            let j = self.below(i + 1);
-            items.swap(i, j);
-        }
-    }
+fn comment_strategy() -> impl Strategy<Value = Comment> {
+    (any::<bool>(), 0usize..1000).prop_map(|(block, id)| Comment {
+        raw: if block {
+            format!("/* note {id} */")
+        } else {
+            format!("// note {id}")
+        },
+    })
 }
 
-fn gen_style(rng: &mut Rng) -> Style {
-    let eol = if rng.below(100) < 70 { "\n" } else { "\r\n" };
-    let indent = match rng.below(10) {
-        0..=3 => Indent::Spaces(2),
-        4..=6 => Indent::Spaces(4),
-        _ => Indent::Tab,
-    };
-    let colon_gap = match rng.below(10) {
-        0..=6 => ": ",
-        7..=8 => " : ",
-        _ => ":  ",
-    };
-    Style {
-        eol,
-        indent,
-        trailing_comma: rng.coin(),
-        colon_gap,
-        inline_arrays: rng.coin(),
-    }
-}
-
-fn gen_comment(rng: &mut Rng, kind: &str, id: u64) -> Comment {
-    if rng.coin() {
-        Comment {
-            raw: format!("/* {kind} {id} */"),
-        }
+fn plain_node_strategy(depth: usize) -> BoxedStrategy<Node> {
+    if depth >= 2 {
+        scalar_strategy()
+            .prop_map(|kind| Node::new(None, false, kind))
+            .boxed()
     } else {
-        Comment {
-            raw: format!("// {kind} {id}"),
-        }
+        prop_oneof![
+            3 => scalar_strategy().prop_map(|kind| Node::new(None, false, kind)),
+            1 => prop::collection::vec(plain_node_strategy(depth + 1), 0..=3)
+                .prop_map(|items| Node::new(None, false, NodeKind::Array(items))),
+            1 => plain_fields_strategy(depth + 1, 0, 2)
+                .prop_map(|fields| Node::new(None, false, NodeKind::Object(fields))),
+        ]
+        .boxed()
     }
 }
 
-fn gen_scalar(rng: &mut Rng) -> NodeKind {
-    match rng.below(6) {
-        0 => NodeKind::Null,
-        1 => NodeKind::Bool(rng.coin()),
-        2 => NodeKind::Number((rng.below(101) as i64) - 20),
-        3..=5 => NodeKind::String(STRINGS[rng.below(STRINGS.len())].to_owned()),
-        _ => unreachable!(),
+fn plain_fields_strategy(depth: usize, min: usize, max: usize) -> BoxedStrategy<Vec<Field>> {
+    prop::sample::subsequence(KEYS.to_vec(), min..=max)
+        .prop_flat_map(move |keys| {
+            let count = keys.len();
+            prop::collection::vec(plain_node_strategy(depth), count)
+                .prop_map(move |values| {
+                    keys.iter()
+                        .zip(values)
+                        .map(|(key, value)| Field {
+                            key: (*key).to_owned(),
+                            value,
+                            leading: None,
+                            trailing: None,
+                        })
+                        .collect()
+                })
+                .boxed()
+        })
+        .boxed()
+}
+
+fn document_node_strategy(depth: usize) -> BoxedStrategy<Node> {
+    if depth >= 3 {
+        scalar_strategy()
+            .prop_map(|kind| Node::new(None, true, kind))
+            .boxed()
+    } else {
+        prop_oneof![
+            3 => scalar_strategy().prop_map(|kind| Node::new(None, true, kind)),
+            1 => prop::collection::vec(document_node_strategy(depth + 1), 0..=3)
+                .prop_map(|items| Node::new(None, true, NodeKind::Array(items))),
+            1 => document_fields_strategy(depth + 1, 0, 2)
+                .prop_map(|fields| Node::new(None, true, NodeKind::Object(fields))),
+        ]
+        .boxed()
     }
 }
 
-fn gen_value(rng: &mut Rng, depth: usize, next_id: &mut u64) -> Node {
-    let id = Some(*next_id);
-    *next_id += 1;
-    if depth >= 2 || rng.below(100) < 55 {
-        return Node::new(id, true, gen_scalar(rng));
-    }
-    match rng.below(100) {
-        0..=54 => Node::new(id, true, gen_scalar(rng)),
-        55..=79 => {
-            let count = rng.below(4);
-            let items = (0..count)
-                .map(|_| gen_value(rng, depth + 1, next_id))
-                .collect();
-            Node::new(id, true, NodeKind::Array(items))
-        }
-        _ => {
-            let count = rng.below(3);
-            let mut keys = KEYS.to_vec();
-            rng.shuffle(&mut keys);
-            keys.truncate(count);
-            let fields = keys
-                .into_iter()
-                .map(|key| {
-                    let value = gen_value(rng, depth + 1, next_id);
-                    let value_id = value.id.unwrap();
-                    let leading = (rng.below(100) < 30).then(|| gen_comment(rng, "lead", value_id));
-                    let trailing =
-                        (rng.below(100) < 25).then(|| gen_comment(rng, "tail", value_id));
-                    Field {
-                        key: key.to_owned(),
+fn document_fields_strategy(depth: usize, min: usize, max: usize) -> BoxedStrategy<Vec<Field>> {
+    prop::sample::subsequence(KEYS.to_vec(), min..=max)
+        .prop_flat_map(move |keys| {
+            let count = keys.len();
+            prop::collection::vec(
+                (
+                    document_node_strategy(depth),
+                    prop::option::of(comment_strategy()),
+                    prop::option::of(comment_strategy()),
+                ),
+                count,
+            )
+            .prop_map(move |contents| {
+                keys.iter()
+                    .zip(contents)
+                    .map(|(key, (value, leading, trailing))| Field {
+                        key: (*key).to_owned(),
                         value,
                         leading,
                         trailing,
-                    }
-                })
-                .collect();
-            Node::new(id, true, NodeKind::Object(fields))
-        }
-    }
+                    })
+                    .collect()
+            })
+            .boxed()
+        })
+        .boxed()
 }
 
-fn gen_document(rng: &mut Rng, next_id: &mut u64) -> Node {
-    let id = Some(*next_id);
-    *next_id += 1;
-    let count = 1 + rng.below(3);
-    let mut keys = KEYS.to_vec();
-    rng.shuffle(&mut keys);
-    keys.truncate(count);
-    let fields = keys
-        .into_iter()
-        .map(|key| {
-            let value = gen_value(rng, 1, next_id);
-            let value_id = value.id.unwrap();
-            let leading = (rng.below(100) < 35).then(|| gen_comment(rng, "lead", value_id));
-            let trailing = (rng.below(100) < 30).then(|| gen_comment(rng, "tail", value_id));
-            Field {
-                key: key.to_owned(),
-                value,
-                leading,
-                trailing,
-            }
+fn style_strategy() -> impl Strategy<Value = Style> {
+    (
+        prop_oneof![Just("\n"), Just("\r\n")],
+        prop::sample::select(vec![Indent::Spaces(2), Indent::Spaces(4), Indent::Tab]),
+        any::<bool>(),
+        prop_oneof![Just(": "), Just(" : "), Just(":  ")],
+        any::<bool>(),
+    )
+        .prop_map(
+            |(eol, indent, trailing_comma, colon_gap, inline_arrays)| Style {
+                eol,
+                indent,
+                trailing_comma,
+                colon_gap,
+                inline_arrays,
+            },
+        )
+}
+
+fn plan_kind_strategy() -> impl Strategy<Value = PlanKind> {
+    prop_oneof![
+        4 => Just(PlanKind::SetExisting),
+        4 => Just(PlanKind::SetNew),
+        2 => Just(PlanKind::SetAppend),
+        4 => Just(PlanKind::Delete),
+        3 => Just(PlanKind::Rename),
+    ]
+}
+
+fn edit_plan_strategy() -> impl Strategy<Value = EditPlan> {
+    (
+        plan_kind_strategy(),
+        0usize..64,
+        0usize..64,
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        plain_node_strategy(1),
+    )
+        .prop_map(
+            |(kind, path_selector, key_selector, extra_depth, append_back, rename_same, value)| {
+                EditPlan {
+                    kind,
+                    path_selector,
+                    key_selector,
+                    extra_depth,
+                    append_back,
+                    rename_same,
+                    value,
+                }
+            },
+        )
+}
+
+fn case_strategy() -> impl Strategy<Value = Case> {
+    (
+        style_strategy(),
+        document_fields_strategy(1, 1, 3),
+        prop::collection::vec(edit_plan_strategy(), 1..=4),
+    )
+        .prop_map(|(style, fields, plans)| {
+            let mut root = Node::new(None, true, NodeKind::Object(fields));
+            let mut next_id = 1;
+            assign_ids(&mut root, &mut next_id);
+            Case { root, style, plans }
         })
-        .collect();
-    Node::new(id, true, NodeKind::Object(fields))
+}
+
+fn assign_ids(node: &mut Node, next_id: &mut u64) {
+    node.id = Some(*next_id);
+    *next_id += 1;
+    match &mut node.kind {
+        NodeKind::Object(fields) => {
+            for field in fields {
+                assign_ids(&mut field.value, next_id);
+            }
+        }
+        NodeKind::Array(items) => {
+            for item in items {
+                assign_ids(item, next_id);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn render_document(case: &Case) -> String {
@@ -471,140 +540,120 @@ fn index_node(node: &Node, path: &mut Vec<Step>, index: &mut ModelIndex) {
     }
 }
 
-fn strip_metadata(node: &mut Node) {
-    node.id = None;
-    node.stable = false;
-    match &mut node.kind {
-        NodeKind::Array(items) => {
-            for item in items {
-                strip_metadata(item);
+fn resolve_plan(plan: &EditPlan, root: &Node) -> EditSpec {
+    let index = index_model(root);
+    let chosen = match plan.kind {
+        PlanKind::SetExisting => {
+            if index.existing.is_empty() {
+                None
+            } else {
+                let path = index.existing[plan.path_selector % index.existing.len()].clone();
+                Some(EditSpec::Set {
+                    path,
+                    value: plan.value.clone(),
+                })
             }
         }
-        NodeKind::Object(fields) => {
-            for field in fields {
-                field.leading = None;
-                field.trailing = None;
-                strip_metadata(&mut field.value);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn gen_edit_value(rng: &mut Rng, next_id: &mut u64) -> Node {
-    let mut value = gen_value(rng, 1, next_id);
-    strip_metadata(&mut value);
-    value
-}
-
-fn gen_one_edit(rng: &mut Rng, working: &Node, next_id: &mut u64) -> Option<EditSpec> {
-    let index = index_model(working);
-    let mut choices: Vec<u8> = Vec::new();
-    if !index.existing.is_empty() {
-        choices.extend([0, 0, 0, 0, 3, 3, 3, 3]);
-    }
-    choices.extend([1, 1, 1, 1]);
-    if !index.arrays.is_empty() {
-        choices.extend([2, 2]);
-    }
-    if !index.fields.is_empty() {
-        choices.extend([4, 4, 4]);
-    }
-    for _ in 0..8 {
-        if choices.is_empty() {
-            return None;
-        }
-        let choice = choices[rng.below(choices.len())];
-        let edit = match choice {
-            0 => {
-                let path = index.existing[rng.below(index.existing.len())].clone();
-                let value = gen_edit_value(rng, next_id);
-                Some(EditSpec::Set { path, value })
-            }
-            1 => {
-                let object = &index.objects[rng.below(index.objects.len())];
-                let missing: Vec<&str> = KEYS
-                    .iter()
-                    .copied()
-                    .filter(|key| !object.used_keys.iter().any(|used| used == key))
-                    .collect();
-                if missing.is_empty() {
-                    None
-                } else {
-                    let first = missing[rng.below(missing.len())];
-                    let mut path = object.path.clone();
-                    path.push(Step::Key(first.to_owned()));
-                    if rng.below(100) < 20 {
-                        let second = KEYS[rng.below(KEYS.len())];
-                        if second != first {
-                            path.push(Step::Key(second.to_owned()));
-                        }
+        PlanKind::SetNew => {
+            let candidates: Vec<(&ObjectRef, Vec<&'static str>)> = index
+                .objects
+                .iter()
+                .filter_map(|object| {
+                    let missing: Vec<&'static str> = KEYS
+                        .iter()
+                        .copied()
+                        .filter(|key| !object.used_keys.iter().any(|used| used == key))
+                        .collect();
+                    (!missing.is_empty()).then_some((object, missing))
+                })
+                .collect();
+            if candidates.is_empty() {
+                None
+            } else {
+                let (object, missing) = &candidates[plan.path_selector % candidates.len()];
+                let first = missing[plan.key_selector % missing.len()];
+                let mut path = object.path.clone();
+                path.push(Step::Key(first.to_owned()));
+                if plan.extra_depth {
+                    let second = KEYS[(plan.key_selector + 1) % KEYS.len()];
+                    if second != first {
+                        path.push(Step::Key(second.to_owned()));
                     }
-                    let value = gen_edit_value(rng, next_id);
-                    Some(EditSpec::Set { path, value })
                 }
+                Some(EditSpec::Set {
+                    path,
+                    value: plan.value.clone(),
+                })
             }
-            2 => {
-                let array = &index.arrays[rng.below(index.arrays.len())];
-                let element = if rng.coin() { -1 } else { array.len as i64 };
+        }
+        PlanKind::SetAppend => {
+            if index.arrays.is_empty() {
+                None
+            } else {
+                let array = &index.arrays[plan.path_selector % index.arrays.len()];
+                let element = if plan.append_back {
+                    array.len as i64
+                } else {
+                    -1
+                };
                 let mut path = array.path.clone();
                 path.push(Step::Index(element));
-                let value = gen_edit_value(rng, next_id);
-                Some(EditSpec::Set { path, value })
+                Some(EditSpec::Set {
+                    path,
+                    value: plan.value.clone(),
+                })
             }
-            3 => {
-                let path = index.existing[rng.below(index.existing.len())].clone();
+        }
+        PlanKind::Delete => {
+            if index.existing.is_empty() {
+                None
+            } else {
+                let path = index.existing[plan.path_selector % index.existing.len()].clone();
                 Some(EditSpec::Delete { path })
             }
-            4 => {
-                let field = &index.fields[rng.below(index.fields.len())];
+        }
+        PlanKind::Rename => {
+            if index.fields.is_empty() {
+                None
+            } else {
+                let field = &index.fields[plan.path_selector % index.fields.len()];
                 let old = field.path.last().and_then(Step::key).unwrap();
                 let available: Vec<&str> = KEYS
                     .iter()
                     .copied()
                     .filter(|key| !field.used_keys.iter().any(|used| used == key))
                     .collect();
-                let to = if available.is_empty() || rng.below(10) == 0 {
+                let to = if plan.rename_same || available.is_empty() {
                     old.to_owned()
                 } else {
-                    available[rng.below(available.len())].to_owned()
+                    available[plan.key_selector % available.len()].to_owned()
                 };
                 Some(EditSpec::Rename {
                     path: field.path.clone(),
                     to,
                 })
             }
-            _ => unreachable!(),
-        };
-        if let Some(edit) = edit {
-            let mut candidate_working = working.clone();
-            if apply_edit_to_model(&mut candidate_working, &edit).is_ok() {
-                return Some(edit);
-            }
         }
-        choices.retain(|candidate| *candidate != choice);
+    };
+    if let Some(edit) = chosen {
+        return edit;
     }
-    None
-}
-
-fn gen_case(seed: u64) -> Case {
-    let mut rng = Rng::new(seed ^ 0x4A53_4F4E_435F_5245);
-    let style = gen_style(&mut rng);
-    let mut next_id = 1;
-    let root = gen_document(&mut rng, &mut next_id);
-    let mut working = root.clone();
-    let wanted = 1 + rng.below(4);
-    let mut edits = Vec::new();
-    for _ in 0..wanted {
-        let Some(edit) = gen_one_edit(&mut rng, &working, &mut next_id) else {
-            break;
+    if !index.existing.is_empty() {
+        return EditSpec::Set {
+            path: index.existing[0].clone(),
+            value: plan.value.clone(),
         };
-        if apply_edit_to_model(&mut working, &edit).is_err() {
-            break;
-        }
-        edits.push(edit);
     }
-    Case { root, style, edits }
+    let object = &index.objects[0];
+    let first = KEYS
+        .iter()
+        .copied()
+        .find(|key| !object.used_keys.iter().any(|used| used == key))
+        .unwrap();
+    EditSpec::Set {
+        path: vec![Step::Key(first.to_owned())],
+        value: plan.value.clone(),
+    }
 }
 
 fn set_model(node: &mut Node, path: &[Step], value: Node) -> Result<(), String> {
@@ -789,13 +838,6 @@ fn apply_edit_to_model(node: &mut Node, edit: &EditSpec) -> Result<(), String> {
         EditSpec::Delete { path } => delete_model(node, path),
         EditSpec::Rename { path, to } => rename_model(node, path, to),
     }
-}
-
-#[derive(Clone, Debug)]
-enum Outcome {
-    Pass,
-    Regression(String),
-    Invalid(String),
 }
 
 fn parse_options() -> ParseOptions {
@@ -1263,49 +1305,35 @@ fn check_document(
     Ok(())
 }
 
-fn check_case(case: &Case) -> Outcome {
-    if case.edits.is_empty() {
-        return Outcome::Pass;
-    }
+fn check_case(case: &Case) -> Result<(), String> {
     let source = render_document(case);
     let options = parse_options();
-    let parsed_source = match parse_to_ast(&source, &CollectOptions::default(), &options) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return Outcome::Invalid(format!("generated source failed to parse: {error}"));
-        }
-    };
+    let parsed_source = parse_to_ast(&source, &CollectOptions::default(), &options)
+        .map_err(|error| format!("generated source failed to parse: {error}\n{source}"))?;
     let Some(source_root) = parsed_source.value.as_ref() else {
-        return Outcome::Invalid("generated source has no root".to_owned());
+        return Err(format!("generated source has no root\n{source}"));
     };
     let mut source_raw = BTreeMap::new();
-    if let Err(error) = collect_source_raw(&case.root, source_root, &source, &mut source_raw) {
-        return Outcome::Invalid(error);
-    }
+    collect_source_raw(&case.root, source_root, &source, &mut source_raw)?;
     let mut model = case.root.clone();
     let mut current = source.clone();
     let mut rust_edits = Vec::new();
-    for (index, edit_spec) in case.edits.iter().enumerate() {
-        let parsed_current = match parse_to_ast(&current, &CollectOptions::default(), &options) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return Outcome::Regression(format!(
-                    "current document failed to parse before edit {index}: {error}\n{current}"
-                ));
-            }
-        };
+    for (index, plan) in case.plans.iter().enumerate() {
+        let edit_spec = resolve_plan(plan, &model);
+        let parsed_current =
+            parse_to_ast(&current, &CollectOptions::default(), &options).map_err(|error| {
+                format!("current document failed to parse before edit {index}: {error}\n{current}")
+            })?;
         let Some(current_root) = parsed_current.value.as_ref() else {
-            return Outcome::Regression(format!(
+            return Err(format!(
                 "current document has no root before edit {index}\n{current}"
             ));
         };
         let mut relaxed = BTreeSet::new();
-        if let Some(offset) = line_format_offset(current_root, edit_spec) {
+        if let Some(offset) = line_format_offset(current_root, &edit_spec) {
             let (line_start, line_end) = line_bounds(&current, offset);
             let mut ranges = BTreeMap::new();
-            if let Err(error) = collect_node_ranges(&model, current_root, &mut ranges) {
-                return Outcome::Invalid(error);
-            }
+            collect_node_ranges(&model, current_root, &mut ranges)?;
             let mut compound_ids = Vec::new();
             collect_compound_ids(&model, &mut compound_ids);
             for id in compound_ids {
@@ -1317,42 +1345,32 @@ fn check_case(case: &Case) -> Outcome {
                 }
             }
         }
-        if let Err(error) = apply_edit_to_model(&mut model, edit_spec) {
-            return Outcome::Invalid(error);
-        }
+        apply_edit_to_model(&mut model, &edit_spec).map_err(|error| {
+            format!("resolved edit {index} was invalid: {error}\nedit: {edit_spec:?}")
+        })?;
         let edit = edit_spec.to_edit();
         rust_edits.push(edit.clone());
-        let next = match apply_edits(&current, std::slice::from_ref(&edit)) {
-            Ok(next) => next,
-            Err(error) => {
-                return Outcome::Regression(format!(
-                    "edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: {edit:?}"
-                ));
-            }
-        };
+        let next = apply_edits(&current, std::slice::from_ref(&edit)).map_err(|error| {
+            format!("edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: {edit:?}")
+        })?;
         if let Err(error) = check_document(&model, &current, &next, &mut source_raw, &relaxed) {
-            return Outcome::Regression(format!(
+            return Err(format!(
                 "edit {index} broke preservation: {error}\nedit: {edit:?}\nsource:\n{source}"
             ));
         }
         if let Ok(cumulative) = apply_edits(&source, &rust_edits)
             && cumulative != next
         {
-            return Outcome::Regression(format!(
+            return Err(format!(
                 "cumulative edit {index} differed from incremental result\nsource:\n{source}\nedits: {rust_edits:?}\nincremental:\n{next}\ncumulative:\n{cumulative}"
             ));
         }
         if edit_spec.repeated_is_idempotent() {
-            let repeated = match apply_edits(&next, std::slice::from_ref(&edit)) {
-                Ok(repeated) => repeated,
-                Err(error) => {
-                    return Outcome::Regression(format!(
-                        "repeated edit {index} failed: {error}\nresult:\n{next}\nedit: {edit:?}"
-                    ));
-                }
-            };
+            let repeated = apply_edits(&next, std::slice::from_ref(&edit)).map_err(|error| {
+                format!("repeated edit {index} failed: {error}\nresult:\n{next}\nedit: {edit:?}")
+            })?;
             if repeated != next {
-                return Outcome::Regression(format!(
+                return Err(format!(
                     "repeated edit {index} changed the document\nafter one:\n{next}\nafter two:\n{repeated}\nedit: {edit:?}"
                 ));
             }
@@ -1361,249 +1379,45 @@ fn check_case(case: &Case) -> Outcome {
             match apply_edits(&source, &doubled) {
                 Ok(result) if result == next => {}
                 Ok(result) => {
-                    return Outcome::Regression(format!(
+                    return Err(format!(
                         "repeated edit {index} in a batch differed\nexpected:\n{next}\ngot:\n{result}"
                     ));
                 }
                 Err(error) => {
-                    return Outcome::Regression(format!(
-                        "repeated edit {index} in a batch failed: {error}"
-                    ));
+                    return Err(format!("repeated edit {index} in a batch failed: {error}"));
                 }
             }
         }
         current = next;
     }
-    Outcome::Pass
+    Ok(())
 }
 
-fn remove_nth_comment(case: &Case, target: usize) -> Option<Case> {
-    fn visit(node: &mut Node, seen: &mut usize, target: usize) -> bool {
-        match &mut node.kind {
-            NodeKind::Object(fields) => {
-                for field in fields {
-                    if field.leading.is_some() {
-                        if *seen == target {
-                            field.leading = None;
-                            return true;
-                        }
-                        *seen += 1;
-                    }
-                    if visit(&mut field.value, seen, target) {
-                        return true;
-                    }
-                    if field.trailing.is_some() {
-                        if *seen == target {
-                            field.trailing = None;
-                            return true;
-                        }
-                        *seen += 1;
-                    }
-                }
-                false
-            }
-            NodeKind::Array(items) => {
-                for item in items {
-                    if visit(item, seen, target) {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-    let mut candidate = case.clone();
-    let mut seen = 0;
-    if visit(&mut candidate.root, &mut seen, target) {
-        Some(candidate)
-    } else {
-        None
+fn assert_case(case: &Case) -> Result<(), TestCaseError> {
+    check_case(case).map_err(|message| {
+        let source = render_document(case);
+        TestCaseError::fail(format!(
+            "{message}\nstyle: {:?}\nsource:\n{source}\nplans: {:?}",
+            case.style, case.plans
+        ))
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(DEFAULT_CASES))]
+
+    #[test]
+    fn generated_jsonc_edits_preserve_values_comments_and_untouched_spans(case in case_strategy()) {
+        assert_case(&case)?;
     }
 }
 
-fn remove_nth_node(case: &Case, target: usize) -> Option<Case> {
-    fn visit(node: &mut Node, seen: &mut usize, target: usize) -> bool {
-        match &mut node.kind {
-            NodeKind::Object(fields) => {
-                for index in 0..fields.len() {
-                    if *seen == target {
-                        fields.remove(index);
-                        return true;
-                    }
-                    *seen += 1;
-                    if visit(&mut fields[index].value, seen, target) {
-                        return true;
-                    }
-                }
-                false
-            }
-            NodeKind::Array(items) => {
-                for index in 0..items.len() {
-                    if *seen == target {
-                        items.remove(index);
-                        return true;
-                    }
-                    *seen += 1;
-                    if visit(&mut items[index], seen, target) {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(EXTENDED_CASES))]
+
+    #[test]
+    #[ignore = "extended generated exploration; run with --ignored"]
+    fn extended_generated_jsonc_rewrite_exploration(case in case_strategy()) {
+        assert_case(&case)?;
     }
-    let mut candidate = case.clone();
-    let mut seen = 0;
-    if visit(&mut candidate.root, &mut seen, target) {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
-fn shrink_case(case: &Case, check: &impl Fn(&Case) -> Outcome) -> (Case, String) {
-    let mut best = case.clone();
-    let mut message = match check(&best) {
-        Outcome::Regression(message) => message,
-        _ => panic!("shrink_case called on a passing or invalid case"),
-    };
-    loop {
-        let mut improved = false;
-        for edit_index in 0..best.edits.len() {
-            let mut candidate = best.clone();
-            candidate.edits.remove(edit_index);
-            if let Outcome::Regression(candidate_message) = check(&candidate) {
-                best = candidate;
-                message = candidate_message;
-                improved = true;
-                break;
-            }
-        }
-        if improved {
-            continue;
-        }
-        let mut comment_total = 0usize;
-        fn count_comments(node: &Node, total: &mut usize) {
-            match &node.kind {
-                NodeKind::Object(fields) => {
-                    for field in fields {
-                        if field.leading.is_some() {
-                            *total += 1;
-                        }
-                        count_comments(&field.value, total);
-                        if field.trailing.is_some() {
-                            *total += 1;
-                        }
-                    }
-                }
-                NodeKind::Array(items) => {
-                    for item in items {
-                        count_comments(item, total);
-                    }
-                }
-                _ => {}
-            }
-        }
-        count_comments(&best.root, &mut comment_total);
-        for comment_index in 0..comment_total {
-            if let Some(candidate) = remove_nth_comment(&best, comment_index)
-                && let Outcome::Regression(candidate_message) = check(&candidate)
-            {
-                best = candidate;
-                message = candidate_message;
-                improved = true;
-                break;
-            }
-        }
-        if improved {
-            continue;
-        }
-        let mut node_total = 0usize;
-        fn count_nodes(node: &Node, total: &mut usize) {
-            match &node.kind {
-                NodeKind::Object(fields) => {
-                    for field in fields {
-                        *total += 1;
-                        count_nodes(&field.value, total);
-                    }
-                }
-                NodeKind::Array(items) => {
-                    for item in items {
-                        *total += 1;
-                        count_nodes(item, total);
-                    }
-                }
-                _ => {}
-            }
-        }
-        count_nodes(&best.root, &mut node_total);
-        for node_index in 0..node_total {
-            if let Some(candidate) = remove_nth_node(&best, node_index)
-                && let Outcome::Regression(candidate_message) = check(&candidate)
-            {
-                best = candidate;
-                message = candidate_message;
-                improved = true;
-                break;
-            }
-        }
-        if !improved {
-            return (best, message);
-        }
-    }
-}
-
-fn run_case(seed: u64, case: Case) {
-    match check_case(&case) {
-        Outcome::Pass => {}
-        Outcome::Invalid(message) => {
-            panic!("generated preservation case {seed} is invalid: {message}")
-        }
-        Outcome::Regression(message) => {
-            let (minimized, minimized_message) = shrink_case(&case, &check_case);
-            panic!(
-                "preservation case failed for seed {seed} (replay with TURBO_JSON_REWRITE_SEED={seed}): \
-                 {message}\nminimized: {minimized_message}\nstyle: {:?}\nsource:\n{}\nedits: {:?}",
-                minimized.style,
-                render_document(&minimized),
-                minimized.edits
-            );
-        }
-    }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_seed() -> Option<u64> {
-    std::env::var("TURBO_JSON_REWRITE_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_cases(default: usize) -> usize {
-    std::env::var("TURBO_JSON_REWRITE_CASES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-        .min(MAX_CASES)
-}
-
-fn run_generated_cases(default_cases: usize) {
-    let seed = configured_seed();
-    let cases = if seed.is_some() {
-        1
-    } else {
-        configured_cases(default_cases)
-    };
-    for index in 0..cases {
-        let case_seed = seed.unwrap_or(index as u64);
-        run_case(case_seed, gen_case(case_seed));
-    }
-}
-
-#[test]
-fn generated_jsonc_edits_preserve_values_comments_and_untouched_spans() {
-    run_generated_cases(DEFAULT_CASES);
 }
