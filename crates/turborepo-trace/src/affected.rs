@@ -2819,6 +2819,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
                     crate::rust_functions::refine(&root, &g, base, &changes, &cs, cargo, &doc)
             {
                 doc.skip_exact = functions.skip;
+                doc.harness_names = functions.harness_names;
                 doc.functions = functions.selected;
             }
             doc

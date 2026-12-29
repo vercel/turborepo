@@ -25,6 +25,9 @@ pub struct Module {
 pub struct Selection {
     /// Names for `libtest --exact --skip=...`.
     pub skip: BTreeSet<String>,
+    /// Complete names across sibling harnesses, if substring skips can be
+    /// expanded.
+    pub harness_names: Option<BTreeSet<String>>,
     /// Remaining tests by target source path, for trace reporting.
     pub selected: BTreeMap<String, Vec<String>>,
 }
@@ -393,7 +396,16 @@ impl Index {
         live.extend(self.opaque);
         live.extend(self.calls.difference(&self.definitions).cloned());
         close(&mut live);
-        let mut result = Selection::default();
+        let mut result = Selection {
+            harness_names: Some(
+                self.tests
+                    .values()
+                    .flatten()
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            ),
+            ..Selection::default()
+        };
         for (target, tests) in self.tests {
             if !targets.contains(target.as_str()) {
                 continue;

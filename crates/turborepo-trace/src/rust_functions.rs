@@ -88,7 +88,9 @@ pub(super) fn refine(
     let mut seen = HashSet::new();
     let mut manifests = HashSet::new();
     let mut covered = BTreeSet::new();
+    let mut has_docs = false;
     for target in targets {
+        let doctests = plan.is_some_and(|p| p.runs_doctests(target));
         let entry = graph.node_by_path(target)?;
         let dir = crate::rustnames::crate_dir(graph, entry)?;
         if manifests.insert(dir.clone()) {
@@ -112,6 +114,12 @@ pub(super) fn refine(
             }
             let text = read_regular_file_bounded(root.join(path), budget).ok()?;
             budget -= text.len() as u64;
+            // Rustdoc supplies its own test names. Don't reinterpret a skip
+            // substring if it might also have matched a documentation test.
+            has_docs |= doctests
+                && ["///", "//!", "/**", "/*!", "doc"]
+                    .iter()
+                    .any(|marker| text.contains(marker));
             let old = if modified.contains(path) {
                 covered.insert(path);
                 Some(String::from_utf8(read_base(path)?).ok()?)
@@ -146,5 +154,9 @@ pub(super) fn refine(
     if covered != modified {
         return None;
     }
-    index.finish(&selected)
+    let mut result = index.finish(&selected)?;
+    if has_docs || plan.is_none() {
+        result.harness_names = None;
+    }
+    Some(result)
 }
