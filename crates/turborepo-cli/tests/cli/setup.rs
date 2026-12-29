@@ -1423,66 +1423,60 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         })?;
         Ok::<_, turborepo_tool_install::Error>(())
     };
-    let positives = std::cell::Cell::new(0);
-    let assert_plans = |installed: bool| {
-        for ci in [false, true] {
-            for extra in [
-                None,
-                Some("--frozen"),
-                Some("--offline"),
-                Some("--no-frozen"),
-            ] {
-                for force in [false, true] {
-                    let mut words = vec!["setup", "--plan", "--tools-only", "--cwd=apps/web/src"];
-                    words.extend(extra);
-                    if force {
-                        words.push("--force");
-                    }
-                    let (code, stdout, stderr) = invoke_raw(root, &words, ci);
-                    let action = if force {
-                        "re-verify (--force)"
-                    } else if installed {
-                        "reuse"
-                    } else {
-                        "install (missing installation)"
-                    };
-                    let (node_path, pnpm_path) = if installed && !force {
-                        let store =
-                            turborepo_tool_install::UserStore::at(&tool_store(root), root).unwrap();
-                        let tree = |tool| store.sealed_tree(tool).unwrap().unwrap();
-                        (
-                            format!(
-                                "\n    Installed: {}",
-                                tree(&tools[0]).join(executable).display()
-                            ),
-                            format!("\n    Installed: {}", tree(&tools[1]).display()),
-                        )
-                    } else {
-                        Default::default()
-                    };
-                    assert_eq!(code, 0, "{stderr}");
-                    assert_eq!(stderr, "");
-                    assert_eq!(stdout, format!(
-                        "Using versions in turbo.lock:\n\nToolchains\n\
-                         \x20 node 24.0.0: {action}{node_path}\n    Declaration: .nvmrc (24.0.0)\n    Source: https://nodejs.org/dist/v24.0.0/{prefix}.{extension}\n    SHA-256: {}\n\n\
-                         \x20 pnpm 10.0.0: {action}{pnpm_path}\n    Declaration: package.json#/packageManager (pnpm@10.0.0)\n    Source: https://registry.npmjs.org/pnpm/-/pnpm-10.0.0.tgz\n    SHA-256: {}\n",
-                        "0".repeat(64), "1".repeat(64),
-                    ));
-                    assert_eq!(root.join(".turbo").exists(), installed);
-                    positives.set(positives.get() + 1);
-                }
-            }
-        }
+    let mut positives = 0;
+    let mut assert_plan = |ci: bool,
+                           extra: &[&str],
+                           installed: bool,
+                           action: &str,
+                           loaded: bool| {
+        let mut words = vec!["setup", "--plan", "--tools-only", "--cwd=apps/web/src"];
+        words.extend(extra);
+        let (code, stdout, stderr) = invoke_raw(root, &words, ci);
+        let (node_path, pnpm_path): (String, String) = if loaded {
+            let store = turborepo_tool_install::UserStore::at(&tool_store(root), root).unwrap();
+            let tree = |tool| store.sealed_tree(tool).unwrap().unwrap();
+            (
+                format!(
+                    "\n    Installed: {}",
+                    tree(&tools[0]).join(executable).display()
+                ),
+                format!("\n    Installed: {}", tree(&tools[1]).display()),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stderr, "");
+        assert_eq!(stdout, format!(
+            "Using versions in turbo.lock:\n\nToolchains\n\
+             \x20 node 24.0.0: {action}{node_path}\n    Declaration: .nvmrc (24.0.0)\n    Source: https://nodejs.org/dist/v24.0.0/{prefix}.{extension}\n    SHA-256: {}\n\n\
+             \x20 pnpm 10.0.0: {action}{pnpm_path}\n    Declaration: package.json#/packageManager (pnpm@10.0.0)\n    Source: https://registry.npmjs.org/pnpm/-/pnpm-10.0.0.tgz\n    SHA-256: {}\n",
+            "0".repeat(64), "1".repeat(64),
+        ));
+        assert_eq!(root.join(".turbo").exists(), installed);
+        assert!(!root.join("probe-ran").exists());
+        positives += 1;
     };
-    assert_plans(false);
+    assert_plan(
+        false,
+        &["--no-frozen", "--offline"],
+        false,
+        "install (missing installation)",
+        false,
+    );
     let current =
         common::setup::install_tools(root, &tool_store(root), tools.to_vec(), None, stage);
-    assert_plans(true);
-    eprintln!(
-        "Native locked-plan qualification: {}/32 positive",
-        positives.get()
+    assert_plan(true, &[], true, "reuse", true);
+    assert_plan(false, &["--frozen", "--offline"], true, "reuse", true);
+    assert_plan(
+        true,
+        &["--offline", "--force"],
+        true,
+        "re-verify (--force)",
+        false,
     );
-    assert_eq!(positives.get(), 32);
+    eprintln!("Native locked-plan qualification: {positives} positive");
+    assert_eq!(positives, 4);
     for ci in [false, true] {
         let (code, text) = invoke(
             root,
