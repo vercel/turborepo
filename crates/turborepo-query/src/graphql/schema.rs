@@ -186,6 +186,27 @@ pub(crate) fn type_condition_applies(data: &SchemaData, condition: &str, typenam
     }
 }
 
+fn types_overlap(data: &SchemaData, left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let possible = |name: &str| -> Option<HashSet<String>> {
+        let ty = data.types.get(name)?;
+        match ty.kind {
+            Kind::Object => Some(HashSet::from([name.to_string()])),
+            Kind::Union | Kind::Interface => Some(ty.possible_types.iter().cloned().collect()),
+            _ => None,
+        }
+    };
+    let Some(left) = possible(left) else {
+        return false;
+    };
+    let Some(right) = possible(right) else {
+        return false;
+    };
+    left.iter().any(|name| right.contains(name))
+}
+
 pub(crate) fn find_type_json(data: &SchemaData, name: &str) -> Option<serde_json::Value> {
     data.json
         .get("types")
@@ -356,6 +377,16 @@ impl Validator<'_> {
                         self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
                         continue;
                     }
+                    if !types_overlap(self.data, typename, condition) {
+                        self.error(
+                            fragment.pos,
+                            format!(
+                                "Fragment cannot be spread here as objects of type \"{typename}\" \
+                                 can never be of type \"{condition}\"."
+                            ),
+                        );
+                        continue;
+                    }
                     self.validate_selection_set(condition, &fragment.selection_set, depth + 1);
                 }
                 Selection::FragmentSpread { name, pos, .. } => {
@@ -370,12 +401,24 @@ impl Validator<'_> {
                         self.error(*pos, format!("Unknown fragment \"{name}\"."));
                         continue;
                     };
-                    if self.validated_fragments.insert(name.clone()) {
-                        let condition = fragment.type_condition.clone();
-                        if !self.data.types.contains_key(&condition) {
+                    let condition = fragment.type_condition.clone();
+                    if !self.data.types.contains_key(&condition) {
+                        if self.validated_fragments.insert(name.clone()) {
                             self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
-                            continue;
                         }
+                        continue;
+                    }
+                    if !types_overlap(self.data, typename, &condition) {
+                        self.error(
+                            *pos,
+                            format!(
+                                "Fragment \"{name}\" cannot be spread here as objects of type \
+                                 \"{typename}\" can never be of type \"{condition}\"."
+                            ),
+                        );
+                        continue;
+                    }
+                    if self.validated_fragments.insert(name.clone()) {
                         let selection_set = fragment.selection_set.clone();
                         self.active_fragments.push(name.clone());
                         self.validate_selection_set(&condition, &selection_set, depth + 1);
@@ -607,6 +650,34 @@ mod tests {
                 .contains("Unknown field \"eqaul\" on type \"TaskPredicate\"")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn rejects_incompatible_fragment_spreads() {
+        let doc = parse(r#"{ ...F } fragment F on Package { name }"#).unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors.iter().any(|error| error
+                .message
+                .contains("Fragment \"F\" cannot be spread here")),
+            "{errors:?}"
+        );
+
+        let doc = parse(r#"{ ... on Package { name } }"#).unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("Fragment cannot be spread here")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_fragment_spread_on_matching_type() {
+        let doc =
+            parse(r#"{ package(name: "app") { ...F } } fragment F on Package { name }"#).unwrap();
+        assert!(validate(&doc, schema_data()).is_empty());
     }
 
     #[test]
