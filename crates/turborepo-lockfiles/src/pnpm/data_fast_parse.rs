@@ -1165,9 +1165,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
 
     use super::*;
-    use crate::differential::{self, Rng};
 
     fn assert_fast_matches_serde(yaml: &str) {
         let mut fast = parse(yaml.as_bytes()).expect("fast path must accept this input");
@@ -1871,10 +1871,6 @@ snapshots:
         );
     }
 
-    const PNPM_REPLAY: &str = "TURBO_LOCKFILES_REPLAY_PNPM";
-    const PNPM_DEFAULT_CASES: usize = 48;
-    const PNPM_LONG_CASES: usize = 1024;
-
     const V_SETTINGS: u16 = 1 << 0;
     const V_CATALOGS: u16 = 1 << 1;
     const V_OVERRIDES: u16 = 1 << 2;
@@ -1891,31 +1887,14 @@ snapshots:
     const V_ROOT_UNKNOWN: u16 = 1 << 13;
     const V_SCALAR_TYPES: u16 = 1 << 14;
     const V_UNKNOWN_IMPORTER_FIELD: u16 = 1 << 15;
-    const V_ALL: [u16; 16] = [
-        V_SETTINGS,
-        V_CATALOGS,
-        V_OVERRIDES,
-        V_PATCHED,
-        V_TIME,
-        V_CHECKSUMS,
-        V_SEQUENCES,
-        V_COMMENTS,
-        V_CRLF,
-        V_LEADING_DOC,
-        V_REVERSE_ENTRIES,
-        V_REORDER_SECTIONS,
-        V_EXPLICIT_KEYS,
-        V_ROOT_UNKNOWN,
-        V_SCALAR_TYPES,
-        V_UNKNOWN_IMPORTER_FIELD,
-    ];
 
     const IMP_DEPS: u8 = 1 << 0;
     const IMP_OPTIONAL: u8 = 1 << 1;
     const IMP_DEV: u8 = 1 << 2;
     const IMP_META: u8 = 1 << 3;
     const IMP_PUBLISH: u8 = 1 << 4;
-    const IMP_ALL: [u8; 5] = [IMP_DEPS, IMP_OPTIONAL, IMP_DEV, IMP_META, IMP_PUBLISH];
+    const IMP_DEPS_MASK: u8 = IMP_DEPS | IMP_OPTIONAL | IMP_DEV;
+    const IMP_MASK: u8 = IMP_DEPS_MASK | IMP_META | IMP_PUBLISH;
 
     const PKG_ID: u16 = 1 << 0;
     const PKG_NAME: u16 = 1 << 1;
@@ -1929,33 +1908,26 @@ snapshots:
     const PKG_NESTED_UNKNOWN: u16 = 1 << 9;
     const PKG_RESOLUTION_EXTRA: u16 = 1 << 10;
     const PKG_PLATFORM_SEQ: u16 = 1 << 11;
-    const PKG_ALL: [u16; 12] = [
-        PKG_ID,
-        PKG_NAME,
-        PKG_VERSION,
-        PKG_PATCHED,
-        PKG_V7_OPTIONAL,
-        PKG_V7_DEPS,
-        PKG_TRANSITIVE,
-        PKG_UNKNOWN_TYPES,
-        PKG_BLOCK_SCALAR,
-        PKG_NESTED_UNKNOWN,
-        PKG_RESOLUTION_EXTRA,
-        PKG_PLATFORM_SEQ,
-    ];
+    const PKG_MASK: u16 = PKG_ID
+        | PKG_NAME
+        | PKG_VERSION
+        | PKG_PATCHED
+        | PKG_V7_OPTIONAL
+        | PKG_V7_DEPS
+        | PKG_TRANSITIVE
+        | PKG_UNKNOWN_TYPES
+        | PKG_BLOCK_SCALAR
+        | PKG_NESTED_UNKNOWN
+        | PKG_RESOLUTION_EXTRA
+        | PKG_PLATFORM_SEQ;
 
     const SNAP_OPTIONAL: u8 = 1 << 0;
     const SNAP_DEPS: u8 = 1 << 1;
     const SNAP_OPT_DEPS: u8 = 1 << 2;
     const SNAP_TRANSITIVE: u8 = 1 << 3;
     const SNAP_UNKNOWN: u8 = 1 << 4;
-    const SNAP_ALL: [u8; 5] = [
-        SNAP_OPTIONAL,
-        SNAP_DEPS,
-        SNAP_OPT_DEPS,
-        SNAP_TRANSITIVE,
-        SNAP_UNKNOWN,
-    ];
+    const SNAP_MASK: u8 =
+        SNAP_OPTIONAL | SNAP_DEPS | SNAP_OPT_DEPS | SNAP_TRANSITIVE | SNAP_UNKNOWN;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum PnpmVersion {
@@ -1988,19 +1960,6 @@ snapshots:
         RootProjectFields,
         UnsupportedFraming,
         ExplicitKeyWithoutValue,
-    }
-
-    impl PnpmDecline {
-        const ALL: [Self; 8] = [
-            Self::Anchors,
-            Self::DuplicateKey,
-            Self::HexInt,
-            Self::NullInString,
-            Self::MissingImporters,
-            Self::RootProjectFields,
-            Self::UnsupportedFraming,
-            Self::ExplicitKeyWithoutValue,
-        ];
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -2067,7 +2026,7 @@ snapshots:
 
     fn render_importer(importer: &PnpmImporter, version: PnpmVersion, flags: u16) -> String {
         let entries = dep_entries(importer);
-        let has_sections = importer.sections & (IMP_DEPS_MASK) != 0;
+        let has_sections = importer.sections & IMP_DEPS_MASK != 0;
         let has_meta = importer.sections & IMP_META != 0;
         let has_publish = importer.sections & IMP_PUBLISH != 0;
         let has_unknown = flags & V_UNKNOWN_IMPORTER_FIELD != 0;
@@ -2157,8 +2116,6 @@ snapshots:
         }
         out
     }
-
-    const IMP_DEPS_MASK: u8 = IMP_DEPS | IMP_OPTIONAL | IMP_DEV;
 
     fn render_package(package: &PnpmPackage, index: usize) -> String {
         let mut out = format!("  {}:\n", quote_key(&package.key));
@@ -2420,106 +2377,126 @@ snapshots:
         }
     }
 
-    fn generate_pnpm_case(rng: &mut Rng, index: usize) -> PnpmCase {
-        let version = match index % 3 {
-            0 => PnpmVersion::V5,
-            1 => PnpmVersion::V6,
-            _ => PnpmVersion::V9,
-        };
-        let mut flags = 0u16;
-        if index < V_ALL.len() {
-            flags |= V_ALL[index];
-        }
-        for bit in V_ALL {
-            if rng.below(4) == 0 {
-                flags |= bit;
-            }
-        }
-        if flags == 0 {
-            flags |= V_ALL[rng.below(V_ALL.len())];
-        }
+    fn pnpm_version() -> impl Strategy<Value = PnpmVersion> {
+        prop_oneof![
+            Just(PnpmVersion::V5),
+            Just(PnpmVersion::V6),
+            Just(PnpmVersion::V9),
+        ]
+    }
 
-        let importer_count = 1 + rng.below(2);
-        let mut importers = Vec::with_capacity(importer_count);
-        for import_index in 0..importer_count {
-            let path = if import_index == 0 {
-                ".".to_string()
-            } else {
-                format!("packages/pkg-{import_index}")
-            };
-            let mut sections = 0u8;
-            if index < IMP_ALL.len() && import_index == 0 {
-                sections |= IMP_ALL[index];
-            }
-            for bit in IMP_ALL {
-                if rng.below(3) == 0 {
-                    sections |= bit;
-                }
-            }
-            importers.push(PnpmImporter {
-                path,
-                sections,
-                dep_count: rng.below(3),
-                variant: rng.below(4) as u8,
-            });
-        }
+    fn pnpm_importers() -> impl Strategy<Value = Vec<PnpmImporter>> {
+        prop::collection::vec(
+            (proptest::bits::u8::masked(IMP_MASK), 0usize..3, 0u8..4),
+            1..3,
+        )
+        .prop_map(|specs| {
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (sections, dep_count, variant))| PnpmImporter {
+                    path: if index == 0 {
+                        String::from(".")
+                    } else {
+                        format!("packages/pkg-{index}")
+                    },
+                    sections,
+                    dep_count,
+                    variant,
+                })
+                .collect()
+        })
+    }
 
-        let package_count = rng.below(3);
-        let mut packages = Vec::with_capacity(package_count);
-        for package_index in 0..package_count {
-            let scoped = rng.below(5) == 0;
-            let name = if scoped {
-                format!("@scope/pkg-{package_index}")
-            } else {
-                format!("pkg-{package_index}")
-            };
-            let version_text = format!("1.0.{package_index}");
-            let key = match version {
-                PnpmVersion::V5 => format!("/{name}/{version_text}"),
-                PnpmVersion::V6 => format!("/{name}@{version_text}"),
-                PnpmVersion::V9 => format!("{name}@{version_text}"),
-            };
-            let mut package_flags = 0u16;
-            for bit in PKG_ALL {
-                if rng.below(3) == 0 {
-                    package_flags |= bit;
-                }
-            }
-            packages.push(PnpmPackage {
-                key,
-                variant: rng.below(4) as u8,
-                flags: package_flags,
-            });
-        }
+    fn pnpm_packages(version: PnpmVersion) -> impl Strategy<Value = Vec<PnpmPackage>> {
+        prop::collection::vec(
+            (proptest::bits::u16::masked(PKG_MASK), 0u8..4, any::<bool>()),
+            0..3,
+        )
+        .prop_map(move |specs| {
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (flags, variant, scoped))| {
+                    let name = if scoped {
+                        format!("@scope/pkg-{index}")
+                    } else {
+                        format!("pkg-{index}")
+                    };
+                    let version_text = format!("1.0.{index}");
+                    let key = match version {
+                        PnpmVersion::V5 => format!("/{name}/{version_text}"),
+                        PnpmVersion::V6 => format!("/{name}@{version_text}"),
+                        PnpmVersion::V9 => format!("{name}@{version_text}"),
+                    };
+                    PnpmPackage {
+                        key,
+                        variant,
+                        flags,
+                    }
+                })
+                .collect()
+        })
+    }
 
-        let snapshot_count = if version == PnpmVersion::V9 {
-            rng.below(3)
+    fn pnpm_snapshots(version: PnpmVersion) -> impl Strategy<Value = Vec<PnpmSnapshot>> {
+        let range: std::ops::Range<usize> = if matches!(version, PnpmVersion::V9) {
+            0..3
         } else {
-            0
+            0..1
         };
-        let mut snapshots = Vec::with_capacity(snapshot_count);
-        for snapshot_index in 0..snapshot_count {
-            let mut snapshot_flags = 0u8;
-            for bit in SNAP_ALL {
-                if rng.below(3) == 0 {
-                    snapshot_flags |= bit;
-                }
-            }
-            snapshots.push(PnpmSnapshot {
-                key: format!("pkg-snap-{snapshot_index}@1.0.{snapshot_index}"),
-                variant: rng.below(4) as u8,
-                flags: snapshot_flags,
-            });
-        }
+        prop::collection::vec((proptest::bits::u8::masked(SNAP_MASK), 0u8..4), range).prop_map(
+            |specs| {
+                specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (flags, variant))| PnpmSnapshot {
+                        key: format!("pkg-snap-{index}@1.0.{index}"),
+                        variant,
+                        flags,
+                    })
+                    .collect()
+            },
+        )
+    }
 
-        PnpmCase {
-            version,
-            flags,
-            importers,
-            packages,
-            snapshots,
-            decline: None,
-        }
+    fn pnpm_supported_case() -> impl Strategy<Value = PnpmCase> {
+        pnpm_version().prop_flat_map(|version| {
+            (
+                proptest::bits::u16::ANY,
+                pnpm_importers(),
+                pnpm_packages(version),
+                pnpm_snapshots(version),
+            )
+                .prop_map(move |(flags, importers, packages, snapshots)| PnpmCase {
+                    version,
+                    flags,
+                    importers,
+                    packages,
+                    snapshots,
+                    decline: None,
+                })
+        })
+    }
+
+    fn pnpm_decline_kind() -> impl Strategy<Value = PnpmDecline> {
+        prop_oneof![
+            Just(PnpmDecline::Anchors),
+            Just(PnpmDecline::DuplicateKey),
+            Just(PnpmDecline::HexInt),
+            Just(PnpmDecline::NullInString),
+            Just(PnpmDecline::MissingImporters),
+            Just(PnpmDecline::RootProjectFields),
+            Just(PnpmDecline::UnsupportedFraming),
+            Just(PnpmDecline::ExplicitKeyWithoutValue),
+        ]
+    }
+
+    fn pnpm_decline_case() -> impl Strategy<Value = PnpmCase> {
+        (pnpm_supported_case(), pnpm_decline_kind()).prop_map(|(mut case, decline)| {
+            case.decline = Some(decline);
+            case
+        })
     }
 
     fn expected_workspaces(case: &PnpmCase) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -2594,10 +2571,15 @@ snapshots:
 
     fn check_pnpm_supported(case: &PnpmCase) -> Result<(), String> {
         let yaml = case.render();
+        check_pnpm_supported_yaml(case, &yaml)
+            .map_err(|error| format!("{error}\n--- input ---\n{yaml}"))
+    }
+
+    fn check_pnpm_supported_yaml(case: &PnpmCase, yaml: &str) -> Result<(), String> {
         if parse(yaml.as_bytes()).is_none() {
             return Err(String::from("supported input left the fast path"));
         }
-        check_pnpm_yaml(&yaml)?;
+        check_pnpm_yaml(yaml)?;
         let bytes = yaml.as_bytes();
         let fast = PnpmLockfile::from_bytes(bytes)
             .map_err(|error| format!("fast parse error: {error}"))?;
@@ -2637,183 +2619,18 @@ snapshots:
 
     fn check_pnpm_decline(case: &PnpmCase) -> Result<(), String> {
         let yaml = case.render();
-        check_pnpm_fallback_yaml(&yaml)
+        check_pnpm_fallback_yaml(&yaml).map_err(|error| format!("{error}\n--- input ---\n{yaml}"))
     }
 
-    fn pnpm_shrinks(case: &PnpmCase) -> Vec<PnpmCase> {
-        let mut candidates = Vec::new();
-        for bit in V_ALL {
-            if case.flags & bit != 0 {
-                let mut candidate = case.clone();
-                candidate.flags &= !bit;
-                candidates.push(candidate);
-            }
+    proptest! {
+        #[test]
+        fn generated_pnpm_supported_lockfiles_match_full_parse(case in pnpm_supported_case()) {
+            check_pnpm_supported(&case).map_err(TestCaseError::fail)?;
         }
-        if case.importers.len() > 1 {
-            let mut candidate = case.clone();
-            candidate.importers.pop();
-            candidates.push(candidate);
-        }
-        for package_count in [case.packages.len().saturating_sub(1)] {
-            if case.packages.len() > package_count {
-                let mut candidate = case.clone();
-                candidate.packages.truncate(package_count);
-                candidates.push(candidate);
-            }
-        }
-        if !case.snapshots.is_empty() {
-            let mut candidate = case.clone();
-            candidate.snapshots.pop();
-            candidates.push(candidate);
-        }
-        for index in 0..case.importers.len() {
-            for bit in IMP_ALL {
-                if case.importers[index].sections & bit != 0 {
-                    let mut candidate = case.clone();
-                    candidate.importers[index].sections &= !bit;
-                    candidates.push(candidate);
-                }
-            }
-            if case.importers[index].dep_count > 0 {
-                let mut candidate = case.clone();
-                candidate.importers[index].dep_count -= 1;
-                candidates.push(candidate);
-            }
-            if case.importers[index].variant != 0 {
-                let mut candidate = case.clone();
-                candidate.importers[index].variant = 0;
-                candidates.push(candidate);
-            }
-        }
-        for index in 0..case.packages.len() {
-            for bit in PKG_ALL {
-                if case.packages[index].flags & bit != 0 {
-                    let mut candidate = case.clone();
-                    candidate.packages[index].flags &= !bit;
-                    candidates.push(candidate);
-                }
-            }
-            if case.packages[index].variant != 0 {
-                let mut candidate = case.clone();
-                candidate.packages[index].variant = 0;
-                candidates.push(candidate);
-            }
-        }
-        for index in 0..case.snapshots.len() {
-            for bit in SNAP_ALL {
-                if case.snapshots[index].flags & bit != 0 {
-                    let mut candidate = case.clone();
-                    candidate.snapshots[index].flags &= !bit;
-                    candidates.push(candidate);
-                }
-            }
-            if case.snapshots[index].variant != 0 {
-                let mut candidate = case.clone();
-                candidate.snapshots[index].variant = 0;
-                candidates.push(candidate);
-            }
-        }
-        candidates
-    }
 
-    fn run_pnpm_generated(count: usize, seed: u64, decline: bool, test_filter: &str) {
-        let mut rng = Rng::new(seed);
-        for index in 0..count {
-            let mut case = generate_pnpm_case(&mut rng, index);
-            if decline {
-                case.decline = Some(PnpmDecline::ALL[index % PnpmDecline::ALL.len()]);
-            }
-            let check = |candidate: &PnpmCase| {
-                if decline {
-                    check_pnpm_decline(candidate)
-                } else {
-                    check_pnpm_supported(candidate)
-                }
-            };
-            if let Err(error) = check(&case) {
-                let minimized = differential::shrink(case.clone(), pnpm_shrinks, |candidate| {
-                    let input = candidate.render();
-                    let declined = parse(input.as_bytes()).is_none();
-                    if decline {
-                        declined && check_pnpm_decline(candidate).is_err()
-                    } else {
-                        !declined && check_pnpm_supported(candidate).is_err()
-                    }
-                });
-                let input = minimized.render();
-                let detail = check(&minimized).unwrap_err();
-                let name = if decline {
-                    "pnpm-decline.lock"
-                } else {
-                    "pnpm-supported.lock"
-                };
-                let path = differential::save_failure(name, &input);
-                panic!(
-                    "pnpm generated differential failure (seed {seed}, case \
-                     {index})\n{detail}\n--- minimized input ---\n{input}\n--- replay \
-                     ---\n{PNPM_REPLAY}={} cargo test -p turborepo-lockfiles \
-                     {test_filter}\noriginal error: {error}",
-                    path.display()
-                );
-            }
+        #[test]
+        fn generated_pnpm_declines_reach_full_parse_fallback(case in pnpm_decline_case()) {
+            check_pnpm_decline(&case).map_err(TestCaseError::fail)?;
         }
-    }
-
-    #[test]
-    fn test_generated_pnpm_supported_differential() {
-        if let Some(input) = differential::replay_input(PNPM_REPLAY) {
-            if parse(input.as_bytes()).is_some() {
-                check_pnpm_yaml(&input).expect("pnpm replay failed");
-            } else {
-                check_pnpm_fallback_yaml(&input).expect("pnpm decline replay failed");
-            }
-            return;
-        }
-        run_pnpm_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", PNPM_DEFAULT_CASES),
-            0x504E_504D_0000_0001,
-            false,
-            "test_generated_pnpm_supported_differential",
-        );
-    }
-
-    #[test]
-    fn test_generated_pnpm_decline_differential() {
-        if let Some(input) = differential::replay_input(PNPM_REPLAY) {
-            if parse(input.as_bytes()).is_some() {
-                check_pnpm_yaml(&input).expect("pnpm replay failed");
-            } else {
-                check_pnpm_fallback_yaml(&input).expect("pnpm decline replay failed");
-            }
-            return;
-        }
-        run_pnpm_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", PNPM_DEFAULT_CASES),
-            0x504E_504D_0000_0002,
-            true,
-            "test_generated_pnpm_decline_differential",
-        );
-    }
-
-    #[test]
-    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
-    fn test_generated_pnpm_supported_differential_long() {
-        run_pnpm_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", PNPM_LONG_CASES),
-            0x504E_504D_0000_0001,
-            false,
-            "test_generated_pnpm_supported_differential_long",
-        );
-    }
-
-    #[test]
-    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
-    fn test_generated_pnpm_decline_differential_long() {
-        run_pnpm_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", PNPM_LONG_CASES),
-            0x504E_504D_0000_0002,
-            true,
-            "test_generated_pnpm_decline_differential_long",
-        );
     }
 }

@@ -365,9 +365,9 @@ fn scan_pseudostring(s: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
 
     use super::*;
-    use crate::differential::{self, Rng};
 
     fn assert_fast_matches_nom(input: &str) {
         let fast = parse(input).expect("fast path must accept this input");
@@ -518,14 +518,10 @@ eslint-config-prettier@8.6.0:
         assert_falls_back(&wide(1_000, 2_000));
     }
 
-    const YARN_REPLAY: &str = "TURBO_LOCKFILES_REPLAY_YARN1";
-    const YARN_DEFAULT_CASES: usize = 48;
-    const YARN_LONG_CASES: usize = 1024;
-
     const VY_HEADER: u16 = 1 << 0;
     const VY_COMMENTS: u16 = 1 << 1;
     const VY_REVERSE: u16 = 1 << 2;
-    const VY_ALL: [u16; 3] = [VY_HEADER, VY_COMMENTS, VY_REVERSE];
+    const VY_MASK: u16 = VY_HEADER | VY_COMMENTS | VY_REVERSE;
 
     const YE_RESOLVED: u16 = 1 << 0;
     const YE_INTEGRITY: u16 = 1 << 1;
@@ -539,20 +535,18 @@ eslint-config-prettier@8.6.0:
     const YE_COLON_STYLE: u16 = 1 << 9;
     const YE_QUOTED_KEY: u16 = 1 << 10;
     const YE_MULTIKEY: u16 = 1 << 11;
-    const YE_ALL: [u16; 12] = [
-        YE_RESOLVED,
-        YE_INTEGRITY,
-        YE_UID,
-        YE_REGISTRY,
-        YE_NAME,
-        YE_DEPS,
-        YE_OPT_DEPS,
-        YE_UNKNOWN_SCALAR,
-        YE_UNKNOWN_BLOCK,
-        YE_COLON_STYLE,
-        YE_QUOTED_KEY,
-        YE_MULTIKEY,
-    ];
+    const YE_MASK: u16 = YE_RESOLVED
+        | YE_INTEGRITY
+        | YE_UID
+        | YE_REGISTRY
+        | YE_NAME
+        | YE_DEPS
+        | YE_OPT_DEPS
+        | YE_UNKNOWN_SCALAR
+        | YE_UNKNOWN_BLOCK
+        | YE_COLON_STYLE
+        | YE_QUOTED_KEY
+        | YE_MULTIKEY;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum YarnDecline {
@@ -566,15 +560,9 @@ eslint-config-prettier@8.6.0:
     }
 
     impl YarnDecline {
-        const ALL: [Self; 7] = [
-            Self::Crlf,
-            Self::TabComment,
-            Self::NullVersion,
-            Self::ListField,
-            Self::NestedBlock,
-            Self::MissingVersion,
-            Self::InvalidEscapeKey,
-        ];
+        fn needs_entry(self) -> bool {
+            !matches!(self, Self::TabComment)
+        }
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -745,38 +733,44 @@ eslint-config-prettier@8.6.0:
         }
     }
 
-    fn generate_yarn_case(rng: &mut Rng, index: usize) -> YarnCase {
-        let mut flags = 0u16;
-        if index < VY_ALL.len() {
-            flags |= VY_ALL[index];
-        }
-        for bit in VY_ALL {
-            if rng.bool() {
-                flags |= bit;
+    fn yarn_supported_case() -> impl Strategy<Value = YarnCase> {
+        (
+            proptest::bits::u16::masked(VY_MASK),
+            prop::collection::vec((proptest::bits::u16::masked(YE_MASK), 0u8..4), 0..3),
+        )
+            .prop_map(|(flags, entries)| YarnCase {
+                flags,
+                entries: entries
+                    .into_iter()
+                    .map(|(flags, variant)| YarnEntry { variant, flags })
+                    .collect(),
+                decline: None,
+            })
+    }
+
+    fn yarn_decline_kind() -> impl Strategy<Value = YarnDecline> {
+        prop_oneof![
+            Just(YarnDecline::Crlf),
+            Just(YarnDecline::TabComment),
+            Just(YarnDecline::NullVersion),
+            Just(YarnDecline::ListField),
+            Just(YarnDecline::NestedBlock),
+            Just(YarnDecline::MissingVersion),
+            Just(YarnDecline::InvalidEscapeKey),
+        ]
+    }
+
+    fn yarn_decline_case() -> impl Strategy<Value = YarnCase> {
+        (yarn_supported_case(), yarn_decline_kind()).prop_map(|(mut case, decline)| {
+            if decline.needs_entry() && case.entries.is_empty() {
+                case.entries.push(YarnEntry {
+                    variant: 0,
+                    flags: 0,
+                });
             }
-        }
-        let entry_count = rng.below(3);
-        let mut entries = Vec::with_capacity(entry_count);
-        for entry_index in 0..entry_count {
-            let mut entry_flags = 0u16;
-            for bit in YE_ALL {
-                if rng.below(3) == 0 {
-                    entry_flags |= bit;
-                }
-            }
-            if index < YE_ALL.len() && entry_index == 0 {
-                entry_flags |= YE_ALL[index];
-            }
-            entries.push(YarnEntry {
-                variant: rng.below(4) as u8,
-                flags: entry_flags,
-            });
-        }
-        YarnCase {
-            flags,
-            entries,
-            decline: None,
-        }
+            case.decline = Some(decline);
+            case
+        })
     }
 
     fn yarn_oracle(input: &str) -> Result<Map<String, Entry>, super::super::Error> {
@@ -885,8 +879,13 @@ eslint-config-prettier@8.6.0:
 
     fn check_yarn_supported(case: &YarnCase) -> Result<(), String> {
         let input = case.render();
-        check_yarn_yaml(&input)?;
-        let fast = parse(&input).expect("fast path accepted after check");
+        check_yarn_supported_input(case, &input)
+            .map_err(|error| format!("{error}\n--- input ---\n{input}"))
+    }
+
+    fn check_yarn_supported_input(case: &YarnCase, input: &str) -> Result<(), String> {
+        check_yarn_yaml(input)?;
+        let fast = parse(input).expect("fast path accepted after check");
         let expected = expected_yarn_map(case);
         if fast != expected {
             return Err(String::from(
@@ -904,144 +903,18 @@ eslint-config-prettier@8.6.0:
 
     fn check_yarn_decline(case: &YarnCase) -> Result<(), String> {
         let input = case.render();
-        check_yarn_fallback_yaml(&input)
+        check_yarn_fallback_yaml(&input).map_err(|error| format!("{error}\n--- input ---\n{input}"))
     }
 
-    fn yarn_shrinks(case: &YarnCase) -> Vec<YarnCase> {
-        let mut candidates = Vec::new();
-        for bit in VY_ALL {
-            if case.flags & bit != 0 {
-                let mut candidate = case.clone();
-                candidate.flags &= !bit;
-                candidates.push(candidate);
-            }
+    proptest! {
+        #[test]
+        fn generated_yarn1_supported_lockfiles_match_full_parse(case in yarn_supported_case()) {
+            check_yarn_supported(&case).map_err(TestCaseError::fail)?;
         }
-        if !case.entries.is_empty() {
-            let mut candidate = case.clone();
-            candidate.entries.pop();
-            candidates.push(candidate);
-        }
-        for index in 0..case.entries.len() {
-            for bit in YE_ALL {
-                if case.entries[index].flags & bit != 0 {
-                    let mut candidate = case.clone();
-                    candidate.entries[index].flags &= !bit;
-                    candidates.push(candidate);
-                }
-            }
-            if case.entries[index].variant != 0 {
-                let mut candidate = case.clone();
-                candidate.entries[index].variant = 0;
-                candidates.push(candidate);
-            }
-        }
-        candidates
-    }
 
-    fn run_yarn_generated(count: usize, seed: u64, decline: bool, test_filter: &str) {
-        let mut rng = Rng::new(seed);
-        for index in 0..count {
-            let mut case = generate_yarn_case(&mut rng, index);
-            if decline {
-                case.decline = Some(YarnDecline::ALL[index % YarnDecline::ALL.len()]);
-                if case.entries.is_empty() {
-                    case.entries.push(YarnEntry {
-                        variant: 0,
-                        flags: 0,
-                    });
-                }
-            }
-            let check = |candidate: &YarnCase| {
-                if decline {
-                    check_yarn_decline(candidate)
-                } else {
-                    check_yarn_supported(candidate)
-                }
-            };
-            if let Err(error) = check(&case) {
-                let minimized = differential::shrink(case.clone(), yarn_shrinks, |candidate| {
-                    let input = candidate.render();
-                    let declined = parse(&input).is_none();
-                    if decline {
-                        declined && check_yarn_decline(candidate).is_err()
-                    } else {
-                        !declined && check_yarn_supported(candidate).is_err()
-                    }
-                });
-                let input = minimized.render();
-                let detail = check(&minimized).unwrap_err();
-                let name = if decline {
-                    "yarn1-decline.lock"
-                } else {
-                    "yarn1-supported.lock"
-                };
-                let path = differential::save_failure(name, &input);
-                panic!(
-                    "yarn1 generated differential failure (seed {seed}, case \
-                     {index})\n{detail}\n--- minimized input ---\n{input}\n--- replay \
-                     ---\n{YARN_REPLAY}={} cargo test -p turborepo-lockfiles \
-                     {test_filter}\noriginal error: {error}",
-                    path.display()
-                );
-            }
+        #[test]
+        fn generated_yarn1_declines_reach_full_parse_fallback(case in yarn_decline_case()) {
+            check_yarn_decline(&case).map_err(TestCaseError::fail)?;
         }
-    }
-
-    #[test]
-    fn test_generated_yarn1_supported_differential() {
-        if let Some(input) = differential::replay_input(YARN_REPLAY) {
-            if parse(&input).is_some() {
-                check_yarn_yaml(&input).expect("yarn1 replay failed");
-            } else {
-                check_yarn_fallback_yaml(&input).expect("yarn1 decline replay failed");
-            }
-            return;
-        }
-        run_yarn_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", YARN_DEFAULT_CASES),
-            0x5941_524E_0000_0001,
-            false,
-            "test_generated_yarn1_supported_differential",
-        );
-    }
-
-    #[test]
-    fn test_generated_yarn1_decline_differential() {
-        if let Some(input) = differential::replay_input(YARN_REPLAY) {
-            if parse(&input).is_some() {
-                check_yarn_yaml(&input).expect("yarn1 replay failed");
-            } else {
-                check_yarn_fallback_yaml(&input).expect("yarn1 decline replay failed");
-            }
-            return;
-        }
-        run_yarn_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", YARN_DEFAULT_CASES),
-            0x5941_524E_0000_0002,
-            true,
-            "test_generated_yarn1_decline_differential",
-        );
-    }
-
-    #[test]
-    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
-    fn test_generated_yarn1_supported_differential_long() {
-        run_yarn_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", YARN_LONG_CASES),
-            0x5941_524E_0000_0001,
-            false,
-            "test_generated_yarn1_supported_differential_long",
-        );
-    }
-
-    #[test]
-    #[ignore = "extended lockfile fast-path sweep; run with --ignored"]
-    fn test_generated_yarn1_decline_differential_long() {
-        run_yarn_generated(
-            differential::env_count("TURBO_LOCKFILES_DIFF_CASES", YARN_LONG_CASES),
-            0x5941_524E_0000_0002,
-            true,
-            "test_generated_yarn1_decline_differential_long",
-        );
     }
 }
