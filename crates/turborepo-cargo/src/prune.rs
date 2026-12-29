@@ -81,9 +81,7 @@ pub fn prune_root_manifest(contents: &str, kept_dirs: &[String]) -> Result<Strin
             })
             .map(|(name, _)| name.to_string())
             .collect();
-        for name in removed {
-            editor.remove_table_entry(&["workspace", "dependencies"], &name);
-        }
+        editor.remove_table_entries(&["workspace", "dependencies"], &removed);
     }
 
     Ok(editor.into_string())

@@ -3607,6 +3607,67 @@ fn prune_root_manifest_reports_invalid_toml_diagnostics() {
 }
 
 #[test]
+fn prune_root_manifest_removes_child_section_and_dotted_dependencies() {
+    let manifest = r#"[workspace]
+members = ["crates/app", "crates/gone"]
+
+[workspace.dependencies]
+kept = { version = "1" }
+dotted-gone.path = "crates/gone"
+
+[workspace.dependencies.gone]
+path = "crates/gone"
+
+[workspace.dependencies.gone.sub]
+path = "crates/gone/sub"
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert!(!pruned.contains("dotted-gone"));
+    assert!(!pruned.contains("[workspace.dependencies.gone]"));
+    assert!(!pruned.contains("[workspace.dependencies.gone.sub]"));
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_supports_inline_and_implicit_workspace_tables() {
+    let inline = r#"workspace = { members = ["crates/app", "crates/gone"], resolver = "2" }
+"#;
+    let pruned = prune_root_manifest(inline, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(parsed["workspace"]["resolver"].as_str(), Some("2"));
+
+    let implicit = r#"[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = "1"
+"#;
+    let pruned = prune_root_manifest(implicit, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(
+        parsed["workspace"]["package"]["version"].as_str(),
+        Some("0.1.0")
+    );
+    assert_eq!(
+        parsed["workspace"]["dependencies"]["serde"].as_str(),
+        Some("1")
+    );
+}
+
+#[test]
 fn prune_root_manifest_handles_repository_fixture() {
     let manifest = include_str!("../../../Cargo.toml");
     let pruned = prune_root_manifest(manifest, &["crates/turbopath".to_string()]).unwrap();

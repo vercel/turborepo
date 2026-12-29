@@ -50,9 +50,7 @@ pub fn prune_root_manifest(
             })
             .map(|(name, _)| name.to_string())
             .collect();
-        for name in removed {
-            editor.remove_table_entry(&["tool", "uv", "sources"], &name);
-        }
+        editor.remove_table_entries(&["tool", "uv", "sources"], &removed);
     }
 
     Ok(editor.into_string())
